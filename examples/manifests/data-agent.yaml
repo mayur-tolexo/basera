@@ -1,0 +1,37 @@
+# A tenant policy, a class and an agent. Apply with: basera apply -f data-agent.yaml
+#
+# Layers narrow each other: the tenant allows PyPI and GitHub, the class narrows to PyPI only,
+# so agents of this class can install packages and nothing else.
+apiVersion: basera.dev/v1alpha1
+kind: Policy
+metadata:
+  name: default          # "default" is the tenant layer for every agent of the tenant
+spec:
+  net:
+    - {proto: tcp, port: 443, host: pypi.org}
+    - {proto: tcp, port: 443, host: "*.pythonhosted.org"}
+    - {proto: tcp, port: 443, host: "*.github.com"}
+---
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata:
+  name: data
+spec:
+  runtimeClass: light
+  idleTimeout: 30m
+  # Limits need a cgroup v2 subtree delegated to basera (`basera doctor`, cgroup-v2). Without
+  # one, agents that ask for limits are refused rather than run unlimited.
+  # resources: {cpu: "2", memory: 2Gi}
+  env: ["PIP_DISABLE_PIP_VERSION_CHECK=1", "PYTHONUNBUFFERED=1"]
+  policy:
+    net:
+      - {proto: tcp, port: 443, host: pypi.org}
+      - {proto: tcp, port: 443, host: "*.pythonhosted.org"}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata:
+  name: analyst
+  labels: {team: data}
+spec:
+  class: data

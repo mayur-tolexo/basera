@@ -79,8 +79,10 @@ spec:
       - {proto: tcp, port: 443, host: "*.github.com"}
 YAML
 "$basera" apply -f "$HOME/net.yaml" >/dev/null
-check   "allowed host (curl)"   "200"     "$basera" exec net -- curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/simple/
-check   "allowed wildcard"      "200"     "$basera" exec net -- curl -sS -o /dev/null -w '%{http_code}' https://api.github.com/zen
+# %{http_connect} is the gateway's answer to CONNECT: 200 means Basera opened the tunnel,
+# whatever the site behind it then says (api.github.com rate-limits shared CI addresses).
+check   "allowed host (curl)"   "200"     "$basera" exec net -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/
+check   "allowed wildcard"      "200"     "$basera" exec net -- curl -sS -o /dev/null -w '%{http_connect}' https://api.github.com/zen
 check   "allowed host (python)" "200"     "$basera" exec net -- python3 -c 'import urllib.request; print(urllib.request.urlopen("https://pypi.org/simple/").status)'
 refuses "other host denied"     "$basera" exec net -- curl -sSf -o /dev/null https://example.com
 refuses "metadata denied"       "$basera" exec net -- curl -sSf -o /dev/null http://169.254.169.254/

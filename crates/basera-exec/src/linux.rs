@@ -161,6 +161,9 @@ fn mount(
 /// Flags a read-only remount of a bind must keep: an unprivileged user namespace may not
 /// clear nosuid, nodev or noexec that the source mount carries. Read on the destination,
 /// which after the bind reports the source's mount.
+/// Missing from musl's libc; the kernel's value is stable.
+const ST_RELATIME: libc::c_ulong = 4096;
+
 fn locked_flags(p: &Path) -> libc::c_ulong {
     let Ok(c) = cstr(p) else { return 0 };
     // SAFETY: statvfs fills a caller-owned struct.
@@ -175,7 +178,7 @@ fn locked_flags(p: &Path) -> libc::c_ulong {
         (libc::ST_NOEXEC, libc::MS_NOEXEC),
         (libc::ST_NOATIME, libc::MS_NOATIME),
         (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
-        (libc::ST_RELATIME, libc::MS_RELATIME),
+        (ST_RELATIME, libc::MS_RELATIME),
     ] {
         if st.f_flag & st_flag != 0 {
             f |= ms_flag;
@@ -214,13 +217,17 @@ fn build_root(spec: &InitSpec) -> Result<()> {
         Bind(File, bool),
         Link(PathBuf),
     }
-    let open_path = |p: &Path| {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
-            .open(p)
-            .map_err(|e| fail_at("open", e, p.display()))
+    // open(2) directly with exactly O_PATH | O_CLOEXEC: through OpenOptions the flag did not
+    // reach the kernel on musl, and opening a socket without O_PATH fails with ENXIO.
+    let open_path = |p: &Path| -> Result<File> {
+        let c = cstr(p)?;
+        // SAFETY: c is a valid C string; we own the returned descriptor.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(fail_at("open", io::Error::last_os_error(), p.display()));
+        }
+        // SAFETY: fd was just returned by open and is owned by nobody else.
+        Ok(unsafe { File::from_raw_fd(fd) })
     };
     let mut sources = vec![];
     for src in &spec.ro_binds {
@@ -362,11 +369,11 @@ fn loopback_up() -> Result<()> {
     for (i, b) in b"lo".iter().enumerate() {
         ifr.ifr_name[i] = *b as libc::c_char;
     }
-    let r = unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS, &mut ifr) };
+    let r = unsafe { libc::ioctl(fd, libc::SIOCGIFFLAGS as _, &mut ifr) };
     if r == 0 {
         unsafe {
             ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-            libc::ioctl(fd, libc::SIOCSIFFLAGS, &ifr);
+            libc::ioctl(fd, libc::SIOCSIFFLAGS as _, &ifr);
         }
     }
     unsafe { libc::close(fd) };

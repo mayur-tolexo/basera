@@ -11,29 +11,59 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
 </p>
 
-Basera runs AI agents in isolated, suspendable sandboxes. An agent is a durable record, not a
-process: Basera starts it in a sandbox when there is work and parks it when it goes idle. The next
-request wakes it with its files and, on tiers that support it, its memory intact.
+Basera is a language-agnostic agent OS. It runs any program, in any language, inside isolated,
+suspendable sandboxes. Any agent framework can drive those sandboxes over HTTP or MCP.
+
+An agent is a durable record, not a process. Basera starts its sandbox when there is work, parks
+it when it goes idle, and wakes it on the next call with its files intact. Everything the agent
+does is recorded in its journal.
 
 *Basera* (बसेरा) is the place birds roost for the night and leave in the morning.
 
-> **Status: early development.** The Light tier runs on Linux today; the API (`basera.dev/v1alpha1`)
-> may still change.
+> **Status: early development.** The Light tier runs on Linux today. The API
+> (`basera.dev/v1alpha1`) may still change.
+
+```mermaid
+flowchart LR
+    subgraph you["Your side"]
+        CC["Claude Code · Cursor<br/>any MCP client"]:::cp
+        APP["your app or agent loop<br/>any language"]:::cp
+    end
+    subgraph basera["baserad (one per host, no root)"]
+        API["API + journal"]:::cp
+        GW["egress gateway"]:::cp
+    end
+    subgraph boxes["Sandboxes"]
+        A["agent<br/>/workspace · any program"]:::dp
+    end
+    NET(("internet")):::star
+    CC -->|"basera mcp"| API
+    APP -->|"HTTP on a private socket"| API
+    API -->|"start · exec · park"| A
+    A -->|"allowlisted hosts"| GW
+    GW --> NET
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
 
 ## Concepts
 
 | Concept | What it is |
 |---|---|
-| Agent | A durable agent: identity, workspace, desired state. Addressed by tenant and name. |
-| AgentClass | A template: root filesystem, runtime class, resources, default policy. |
-| RuntimeClass | A sandbox driver and its settings. Phase 1: **Light** (Landlock, seccomp, namespaces) and **gVisor**. |
-| Pool | Warm workers, so a waking agent does not wait for a sandbox to boot. |
+| Agent | A durable agent: identity, workspace, desired state and its own policy. Addressed by tenant and name. |
+| AgentClass | A template: runtime class, environment, idle timeout, resources and default policy. |
+| RuntimeClass | A sandbox driver. Its `status` says what the driver can do on this host. |
 | Policy | File and network rules in three layers (platform, tenant, agent). Each layer can only narrow the one before. |
-| Journal | An append-only log of every tool call, file write, process, network decision and denial. Audit, watch, replay and fork are built on it. |
-| ResourceDefinition, ToolSet | How you extend Basera with new kinds and new MCP tools without changing the core. |
+| Tools | The 14 verbs every agent has: `exec`, the `fs_*` and `process_*` families, and `interpreter_run`. |
+| Journal | An append-only record of every tool call, file write, process, network decision and denial. |
+| ResourceDefinition | Adds your own kind with a JSON Schema, served by the same API, so controllers can build on Basera without changing it. |
 
 Everything is a resource with `apiVersion`, `kind`, `metadata`, `spec` and `status`, served by one
-generic API. The design is in [RFC-0001](docs/rfcs/0001-core-model.md).
+generic API. The design is in [RFC-0001](docs/rfcs/0001-core-model.md), and the high-level design
+is in [Architecture](docs/ARCHITECTURE.md).
 
 ## Sandbox tiers
 
@@ -47,13 +77,24 @@ Every tier runs any Linux program, so agents can use whatever language or tool t
 
 ## Try it
 
-On Linux (kernel 5.13+ with unprivileged user namespaces; no root needed):
+Basera runs on Linux 5.13 or newer with unprivileged user namespaces, and needs no root.
+`basera doctor` reports what your host supports. On macOS or Windows, run it in a Linux VM or
+container (packaged images arrive in M4).
 
 ```sh
-cargo build --release
+git clone https://github.com/mayur-tolexo/basera && cd basera
+cargo build --release          # basera, baserad and basera-exec in target/release
 export PATH="$PWD/target/release:$PATH"
+basera doctor                  # what this host supports
 basera up                      # keep this running; state lives in ~/.basera
 ```
+
+On Ubuntu 24.04 and later, AppArmor restricts unprivileged user namespaces. `basera doctor` says
+so. Until Basera ships its AppArmor profile, allow them with
+`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
+
+For a portable build, `cargo build --release --target x86_64-unknown-linux-musl` (or
+`aarch64-…`) produces static binaries that run on any distribution, Alpine included.
 
 In another terminal:
 
@@ -135,10 +176,18 @@ curl --unix-socket ~/.basera/run/basera.sock \
 Measured in a Linux VM: **7.5 ms** to create a sandbox and run the first command, and **3.1 ms**
 per command after that.
 
-### Add your own kind
+## Extend it
 
-A `ResourceDefinition` adds a kind with a JSON Schema. It gets validation, storage, a journal and
-watch, with no change to Basera:
+| You want to | Use | Guide |
+|---|---|---|
+| Drive agents from your code | The HTTP API: plain JSON, any language, no SDK | [Python](examples/python/basera_client.py), [Node](examples/node/basera-client.mjs) |
+| Standard sandboxes for a team | `AgentClass` and `Policy` YAML | [manifests](examples/manifests/data-agent.yaml) |
+| Your own concept, with lifecycle and audit | `ResourceDefinition` plus a controller | [notebook controller](examples/controller) |
+| A new capability for every agent | A tool | [EXTENDING.md](docs/EXTENDING.md#5-add-a-tool) |
+| A new isolation technology | An `Isolator` driver | [EXTENDING.md](docs/EXTENDING.md#6-add-a-sandbox-driver) |
+
+A `ResourceDefinition` gives your kind validation, storage, a journal, watch and `/status` without
+any change to Basera. A controller in any language then does the work through agent tools:
 
 ```yaml
 apiVersion: basera.dev/v1alpha1
@@ -154,25 +203,57 @@ spec:
     - name: v1
       schema:
         type: object
-        required: [image]
+        required: [packages]
         properties:
-          image: {type: string}
+          packages: {type: array, items: {type: string}}
+          setup: {type: string}
 ```
 
-### Configuration
+```sh
+basera apply -f examples/controller/notebook.yaml
+python3 examples/controller/notebook_controller.py &   # ~60 lines: watch, run in a sandbox, write status
+basera get notebooks stats -o yaml                     # status: {phase: Ready, output: "1,234,567"}
+```
 
-Settings come from `/etc/basera/basera.toml` (or `--config`) and from `BASERA_<SECTION>__<KEY>`
-variables:
+## CLI
+
+| Command | Does |
+|---|---|
+| `basera up` | Start a per-user daemon in the foreground |
+| `basera doctor [--json]` | Report kernel, Landlock, seccomp, cgroups, namespaces, runsc and KVM support |
+| `basera exec AGENT [-e K=V] [-w DIR] [--timeout S] -- CMD...` | Run a command, stream its output, exit with its code. Creates the agent on first use. |
+| `basera python AGENT [-c CODE \| FILE] [--context NAME]` | Run Python in the agent's persistent interpreter |
+| `basera cp SRC DST` | Copy files in or out: `app.py demo:app.py` or `demo:out.csv .` |
+| `basera start AGENT -- CMD...`, `ps`, `logs [-f]`, `kill [-s N]` | Background processes |
+| `basera tool AGENT TOOL [JSON]` | Call any tool directly |
+| `basera mcp [--agent NAME]` | Serve the tools over MCP on stdio |
+| `basera new AGENT [--class C]` | Create an agent |
+| `basera apply -f FILE`, `get KIND [NAME] [-o yaml\|json]`, `delete KIND NAME` | Manage any resource, including your own kinds |
+| `basera events NAME [--resource KIND] [-f]` | An object's journal |
+| `basera api-resources` | The kinds the daemon serves |
+
+## Configuration
+
+`basera up` needs none. A system daemon (`baserad`) reads `/etc/basera/basera.toml` (or
+`--config`), and `BASERA_<SECTION>__<KEY>` variables override it:
 
 ```toml
 [daemon]
 state_dir = "/var/lib/basera"
 socket = "/run/basera/basera.sock"
-log_level = "info"      # RUST_LOG overrides per module
-log_format = "text"     # or json
+log_level = "info"            # RUST_LOG overrides per module
+log_format = "text"           # or json
 
 [host]
-owner_tenant = "me"     # the only tenant allowed on the Light tier
+owner_tenant = "me"           # the only tenant allowed on the Light tier
+
+[light]
+cgroups = true                # use a delegated cgroup v2 subtree for per-agent limits
+allow_without_cgroup = false  # run agents without limits when no cgroup is delegated
+# exec_path = "/usr/libexec/basera-exec"   # defaults to the one next to baserad
+
+[agents]
+idle_timeout = "10m"          # park agents after this long without calls
 ```
 
 ## Develop
@@ -181,19 +262,26 @@ owner_tenant = "me"     # the only tenant allowed on the Light tier
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-scripts/linux-test.sh      # the same checks plus doctor inside a Linux container (needs Docker)
+scripts/linux-test.sh      # in a Linux container: tests, real sandboxes as root and uid 1000, doctor
+scripts/e2e.sh target/debug   # a real daemon and CLI: languages, isolation, egress, MCP, journal
 ```
 
-The workspace builds on Linux, macOS and Windows. Sandbox drivers are Linux-only for now; on other
-systems they return a clear `Unsupported` error. See [CONTRIBUTING.md](CONTRIBUTING.md).
+The workspace builds and tests on Linux, macOS and Windows. Agent flows are tested everywhere
+against a fake runtime; real sandboxes need Linux. See [EXTENDING.md](docs/EXTENDING.md#building-and-testing)
+and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documents
 
-- [RFC-0001: core model](docs/rfcs/0001-core-model.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Phase 1 plan](docs/PLAN.md)
-- [Decisions](docs/DECISIONS.md)
-- [Tier 0 PoC findings](poc/FINDINGS.md)
+| Document | For |
+|---|---|
+| [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
+| [Extending Basera](docs/EXTENDING.md) | API clients, MCP, templates, custom kinds and controllers, tools, drivers, probes |
+| [Examples](examples) | Runnable clients, manifests and a controller |
+| [RFC-0001: core model](docs/rfcs/0001-core-model.md) | The design rationale |
+| [Plan](docs/PLAN.md) | Milestones: what is done and what is next |
+| [Decisions](docs/DECISIONS.md) | Every significant decision and why |
+| [Light tier design](docs/design/m2-light-tier.md) | The sandbox's detailed design |
+| [Tier 0 PoC findings](poc/FINDINGS.md) | Why Wasm was measured and dropped |
 
 ## License
 
