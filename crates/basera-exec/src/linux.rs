@@ -1,5 +1,6 @@
-use basera_policy::wire::{self, ExecSpec, InitSpec, Mode, Request, SetupFailure};
-use basera_policy::{Access, Grant, Layer, Layers, is_beneath};
+use basera_policy::fdpass;
+use basera_policy::wire::{self, FromInit, InitSpec, Mode, Request, SetupFailure, ToInit};
+use basera_policy::{Access, Grant, Layer, is_beneath};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -83,7 +84,6 @@ pub fn main() {
     };
     let result = match req.mode {
         Mode::Init(spec) => init(spec),
-        Mode::Exec(spec) => exec(spec),
     };
     if let Err(f) = result {
         report(f)
@@ -381,8 +381,19 @@ fn loopback_up() -> Result<()> {
 }
 
 /// Creates the agent's namespaces and stays as its pid 1. Prints the init's host pid as
-/// `{"initPid": N}` on fd 4 once the root is ready.
+/// `{"initPid": N}` on fd 4 once the root is ready and the policy is prepared, then serves
+/// commands on fd 5 until the daemon closes it.
 fn init(spec: InitSpec) -> Result<()> {
+    let abi = landlock_abi();
+    if abi < spec.min_landlock_abi as i64 {
+        return Err(fail_msg(
+            "landlock",
+            format!(
+                "kernel Landlock ABI is {abi}, this agent's runtime requires at least {}",
+                spec.min_landlock_abi
+            ),
+        ));
+    }
     // SAFETY: plain getters.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     join_cgroup(&spec.cgroup)?;
@@ -417,15 +428,16 @@ fn init(spec: InitSpec) -> Result<()> {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
         }
         let mut w = unsafe { File::from_raw_fd(ready[1]) };
-        match build_root(&spec) {
-            Ok(()) => {
+        let prepared = build_root(&spec).and_then(|()| Prepared::new(&spec));
+        match prepared {
+            Ok(prepared) => {
                 if spec.egress_socket.is_some() {
                     use std::os::fd::AsRawFd;
                     start_relay(w.as_raw_fd());
                 }
                 let _ = w.write_all(b"K");
                 drop(w);
-                reap_forever()
+                serve(prepared)
             }
             Err(f) => {
                 let _ = w.write_all(format!("E{}: {}", f.stage, f.message).as_bytes());
@@ -433,7 +445,11 @@ fn init(spec: InitSpec) -> Result<()> {
             }
         }
     }
-    unsafe { libc::close(ready[1]) };
+    // Only pid 1 serves the control socket; our copy would hide the daemon's EOF from it.
+    unsafe {
+        libc::close(wire::CONTROL_FD);
+        libc::close(ready[1]);
+    }
     let mut r = unsafe { File::from_raw_fd(ready[0]) };
     let mut msg = String::new();
     let _ = r.read_to_string(&mut msg);
@@ -498,16 +514,264 @@ fn relay(client: std::net::TcpStream) {
     let _ = up.join();
 }
 
-fn reap_forever() -> ! {
+/// The policy every command gets, prepared once: the seccomp programs and one Landlock ruleset
+/// per layer. A forked child applies its copies, which costs microseconds instead of the
+/// milliseconds it takes to compile the filter and open every granted path again.
+struct Prepared {
+    seccomp: Vec<seccompiler::BpfProgram>,
+    layers: Vec<(&'static str, LayerPlan)>,
+}
+
+enum LayerPlan {
+    /// The layer restricts nothing.
+    Open,
+    Ready(Option<landlock::RulesetCreated>),
+    /// Some granted path did not exist yet, so the ruleset is built again in each child, which
+    /// is how a path created later gets its rule.
+    PerCommand(Layer, Option<Vec<PathBuf>>),
+}
+
+impl Prepared {
+    fn new(spec: &InitSpec) -> Result<Self> {
+        let roots: Vec<PathBuf> = spec
+            .layers
+            .platform
+            .fs
+            .iter()
+            .flatten()
+            .map(|g| canonical(&g.path))
+            .collect();
+        let mut layers = vec![];
+        for (name, layer) in spec.layers.iter() {
+            // Tenant and agent grants must resolve inside what the platform allows, so a
+            // symlink cannot point a grant somewhere the platform never meant to expose.
+            let check = (name != "platform").then(|| roots.clone());
+            let named = |f: Failure| Failure {
+                message: format!("{name} layer: {}", f.message),
+                ..f
+            };
+            let plan = match build_ruleset(layer, check.as_deref()).map_err(named)? {
+                None => LayerPlan::Open,
+                Some((rs, true)) => LayerPlan::Ready(Some(rs)),
+                Some((_, false)) => LayerPlan::PerCommand(layer.clone(), check),
+            };
+            layers.push((name, plan));
+        }
+        Ok(Self {
+            seccomp: seccomp::programs()?,
+            layers,
+        })
+    }
+
+    /// In a freshly forked child: lock it down. Consumes this process's copy of the rulesets.
+    fn apply(&mut self) -> Result<()> {
+        // SAFETY: prctl with constant arguments.
+        check("no_new_privs", unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+        })?;
+        for p in &self.seccomp {
+            seccompiler::apply_filter(p).map_err(|e| fail_msg("seccomp", e.to_string()))?;
+        }
+        for (name, plan) in &mut self.layers {
+            let named = |f: Failure| Failure {
+                message: format!("{name} layer: {}", f.message),
+                ..f
+            };
+            match plan {
+                LayerPlan::Open => {}
+                LayerPlan::Ready(rs) => {
+                    let rs = rs
+                        .take()
+                        .ok_or_else(|| fail_msg("landlock", "ruleset used twice"))?;
+                    enforce(rs).map_err(named)?;
+                }
+                LayerPlan::PerCommand(layer, roots) => {
+                    if let Some((rs, _)) = build_ruleset(layer, roots.as_deref()).map_err(named)? {
+                        enforce(rs).map_err(named)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn send(msg: &FromInit) {
+    if let Ok(body) = serde_json::to_vec(msg) {
+        let _ = fdpass::send(wire::CONTROL_FD, &body, &[]);
+    }
+}
+
+/// pid 1's loop: run commands the daemon asks for, report how they end, reap orphans.
+fn serve(mut prepared: Prepared) -> ! {
+    // SIGCHLD arrives through a signalfd, so one poll() covers requests and exits.
+    // SAFETY: sigset manipulation on a local set; signalfd with valid arguments.
+    let sfd = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGCHLD);
+        libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK)
+    };
+    if sfd < 0 {
+        std::process::exit(SETUP_FAILED);
+    }
+    let mut running: std::collections::HashMap<i32, u64> = std::collections::HashMap::new();
+    let mut buf = vec![0u8; wire::MAX_MESSAGE];
     loop {
-        let mut st = 0;
-        // SAFETY: reaps any child; pid 1 adopts every orphan in the namespace.
-        let r = unsafe { libc::waitpid(-1, &mut st, 0) };
-        if r < 0 {
-            // SAFETY: nothing to reap; sleep until a signal or a new child.
-            unsafe { libc::pause() };
+        let mut fds = [
+            libc::pollfd {
+                fd: wire::CONTROL_FD,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: sfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: polls two descriptors we own.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            continue;
+        }
+        if fds[1].revents != 0 {
+            let mut info = [0u8; std::mem::size_of::<libc::signalfd_siginfo>()];
+            // SAFETY: drains the signalfd into a correctly sized buffer.
+            while unsafe { libc::read(sfd, info.as_mut_ptr().cast(), info.len()) } > 0 {}
+            loop {
+                let mut st = 0;
+                // SAFETY: reaps any child; pid 1 adopts every orphan in the namespace.
+                let pid = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+                if pid <= 0 {
+                    break;
+                }
+                if let Some(id) = running.remove(&pid) {
+                    let code = if libc::WIFEXITED(st) {
+                        libc::WEXITSTATUS(st)
+                    } else {
+                        128 + libc::WTERMSIG(st)
+                    };
+                    send(&FromInit::Exited { id, code });
+                }
+            }
+        }
+        if fds[0].revents == 0 {
+            continue;
+        }
+        let (n, received) = match fdpass::recv(wire::CONTROL_FD, &mut buf) {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // The daemon is gone; as pid 1, exiting takes every process of the agent with it.
+            Err(_) => std::process::exit(0),
+        };
+        if n == 0 {
+            std::process::exit(0);
+        }
+        let Ok(req) = serde_json::from_slice::<ToInit>(&buf[..n]) else {
+            continue;
+        };
+        match req {
+            ToInit::Freeze { frozen } => {
+                // kill(-1) from pid 1 reaches every process in the namespace except pid 1.
+                // SAFETY: plain kill.
+                unsafe { libc::kill(-1, if frozen { libc::SIGSTOP } else { libc::SIGCONT }) };
+            }
+            ToInit::Signal { id, signal } => {
+                if let Some((pid, _)) = running.iter().find(|(_, v)| **v == id) {
+                    // SAFETY: the command leads its own process group (see spawn).
+                    unsafe { libc::kill(-*pid, signal) };
+                }
+            }
+            ToInit::Spawn { id, argv, env, cwd } => {
+                if received.len() != 3 || argv.is_empty() {
+                    send(&FromInit::Failed {
+                        id,
+                        failure: failure_of(fail_msg(
+                            "request",
+                            "spawn needs argv and three descriptors",
+                        )),
+                    });
+                    send(&FromInit::Exited {
+                        id,
+                        code: SETUP_FAILED,
+                    });
+                    continue;
+                }
+                // SAFETY: pid 1 is single-threaded, so the child may run any code.
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    let f = spawn_child(&mut prepared, &argv, &env, &cwd, &received);
+                    send(&FromInit::Failed {
+                        id,
+                        failure: failure_of(f),
+                    });
+                    // SAFETY: exits the child without running pid 1's destructors.
+                    unsafe { libc::_exit(SETUP_FAILED) }
+                }
+                if pid < 0 {
+                    send(&FromInit::Failed {
+                        id,
+                        failure: failure_of(last_err("fork")),
+                    });
+                    send(&FromInit::Exited {
+                        id,
+                        code: SETUP_FAILED,
+                    });
+                } else {
+                    running.insert(pid, id);
+                    send(&FromInit::Started { id, pid });
+                }
+                drop(received);
+            }
         }
     }
+}
+
+fn failure_of(f: Failure) -> SetupFailure {
+    SetupFailure {
+        stage: f.stage.into(),
+        errno: f.errno,
+        message: f.message,
+    }
+}
+
+/// The forked child: stdio, its own process group, the prepared policy, then execve. Returns
+/// only on failure.
+fn spawn_child(
+    prepared: &mut Prepared,
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    stdio: &[std::os::fd::OwnedFd],
+) -> Failure {
+    use std::os::fd::AsRawFd;
+    // SAFETY: plain descriptor and signal-mask calls in a single-threaded child.
+    unsafe {
+        for (target, fd) in stdio.iter().enumerate() {
+            if libc::dup2(fd.as_raw_fd(), target as i32) < 0 {
+                return last_err("dup2");
+            }
+        }
+        // Signals blocked in pid 1 would stay blocked across execve.
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+        // Own process group, so a timeout or kill reaches everything the program starts.
+        libc::setpgid(0, 0);
+    }
+    if let Err(e) = std::env::set_current_dir(cwd) {
+        return fail_at("chdir", e, cwd.display());
+    }
+    if let Err(f) = prepared.apply() {
+        return f;
+    }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    let e = cmd.exec();
+    fail_at("execve", e, &argv[0])
 }
 
 fn landlock_abi() -> i64 {
@@ -520,145 +784,6 @@ fn landlock_abi() -> i64 {
             1u32,
         )
     }
-}
-
-fn setns_all(init_pid: i32) -> Result<()> {
-    use std::os::fd::AsRawFd;
-    // Open every namespace first: once we join the mount namespace, /proc is the agent's own
-    // and the init's host pid no longer resolves. user goes first, since it grants the
-    // capabilities the other joins need.
-    let mut fds = vec![];
-    for ns in ["user", "mnt", "net", "uts", "ipc", "pid"] {
-        let path = format!("/proc/{init_pid}/ns/{ns}");
-        let f = File::open(&path).map_err(|e| fail_at("open namespace", e, &path))?;
-        fds.push((ns, f));
-    }
-    for (ns, f) in &fds {
-        // SAFETY: f is an open namespace descriptor; we are single-threaded.
-        check("setns", unsafe { libc::setns(f.as_raw_fd(), 0) }).map_err(|e| Failure {
-            message: format!("{ns}: {}", e.message),
-            ..e
-        })?;
-    }
-    Ok(())
-}
-
-fn exec(spec: ExecSpec) -> Result<()> {
-    let abi = landlock_abi();
-    if abi < spec.min_landlock_abi as i64 {
-        return Err(fail_msg(
-            "landlock",
-            format!(
-                "kernel Landlock ABI is {abi}, this agent's runtime requires at least {}",
-                spec.min_landlock_abi
-            ),
-        ));
-    }
-    join_cgroup(&spec.cgroup)?;
-    setns_all(spec.init_pid)?;
-    // SAFETY: single-threaded; the child enters the pid namespace joined above.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return Err(last_err("fork"));
-    }
-    if child == 0 {
-        // Own process group, so a timeout kills everything the program started.
-        unsafe {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            libc::setpgid(0, 0);
-        }
-        if let Err(f) = run(&spec) {
-            report(f)
-        }
-        unreachable_exit()
-    }
-    // The child writes setup failures itself; our copy would keep the daemon's read open.
-    unsafe { libc::close(wire::STATUS_FD) };
-    CHILD.store(child, std::sync::atomic::Ordering::SeqCst);
-    // SAFETY: the handlers only call kill and _exit, both async-signal-safe.
-    unsafe {
-        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGUSR1, on_forward as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGUSR2, on_forward as *const () as libc::sighandler_t);
-    }
-    let mut st = 0;
-    // SAFETY: waits for our own child.
-    if unsafe { libc::waitpid(child, &mut st, 0) } < 0 {
-        return Err(last_err("wait"));
-    }
-    let code = if libc::WIFEXITED(st) {
-        libc::WEXITSTATUS(st)
-    } else {
-        128 + libc::WTERMSIG(st)
-    };
-    std::process::exit(code)
-}
-
-static CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-/// The daemon's timeout signal: take the program's whole process group down with us.
-extern "C" fn on_term(_: libc::c_int) {
-    let child = CHILD.load(std::sync::atomic::Ordering::SeqCst);
-    unsafe {
-        if child > 0 {
-            libc::kill(-child, libc::SIGKILL);
-        }
-        libc::_exit(124);
-    }
-}
-
-/// Graceful signals from the daemon: USR1 becomes TERM and USR2 becomes INT for the group.
-extern "C" fn on_forward(sig: libc::c_int) {
-    let child = CHILD.load(std::sync::atomic::Ordering::SeqCst);
-    let to = if sig == libc::SIGUSR1 {
-        libc::SIGTERM
-    } else {
-        libc::SIGINT
-    };
-    if child > 0 {
-        unsafe { libc::kill(-child, to) };
-    }
-}
-
-fn unreachable_exit() -> ! {
-    std::process::exit(SETUP_FAILED)
-}
-
-/// In the agent's namespaces: lock down, then become the agent's program.
-fn run(spec: &ExecSpec) -> Result<()> {
-    std::env::set_current_dir(&spec.cwd).map_err(|e| fail_at("chdir", e, spec.cwd.display()))?;
-    // SAFETY: prctl with constant arguments.
-    check("no_new_privs", unsafe {
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
-    })?;
-    seccomp::install()?;
-    apply_landlock(&spec.layers)?;
-    let mut cmd = Command::new(&spec.argv[0]);
-    cmd.args(&spec.argv[1..])
-        .env_clear()
-        .envs(spec.env.iter().map(|(k, v)| (k, v)));
-    let e = cmd.exec();
-    Err(fail_at("execve", e, &spec.argv[0]))
-}
-
-fn apply_landlock(layers: &Layers) -> Result<()> {
-    let roots: Vec<PathBuf> = layers
-        .platform
-        .fs
-        .iter()
-        .flatten()
-        .map(|g| canonical(&g.path))
-        .collect();
-    for (name, layer) in layers.iter() {
-        // Tenant and agent grants must resolve inside what the platform allows, so a symlink
-        // cannot point a grant somewhere the platform never meant to expose.
-        let check_roots = name != "platform";
-        restrict(layer, check_roots.then_some(roots.as_slice())).map_err(|f| Failure {
-            message: format!("{name} layer: {}", f.message),
-            ..f
-        })?;
-    }
-    Ok(())
 }
 
 fn canonical(p: &Path) -> PathBuf {
@@ -677,11 +802,17 @@ mod ll {
 /// requires more never runs with less.
 const TARGET_ABI: ll::ABI = ll::ABI::V9;
 
-fn restrict(layer: &Layer, roots: Option<&[PathBuf]>) -> Result<()> {
+/// Builds one layer's ruleset. `None` when the layer restricts nothing; the flag says whether
+/// every granted path existed (a missing one gets no rule, so the ruleset is incomplete).
+fn build_ruleset(
+    layer: &Layer,
+    roots: Option<&[PathBuf]>,
+) -> Result<Option<(landlock::RulesetCreated, bool)>> {
     use ll::{Access as _, RulesetAttr as _, RulesetCreatedAttr as _};
     if layer.fs.is_none() && layer.net.is_none() {
-        return Ok(());
+        return Ok(None);
     }
+    let mut complete = true;
     let lerr = |e: landlock::RulesetError| fail_msg("landlock", e.to_string());
     let mut rs = ll::Ruleset::default();
     if layer.fs.is_some() {
@@ -696,6 +827,7 @@ fn restrict(layer: &Layer, roots: Option<&[PathBuf]>) -> Result<()> {
     for Grant { path, access } in layer.fs.iter().flatten() {
         let real = canonical(path);
         if !real.exists() {
+            complete = false;
             continue;
         }
         if let Some(roots) = roots
@@ -739,7 +871,13 @@ fn restrict(layer: &Layer, roots: Option<&[PathBuf]>) -> Result<()> {
                 .map_err(lerr)?;
         }
     }
-    let status = created.restrict_self().map_err(lerr)?;
+    Ok(Some((created, complete)))
+}
+
+fn enforce(rs: landlock::RulesetCreated) -> Result<()> {
+    let status = rs
+        .restrict_self()
+        .map_err(|e| fail_msg("landlock", e.to_string()))?;
     if status.ruleset == ll::RulesetStatus::NotEnforced {
         return Err(fail_msg(
             "landlock",

@@ -333,7 +333,7 @@ To test it:
 - Run `scripts/e2e.sh` against an `AgentClass` that uses your driver.
 
 **Not yet.** `Snapshotter` (checkpoint and restore), `NetPolicy` and `FsPolicy` are defined in
-`basera-platform` but aren't called yet. M5 wires snapshots, and the gVisor driver (M6) is the next
+`basera-platform` but aren't called yet. M6 wires snapshots, and the gVisor driver (M7) is the next
 planned `Isolator`.
 
 ## 7. Add a host probe

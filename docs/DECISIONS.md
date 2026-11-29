@@ -160,3 +160,88 @@ Python, Go and Node use it without configuration.
   Landlock, decides what lies beyond it.
 - **Limit.** Only proxy-aware TCP clients get out. Raw sockets, UDP and DNS stay inside the
   namespace, which is the point.
+
+## ADR-024 Packaging: static binaries, a user service, a narrow container (2026-11-29)
+- **Static binaries.** Releases are static musl builds for x86_64 and aarch64, so one tarball runs
+  on every distribution, Alpine included. The tarball also carries the systemd unit and the
+  AppArmor profile.
+- **A systemd user service, not a system one.** `basera up` runs under the user's systemd
+  manager with `Delegate=yes`. That gives per-agent cgroup limits without root, and keeps the
+  socket's single-owner model (ADR-013). A system-wide service waits for multi-tenant
+  authentication (M7).
+- **Cgroup take-over.** It now moves every process in the delegated cgroup into leaves before
+  enabling controllers. With only the daemon moved, enabling failed with `EBUSY` whenever
+  `basera up` shared its cgroup with the shell that started it. Limits were verified in a
+  delegated cgroup: 64 MiB OOM-kills a 200 MiB allocation, 500m gives 1.02 CPU-seconds in 2 s of
+  wall time, and pids are capped.
+- **AppArmor.** A profile grants `userns` to the three binaries at their installed paths and
+  otherwise leaves them unconfined, the same approach Ubuntu takes for browsers. CI runs e2e with
+  AppArmor's restriction on and the profile installed.
+- **Container.** The image needs `seccomp`, `apparmor` and `systempaths` unconfined, each shown
+  necessary by removing it. It doesn't need `--privileged`, and the daemon runs as uid 1000.
+- **The egress gateway tries every resolved address, IPv4 first.** In Docker, the first answer was
+  often an unreachable IPv6 address, and the connect hung until the timeout.
+
+## ADR-025 Commands are forked by the agent's pid 1, and the journal group-commits (2026-11-29)
+`basera bench` measured the first design: `exec` at 3.8 ms p50 and 554 calls/s, flat from 4
+callers up; `fs_read` at 1,784 calls/s. strace and a no-process comparison found two ceilings:
+- **Per command,** the daemon forked itself, `basera-exec` started from scratch, joined six
+  namespaces, and rebuilt the Landlock ruleset, re-opening every granted path. Forking a
+  multithreaded daemon also contends on its address-space lock, which is why throughput fell as
+  callers were added.
+- **Every call** read the agent and wrote two fsync'd journal entries on one SQLite connection
+  behind a mutex.
+
+Changes:
+- **pid 1 is a zygote.** It prepares seccomp and Landlock once, then serves `Spawn` requests on a
+  `SOCK_SEQPACKET` socket, forking each command from itself. Stdio travels as `SCM_RIGHTS`
+  descriptors. A forked child holds its own copy of the prepared rulesets, so restricting costs
+  microseconds. If a granted path didn't exist yet at start, that layer is rebuilt per command, so
+  a path created later still gets its rule.
+- **Group commit** for agent journal entries, without weakening "journalled before it runs": each
+  caller awaits its own entry's commit.
+- **Read connections** (4, read-only) keep reads off the writer. List-plus-head reads share one
+  transaction.
+- **A fast path** for running agents skips the database. Owner suspend and delete remove an agent
+  from the table before it can be hit.
+
+Result on the same host:
+- exec 1.9 ms p50, and about 3,000 calls/s at 32 callers (4,089 at 64);
+- fs_read 9,000 to 12,700 calls/s;
+- sandbox creation 345/s;
+- the first interpreter call 19 ms (was 38 ms).
+
+Idle memory per agent rose from 193 to 247 KiB PSS, the prepared policy held by pid 1.
+
+**Security.**
+- pid 1 never applies the agent's policy to itself, as before. The control socket is held only by
+  pid 1 and is close-on-exec everywhere else.
+- Children run under seccomp, which denies `ptrace` and `process_vm_*`.
+- `/proc/1/mem` is read-only to them through the platform layer. Reaching pid 1 still means
+  escaping the sandbox first.
+
+## ADR-026 Parking freezes first, then suspends (2026-11-29)
+Parking used to stop the sandbox, so a woken agent kept its files but lost its processes and
+interpreter state. Parking is now two stages:
+- **Frozen.** After `idleTimeout` (default 1m), the sandbox is frozen in place: processes and memory
+  are kept, and the next call thaws it first.
+  - With a delegated cgroup, this is the kernel's cgroup v2 freezer (`cgroup.freeze`). It's
+    invisible to the processes and covers ones forked later.
+  - Without one, pid 1 stops and continues every other process in the namespace (`kill(-1)`).
+- **Suspended.** After `suspendAfter` frozen (default 1h), the sandbox is stopped and its memory
+  released, as before.
+
+Details:
+- **Measured thaw:** 0.046 ms with the cgroup freezer, 0.15 ms with signals. A counting thread
+  makes no progress while frozen, and interpreter variables survive (`light.rs` and
+  `light_cgroup.rs` tests, and e2e).
+- **Agents with background processes** (`process_start`) are never frozen, so a dev server keeps
+  serving.
+- **Status writes** for both stages join the journal's group commit, so they keep order with tool
+  calls. The `Running` write on thaw is queued, not awaited, so it shares the call's own commit.
+- **Measurement pitfall.** End to end, a call that thaws an agent costs what any call costs after
+  the same idle pause. On Docker Desktop's VM, that is about 5 to 7 ms for the first call after 2 s
+  idle, frozen or not, against 1.6 ms back to back.
+
+**Not addressed:** freezing keeps memory in RAM. Keeping it across a full suspend (on disk) needs a
+checkpoint, which the gVisor tier (`runsc checkpoint`) will provide.

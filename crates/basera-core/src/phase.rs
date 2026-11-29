@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub enum Phase {
     Created,
     Running,
+    /// Parked with its processes and memory intact (cgroup freezer). Thaws in microseconds.
+    Frozen,
     Suspending,
     Suspended,
     Resuming,
@@ -14,9 +16,10 @@ pub enum Phase {
 }
 
 impl Phase {
-    pub const ALL: [Phase; 7] = [
+    pub const ALL: [Phase; 8] = [
         Phase::Created,
         Phase::Running,
+        Phase::Frozen,
         Phase::Suspending,
         Phase::Suspended,
         Phase::Resuming,
@@ -33,6 +36,11 @@ impl Phase {
                 (self, to),
                 (Created, Running)
                     | (Created, Failed)
+                    | (Running, Frozen)
+                    | (Frozen, Running)
+                    | (Frozen, Suspending)
+                    | (Frozen, Failed)
+                    | (Frozen, Deleted)
                     | (Running, Suspending)
                     | (Suspending, Suspended)
                     | (Suspended, Resuming)
@@ -69,6 +77,11 @@ mod tests {
         let legal: &[(Phase, Phase)] = &[
             (Created, Running),
             (Created, Failed),
+            (Running, Frozen),
+            (Frozen, Running),
+            (Frozen, Suspending),
+            (Frozen, Failed),
+            (Frozen, Deleted),
             (Running, Suspending),
             (Suspending, Suspended),
             (Suspended, Resuming),

@@ -72,29 +72,49 @@ Every tier runs any Linux program, so agents can use whatever language or tool t
 | Tier | Mechanism | Boundary | Status |
 |---|---|---|---|
 | Light | Landlock + seccomp + cgroups v2 + namespaces, no root | Access control on the host kernel. **Single tenant only.** | Available |
-| gVisor | `runsc` user-space kernel | Tenant boundary for untrusted, multi-tenant use | Planned (M6) |
+| gVisor | `runsc` user-space kernel | Tenant boundary for untrusted, multi-tenant use | Planned (M7) |
 | microVM | Firecracker / Cloud Hypervisor | Strongest isolation, full OS, GPU | Interface only |
+
+## Install
+
+> The install script and the image are published by the release workflow. Until the first
+> release is tagged, build from source, or build the image with `docker build -t basera .`.
+
+**Linux** (kernel 5.13 or newer; no root needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh
+```
+
+The script:
+- installs static binaries for x86_64 or aarch64 to `~/.local/bin`, after checking their SHA-256;
+- starts `basera up` as a systemd user service with a delegated cgroup, so per-agent CPU, memory
+  and pid limits work;
+- on Ubuntu 23.10 and later, installs Basera's AppArmor profile (with sudo) so it can create user
+  namespaces.
+
+Run it with `--help` for options. Details are in [docs/INSTALL.md](docs/INSTALL.md).
+
+<a id="on-macos-or-windows"></a>**macOS or Windows** (Docker Desktop, Podman, OrbStack and the like):
+
+```sh
+docker run -d --name basera --restart unless-stopped \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
+  -v basera:/home/basera/.basera ghcr.io/mayur-tolexo/basera
+alias basera='docker exec -i basera basera'
+claude mcp add basera -- docker exec -i basera basera mcp --agent my-project
+```
+
+The container doesn't need `--privileged`. The daemon inside runs as an ordinary user, and agents
+can use the image's Python, Node, git, curl and C toolchain.
+
+**From source:** `cargo build --release`, then put `target/release` on your `PATH`.
 
 ## Try it
 
-Basera runs on Linux 5.13 or newer with unprivileged user namespaces, and needs no root.
-`basera doctor` reports what your host supports. On macOS or Windows, run it in a Linux VM or
-container (packaged images arrive in M4).
-
 ```sh
-git clone https://github.com/mayur-tolexo/basera && cd basera
-cargo build --release          # basera, baserad and basera-exec in target/release
-export PATH="$PWD/target/release:$PATH"
-basera doctor                  # what this host supports
-basera up                      # keep this running; state lives in ~/.basera
+basera up        # skip this if the service or the container is already running
 ```
-
-On Ubuntu 24.04 and later, AppArmor restricts unprivileged user namespaces. `basera doctor` says
-so. Until Basera ships its AppArmor profile, allow them with
-`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
-
-For a portable build, `cargo build --release --target x86_64-unknown-linux-musl` (or
-`aarch64-…`) produces static binaries that run on any distribution, Alpine included.
 
 In another terminal:
 
@@ -110,7 +130,11 @@ basera events demo                                  # everything the agent did
 ```
 
 The agent `demo` is created on first use from the `default` class. Its files persist in
-`/workspace` between calls. It parks itself after 10 idle minutes and wakes on the next call.
+`/workspace` between calls.
+- **After a minute idle, it freezes:** processes and memory are kept, and the next call thaws it in
+  microseconds.
+- **After an hour frozen, it suspends:** memory is released, and the next call starts a fresh
+  sandbox over the same files.
 
 ### Give Claude Code (or any MCP client) a sandbox
 
@@ -173,8 +197,63 @@ curl --unix-socket ~/.basera/run/basera.sock \
 | Resources | cgroup v2 CPU, memory and pid limits when the host delegates a cgroup. |
 | Audit | Every tool call, file write, process and denial goes in the journal (`basera events`). |
 
-Measured in a Linux VM: **7.5 ms** to create a sandbox and run the first command, and **3.1 ms**
-per command after that.
+## Performance
+
+**3,353** exec/s &nbsp;·&nbsp; **11,063** file ops/s &nbsp;·&nbsp; **554** sandboxes started/s &nbsp;·&nbsp;
+**~275 KiB** per idle agent &nbsp;·&nbsp; **0.05 ms** to thaw a parked agent
+
+```mermaid
+%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#12a594"}}}}%%
+xychart-beta
+    title "p50 latency in milliseconds (lower is better)"
+    x-axis ["thaw", "fs_read", "Python cell", "fs_write", "exec", "new agent", "resume"]
+    y-axis "ms" 0 --> 5
+    bar [0.05, 0.51, 0.60, 0.65, 1.49, 4.40, 4.93]
+```
+
+| Operation | p50 | What you get |
+|---|---|---|
+| **Thaw** a frozen agent | 0.05 ms | Processes, memory and interpreter state exactly as they were |
+| **Read** / **write** a file | 0.51 / 0.65 ms | Policy-checked, journalled, durable |
+| Run a **Python cell** | 0.60 ms | Persistent interpreter, variables kept between calls |
+| **Run a command** | 1.49 ms | Any program, in a fresh process under seccomp and Landlock |
+| **New agent** | 4.40 ms | Namespaces, private root, policy, first command run |
+| **Resume** a suspended agent | 4.93 ms | New sandbox, files intact |
+
+These are end-to-end numbers: the HTTP API, policy checks and an fsync'd journal entry before and
+after every call. They come from a 4-vCPU x86_64 GitHub Actions runner, a release build, running
+unprivileged. Thaw is the runtime's own cost, from the cgroup freezer; over the API, a call to a
+frozen agent costs what any call costs after the same idle pause.
+
+Measure your own machine:
+
+```sh
+basera up &
+basera bench            # about 30 s; creates and deletes bench-* agents
+basera bench --json     # for dashboards and regressions
+```
+
+<details>
+<summary>Sample output</summary>
+
+```
+OPERATION                 N    P50 ms    P95 ms    P99 ms    MAX ms  WHAT
+cold_start               30      4.40      4.66      4.85      4.85  new agent: sandbox created + first exec `true`
+exec                    150      1.49      1.83      1.92      2.21  exec `true` on a running agent
+fs_write                150      0.65      0.77      0.95      1.20  fs_write 4 KiB (journalled)
+fs_read                 150      0.51      0.65      0.71      1.24  fs_read 4 KiB
+interpreter             150      0.60      0.75      0.88      1.26  interpreter_run on a warm interpreter
+resume                   20      4.93      5.36      5.53      5.53  suspended agent: new sandbox + first exec, files intact
+
+throughput             3353 exec calls/s (32 concurrent callers, 16 agents)
+                      11063 fs_read calls/s (no process: API, policy check and journal only)
+density           200 agents running, started in 0.36s (554 sandboxes/s, 32 at a time)
+memory per agent  275 KiB PSS (sandbox init + egress relay, idle)
+```
+</details>
+
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md) has arm64 results, how each number is measured, what
+made it fast, and an honest comparison with Agent Substrate.
 
 ## Extend it
 
@@ -253,7 +332,8 @@ allow_without_cgroup = false  # run agents without limits when no cgroup is dele
 # exec_path = "/usr/libexec/basera-exec"   # defaults to the one next to baserad
 
 [agents]
-idle_timeout = "10m"          # park agents after this long without calls
+idle_timeout = "1m"           # freeze agents (processes and memory kept) after this long idle
+suspend_after = "1h"          # then release their memory after this long frozen
 ```
 
 ## Develop
@@ -277,7 +357,10 @@ and [CONTRIBUTING.md](CONTRIBUTING.md).
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
 | [Extending Basera](docs/EXTENDING.md) | API clients, MCP, templates, custom kinds and controllers, tools, drivers, probes |
 | [Examples](examples) | Runnable clients, manifests and a controller |
+| [Performance](docs/PERFORMANCE.md) | Benchmarks on x86_64 and arm64, method, and a comparison with Agent Substrate |
+| [Installing](docs/INSTALL.md) | The install script, container image, AppArmor, cgroups, release artifacts |
 | [RFC-0001: core model](docs/rfcs/0001-core-model.md) | The design rationale |
+| [RFC-0002: integrations](docs/rfcs/0002-integrations.md) | Cedar tool policies (cedar-for-agents) and agentgateway, proposed for M5 |
 | [Plan](docs/PLAN.md) | Milestones: what is done and what is next |
 | [Decisions](docs/DECISIONS.md) | Every significant decision and why |
 | [Light tier design](docs/design/m2-light-tier.md) | The sandbox's detailed design |

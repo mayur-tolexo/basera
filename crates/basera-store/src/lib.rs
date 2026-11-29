@@ -103,15 +103,44 @@ pub struct NewEvent<'a> {
     pub payload: &'a Value,
 }
 
+/// One write in a [`Store::commit_batch`].
+#[derive(Debug)]
+pub enum BatchItem<'a> {
+    Event(NewEvent<'a>),
+    Status {
+        key: Key<'a>,
+        status: Value,
+        principal: &'a str,
+        check: fn(&Value, &Value) -> std::result::Result<(), String>,
+    },
+}
+
 #[derive(Debug)]
 pub struct Store {
     conn: Mutex<Connection>,
+    /// Read-only connections for queries, so reads never wait behind a writer's fsync (WAL
+    /// lets readers proceed during a write). Empty for in-memory stores, which read through
+    /// the writer.
+    readers: Vec<Mutex<Connection>>,
+    next_reader: std::sync::atomic::AtomicUsize,
     events: broadcast::Sender<StoredEvent>,
 }
 
+const READERS: usize = 4;
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        let mut store = Self::init(Connection::open(path)?)?;
+        for _ in 0..READERS {
+            let r = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            r.busy_timeout(std::time::Duration::from_secs(5))?;
+            store.readers.push(Mutex::new(r));
+        }
+        Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -134,6 +163,8 @@ impl Store {
         let (events, _) = broadcast::channel(1024);
         Ok(Self {
             conn: Mutex::new(conn),
+            readers: vec![],
+            next_reader: Default::default(),
             events,
         })
     }
@@ -146,6 +177,23 @@ impl Store {
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| StoreError::Poisoned)
+    }
+
+    /// A connection for reads: a free reader if there is one, else the next in turn.
+    fn read(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        if self.readers.is_empty() {
+            return self.lock();
+        }
+        for r in &self.readers {
+            if let Ok(g) = r.try_lock() {
+                return Ok(g);
+            }
+        }
+        let i = self
+            .next_reader
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % self.readers.len();
+        self.readers[i].lock().map_err(|_| StoreError::Poisoned)
     }
 
     pub fn apply(&self, a: Apply<'_>) -> Result<(Object, Outcome)> {
@@ -226,30 +274,61 @@ impl Store {
     ) -> Result<(Object, Outcome)> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let mut obj = select(&tx, key)?.ok_or_else(|| StoreError::NotFound(key.to_string()))?;
-        check_rv(key, &obj, expected_rv)?;
-        check(&obj.status, &status).map_err(StoreError::Rejected)?;
-        if obj.status == status {
-            return Ok((obj, Outcome::Unchanged));
-        }
-        let now = Utc::now();
-        obj.status = status;
-        obj.metadata.updated_at = Some(now);
-        let uid = obj.metadata.uid.clone().unwrap_or_default();
-        let ev = insert_event(
-            &tx,
-            key,
-            &uid,
-            EVENT_STATUS,
-            principal,
-            &object_payload(&obj)?,
-            now,
-        )?;
-        obj.metadata.resource_version = Some(ev.seq.to_string());
-        upsert(&tx, key, &obj, ev.seq)?;
+        let (obj, outcome, ev) = status_in(&tx, key, status, expected_rv, principal, check)?;
         tx.commit()?;
-        let _ = self.events.send(ev);
-        Ok((obj, Outcome::Updated))
+        if let Some(ev) = ev {
+            let _ = self.events.send(ev);
+        }
+        Ok((obj, outcome))
+    }
+
+    /// Journal entries and status changes in one transaction: one fsync for all of them, in
+    /// order. A status change its `check` refuses (or whose object is gone) is skipped and
+    /// reported in its slot; the rest still commit.
+    pub fn commit_batch(&self, items: Vec<BatchItem<'_>>) -> Result<Vec<Result<()>>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now();
+        let mut sent = vec![];
+        let mut results = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                BatchItem::Event(e) => {
+                    sent.push(insert_event(
+                        &tx,
+                        e.key,
+                        e.uid,
+                        e.event_type,
+                        e.principal,
+                        e.payload,
+                        now,
+                    )?);
+                    results.push(Ok(()));
+                }
+                BatchItem::Status {
+                    key,
+                    status,
+                    principal,
+                    check,
+                } => match status_in(&tx, key, status, None, principal, check) {
+                    Ok((_, _, ev)) => {
+                        sent.extend(ev);
+                        results.push(Ok(()));
+                    }
+                    Err(
+                        e @ (StoreError::Rejected(_)
+                        | StoreError::NotFound(_)
+                        | StoreError::Conflict(_)),
+                    ) => results.push(Err(e)),
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+        tx.commit()?;
+        for ev in sent {
+            let _ = self.events.send(ev);
+        }
+        Ok(results)
     }
 
     /// Removes the object. Its journal stays, ending with a `deleted` event carrying the last state.
@@ -302,8 +381,33 @@ impl Store {
         Ok(ev)
     }
 
+    /// Appends several events in one transaction, so they share one fsync. Group commit for
+    /// callers that journal concurrently; the same rule about `uid` applies as for `append`.
+    pub fn append_batch(&self, events: &[NewEvent<'_>]) -> Result<Vec<StoredEvent>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now();
+        let mut out = Vec::with_capacity(events.len());
+        for e in events {
+            out.push(insert_event(
+                &tx,
+                e.key,
+                e.uid,
+                e.event_type,
+                e.principal,
+                e.payload,
+                now,
+            )?);
+        }
+        tx.commit()?;
+        for ev in &out {
+            let _ = self.events.send(ev.clone());
+        }
+        Ok(out)
+    }
+
     pub fn get(&self, key: Key<'_>) -> Result<Option<Object>> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         select(&conn, key)
     }
 
@@ -322,7 +426,10 @@ impl Store {
         after: Option<&str>,
         limit: i64,
     ) -> Result<(Vec<Object>, i64, bool)> {
-        let conn = self.lock()?;
+        let mut guard = self.read()?;
+        // One read transaction, so the head matches the rows exactly: a watch that starts
+        // from it can neither miss nor repeat a write.
+        let conn = guard.transaction()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM resources WHERE tenant=?1 AND api_group=?2 AND kind=?3 AND name>?4 \
              ORDER BY name LIMIT ?5"
@@ -349,7 +456,7 @@ impl Store {
 
     /// Every object of one kind in every tenant: controllers use it to recover after a restart.
     pub fn list_kind(&self, group: &str, kind: &str) -> Result<Vec<Object>> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {COLUMNS} FROM resources WHERE api_group=?1 AND kind=?2 ORDER BY tenant, name"
         ))?;
@@ -361,7 +468,7 @@ impl Store {
 
     /// Objects of one kind across every tenant; used to refuse deleting a definition in use.
     pub fn count_kind(&self, group: &str, kind: &str) -> Result<i64> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         Ok(conn.query_row(
             "SELECT COUNT(*) FROM resources WHERE api_group=?1 AND kind=?2",
             params![group, kind],
@@ -370,7 +477,7 @@ impl Store {
     }
 
     pub fn head_seq(&self) -> Result<i64> {
-        head(&*self.lock()?)
+        head(&*self.read()?)
     }
 
     /// Journal of one object (by uid, so it works after deletion), oldest first.
@@ -380,7 +487,7 @@ impl Store {
         after_object_seq: i64,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {EVENT_COLUMNS} FROM events WHERE uid=?1 AND object_seq>?2 ORDER BY object_seq LIMIT ?3"
         ))?;
@@ -397,7 +504,7 @@ impl Store {
         after_seq: i64,
         limit: i64,
     ) -> Result<Vec<StoredEvent>> {
-        let conn = self.lock()?;
+        let conn = self.read()?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT {EVENT_COLUMNS} FROM events WHERE tenant=?1 AND api_group=?2 AND kind=?3 AND seq>?4 \
              ORDER BY seq LIMIT ?5"
@@ -425,6 +532,39 @@ fn parse_ts(s: String) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(&s)
         .map(|t| t.with_timezone(&Utc))
         .map_err(|_| StoreError::Timestamp(s))
+}
+
+/// The body of a status change, inside the caller's transaction.
+fn status_in(
+    tx: &rusqlite::Transaction<'_>,
+    key: Key<'_>,
+    status: Value,
+    expected_rv: Option<i64>,
+    principal: &str,
+    check: impl FnOnce(&Value, &Value) -> std::result::Result<(), String>,
+) -> Result<(Object, Outcome, Option<StoredEvent>)> {
+    let mut obj = select(tx, key)?.ok_or_else(|| StoreError::NotFound(key.to_string()))?;
+    check_rv(key, &obj, expected_rv)?;
+    check(&obj.status, &status).map_err(StoreError::Rejected)?;
+    if obj.status == status {
+        return Ok((obj, Outcome::Unchanged, None));
+    }
+    let now = Utc::now();
+    obj.status = status;
+    obj.metadata.updated_at = Some(now);
+    let uid = obj.metadata.uid.clone().unwrap_or_default();
+    let ev = insert_event(
+        tx,
+        key,
+        &uid,
+        EVENT_STATUS,
+        principal,
+        &object_payload(&obj)?,
+        now,
+    )?;
+    obj.metadata.resource_version = Some(ev.seq.to_string());
+    upsert(tx, key, &obj, ev.seq)?;
+    Ok((obj, Outcome::Updated, Some(ev)))
 }
 
 fn head(conn: &Connection) -> Result<i64> {

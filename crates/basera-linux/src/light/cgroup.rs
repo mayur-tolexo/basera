@@ -33,6 +33,17 @@ impl Cgroups {
         std::fs::create_dir_all(&daemon).map_err(|e| format!("{}: {e}", daemon.display()))?;
         std::fs::write(daemon.join("cgroup.procs"), "0")
             .map_err(|e| format!("move into {}: {e}", daemon.display()))?;
+        // Controllers can't be enabled for children while the cgroup itself holds processes,
+        // and `basera up` from a shell shares its cgroup with that shell. Move the rest aside.
+        let rest = std::fs::read_to_string(own.join("cgroup.procs")).unwrap_or_default();
+        if !rest.trim().is_empty() {
+            let others = own.join("others");
+            std::fs::create_dir_all(&others).map_err(|e| format!("{}: {e}", others.display()))?;
+            for pid in rest.split_whitespace() {
+                // A process that exited meanwhile is fine; any other failure shows up below.
+                let _ = std::fs::write(others.join("cgroup.procs"), pid);
+            }
+        }
         let available = std::fs::read_to_string(own.join("cgroup.controllers")).unwrap_or_default();
         let wanted: Vec<String> = ["cpu", "memory", "pids"]
             .iter()
@@ -96,5 +107,26 @@ pub fn stats(dir: &Path) -> SandboxStats {
         cpu_usage_usec: usage,
         memory_bytes: read("memory.current").trim().parse().unwrap_or(0),
         pids: read("pids.current").trim().parse().unwrap_or(0),
+    }
+}
+
+/// Freezes or thaws a cgroup and waits until the kernel reports it done, so a thawed agent is
+/// running again when this returns.
+pub async fn set_frozen(dir: &Path, frozen: bool) -> io::Result<()> {
+    std::fs::write(dir.join("cgroup.freeze"), if frozen { "1" } else { "0" })?;
+    let want = if frozen { "frozen 1" } else { "frozen 0" };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let events = std::fs::read_to_string(dir.join("cgroup.events"))?;
+        if events.lines().any(|l| l == want) {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("cgroup did not reach {want}"),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_micros(200)).await;
     }
 }

@@ -186,8 +186,8 @@ async fn reply(conn: &mut UnixStream, status: &str, msg: &str) -> std::io::Resul
 }
 
 #[cfg(unix)]
-/// Resolves and checks every address; returns the first acceptable one to connect to.
-async fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
+/// Resolves and checks every address; returns them all, IPv4 first, to try in order.
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("cannot resolve {host}: {e}"))?
@@ -199,7 +199,26 @@ async fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
     if let Some(bad) = addrs.iter().find(|a| internal(a.ip())) {
         return Err(format!("{host} resolves to internal address {}", bad.ip()));
     }
-    Ok(addrs[0])
+    // Many hosts (and Docker networks) have no IPv6 route, where a v6 connect can hang until
+    // the timeout; trying v4 first keeps the common case fast.
+    let mut addrs = addrs;
+    addrs.sort_by_key(|a| a.is_ipv6());
+    Ok(addrs)
+}
+
+/// Connects to the first address that answers. Only addresses `resolve` checked are tried.
+#[cfg(unix)]
+async fn connect_any(addrs: &[SocketAddr]) -> Result<TcpStream, (bool, String)> {
+    let per_try = CONNECT_TIMEOUT / addrs.len().clamp(1, 3) as u32;
+    let mut last = (false, "no addresses".to_string());
+    for a in addrs {
+        match tokio::time::timeout(per_try, TcpStream::connect(a)).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last = (false, format!("{a}: {e}")),
+            Err(_) => last = (true, format!("{a}: timed out")),
+        }
+    }
+    Err(last)
 }
 
 #[cfg(unix)]
@@ -265,38 +284,33 @@ async fn handle(
         )
         .await;
     }
-    let addr = match resolve(&host, port).await {
+    let addrs = match resolve(&host, port).await {
         Ok(a) => a,
         Err(why) => {
             let _ = decisions.send(decide(false, why.clone())).await;
             return reply(&mut conn, "403 Forbidden", &format!("basera egress: {why}")).await;
         }
     };
-    let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
+    let mut upstream = match connect_any(&addrs).await {
+        Ok(s) => s,
+        Err((timed_out, why)) => {
             let _ = decisions
-                .send(decide(false, format!("connect failed: {e}")))
+                .send(decide(false, format!("connect failed: {why}")))
                 .await;
+            let status = if timed_out {
+                "504 Gateway Timeout"
+            } else {
+                "502 Bad Gateway"
+            };
             return reply(
                 &mut conn,
-                "502 Bad Gateway",
-                &format!("basera egress: cannot reach {host}:{port}: {e}"),
-            )
-            .await;
-        }
-        Err(_) => {
-            let _ = decisions
-                .send(decide(false, "connect timed out".into()))
-                .await;
-            return reply(
-                &mut conn,
-                "504 Gateway Timeout",
-                &format!("basera egress: {host}:{port} timed out"),
+                status,
+                &format!("basera egress: cannot reach {host}:{port}: {why}"),
             )
             .await;
         }
     };
+    let addr = upstream.peer_addr()?;
     let _ = decisions
         .send(decide(true, format!("connected to {}", addr.ip())))
         .await;
@@ -473,5 +487,17 @@ mod tests {
         drop(g);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(UnixStream::connect(&path).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn falls_back_to_the_next_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+        let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let s = connect_any(&[dead, good]).await.unwrap();
+        assert_eq!(s.peer_addr().unwrap(), good);
+        let (timed_out, why) = connect_any(&[dead]).await.unwrap_err();
+        assert!(!timed_out && why.contains("127.0.0.1:1"), "{why}");
     }
 }

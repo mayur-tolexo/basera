@@ -91,7 +91,10 @@ fn landlock_rights(abi: libc::c_long) -> &'static str {
         4 => "+ TCP bind/connect by port",
         5 => "+ ioctl on devices",
         6 => "+ abstract unix socket and signal scoping",
-        _ => "everything through ABI 6 (unix socket and signal scoping); later rights not used yet",
+        7 => "+ audit logging of denials",
+        8 => "ABI 7 rights; nothing new that Basera uses",
+        9 => "+ connect to pathname unix sockets (ResolveUnix)",
+        _ => "everything Basera uses (through ABI 9); UDP rules from ABI 10 not used yet",
     }
 }
 

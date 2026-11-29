@@ -1,0 +1,18 @@
+# Basera as a systemd user service: `systemctl --user enable --now basera`.
+# scripts/install.sh fills in @BINDIR@ and installs this to ~/.config/systemd/user/.
+#
+# Delegate=yes hands the service its own cgroup subtree, which is what lets Basera enforce
+# per-agent CPU, memory and pid limits without root.
+[Unit]
+Description=Basera agent sandboxes
+Documentation=https://github.com/mayur-tolexo/basera
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/basera up
+Restart=on-failure
+RestartSec=2
+Delegate=yes
+
+[Install]
+WantedBy=default.target

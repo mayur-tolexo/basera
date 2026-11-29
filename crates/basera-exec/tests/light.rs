@@ -437,3 +437,76 @@ async fn measure_cold_start() {
         warm[warm.len() * 95 / 100]
     );
 }
+
+#[tokio::test]
+async fn interpreter_reports_why_python_cannot_start() {
+    let Some(rt) = runtime() else { return };
+    // Read but not execute on the system directories: python3 is refused at execve.
+    let tenant = vec![
+        rule("/usr", &[Read]),
+        rule("/bin", &[Read]),
+        rule("/lib", &[Read]),
+        rule("/lib64", &[Read]),
+        rule("/workspace", &[Read, Write]),
+    ];
+    let a = Agent::start(&rt, "nopython", Some(tenant), None, None).await;
+    let err = rt
+        .interpreter_run(&a.id, "default", "1", Duration::from_secs(10))
+        .await
+        .expect_err("python3 cannot run");
+    assert!(err.to_string().contains("could not start python3"), "{err}");
+    a.stop().await;
+}
+
+/// Frozen means paused with memory intact: a counting thread stops while frozen, and the
+/// interpreter's variables are still there after thawing. Also prints thaw latency.
+#[tokio::test]
+async fn freeze_pauses_and_keeps_memory() {
+    let Some(rt) = runtime() else { return };
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("SKIP: python3 not installed");
+        return;
+    }
+    let a = Agent::start(&rt, "freezer", None, None, None).await;
+    let d = Duration::from_secs(10);
+    let run = |code: &'static str| {
+        let (rt, id) = (rt.clone(), a.id.clone());
+        async move {
+            rt.interpreter_run(&id, "default", code, d)
+                .await
+                .unwrap()
+                .stdout
+        }
+    };
+    run("import threading, time\nn = [0]\ndef tick():\n    while True:\n        n[0] += 1\n        time.sleep(0.01)\nthreading.Thread(target=tick, daemon=True).start()\nsecret = 'kept'").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let before: i64 = run("print(n[0])").await.trim().parse().unwrap();
+    rt.freeze(&a.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = Instant::now();
+    rt.thaw(&a.id).await.unwrap();
+    let thaw_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let after: i64 = run("print(n[0])").await.trim().parse().unwrap();
+    // 500 ms frozen would be ~50 ticks if it kept running; allow a few for the reads.
+    assert!(
+        after - before < 20,
+        "the thread kept running while frozen: {before} -> {after}"
+    );
+    assert_eq!(run("print(secret)").await, "kept\n", "memory survives");
+
+    let mut samples = vec![];
+    for _ in 0..20 {
+        rt.freeze(&a.id).await.unwrap();
+        let t = Instant::now();
+        rt.thaw(&a.id).await.unwrap();
+        let out = a.run("true", &[], ExecLimits::default()).await;
+        samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(out.exit_code, 0);
+    }
+    samples.sort_by(|a, b| a.total_cmp(b));
+    eprintln!(
+        "MEASURE light first_thaw_ms={thaw_ms:.3} thaw_plus_exec_p50_ms={:.2} p95_ms={:.2}",
+        samples[10], samples[19]
+    );
+    a.stop().await;
+}

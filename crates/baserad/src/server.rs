@@ -35,8 +35,17 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             state_dir: config.daemon.state_dir.clone(),
             owner_tenant: config.host.owner_tenant.clone(),
             runtimes,
-            reap_every: std::time::Duration::from_secs(5),
+            reap_every: std::time::Duration::from_secs(1),
             default_idle,
+            default_suspend_after: basera_server::agents::parse_duration(
+                &config.agents.suspend_after,
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "agents.suspend_after {:?} is not a duration like 1h",
+                    config.agents.suspend_after
+                )
+            })?,
         },
     );
     let recovering = agents.clone();
@@ -184,6 +193,25 @@ pub async fn serve_unix(
     .await;
     let _ = std::fs::remove_file(socket);
     result
+}
+
+/// Resolves on SIGTERM (how systemd stops services) or Ctrl-C.
+#[cfg(unix)]
+pub async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let term = signal(SignalKind::terminate());
+    let ctrl_c = tokio::signal::ctrl_c();
+    match term {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = ctrl_c => {}
+            }
+        }
+        Err(_) => {
+            let _ = ctrl_c.await;
+        }
+    }
 }
 
 #[cfg(test)]

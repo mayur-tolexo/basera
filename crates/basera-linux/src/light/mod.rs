@@ -3,6 +3,7 @@
 //! tenant boundary, which is why it reports `Isolation::AccessControl`.
 
 mod cgroup;
+mod control;
 mod helper;
 
 use async_trait::async_trait;
@@ -12,14 +13,17 @@ use basera_platform::{
     PlatformError, ProbeStatus, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure,
     Signal, WorkerId, kernel,
 };
-use basera_policy::wire::{self, InitSpec, Mode, Request};
+use basera_policy::wire::{self, FromInit, InitSpec, Mode, Request};
+use control::{Control, Events};
 use std::collections::HashMap;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::net::unix::pipe;
+use tokio::process::Child;
 
 pub use cgroup::Cgroups;
 
@@ -50,17 +54,33 @@ impl LightConfig {
 }
 
 struct Kernel {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    id: u64,
+    events: Events,
+    stdin: pipe::Sender,
+    stdout: BufReader<pipe::Receiver>,
 }
 
 struct Worker {
     init_pid: i32,
     init: tokio::sync::Mutex<Option<Child>>,
+    control: Arc<Control>,
     cgroup: Option<PathBuf>,
-    spec: SandboxSpec,
     kernels: tokio::sync::Mutex<HashMap<String, Kernel>>,
+}
+
+/// A close-on-exec pipe: (read end, write end).
+fn os_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 fills a two-element array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just created and are owned by nobody else.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn dev_null() -> std::io::Result<OwnedFd> {
+    Ok(std::fs::File::open("/dev/null")?.into())
 }
 
 pub struct LightRuntime {
@@ -127,27 +147,6 @@ impl LightRuntime {
             .get(&id.0)
             .cloned()
             .ok_or_else(|| PlatformError::NotFound(id.0.clone()))
-    }
-
-    fn exec_request(
-        &self,
-        w: &Worker,
-        argv: Vec<String>,
-        env: Vec<(String, String)>,
-        cwd: PathBuf,
-    ) -> Request {
-        Request {
-            version: wire::VERSION,
-            mode: Mode::Exec(wire::ExecSpec {
-                init_pid: w.init_pid,
-                cgroup: w.cgroup.clone(),
-                layers: w.spec.layers.clone(),
-                min_landlock_abi: w.spec.min_landlock_abi,
-                argv,
-                env,
-                cwd,
-            }),
-        }
     }
 }
 
@@ -245,6 +244,7 @@ impl Isolator for LightRuntime {
             processes: false,
             interpreter: true,
             egress: true,
+            freeze: true,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: self.unavailable.clone(),
         }
@@ -276,6 +276,20 @@ impl Isolator for LightRuntime {
             }
             None => None,
         };
+        // Layers that restrict ports must still let programs reach the in-sandbox relay; the
+        // gateway, not Landlock, decides which hosts and ports are reachable beyond it.
+        let mut layers = spec.layers.clone();
+        if spec.egress_socket.is_some() {
+            for layer in [&mut layers.platform, &mut layers.tenant, &mut layers.agent] {
+                if let Some(net) = layer.net.as_mut() {
+                    net.push(basera_policy::PortGrant {
+                        proto: basera_core::NetProto::Tcp,
+                        port: wire::EGRESS_PROXY_PORT,
+                        host: None,
+                    });
+                }
+            }
+        }
         let req = Request {
             version: wire::VERSION,
             mode: Mode::Init(InitSpec {
@@ -283,16 +297,24 @@ impl Isolator for LightRuntime {
                 ro_binds: self.cfg.ro_binds.clone(),
                 cgroup: cgroup.clone(),
                 hostname: agent.name.to_string(),
+                layers,
+                min_landlock_abi: spec.min_landlock_abi,
                 egress_socket: spec.egress_socket.clone(),
             }),
         };
-        let spawned = helper::spawn(
-            &self.cfg.exec_path,
-            &req,
-            Stdio::null(),
-            Stdio::null(),
-            Stdio::piped(),
-        )?;
+        let (ours, theirs) = basera_policy::fdpass::pair()?;
+        let spawned = {
+            use std::os::fd::AsRawFd;
+            helper::spawn(
+                &self.cfg.exec_path,
+                &req,
+                theirs.as_raw_fd(),
+                Stdio::null(),
+                Stdio::null(),
+                Stdio::piped(),
+            )?
+        };
+        drop(theirs);
         let (mut child, status) = spawned.status().await?;
         let init_pid = match serde_json::from_slice::<serde_json::Value>(&status)
             .ok()
@@ -316,29 +338,12 @@ impl Isolator for LightRuntime {
                 )));
             }
         };
-        // Layers that restrict ports must still let programs reach the in-sandbox relay; the
-        // gateway, not Landlock, decides which hosts and ports are reachable beyond it.
-        let mut spec = spec.clone();
-        if spec.egress_socket.is_some() {
-            for layer in [
-                &mut spec.layers.platform,
-                &mut spec.layers.tenant,
-                &mut spec.layers.agent,
-            ] {
-                if let Some(net) = layer.net.as_mut() {
-                    net.push(basera_policy::PortGrant {
-                        proto: basera_core::NetProto::Tcp,
-                        port: wire::EGRESS_PROXY_PORT,
-                        host: None,
-                    });
-                }
-            }
-        }
+        let control = Control::start(ours)?;
         let w = Arc::new(Worker {
             init_pid,
             init: tokio::sync::Mutex::new(Some(child)),
+            control,
             cgroup,
-            spec,
             kernels: tokio::sync::Mutex::new(HashMap::new()),
         });
         self.workers
@@ -359,66 +364,67 @@ impl Isolator for LightRuntime {
         let cwd = resolve_cwd(spec.cwd.as_deref())?;
         let mut argv = vec![spec.program.clone()];
         argv.extend(spec.args.iter().cloned());
-        let req = self.exec_request(&w, argv, base_env(&spec.env), cwd);
-        let spawned = helper::spawn(
-            &self.cfg.exec_path,
-            &req,
-            Stdio::null(),
-            Stdio::piped(),
-            Stdio::piped(),
-        )?;
-        let mut child = spawned.child;
-        let status_file = spawned.status;
-        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        let pid = child.id().map(|p| p as i32).unwrap_or(0);
+        let (out_r, out_w) = os_pipe()?;
+        let (err_r, err_w) = os_pipe()?;
+        let stdin = dev_null()?;
+        let (id, mut events) = w
+            .control
+            .spawn(argv, base_env(&spec.env), cwd, [&stdin, &out_w, &err_w])
+            .await?;
+        // pid 1 holds its own copies now; ours would keep the pipes from ever reaching EOF.
+        drop((stdin, out_w, err_w));
         let ExecIo { sink, mut signals } = io;
         let out_task = tokio::spawn(read_capped(
-            stdout.ok_or_else(|| driver("no stdout"))?,
+            pipe::Receiver::from_owned_fd(out_r)?,
             limits.max_output,
             sink.clone(),
             Chunk::Stdout,
         ));
         let err_task = tokio::spawn(read_capped(
-            stderr.ok_or_else(|| driver("no stderr"))?,
+            pipe::Receiver::from_owned_fd(err_r)?,
             limits.max_output,
             sink,
             Chunk::Stderr,
         ));
-        let status_task = tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            let mut f = status_file;
-            let mut b = Vec::new();
-            let _ = f.read_to_end(&mut b);
-            b
-        });
-        // The helper maps these onto the program's whole process group: USR1 -> TERM,
-        // USR2 -> INT, TERM -> KILL (see basera-exec).
         let deadline = tokio::time::sleep(limits.timeout);
         tokio::pin!(deadline);
         let mut timed_out = false;
-        let status = loop {
+        let mut failure = None;
+        let code = loop {
             tokio::select! {
-                r = child.wait() => break r?,
+                ev = events.recv() => match ev {
+                    Some(FromInit::Started { .. }) => {}
+                    Some(FromInit::Failed { failure: f, .. }) => failure = Some(f),
+                    Some(FromInit::Exited { code, .. }) => break code,
+                    None => {
+                        out_task.abort();
+                        err_task.abort();
+                        return Err(driver("the agent's sandbox stopped"));
+                    }
+                },
                 _ = &mut deadline, if !timed_out => {
                     timed_out = true;
-                    kill(pid, libc::SIGTERM);
+                    w.control.signal(id, libc::SIGKILL).await;
                 }
                 Some(sig) = async { match signals.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
-                    kill(pid, match sig { Signal::Term => libc::SIGUSR1, Signal::Int => libc::SIGUSR2, Signal::Kill => libc::SIGTERM });
+                    let n = match sig { Signal::Term => libc::SIGTERM, Signal::Int => libc::SIGINT, Signal::Kill => libc::SIGKILL };
+                    w.control.signal(id, n).await;
                 }
             }
         };
-        let code = status.code().unwrap_or(-1);
         let (out, out_trunc) = out_task.await.map_err(driver)?;
         let (err, err_trunc) = err_task.await.map_err(driver)?;
-        let setup = status_task.await.map_err(driver)?;
         Ok(ExecOutput {
             stdout: String::from_utf8_lossy(&out).into_owned(),
             stderr: String::from_utf8_lossy(&err).into_owned(),
             exit_code: code,
             truncated: out_trunc || err_trunc,
             timed_out,
-            setup_failure: setup_failure(&setup),
+            setup_failure: failure.map(|f| SetupFailure {
+                stage: f.stage,
+                errno: f.errno,
+                message: f.message,
+            }),
         })
     }
 
@@ -438,30 +444,26 @@ impl Isolator for LightRuntime {
                 "-c".into(),
                 kernel::SCRIPT.into(),
             ];
-            let req = self.exec_request(&w, argv, base_env(&[]), PathBuf::from("/workspace"));
-            let spawned = helper::spawn(
-                &self.cfg.exec_path,
-                &req,
-                Stdio::piped(),
-                Stdio::piped(),
-                Stdio::null(),
-            )?;
-            let (mut child, status) = spawned.status().await?;
-            if let Some(f) = setup_failure(&status) {
-                let _ = child.kill().await;
-                return Err(driver(format!(
-                    "could not start python3 in the sandbox: {}",
-                    f.message
-                )));
-            }
-            let stdin = child.stdin.take().ok_or_else(|| driver("no stdin"))?;
-            let stdout = BufReader::new(child.stdout.take().ok_or_else(|| driver("no stdout"))?);
+            let (in_r, in_w) = os_pipe()?;
+            let (out_r, out_w) = os_pipe()?;
+            let null = dev_null()?;
+            let (id, events) = w
+                .control
+                .spawn(
+                    argv,
+                    base_env(&[]),
+                    PathBuf::from("/workspace"),
+                    [&in_r, &out_w, &null],
+                )
+                .await?;
+            drop((in_r, out_w, null));
             kernels.insert(
                 context.to_owned(),
                 Kernel {
-                    child,
-                    stdin,
-                    stdout,
+                    id,
+                    events,
+                    stdin: pipe::Sender::from_owned_fd(in_w)?,
+                    stdout: BufReader::new(pipe::Receiver::from_owned_fd(out_r)?),
                 },
             );
         }
@@ -480,8 +482,25 @@ impl Isolator for LightRuntime {
         match tokio::time::timeout(timeout, call).await {
             Ok(Ok((n, line))) if n > 0 => kernel::parse_response(&line).map_err(driver),
             outcome => {
+                let mut why = None;
                 if let Some(mut k) = kernels.remove(context) {
-                    let _ = k.child.kill().await;
+                    w.control.signal(k.id, libc::SIGKILL).await;
+                    // If python3 never started, pid 1 sent the reason before the exit.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                        while let Some(ev) = k.events.recv().await {
+                            match ev {
+                                FromInit::Failed { failure, .. } => why = Some(failure.message),
+                                FromInit::Exited { .. } => break,
+                                FromInit::Started { .. } => {}
+                            }
+                        }
+                    })
+                    .await;
+                }
+                if let Some(why) = why {
+                    return Err(driver(format!(
+                        "could not start python3 in the sandbox: {why}"
+                    )));
                 }
                 Err(match outcome {
                     Err(_) => PlatformError::Timeout(
@@ -500,9 +519,8 @@ impl Isolator for LightRuntime {
             .map_err(|_| driver("worker table poisoned"))?
             .remove(&worker.0);
         let Some(w) = w else { return Ok(()) };
-        for (_, mut k) in w.kernels.lock().await.drain() {
-            let _ = k.child.kill().await;
-        }
+        // Killing pid 1 below ends the interpreters along with everything else.
+        w.kernels.lock().await.clear();
         // Killing pid 1 of the namespace kills every process in it.
         kill(w.init_pid, libc::SIGKILL);
         if let Some(mut init) = w.init.lock().await.take() {
@@ -512,6 +530,24 @@ impl Isolator for LightRuntime {
             c.remove(dir);
         }
         Ok(())
+    }
+
+    async fn freeze(&self, worker: &WorkerId) -> Result<(), PlatformError> {
+        let w = self.worker(worker)?;
+        match &w.cgroup {
+            // The cgroup freezer: invisible to the processes, and it covers ones forked later.
+            Some(dir) => cgroup::set_frozen(dir, true).await.map_err(driver),
+            // Without a cgroup, pid 1 stops everything else in the namespace.
+            None => w.control.freeze(true).await.map_err(driver),
+        }
+    }
+
+    async fn thaw(&self, worker: &WorkerId) -> Result<(), PlatformError> {
+        let w = self.worker(worker)?;
+        match &w.cgroup {
+            Some(dir) => cgroup::set_frozen(dir, false).await.map_err(driver),
+            None => w.control.freeze(false).await.map_err(driver),
+        }
     }
 
     async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError> {

@@ -34,9 +34,13 @@ async fn main() -> anyhow::Result<()> {
 async fn serve(config: &Config) -> anyhow::Result<()> {
     use anyhow::Context;
     let app = baserad::server::app(config)?;
-    baserad::server::serve_unix(&config.daemon.socket, app, shutdown_signal())
-        .await
-        .with_context(|| format!("serve on {}", config.daemon.socket.display()))?;
+    baserad::server::serve_unix(
+        &config.daemon.socket,
+        app,
+        baserad::server::shutdown_signal(),
+    )
+    .await
+    .with_context(|| format!("serve on {}", config.daemon.socket.display()))?;
     tracing::info!("stopped");
     Ok(())
 }
@@ -44,22 +48,4 @@ async fn serve(config: &Config) -> anyhow::Result<()> {
 #[cfg(not(unix))]
 async fn serve(_: &Config) -> anyhow::Result<()> {
     anyhow::bail!("baserad needs a Unix socket; this platform is not supported yet")
-}
-
-#[cfg(unix)]
-async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let term = signal(SignalKind::terminate());
-    let ctrl_c = tokio::signal::ctrl_c();
-    match term {
-        Ok(mut term) => {
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = ctrl_c => {}
-            }
-        }
-        Err(_) => {
-            let _ = ctrl_c.await;
-        }
-    }
 }
