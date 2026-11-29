@@ -54,9 +54,14 @@ pub struct AgentSpec {
     pub policy: Option<PolicyLayer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
-    /// Idle time before the agent is parked, e.g. `10m`.
+    /// Idle time before the agent is parked, e.g. `1m`. On runtimes that can freeze, parking
+    /// freezes the agent in place: processes and memory kept, thawed on the next call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<String>,
+    /// How long a frozen agent keeps its memory before it is fully suspended (processes
+    /// stopped, files kept), e.g. `1h`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -114,9 +119,12 @@ pub struct AgentClassSpec {
     /// The agent layer for agents that do not set their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyLayer>,
-    /// Idle time before an agent is parked, e.g. `10m`. Defaults to 10 minutes.
+    /// Idle time before an agent is parked (frozen where the runtime can), e.g. `1m`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<String>,
+    /// How long a frozen agent keeps its memory before it is fully suspended, e.g. `1h`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_after: Option<String>,
     /// Environment for every command, as `KEY=VALUE`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,

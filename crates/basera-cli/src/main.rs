@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod agent;
 #[cfg(unix)]
+mod bench;
+#[cfg(unix)]
 mod client;
 #[cfg(unix)]
 mod commands;
@@ -124,6 +126,24 @@ pub enum Command {
         /// Agent the tools act on; created from the `default` class if missing.
         #[arg(long, default_value = "agent")]
         agent: String,
+    },
+    /// Measure this host end to end: cold start, exec, file tools, interpreter, resume,
+    /// throughput and density. Run it on the daemon's host; it creates and deletes bench-* agents.
+    Bench {
+        /// Samples per latency measurement.
+        #[arg(long, default_value_t = 30)]
+        samples: usize,
+        /// Agents to start concurrently for the density measurement.
+        #[arg(long, default_value_t = 100)]
+        density: usize,
+        /// Concurrent callers for the throughput measurement.
+        #[arg(long, default_value_t = 32)]
+        concurrency: usize,
+        /// Seconds the throughput measurement runs.
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
+        #[arg(long)]
+        json: bool,
     },
     /// List the kinds the daemon serves.
     ApiResources,
@@ -259,6 +279,24 @@ async fn dispatch(socket: PathBuf, cmd: Command) -> anyhow::Result<i32> {
             .await
             .map(|_| 0),
         Command::Mcp { agent } => mcp::serve(client, agent).await.map(|_| 0),
+        Command::Bench {
+            samples,
+            density,
+            concurrency,
+            seconds,
+            json,
+        } => bench::run(
+            client,
+            bench::Options {
+                samples,
+                density,
+                concurrency,
+                seconds,
+            },
+            json,
+        )
+        .await
+        .map(|_| 0),
         other => commands::run(client, other).await.map(|_| 0),
     }
 }

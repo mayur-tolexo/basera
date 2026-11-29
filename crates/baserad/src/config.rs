@@ -44,14 +44,23 @@ impl Default for LightSection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsSection {
-    /// Park an agent after this long without calls, unless its class says otherwise.
+    /// Park an agent after this long without calls, unless its class says otherwise. Parking
+    /// freezes it in place where the runtime can: processes and memory kept.
     pub idle_timeout: String,
+    /// Fully suspend an agent (release its memory) after it has been frozen this long.
+    #[serde(default = "default_suspend_after")]
+    pub suspend_after: String,
+}
+
+fn default_suspend_after() -> String {
+    "1h".into()
 }
 
 impl Default for AgentsSection {
     fn default() -> Self {
         Self {
-            idle_timeout: "10m".into(),
+            idle_timeout: "1m".into(),
+            suspend_after: default_suspend_after(),
         }
     }
 }

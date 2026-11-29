@@ -249,3 +249,71 @@ fn pages_and_tenant_scoped_catch_up() {
     assert_eq!(acme.len(), 5);
     assert!(acme.iter().all(|e| e.tenant == "acme"));
 }
+
+#[test]
+fn file_store_reads_its_own_writes_and_batches_appends() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(&dir.path().join("b.db")).unwrap());
+    let (a, _) = apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    // Reads go to the reader connections; a committed write must be visible at once.
+    assert_eq!(
+        s.get(key("acme", "r")).unwrap().unwrap().metadata.uid,
+        a.metadata.uid
+    );
+    let uid = a.metadata.uid.clone().unwrap();
+    let payload = json!({"n": 1});
+    let batch: Vec<NewEvent<'_>> = (0..50)
+        .map(|_| NewEvent {
+            key: key("acme", "r"),
+            uid: &uid,
+            event_type: "tool_call",
+            principal: "test",
+            payload: &payload,
+        })
+        .collect();
+    let evs = s.append_batch(&batch).unwrap();
+    assert_eq!(evs.len(), 50);
+    assert!(
+        evs.windows(2)
+            .all(|w| w[1].seq == w[0].seq + 1 && w[1].object_seq == w[0].object_seq + 1)
+    );
+    assert_eq!(s.events_for_uid(&uid, 0, 1000).unwrap().len(), 51);
+    let (objs, head, _) = s.list_page("acme", G, "Agent", None, 10).unwrap();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(head, evs.last().unwrap().seq);
+
+    // Concurrent readers and a writer: every read sees a complete object.
+    let writer = {
+        let s = s.clone();
+        std::thread::spawn(move || {
+            for i in 0..200 {
+                apply(
+                    &s,
+                    key("acme", &format!("w{i}")),
+                    json!({"class": "py"}),
+                    None,
+                )
+                .unwrap();
+            }
+        })
+    };
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                for _ in 0..200 {
+                    let (objs, _, _) = s.list_page("acme", G, "Agent", None, 1000).unwrap();
+                    assert!(objs.iter().all(|o| o.metadata.uid.is_some()));
+                }
+            })
+        })
+        .collect();
+    writer.join().unwrap();
+    for r in readers {
+        r.join().unwrap();
+    }
+    assert_eq!(
+        s.list_page("acme", G, "Agent", None, 1000).unwrap().0.len(),
+        201
+    );
+}

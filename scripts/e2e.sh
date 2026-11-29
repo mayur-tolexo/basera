@@ -47,6 +47,15 @@ echo "== persistent interpreter"
 "$basera" python demo -c 'import math; total = sum(range(10))' >/dev/null
 check "state kept"      "45"                "$basera" python demo -c 'total'
 
+echo "== freeze when idle, thaw on the next call"
+printf 'apiVersion: basera.dev/v1alpha1\nkind: AgentClass\nmetadata: {name: quick}\nspec: {runtimeClass: light, idleTimeout: 1s, suspendAfter: 1h}\n---\napiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: napper}\nspec: {class: quick}\n' >"$HOME/quick.yaml"
+"$basera" apply -f "$HOME/quick.yaml" >/dev/null
+"$basera" python napper -c 'remembered = "still here"' >/dev/null
+for _ in $(seq 60); do "$basera" get agents napper -o json | grep -q '"phase": *"Frozen"' && break; sleep 0.2; done
+check "parked as Frozen"  '"Frozen"'          "$basera" get agents napper -o json
+check "memory kept"       "still here"        "$basera" python napper -c 'print(remembered)'
+check "running again"     '"Running"'         "$basera" get agents napper -o json
+
 echo "== background processes"
 pid=$("$basera" start demo -- python3 -m http.server 8000 --bind 127.0.0.1)
 sleep 1

@@ -1,4 +1,5 @@
-//! Starts `basera-exec` with its request on fd 3 and a status pipe on fd 4.
+//! Starts `basera-exec` with its request on fd 3, a status pipe on fd 4 and the agent's
+//! control socket on fd 5.
 
 use basera_policy::wire::Request;
 use std::fs::File;
@@ -50,6 +51,7 @@ fn high_pipe() -> io::Result<(RawFd, RawFd)> {
 pub fn spawn(
     exe: &Path,
     req: &Request,
+    control: RawFd,
     stdin: Stdio,
     stdout: Stdio,
     stderr: Stdio,
@@ -62,11 +64,18 @@ pub fn spawn(
         .stdout(stdout)
         .stderr(stderr)
         .kill_on_drop(true);
+    // The control socket may sit at a low number; lift it above 5 first so the dup2s below
+    // cannot overwrite it before it is moved.
+    // SAFETY: duplicates a descriptor we own; closed below once the child has its copy.
+    let ctl = unsafe { libc::fcntl(control, libc::F_DUPFD_CLOEXEC, 10) };
+    if ctl < 0 {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: only dup2 runs between fork and exec, which is async-signal-safe; dup2 clears
-    // close-on-exec on the new descriptor, so exactly fds 3 and 4 reach the helper.
+    // close-on-exec on the new descriptor, so exactly fds 3, 4 and 5 reach the helper.
     unsafe {
         cmd.pre_exec(move || {
-            if libc::dup2(req_r, 3) < 0 || libc::dup2(st_w, 4) < 0 {
+            if libc::dup2(req_r, 3) < 0 || libc::dup2(st_w, 4) < 0 || libc::dup2(ctl, 5) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -77,6 +86,7 @@ pub fn spawn(
     unsafe {
         libc::close(req_r);
         libc::close(st_w);
+        libc::close(ctl);
     }
     let child = match spawned {
         Ok(c) => c,

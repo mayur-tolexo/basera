@@ -25,16 +25,23 @@ jobs:
       # rustup reads rust-toolchain.toml, so CI uses the same compiler as developers.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # Ubuntu 24.04's AppArmor strips capabilities from unprivileged user namespaces; real
-      # Light-tier sandboxes need them. Production hosts install Basera's AppArmor profile.
+      # Ubuntu 24.04's AppArmor strips capabilities from unprivileged user namespaces. The test
+      # binaries run from target/, which the profile does not cover, so lift it for the tests.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - name: basera doctor (records what the runner supports)
         run: cargo run -q -p basera-cli -- doctor
-      - name: end to end (real daemon, real sandboxes, unprivileged)
-        run: cargo build -q -p basera-cli -p basera-exec && scripts/e2e.sh target/debug
+      # Back to Ubuntu's default restriction: from here Basera's AppArmor profile, installed by
+      # install.sh, is what lets it create user namespaces, as on a user's machine.
+      - name: install with the AppArmor profile
+        run: |
+          cargo build -q -p basera-cli -p baserad -p basera-exec
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          scripts/install.sh --from target/debug --prefix "$HOME/.local/bin" --no-service
+      - name: end to end (installed binaries, real sandboxes, unprivileged)
+        run: scripts/e2e.sh "$HOME/.local/bin"
 
   other-os:
     name: ${{ matrix.os }} (clippy, test)
@@ -49,3 +56,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  bench:
+    name: bench (x86_64, informational)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: basera bench (release build, real sandboxes, unprivileged)
+        run: |
+          cargo build -q --release -p basera-cli -p basera-exec
+          export PATH="$PWD/target/release:$PATH"
+          basera up --allow-without-cgroup >"$RUNNER_TEMP/up.log" 2>&1 &
+          for _ in $(seq 100); do [ -S "$HOME/.basera/run/basera.sock" ] && break; sleep 0.1; done
+          basera bench --density 200 | tee "$RUNNER_TEMP/bench.txt"
+          basera bench --density 200 --json >"$RUNNER_TEMP/bench.json"
+          { echo '```'; cat "$RUNNER_TEMP/bench.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-x86_64
+          path: ${{ runner.temp }}/bench.json

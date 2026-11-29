@@ -251,18 +251,30 @@ fn effective_is_never_wider_than_any_layer() {
 fn wire_round_trip() {
     let req = wire::Request {
         version: wire::VERSION,
-        mode: wire::Mode::Exec(wire::ExecSpec {
-            init_pid: 42,
+        mode: wire::Mode::Init(wire::InitSpec {
+            workspace: "/var/lib/basera/ws".into(),
+            ro_binds: vec!["/usr".into()],
             cgroup: None,
+            hostname: "demo".into(),
             layers: layers(vec![rule("/workspace", &[Read])], None, None),
             min_landlock_abi: 1,
-            argv: vec!["true".into()],
-            env: vec![("PATH".into(), "/usr/bin".into())],
-            cwd: "/workspace".into(),
+            egress_socket: None,
         }),
     };
     let back: wire::Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
     assert_eq!(back, req);
+    let spawn = wire::ToInit::Spawn {
+        id: 7,
+        argv: vec!["true".into()],
+        env: vec![("PATH".into(), "/usr/bin".into())],
+        cwd: "/workspace".into(),
+    };
+    let text = serde_json::to_string(&spawn).unwrap();
+    assert!(text.contains("\"op\":\"spawn\""), "{text}");
+    assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), spawn);
+    let ev: wire::FromInit =
+        serde_json::from_str(r#"{"event":"exited","id":7,"code":137}"#).unwrap();
+    assert_eq!(ev, wire::FromInit::Exited { id: 7, code: 137 });
 }
 
 #[test]

@@ -180,18 +180,16 @@ and pages hold at most 1000 items.
 ```mermaid
 flowchart LR
     CR(["Created"]):::cp -->|"first tool call"| RU(["Running"]):::dp
-    RU -->|"idle timeout<br/>or spec.state Suspended"| SG(["Suspending"]):::cp
-    SG --> SD(["Suspended"]):::store
-    SD -->|"next tool call"| RS(["Resuming"]):::cp
+    RU -->|"idleTimeout<br/>freeze in place"| FZ(["Frozen<br/>memory kept"]):::star
+    FZ -->|"next call<br/>thaw in µs"| RU
+    FZ -->|"suspendAfter<br/>release memory"| SG(["Suspending"]):::cp
+    RU -->|"spec.state Suspended<br/>or no freezer"| SG
+    SG --> SD(["Suspended<br/>files kept"]):::store
+    SD -->|"next call"| RS(["Resuming"]):::cp
     RS --> RU
-    CR -->|"sandbox failed"| FA(["Failed"]):::star
-    RU -->|"sandbox failed"| FA
+    RU -->|"sandbox failed"| FA(["Failed"]):::store
     RS -->|"sandbox failed"| FA
-    FA -->|"next tool call"| RS
-    RU -->|"delete"| DE(["Deleted"]):::store
-    SD -->|"delete"| DE
-    CR -->|"delete"| DE
-    FA -->|"delete"| DE
+    FA -->|"next call"| RS
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -199,16 +197,28 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
+Deleted is reachable from every phase except Suspending and Resuming, and is left out of the
+diagram for clarity.
+
+| Phase | Processes | Memory | Next call costs |
+|---|---|---|---|
+| Running | running | in RAM | the call |
+| Frozen | paused (cgroup freezer, or SIGSTOP without a cgroup) | in RAM | a thaw, about 0.05 ms |
+| Suspended | stopped | released | a new sandbox, about 5 ms; files intact |
+
 - **`spec.state`** is what the owner wants. **`status.phase`** is what is true, and only the
   manager writes it. The store refuses any edge not in `Phase::can_transition_to`.
-- **Idle parking** happens after `idleTimeout` (default 10 minutes) with no call in flight and no
-  background process running. The workspace survives and the next call resumes the agent.
-- **Owner suspend** (`spec.state: Suspended`) parks a running agent and refuses calls with
-  `409 agent_suspended` until it is set back to `Running`.
+- **Parking has two stages (ADR-026).**
+  - After `idleTimeout` (default 1m), with no call in flight and no background process running,
+    the agent is frozen.
+  - After `suspendAfter` frozen (default 1h), it's suspended.
+  - Runtimes that can't freeze go straight to suspended.
+- **Owner suspend** (`spec.state: Suspended`) parks a running or frozen agent and refuses calls
+  with `409 agent_suspended` until it's set back to `Running`.
 - **Delete** stops the sandbox and removes the workspace, so a recreated agent with the same name
   starts empty. Its journal stays readable by uid.
-- **Daemon restart.** Running agents are marked `Suspended` (their sandboxes are gone). An agent
-  caught in `Resuming` is marked `Failed`.
+- **Daemon restart.** Running and frozen agents are marked `Suspended`. An agent caught in
+  `Resuming` is marked `Failed`.
 
 ## 6. A tool call
 
@@ -250,17 +260,16 @@ flowchart LR
         D["baserad"]:::cp
     end
     subgraph agent["agent namespaces: user mnt net pid uts ipc"]
-        I["basera-exec init<br/>pid 1 · reaps"]:::dp
+        I["basera-exec as pid 1<br/>prepared seccomp + 3 Landlock rulesets"]:::dp
         RL["egress relay<br/>127.0.0.1:3128"]:::dp
-        C["command child"]:::dp
+        C["forked child<br/>stdio · own process group"]:::dp
         P["the program"]:::star
     end
-    D -->|"fd 3 init request"| I
-    I -->|"fork"| RL
-    D -->|"fd 3 exec request"| E["basera-exec"]:::dp
-    E -->|"setns into all six"| C
-    C -->|"no_new_privs · seccomp<br/>3 Landlock rulesets · execve"| P
-    E -.->|"fd 4 setup failure JSON"| D
+    D -->|"once per agent<br/>fd 3 InitSpec"| I
+    D <-->|"SOCK_SEQPACKET on fd 5<br/>Spawn + stdio fds · Started · Failed · Exited"| I
+    I -->|"fork at start"| RL
+    I -->|"fork per command"| C
+    C -->|"no_new_privs · seccomp<br/>restrict with prepared rulesets · execve"| P
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -268,20 +277,30 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
-**Init**, once per running agent:
+**Init** runs once per agent:
 1. `unshare` the user, mount, net, pid, uts and ipc namespaces, and map the daemon's uid to 0
    inside.
 2. Build a new root on tmpfs: read-only binds of `/usr`, `/bin`, `/sbin`, `/lib*` and `/etc`, a few
    devices, a fresh `/proc` and `/tmp`, the workspace at `/workspace`, and the gateway socket at
    `/run/basera/egress.sock`. Then `pivot_root` and bring loopback up.
-3. Stay as pid 1 to reap orphans. When it dies, the kernel kills everything in the agent.
+3. Prepare the policy once: compile the seccomp programs and build one Landlock ruleset per policy
+   layer. Paths resolve inside the agent's root, exactly as the program will see them.
+4. Stay as pid 1 (a zygote): serve commands, reap orphans, and when the daemon's end of the
+   control socket closes, exit, which makes the kernel end every process in the agent.
 
-**Exec**, once per command:
-1. Open the six namespace files, then `setns` into each.
-2. Fork. In the child: its own process group, `no_new_privs`, the seccomp denylist, one Landlock
-   ruleset per policy layer, then `execve`.
-3. A failure before `execve` goes back to the daemon as JSON on fd 4. That is how "refused" and
-   "not found" are told apart from "ran and exited non-zero".
+**Exec**, for each command:
+1. The daemon sends `Spawn` with the argv, environment, cwd and three descriptors (stdin, stdout,
+   stderr) over the agent's `SOCK_SEQPACKET` control socket.
+2. pid 1 forks. The child takes the descriptors as 0, 1 and 2, puts itself in its own process
+   group, sets `no_new_privs`, installs the prepared seccomp programs, restricts itself with the
+   prepared rulesets, then `execve`s.
+3. pid 1 reports `Started` and later `Exited` (an exit code, or 128 + signal number). A child that
+   fails before `execve` sends `Failed` with the stage and errno itself; datagrams can't
+   interleave. That's how "refused" and "not found" are told apart from "ran and exited non-zero".
+4. Timeouts and signals go back as `Signal`, and pid 1 delivers them to the whole process group.
+
+The daemon doesn't fork per command. The child is forked from pid 1, a small single-threaded
+process, and the policy work is already done. ADR-025 has the measurements.
 
 | Mechanism | Stops |
 |---|---|
@@ -293,8 +312,9 @@ flowchart LR
 | cgroup v2 leaf, if delegated | CPU, memory and pid exhaustion |
 | Process group kill | A timed-out command leaving children behind |
 
-Measured in Docker Desktop's Linux VM: a cold start (create the sandbox and run `true`) takes
-7.5 ms p50, and a command on a running agent takes 3.1 ms p50.
+Measured end to end through the API and journal, `exec` on a running agent takes 1.9 ms p50, and
+sustains about 3,000 calls/s with 32 callers. [PERFORMANCE.md](PERFORMANCE.md) has every number
+and how to reproduce it.
 
 ## 8. Policy layers
 
@@ -387,7 +407,13 @@ flowchart LR
 | `net_allowed`, `net_denied` | Egress gateway | Host, port, reason |
 | `lifecycle` | Manager | Phase and reason, for example `Suspended (idle)` |
 
-**Durability.** WAL with `synchronous=FULL`, plus `fullfsync` on macOS (ADR-014). Migrations are
+**Durability and throughput.**
+- WAL with `synchronous=FULL`, plus `fullfsync` on macOS (ADR-014).
+- Agent journal entries go through group commit: entries that arrive while one batch is being
+  written join the next, so concurrent calls share a transaction and an fsync. Each caller still
+  waits until its entry is durable, so a `tool_call` is on disk before the tool runs.
+- Reads use a pool of read-only connections, which WAL lets proceed while a write is committing.
+  A list and its journal head come from one read transaction, so watches stay exact. Migrations are
 embedded SQL tracked in `PRAGMA user_version`, and a database newer than the binary refuses to
 open. Measured: 6,808 durable events per second in a Linux VM, and 253 per second on macOS with
 `fullfsync`.
@@ -442,4 +468,4 @@ reports what happened (ADR-011).
 | Agent → host | The sandbox (section 7). The Light tier shares the host kernel, so it serves only `host.owner_tenant` (ADR-012). |
 | Agent → other agents | Separate namespaces, roots and workspaces. Each workspace is visible only in its own agent. |
 | Agent → network | The egress gateway (section 9) |
-| Caller → tenant | Tenant comes from the principal, never from the request body. Until M6 adds authentication, whoever can open the socket is the host owner (ADR-013). |
+| Caller → tenant | Tenant comes from the principal, never from the request body. Until M7 adds authentication, whoever can open the socket is the host owner (ADR-013). |

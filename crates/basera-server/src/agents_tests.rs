@@ -21,8 +21,10 @@ use tower::ServiceExt;
 struct Fake {
     isolation: Option<Isolation>,
     no_exec: bool,
+    can_freeze: bool,
     created: Mutex<Vec<String>>,
     stopped: Mutex<Vec<String>>,
+    frozen: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -35,6 +37,7 @@ impl Isolator for Fake {
             processes: !self.no_exec,
             interpreter: true,
             egress: false,
+            freeze: self.can_freeze,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: None,
         }
@@ -118,6 +121,14 @@ impl Isolator for Fake {
     async fn stats(&self, _: &WorkerId) -> Result<SandboxStats, PlatformError> {
         Ok(SandboxStats::default())
     }
+    async fn freeze(&self, w: &WorkerId) -> Result<(), PlatformError> {
+        self.frozen.lock().unwrap().push(w.0.clone());
+        Ok(())
+    }
+    async fn thaw(&self, w: &WorkerId) -> Result<(), PlatformError> {
+        self.frozen.lock().unwrap().retain(|x| x != &w.0);
+        Ok(())
+    }
 }
 
 struct Env {
@@ -149,6 +160,7 @@ async fn env_with(fake: Fake, principal: Principal, idle: Duration) -> Env {
             runtimes,
             reap_every: Duration::from_millis(50),
             default_idle: idle,
+            default_suspend_after: Duration::from_secs(3600),
         },
     );
     mgr.run_background();
@@ -616,6 +628,104 @@ async fn restart_marks_running_agents_suspended() {
             runtimes,
             reap_every: Duration::from_secs(60),
             default_idle: Duration::from_secs(60),
+            default_suspend_after: Duration::from_secs(3600),
+        },
+    );
+    fresh.recover().await;
+    assert_eq!(phase(&e, "a").await, "Suspended");
+}
+
+async fn wait_phase(e: &Env, name: &str, want: &str) {
+    for _ in 0..80 {
+        if phase(e, name).await == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(phase(e, name).await, want);
+}
+
+#[tokio::test]
+async fn idle_agents_freeze_then_thaw_without_a_new_sandbox() {
+    let fake = Fake {
+        can_freeze: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(150)).await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    assert_eq!(e.fake.frozen.lock().unwrap().len(), 1);
+    assert!(
+        e.fake.stopped.lock().unwrap().is_empty(),
+        "frozen, not stopped"
+    );
+    let (code, _) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(phase(&e, "a").await, "Running");
+    assert!(e.fake.frozen.lock().unwrap().is_empty(), "thawed");
+    assert_eq!(
+        e.fake.created.lock().unwrap().len(),
+        1,
+        "the same sandbox, not a new one"
+    );
+}
+
+#[tokio::test]
+async fn frozen_agents_are_suspended_after_suspend_after() {
+    let fake = Fake {
+        can_freeze: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(100)).await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1"})).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    for _ in 0..120 {
+        if phase(&e, "a").await == "Suspended" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(phase(&e, "a").await, "Suspended");
+    assert_eq!(e.fake.stopped.lock().unwrap().len(), 1);
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let phases: Vec<_> = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["type"] == "status")
+        .map(|x| {
+            x["payload"]["status"]["phase"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(phases, ["Running", "Frozen", "Suspending", "Suspended"]);
+}
+
+#[tokio::test]
+async fn restart_marks_frozen_agents_suspended() {
+    let fake = Fake {
+        can_freeze: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(100)).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    let mut runtimes: HashMap<String, Arc<dyn Isolator>> = HashMap::new();
+    runtimes.insert("fake".into(), Arc::new(Fake::default()));
+    let fresh = AgentManager::new(
+        e.store.clone(),
+        AgentsConfig {
+            state_dir: e.state.path().into(),
+            owner_tenant: None,
+            runtimes,
+            reap_every: Duration::from_secs(60),
+            default_idle: Duration::from_secs(60),
+            default_suspend_after: Duration::from_secs(3600),
         },
     );
     fresh.recover().await;

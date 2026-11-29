@@ -177,6 +177,9 @@ pub struct RuntimeCapabilities {
     /// Can route the agent's traffic through the daemon's egress gateway.
     #[serde(default)]
     pub egress: bool,
+    /// Can freeze a running agent in place (memory and processes kept) and thaw it.
+    #[serde(default)]
+    pub freeze: bool,
     pub checkpoint: Checkpoint,
     /// Why the runtime cannot run on this host, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,6 +230,22 @@ pub trait Isolator: Send + Sync {
     ) -> Result<InterpreterOutput, PlatformError>;
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError>;
     async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError>;
+    /// Pauses every process of the sandbox, keeping its memory. Only called when
+    /// `capabilities().freeze`.
+    async fn freeze(&self, _worker: &WorkerId) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "freeze",
+            platform: "this runtime",
+            hint: "agents are suspended instead",
+        })
+    }
+    async fn thaw(&self, _worker: &WorkerId) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "freeze",
+            platform: "this runtime",
+            hint: "agents are suspended instead",
+        })
+    }
 }
 
 #[async_trait]

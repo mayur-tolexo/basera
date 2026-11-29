@@ -1,6 +1,6 @@
 [package]
 name = "basera-policy"
-description = "Basera policy layers: validation, intersection, and the request format for basera-exec. No async, no I/O."
+description = "Basera policy layers: validation, intersection, and the protocol between the daemon and basera-exec."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,9 @@ rust-version.workspace = true
 basera-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
