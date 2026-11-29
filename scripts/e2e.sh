@@ -6,6 +6,7 @@ set -euo pipefail
 bin="${1:-target/debug}"
 basera="$bin/basera"
 export HOME="${E2E_HOME:-$(mktemp -d)}"
+mkdir -p "$HOME"
 export BASERA_SOCKET="$HOME/.basera/run/basera.sock"
 pass=0
 fail=0
