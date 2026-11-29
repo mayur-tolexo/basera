@@ -1,4 +1,15 @@
-# Basera
+<p align="center">
+  <img src="docs/assets/basera-mascot.svg" width="180" alt="Basera mascot: a small bird asleep on a branch under a crescent moon">
+</p>
+
+<h1 align="center">Basera</h1>
+
+<p align="center"><em>Where agents rest, and wake on demand.</em></p>
+
+<p align="center">
+  <a href="https://github.com/mayur-tolexo/basera/actions/workflows/ci.yml"><img src="https://github.com/mayur-tolexo/basera/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
+</p>
 
 Basera runs AI agents in isolated, suspendable sandboxes. An agent is a durable record, not a
 process: Basera starts it in a sandbox when there is work and parks it when it goes idle. The next
