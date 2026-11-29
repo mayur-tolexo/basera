@@ -1,0 +1,7 @@
+[workspace]
+members = ["hello", "netprobe"]
+resolver = "3"
+
+[profile.release]
+opt-level = "s"
+strip = true
