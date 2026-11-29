@@ -159,3 +159,16 @@ impl From<PolicySpec> for PolicyLayer {
         }
     }
 }
+
+/// Limits for one tenant. The tenant's Quota named `default` applies; only platform admins may
+/// write it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuotaSpec {
+    /// Most agents the tenant may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_agents: Option<u32>,
+    /// Most agents with a sandbox (running or frozen) at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_running: Option<u32>,
+}

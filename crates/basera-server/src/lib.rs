@@ -2,6 +2,7 @@
 //! `ResourceDefinition`, goes through the same handlers, store and journal.
 
 pub mod agents;
+pub mod auth;
 mod error;
 mod handlers;
 pub mod metrics;
@@ -50,12 +51,35 @@ pub fn routes(store: Arc<Store>, principal: Principal) -> Result<Router, ServerE
     routes_with_agents(store, principal, None)
 }
 
-/// Routes plus the agent tools, served by `agents`.
+/// Routes plus the agent tools, served by `agents`, all as `principal`: the local socket.
 pub fn routes_with_agents(
     store: Arc<Store>,
     principal: Principal,
     agents: Option<Arc<agents::AgentManager>>,
 ) -> Result<Router, ServerError> {
+    let (router, state) = api(store, agents)?;
+    Ok(router.layer(axum::Extension(principal)).with_state(state))
+}
+
+/// The same routes for a network listener: every request must carry a bearer token, which
+/// decides its principal (see `auth`).
+pub fn routes_remote(
+    store: Arc<Store>,
+    agents: Option<Arc<agents::AgentManager>>,
+) -> Result<Router, ServerError> {
+    let (router, state) = api(store, agents)?;
+    Ok(router
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::bearer,
+        ))
+        .with_state(state))
+}
+
+fn api(
+    store: Arc<Store>,
+    agents: Option<Arc<agents::AgentManager>>,
+) -> Result<(Router<AppState>, AppState), ServerError> {
     let registry = Arc::new(Registry::load(&store).map_err(ServerError::Load)?);
     let state = AppState {
         store,
@@ -63,7 +87,7 @@ pub fn routes_with_agents(
         defs: Arc::default(),
         agents,
     };
-    Ok(Router::new()
+    let router = Router::new()
         .route("/apis", get(handlers::discovery))
         .route("/apis/{group}/{version}/{plural}", get(handlers::list))
         .route(
@@ -88,11 +112,12 @@ pub fn routes_with_agents(
             "/apis/{group}/{version}/{plural}/{name}/tools/{tool}",
             axum::routing::post(handlers::call_tool),
         )
+        .route("/tokens", get(auth::list).post(auth::create))
+        .route("/tokens/{id}", axum::routing::delete(auth::revoke))
         .route("/metrics", get(serve_metrics))
         .layer(axum::middleware::from_fn(count_requests))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
-        .layer(axum::Extension(principal))
-        .with_state(state))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
+    Ok((router, state))
 }
 
 #[cfg(test)]

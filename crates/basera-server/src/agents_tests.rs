@@ -731,3 +731,49 @@ async fn restart_marks_frozen_agents_suspended() {
     fresh.recover().await;
     assert_eq!(phase(&e, "a").await, "Suspended");
 }
+
+#[tokio::test]
+async fn quotas_cap_agents_and_running_sandboxes() {
+    let e = env().await;
+    let q = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Quota", "metadata": {"name": "default"}, "spec": {"maxAgents": 2, "maxRunning": 1}});
+    let (code, body) = put(&e, "/apis/basera.dev/v1alpha1/quotas/default", q).await;
+    assert!(code.is_success(), "{body}");
+    agent(&e, "a", json!({"class": "default"})).await;
+    agent(&e, "b", json!({"class": "default"})).await;
+    let (code, body) = put(&e, &format!("{A}/c"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "c"}, "spec": {"class": "default"}})).await;
+    assert_eq!(
+        (code, body["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("quota_exceeded")),
+        "{body}"
+    );
+    // Updating an existing agent is never blocked by the count.
+    agent(&e, "a", json!({"class": "default", "idleTimeout": "5m"})).await;
+
+    assert_eq!(
+        tool(&e, "a", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::OK
+    );
+    let (code, body) = tool(&e, "b", "exec", json!({"program": "echo"})).await;
+    assert_eq!(
+        (code, body["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("quota_exceeded")),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn only_platform_admins_set_quotas() {
+    let tenant_user = Principal {
+        name: "token:dev".into(),
+        tenant: Some(TenantId::new("me").unwrap()),
+        platform_admin: false,
+    };
+    let e = env_with(Fake::default(), tenant_user, Duration::from_secs(600)).await;
+    let q = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Quota", "metadata": {"name": "default"}, "spec": {"maxAgents": 1000}});
+    let (code, body) = put(&e, "/apis/basera.dev/v1alpha1/quotas/default", q).await;
+    assert_eq!(
+        (code, body["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("forbidden")),
+        "{body}"
+    );
+}

@@ -9,14 +9,75 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::path::PathBuf;
 
+/// Where the daemon is: its local socket, or a remote API (`--url`, with a token).
+#[derive(Debug, Clone)]
+enum Target {
+    Unix(PathBuf),
+    Tcp {
+        host: String,
+        port: u16,
+        tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+        token: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
-    socket: PathBuf,
+    target: Target,
 }
 
 impl Client {
     pub fn new(socket: PathBuf) -> Self {
-        Self { socket }
+        Self {
+            target: Target::Unix(socket),
+        }
+    }
+
+    /// A remote daemon: `http://host:port` or `https://host:port`. `ca` adds a PEM bundle to the
+    /// trusted roots, for self-signed or private-CA certificates.
+    pub fn remote(url: &str, token: Option<String>, ca: Option<&std::path::Path>) -> Result<Self> {
+        let (tls, rest) = match url.split_once("://") {
+            Some(("https", r)) => (true, r),
+            Some(("http", r)) => (false, r),
+            _ => bail!("--url must start with http:// or https://"),
+        };
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (
+                h.trim_matches(['[', ']']).to_string(),
+                p.parse().context("port in --url")?,
+            ),
+            None => (authority.to_string(), if tls { 443 } else { 80 }),
+        };
+        let tls = if tls {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            if let Some(ca) = ca {
+                let mut r = std::io::BufReader::new(
+                    std::fs::File::open(ca).with_context(|| format!("{}", ca.display()))?,
+                );
+                for cert in rustls_pemfile::certs(&mut r) {
+                    roots.add(cert?)?;
+                }
+            }
+            let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            Some(std::sync::Arc::new(cfg))
+        } else {
+            None
+        };
+        Ok(Self {
+            target: Target::Tcp {
+                host,
+                port,
+                tls,
+                token,
+            },
+        })
     }
 
     pub async fn send(
@@ -25,27 +86,62 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response<Incoming>> {
-        let stream = tokio::net::UnixStream::connect(&self.socket)
-            .await
-            .with_context(|| {
-                format!(
-                    "connect to baserad at {} (is it running?)",
-                    self.socket.display()
-                )
-            })?;
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-        tokio::spawn(conn);
+        let mut sender = match &self.target {
+            Target::Unix(socket) => {
+                let stream = tokio::net::UnixStream::connect(socket)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "connect to baserad at {} (is it running?)",
+                            socket.display()
+                        )
+                    })?;
+                let (sender, conn) =
+                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                tokio::spawn(conn);
+                sender
+            }
+            Target::Tcp {
+                host, port, tls, ..
+            } => {
+                let tcp = tokio::net::TcpStream::connect((host.as_str(), *port))
+                    .await
+                    .with_context(|| format!("connect to {host}:{port}"))?;
+                match tls {
+                    Some(cfg) => {
+                        let name = rustls::pki_types::ServerName::try_from(host.clone())
+                            .context("server name")?;
+                        let stream = tokio_rustls::TlsConnector::from(cfg.clone())
+                            .connect(name, tcp)
+                            .await
+                            .context("TLS handshake")?;
+                        let (sender, conn) =
+                            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+                        tokio::spawn(conn);
+                        sender
+                    }
+                    None => {
+                        let (sender, conn) =
+                            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
+                        tokio::spawn(conn);
+                        sender
+                    }
+                }
+            }
+        };
         let bytes = match body {
             Some(v) => Bytes::from(serde_json::to_vec(v)?),
             None => Bytes::new(),
         };
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method(method)
             .uri(path)
             .header("host", "basera")
-            .header("content-type", "application/json")
-            .body(Full::new(bytes))?;
+            .header("content-type", "application/json");
+        if let Target::Tcp { token: Some(t), .. } = &self.target {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let req = req.body(Full::new(bytes))?;
         Ok(sender.send_request(req).await?)
     }
 

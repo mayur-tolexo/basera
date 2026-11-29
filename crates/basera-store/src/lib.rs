@@ -103,6 +103,41 @@ pub struct NewEvent<'a> {
     pub payload: &'a Value,
 }
 
+/// An API token's record. The secret itself is never stored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenRecord {
+    pub id: String,
+    pub name: String,
+    pub tenant: String,
+    pub platform_admin: bool,
+    #[serde(skip)]
+    pub secret_sha256: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+fn row_to_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenRecord> {
+    let ts = |s: Option<String>| {
+        s.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+            .map(|d| d.with_timezone(&Utc))
+    };
+    Ok(TokenRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        tenant: r.get(2)?,
+        platform_admin: r.get::<_, i64>(3)? != 0,
+        secret_sha256: r.get(4)?,
+        created_at: ts(r.get(5)?).unwrap_or_default(),
+        expires_at: ts(r.get(6)?),
+        revoked_at: ts(r.get(7)?),
+    })
+}
+
+const TOKEN_COLUMNS: &str =
+    "id, name, tenant, platform_admin, secret_sha256, created_at, expires_at, revoked_at";
+
 /// One write in a [`Store::commit_batch`].
 #[derive(Debug)]
 pub enum BatchItem<'a> {
@@ -404,6 +439,53 @@ impl Store {
             let _ = self.events.send(ev.clone());
         }
         Ok(out)
+    }
+
+    pub fn create_token(&self, t: &TokenRecord) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            &format!(
+                "INSERT INTO tokens ({TOKEN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)"
+            ),
+            params![
+                t.id,
+                t.name,
+                t.tenant,
+                t.platform_admin as i64,
+                t.secret_sha256,
+                t.created_at.to_rfc3339(),
+                t.expires_at.map(|d| d.to_rfc3339())
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn token(&self, id: &str) -> Result<Option<TokenRecord>> {
+        let conn = self.read()?;
+        let mut stmt =
+            conn.prepare_cached(&format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id=?1"))?;
+        let mut rows = stmt.query_map(params![id], row_to_token)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn tokens(&self) -> Result<Vec<TokenRecord>> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {TOKEN_COLUMNS} FROM tokens ORDER BY created_at"
+        ))?;
+        Ok(stmt
+            .query_map([], row_to_token)?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Marks a token revoked. Returns false if there was no such live token.
+    pub fn revoke_token(&self, id: &str) -> Result<bool> {
+        let conn = self.lock()?;
+        let n = conn.execute(
+            "UPDATE tokens SET revoked_at=?2 WHERE id=?1 AND revoked_at IS NULL",
+            params![id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn get(&self, key: Key<'_>) -> Result<Option<Object>> {

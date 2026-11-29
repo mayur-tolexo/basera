@@ -90,6 +90,41 @@ runsc = "/usr/local/bin/runsc"
 `basera get runtimeclasses gvisor -o yaml` shows the tier's capabilities on this host, or why it
 is unavailable.
 
+## Remote access
+
+The daemon listens on its private socket. To let other machines, CI or a Kubernetes service reach
+it, add a TCP listener and give each caller a token:
+
+```toml
+[api]
+listen = "0.0.0.0:7878"
+tls_cert = "/etc/basera/tls.crt"     # PEM chain; without TLS only loopback is accepted
+tls_key  = "/etc/basera/tls.key"     # (or allow_plaintext = true behind a mesh that encrypts)
+```
+
+```sh
+basera token create ci --tenant acme --ttl 30d      # on the host, as the owner; printed once
+export BASERA_URL=https://basera.example.com:7878 BASERA_TOKEN=bsr_...
+basera exec demo -- uname -a                        # from anywhere
+claude mcp add basera -- basera mcp --agent ci-sandbox
+```
+
+| | |
+|---|---|
+| `basera token create NAME --tenant T [--admin] [--ttl 30d]` | Issue a token |
+| `basera token list` | All tokens, without secrets |
+| `basera token revoke ID` | Takes effect on the next request |
+| `--ca FILE` / `BASERA_CA` | Trust a private CA or a self-signed certificate. It must be an end-entity certificate (`basicConstraints=CA:FALSE`), not a CA. |
+
+Per-tenant limits, set by a platform admin:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: Quota
+metadata: {name: default}
+spec: {maxAgents: 100, maxRunning: 20}
+```
+
 ## Container image
 
 ```sh
