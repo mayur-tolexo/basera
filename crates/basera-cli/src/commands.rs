@@ -264,6 +264,9 @@ fn print_event(e: &JournalEvent) {
         "fs_write" => format!("{} ({} bytes)", s(&p["path"]), p["bytes"]),
         "process_start" | "process_exit" => format!("{} {}", s(&p["process_id"]), s(&p["state"])),
         "lifecycle" => format!("{} ({})", s(&p["phase"]), s(&p["reason"])),
+        "net_allowed" | "net_denied" => {
+            format!("{}:{} {}", s(&p["host"]), p["port"], s(&p["reason"]))
+        }
         _ => String::new(),
     };
     println!(

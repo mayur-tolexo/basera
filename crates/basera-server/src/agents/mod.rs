@@ -5,6 +5,7 @@
 //! agent is started on demand by the first call that needs it (RFC-0001 F5's "claim a worker"
 //! collapses to "create one").
 
+pub mod egress;
 pub mod files;
 pub mod procs;
 pub mod tools;
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 
 pub const AGENT: &str = "Agent";
 pub const CONTROLLER: &str = "controller";
+pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct AgentsConfig {
@@ -61,6 +63,8 @@ pub struct Live {
     pub workspace: PathBuf,
     pub env: Vec<String>,
     pub procs: procs::Table,
+    /// Stops with the agent: dropping it closes the agent's only way out.
+    _gateway: Option<egress::Gateway>,
     idle: Duration,
     last_used: Mutex<Instant>,
     inflight: AtomicUsize,
@@ -118,6 +122,45 @@ impl Live {
             *e += 1;
         }
         *e
+    }
+}
+
+/// Appends one journal entry for an agent identified by the server, never by a caller.
+async fn append(
+    store: &Arc<Store>,
+    tenant: &str,
+    name: &str,
+    uid: &str,
+    event_type: &'static str,
+    principal: &str,
+    payload: Value,
+) {
+    let (store, t, n, u, p) = (
+        store.clone(),
+        tenant.to_owned(),
+        name.to_owned(),
+        uid.to_owned(),
+        principal.to_owned(),
+    );
+    let r = tokio::task::spawn_blocking(move || {
+        store.append(NewEvent {
+            key: Key {
+                tenant: &t,
+                group: GROUP,
+                kind: AGENT,
+                name: &n,
+            },
+            uid: &u,
+            event_type,
+            principal: &p,
+            payload: &payload,
+        })
+    })
+    .await;
+    match r {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(agent = %name, error = %e, "journal append failed"),
+        Err(e) => tracing::warn!(agent = %name, error = %e, "journal task failed"),
     }
 }
 
@@ -374,6 +417,55 @@ impl AgentManager {
             .and_then(parse_duration)
             .unwrap_or(self.cfg.default_idle);
 
+        let mut env = class.env.clone();
+        let gateway = if caps.egress {
+            let net = effective.net.clone();
+            let policy: egress::Policy = Arc::new(move |host: &str, port: u16| {
+                basera_policy::egress_allowed(&net, host, port)
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<egress::Decision>(256);
+            let gw = egress::start(egress::socket_path(&self.cfg.state_dir, &uid), policy, tx)
+                .map_err(ApiErr::internal)?;
+            let (store, t, n, u) = (
+                self.store.clone(),
+                tenant.to_owned(),
+                name.clone(),
+                uid.clone(),
+            );
+            tokio::spawn(async move {
+                while let Some(d) = rx.recv().await {
+                    let payload = json!({"host": d.host, "port": d.port, "allowed": d.allowed, "reason": d.reason});
+                    let kind = if d.allowed {
+                        "net_allowed"
+                    } else {
+                        "net_denied"
+                    };
+                    append(&store, &t, &n, &u, kind, "egress", payload).await;
+                }
+            });
+            let proxy = format!(
+                "http://127.0.0.1:{}",
+                basera_policy::wire::EGRESS_PROXY_PORT
+            );
+            for k in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                env.push(format!("{k}={proxy}"));
+            }
+            env.push("NO_PROXY=localhost,127.0.0.1,::1".into());
+            env.push("no_proxy=localhost,127.0.0.1,::1".into());
+            // Node's fetch ignores the proxy variables unless told to honour them.
+            env.push("NODE_USE_ENV_PROXY=1".into());
+            Some(gw)
+        } else {
+            None
+        };
+
         let workspace = self
             .cfg
             .state_dir
@@ -401,8 +493,21 @@ impl AgentManager {
             layers: layers.clone(),
             resources,
             min_landlock_abi: min_abi,
+            egress_socket: gateway.as_ref().map(|g| g.socket.clone()),
         };
-        let worker = match runtime.create(&agent_ref, &workspace, &sandbox).await {
+        // A sandbox that cannot start must fail the call, not hang it.
+        let created = tokio::time::timeout(
+            START_TIMEOUT,
+            runtime.create(&agent_ref, &workspace, &sandbox),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(basera_platform::PlatformError::Timeout(format!(
+                "the sandbox did not start within {}s",
+                START_TIMEOUT.as_secs()
+            )))
+        });
+        let worker = match created {
             Ok(w) => w,
             Err(e) => {
                 self.set_phase(tenant, &name, Phase::Failed, None, Some(e.to_string()))
@@ -423,8 +528,9 @@ impl AgentManager {
             layers,
             effective,
             workspace,
-            env: class.env.clone(),
+            env,
             procs: procs::Table::default(),
+            _gateway: gateway,
             idle,
             last_used: Mutex::new(Instant::now()),
             inflight: AtomicUsize::new(0),
@@ -489,33 +595,16 @@ impl AgentManager {
         principal: &str,
         payload: Value,
     ) {
-        let (store, t, n, u, p) = (
-            self.store.clone(),
-            live.tenant.clone(),
-            live.name.clone(),
-            live.uid.clone(),
-            principal.to_owned(),
-        );
-        let r = tokio::task::spawn_blocking(move || {
-            store.append(NewEvent {
-                key: Key {
-                    tenant: &t,
-                    group: GROUP,
-                    kind: AGENT,
-                    name: &n,
-                },
-                uid: &u,
-                event_type,
-                principal: &p,
-                payload: &payload,
-            })
-        })
+        append(
+            &self.store,
+            &live.tenant,
+            &live.name,
+            &live.uid,
+            event_type,
+            principal,
+            payload,
+        )
         .await;
-        if let Ok(Err(e)) | Err(e) =
-            r.map_err(|e| basera_store::StoreError::Conflict(e.to_string()))
-        {
-            tracing::warn!(agent = %live.name, error = %e, "journal append failed");
-        }
     }
 
     /// Stops a running agent's sandbox and records Running → Suspending → Suspended.

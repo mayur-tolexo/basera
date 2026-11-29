@@ -10,8 +10,8 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | M0 Skeleton | Workspace, configuration, host probes, `basera doctor`, CI on Linux, macOS and Windows | Done |
 | M1 Store + API | SQLite resources and append-only journal, generic resource API with watch, `ResourceDefinition` | Done |
 | M2 Light tier | `basera-exec` (namespaces, seccomp, three stacked Landlock rulesets), the Light runtime, the agent manager (start on demand, idle parking, scrub on delete), the 14 agent tools over HTTP, `basera up`, `exec`, `cp`, `python`, `ps`, `logs`, `kill`, and `basera mcp` | Done |
-| M3 Safe internet | Egress gateway inside each agent's network namespace; per-tenant and per-agent host allowlists; every connection journalled; HTTP(S) proxy environment set for agents | Next |
-| M4 Install anywhere | Release binaries for Linux x86_64 and aarch64, an install script, a container image for macOS and Windows hosts, and a systemd unit | Planned |
+| M3 Safe internet | Egress gateway inside each agent's network namespace; per-tenant and per-agent host allowlists; every connection journalled; HTTP(S) proxy environment set for agents | Done |
+| M4 Install anywhere | Release binaries for Linux x86_64 and aarch64, an install script, a container image for macOS and Windows hosts, a systemd unit, and an AppArmor profile | Next |
 | M5 Snapshots and fork | Workspace snapshots, fork an agent from a snapshot plus a journal position, journal blobs for large payloads, and journal retention | Planned |
 | M6 Multi-tenant | gVisor runtime (the tenant boundary), PAT authentication, OPA authorization that fails closed, per-tenant quotas, TCP API | Planned |
 | M7 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |

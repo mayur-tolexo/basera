@@ -3,7 +3,7 @@
 This page describes what exists in the code today. The full design is in
 [RFC-0001](rfcs/0001-core-model.md), and [PLAN.md](PLAN.md) says which milestone adds what.
 
-## Crates (as of M2)
+## Crates (as of M3)
 
 | Crate | Role |
 |---|---|
@@ -115,7 +115,10 @@ flowchart LR
 Nothing else of the host exists inside: not the daemon's socket, not its state directory, not
 `/home`.
 
-**The network namespace** has only loopback. **Commands** run as uid 0 inside the user namespace,
+**The network namespace** has only loopback. The way out is the egress gateway (ADR-023). A relay
+on `127.0.0.1:3128` inside the namespace forwards to a per-agent HTTP proxy in the daemon. The
+proxy checks the host against the agent's allowlist, refuses internal addresses, and journals the
+decision. **Commands** run as uid 0 inside the user namespace,
 which maps to the daemon's own uid outside. The seccomp denylist blocks mount, namespace,
 ptrace, BPF and kernel-administration calls.
 

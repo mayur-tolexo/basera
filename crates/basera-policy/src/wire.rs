@@ -33,7 +33,16 @@ pub struct InitSpec {
     /// Per-agent cgroup the init joins, already created and limited by the daemon.
     pub cgroup: Option<PathBuf>,
     pub hostname: String,
+    /// The daemon's egress gateway socket for this agent. When set, it is mounted at
+    /// [`EGRESS_SOCKET`] and a relay listens on 127.0.0.1:[`EGRESS_PROXY_PORT`].
+    #[serde(default)]
+    pub egress_socket: Option<PathBuf>,
 }
+
+/// Where the gateway socket appears inside the sandbox.
+pub const EGRESS_SOCKET: &str = "/run/basera/egress.sock";
+/// The in-sandbox proxy port agents reach through HTTP_PROXY and HTTPS_PROXY.
+pub const EGRESS_PROXY_PORT: u16 = 3128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecSpec {
