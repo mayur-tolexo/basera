@@ -10,10 +10,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use basera_api::{AgentStatus, ApiResource, Object, ResourceDefinitionSpec, Scope};
 use basera_core::{AgentName, Phase};
-use basera_store::{Apply, Key, Outcome};
+use basera_store::{Apply, Key, Outcome, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+pub const DEFAULT_PAGE: i64 = 500;
+pub const MAX_PAGE: i64 = 1000;
 
 #[derive(Debug, Deserialize)]
 pub struct KindPath {
@@ -36,6 +39,10 @@ pub struct ListQuery {
     #[serde(default)]
     watch: bool,
     resource_version: Option<i64>,
+    limit: Option<i64>,
+    /// Name of the last object of the previous page.
+    #[serde(rename = "continue")]
+    cont: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -53,6 +60,17 @@ pub struct EventsQuery {
     watch: bool,
     /// Reads the journal of a deleted object, which no longer resolves by name.
     uid: Option<String>,
+    limit: Option<i64>,
+}
+
+fn page_size(limit: Option<i64>) -> Result<i64, ApiErr> {
+    match limit {
+        None => Ok(DEFAULT_PAGE),
+        Some(n) if (1..=MAX_PAGE).contains(&n) => Ok(n),
+        Some(_) => Err(ApiErr::bad_request(format!(
+            "limit must be between 1 and {MAX_PAGE}"
+        ))),
+    }
 }
 
 pub async fn discovery(State(s): State<AppState>) -> Json<Vec<ApiResource>> {
@@ -74,7 +92,7 @@ fn kind(s: &AppState, group: &str, version: &str, plural: &str) -> Result<Arc<Ki
 
 /// The store tenant for a request: platform kinds need a platform admin, tenant kinds always
 /// use the caller's tenant.
-fn tenant_for(p: &Principal, info: &KindInfo) -> Result<String, ApiErr> {
+pub fn tenant_for(p: &Principal, info: &KindInfo) -> Result<String, ApiErr> {
     match info.scope {
         Scope::Platform if p.platform_admin => Ok(String::new()),
         Scope::Platform => Err(ApiErr::forbidden(
@@ -99,10 +117,21 @@ fn store_key<'a>(info: &'a KindInfo, tenant: &'a str, name: &'a str) -> Key<'a> 
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, ApiErr> + Send + 'static,
 ) -> Result<T, ApiErr> {
     tokio::task::spawn_blocking(f).await?
+}
+
+fn parse_rv(rv: Option<&str>) -> Result<Option<i64>, ApiErr> {
+    match rv {
+        None => Ok(None),
+        // A malformed precondition must fail, not silently become an unconditional write.
+        Some(s) => s
+            .parse()
+            .map(Some)
+            .map_err(|_| ApiErr::bad_request(format!("resourceVersion {s:?} is not a number"))),
+    }
 }
 
 pub async fn list(
@@ -116,9 +145,18 @@ pub async fn list(
     if q.watch {
         return watch::kind(s, info, tenant, q.resource_version).await;
     }
+    let limit = page_size(q.limit)?;
     let store = s.store.clone();
-    let (items, head) = blocking(move || Ok(store.list(&tenant, &info.group, &info.kind)?)).await?;
-    Ok(Json(json!({"resourceVersion": head.to_string(), "items": items})).into_response())
+    let (items, head, more) = blocking(move || {
+        Ok(store.list_page(&tenant, &info.group, &info.kind, q.cont.as_deref(), limit)?)
+    })
+    .await?;
+    let last = items.last().map(|o| o.metadata.name.clone());
+    let mut body = json!({"resourceVersion": head.to_string(), "items": items});
+    if more && let Some(last) = last {
+        body["continue"] = json!(last);
+    }
+    Ok(Json(body).into_response())
 }
 
 pub async fn get_one(
@@ -151,17 +189,31 @@ fn check_name(info: &KindInfo, name: &str) -> Result<(), ApiErr> {
     }
 }
 
+fn is_definition(s: &AppState, group: &str, plural: &str) -> bool {
+    s.registry.lookup(group, plural).and_then(|k| k.builtin) == Some(Builtin::ResourceDefinition)
+}
+
 pub async fn put_one(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(o): Path<ObjectPath>,
     body: Bytes,
 ) -> Result<Response, ApiErr> {
-    let info = kind(&s, &o.group, &o.version, &o.plural)?;
-    let tenant = tenant_for(&p, &info)?;
     let obj: Object =
         serde_json::from_slice(&body).map_err(|e| ApiErr::bad_request(format!("body: {e}")))?;
+    let expected_rv = parse_rv(obj.metadata.resource_version.as_deref())?;
 
+    // Definition writes hold the lock exclusively from conflict check to registry update;
+    // object writes hold it shared, so a kind cannot be redefined or deleted under them.
+    let defs = s.defs.clone();
+    let _guard = if is_definition(&s, &o.group, &o.plural) {
+        crate::DefsGuard::Exclusive(defs.write_owned().await)
+    } else {
+        crate::DefsGuard::Shared(defs.read_owned().await)
+    };
+
+    let info = kind(&s, &o.group, &o.version, &o.plural)?;
+    let tenant = tenant_for(&p, &info)?;
     let api_version = format!("{}/{}", o.group, o.version);
     if obj.api_version != api_version || obj.kind != info.kind {
         return Err(ApiErr::bad_request(format!(
@@ -176,8 +228,7 @@ pub async fn put_one(
         )));
     }
     check_name(&info, &o.name)?;
-    let body_tenant = obj.metadata.tenant.as_deref().unwrap_or(&tenant);
-    if body_tenant != tenant {
+    if obj.metadata.tenant.as_deref().is_some_and(|t| t != tenant) {
         return Err(ApiErr::forbidden(
             "tenant_mismatch",
             "metadata.tenant is set by the server from your identity",
@@ -207,6 +258,7 @@ pub async fn put_one(
                 .map_err(|e| ApiErr::invalid(e.to_string(), vec![]))?;
             let compiled = registry::compile(&o.name, &spec)
                 .map_err(|e| ApiErr::invalid("invalid definition", e))?;
+            check_definition_update(&s.store, &tenant, &info, &o.name, &spec).await?;
             s.registry
                 .check_conflict(&compiled)
                 .map_err(|e| ApiErr::new(StatusCode::CONFLICT, "conflict", e))?;
@@ -226,7 +278,7 @@ pub async fn put_one(
             spec: &obj.spec,
             labels: &obj.metadata.labels,
             initial_status,
-            expected_rv: obj.resource_version(),
+            expected_rv,
             principal: &principal,
         })?)
     })
@@ -240,6 +292,56 @@ pub async fn put_one(
         StatusCode::OK
     };
     Ok((code, Json(saved)).into_response())
+}
+
+/// `group` and `plural` are pinned by the name; `kind` and `scope` key stored objects, so
+/// changing either would orphan every existing object of the kind.
+async fn check_definition_update(
+    store: &Arc<Store>,
+    tenant: &str,
+    info: &KindInfo,
+    name: &str,
+    spec: &ResourceDefinitionSpec,
+) -> Result<(), ApiErr> {
+    let (store, tenant, group, kind, name) = (
+        store.clone(),
+        tenant.to_owned(),
+        info.group.clone(),
+        info.kind.clone(),
+        name.to_owned(),
+    );
+    let current = blocking(move || {
+        Ok(store.get(Key {
+            tenant: &tenant,
+            group: &group,
+            kind: &kind,
+            name: &name,
+        })?)
+    })
+    .await?;
+    let Some(current) = current else {
+        return Ok(());
+    };
+    let old: ResourceDefinitionSpec =
+        serde_json::from_value(current.spec).map_err(ApiErr::internal)?;
+    let mut errs = vec![];
+    if old.kind != spec.kind {
+        errs.push(format!(
+            "kind cannot change ({} -> {})",
+            old.kind, spec.kind
+        ));
+    }
+    if old.scope != spec.scope {
+        errs.push(format!(
+            "scope cannot change ({:?} -> {:?})",
+            old.scope, spec.scope
+        ));
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiErr::invalid("immutable fields changed", errs))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +363,15 @@ pub async fn put_status(
     Path(o): Path<ObjectPath>,
     body: Bytes,
 ) -> Result<Json<Object>, ApiErr> {
+    // Controllers act on status fields such as the worker and snapshot, so tenants must not
+    // be able to set them.
+    if !p.platform_admin {
+        return Err(ApiErr::forbidden(
+            "forbidden",
+            "status is written by controllers",
+        ));
+    }
+    let _shared = s.defs.read().await;
     let info = kind(&s, &o.group, &o.version, &o.plural)?;
     let tenant = tenant_for(&p, &info)?;
     let b: StatusBody =
@@ -268,13 +379,7 @@ pub async fn put_status(
     if !b.status.is_object() {
         return Err(ApiErr::bad_request("status must be an object"));
     }
-    let expected_rv = match b.metadata.and_then(|m| m.resource_version) {
-        Some(rv) => Some(
-            rv.parse::<i64>()
-                .map_err(|_| ApiErr::bad_request("resourceVersion must be a number"))?,
-        ),
-        None => None,
-    };
+    let expected_rv = parse_rv(b.metadata.and_then(|m| m.resource_version).as_deref())?;
     let is_agent = info.builtin == Some(Builtin::Agent);
     if is_agent {
         serde_json::from_value::<AgentStatus>(b.status.clone())
@@ -289,19 +394,10 @@ pub async fn put_status(
             expected_rv,
             &principal,
             |old, new| {
-                if !is_agent {
-                    return Ok(());
-                }
-                let from: Phase =
-                    serde_json::from_value(old["phase"].clone()).map_err(|e| e.to_string())?;
-                let to: Phase =
-                    serde_json::from_value(new["phase"].clone()).map_err(|e| e.to_string())?;
-                if from.can_transition_to(to) {
-                    Ok(())
+                if is_agent {
+                    check_phase(old, new)
                 } else {
-                    Err(format!(
-                        "{from:?} -> {to:?} is not a legal agent transition"
-                    ))
+                    Ok(())
                 }
             },
         )?)
@@ -310,17 +406,37 @@ pub async fn put_status(
     Ok(Json(obj))
 }
 
+pub fn check_phase(old: &Value, new: &Value) -> Result<(), String> {
+    let from: Phase = serde_json::from_value(old["phase"].clone()).map_err(|e| e.to_string())?;
+    let to: Phase = serde_json::from_value(new["phase"].clone()).map_err(|e| e.to_string())?;
+    if from.can_transition_to(to) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{from:?} -> {to:?} is not a legal agent transition"
+        ))
+    }
+}
+
 pub async fn delete_one(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(o): Path<ObjectPath>,
     Query(q): Query<DeleteQuery>,
 ) -> Result<Json<Object>, ApiErr> {
+    let defs = s.defs.clone();
+    let _guard = if is_definition(&s, &o.group, &o.plural) {
+        crate::DefsGuard::Exclusive(defs.write_owned().await)
+    } else {
+        crate::DefsGuard::Shared(defs.read_owned().await)
+    };
     let info = kind(&s, &o.group, &o.version, &o.plural)?;
     let tenant = tenant_for(&p, &info)?;
     let store = s.store.clone();
     let principal = p.name.clone();
     let info2 = info.clone();
+    // With the definitions lock held exclusively no object write of the kind can be in
+    // flight, so counting and then deleting cannot race.
     let deleted = blocking(move || {
         let key = store_key(&info2, &tenant, &o.name);
         if info2.builtin == Some(Builtin::ResourceDefinition) {
@@ -359,16 +475,19 @@ pub async fn events(
 ) -> Result<Response, ApiErr> {
     let info = kind(&s, &o.group, &o.version, &o.plural)?;
     let tenant = tenant_for(&p, &info)?;
+    let limit = page_size(q.limit)?;
     let store = s.store.clone();
     let info2 = info.clone();
     let wanted: Option<String> = q.uid.clone();
     let name = o.name.clone();
     let uid: String = blocking(move || -> Result<String, ApiErr> {
-        let current = store.get(store_key(&info2, &tenant, &name))?;
         let Some(uid) = wanted else {
-            return current.and_then(|obj| obj.metadata.uid).ok_or_else(|| {
-                ApiErr::not_found(format!("{name} not found; pass ?uid= for a deleted object"))
-            });
+            return store
+                .get(store_key(&info2, &tenant, &name))?
+                .and_then(|obj| obj.metadata.uid)
+                .ok_or_else(|| {
+                    ApiErr::not_found(format!("{name} not found; pass ?uid= for a deleted object"))
+                });
         };
         // A uid must still belong to this tenant, kind and name: check it in the journal.
         let first = store.events_for_uid(&uid, 0, 1)?;
@@ -389,11 +508,14 @@ pub async fn events(
         return Ok(watch::object(s, uid, q.since).await);
     }
     let store = s.store.clone();
-    let evs = blocking(move || Ok(store.events_for_uid(&uid, q.since, 1000)?)).await?;
-    Ok(Json(
-        evs.into_iter()
-            .map(watch::journal_event)
-            .collect::<Vec<_>>(),
-    )
-    .into_response())
+    let mut evs = blocking(move || Ok(store.events_for_uid(&uid, q.since, limit + 1)?)).await?;
+    let more = evs.len() as i64 > limit;
+    evs.truncate(limit as usize);
+    let next = evs.last().map(|e| e.object_seq);
+    let items: Vec<_> = evs.into_iter().map(watch::journal_event).collect();
+    let mut body = json!({"items": items});
+    if more && let Some(n) = next {
+        body["continue"] = json!(n.to_string());
+    }
+    Ok(Json(body).into_response())
 }

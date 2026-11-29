@@ -146,10 +146,19 @@ async fn get(client: &Client, resource: &str, name: Option<&str>, output: Output
         Some(n) => format!("{}/{n}", path(r)),
         None => path(r),
     };
-    let (_, v) = client.json(Method::GET, &uri, None).await?;
-    let items: Vec<Value> = match name {
-        Some(_) => vec![v.clone()],
-        None => v["items"].as_array().cloned().unwrap_or_default(),
+    let (v, items) = match name {
+        Some(_) => {
+            let (_, v) = client.json(Method::GET, &uri, None).await?;
+            (v.clone(), vec![v])
+        }
+        None => {
+            let items = all_pages(client, |t| match t {
+                Some(t) => format!("{uri}?continue={t}"),
+                None => uri.clone(),
+            })
+            .await?;
+            (Value::Null, items)
+        }
     };
     // One object prints as itself, a list as an array.
     let doc = if name.is_some() {
@@ -192,6 +201,25 @@ async fn delete(client: &Client, resource: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Fetches every page; `page_uri` builds the URI for a page from the previous `continue` token.
+async fn all_pages(
+    client: &Client,
+    page_uri: impl Fn(Option<&str>) -> String,
+) -> Result<Vec<Value>> {
+    let mut items = vec![];
+    let mut token: Option<String> = None;
+    loop {
+        let (_, v) = client
+            .json(Method::GET, &page_uri(token.as_deref()), None)
+            .await?;
+        items.extend(v["items"].as_array().cloned().unwrap_or_default());
+        match v["continue"].as_str() {
+            Some(t) => token = Some(t.to_owned()),
+            None => return Ok(items),
+        }
+    }
+}
+
 fn print_header() {
     println!(
         "{:>5}  {:<24}  {:<10} {:<16} DETAIL",
@@ -228,10 +256,16 @@ async fn events(
         uri.push_str(&format!("&uid={u}"));
     }
     if !follow {
-        let (_, v) = client.json(Method::GET, &uri, None).await?;
+        let base = format!("{}/{name}/events", path(r));
+        let uid_q = uid.map(|u| format!("&uid={u}")).unwrap_or_default();
+        let items = all_pages(client, |t| {
+            let from = t.map(str::to_owned).unwrap_or_else(|| since.to_string());
+            format!("{base}?since={from}{uid_q}")
+        })
+        .await?;
         print_header();
-        for e in serde_json::from_value::<Vec<JournalEvent>>(v)? {
-            print_event(&e);
+        for e in items {
+            print_event(&serde_json::from_value(e)?);
         }
         return Ok(());
     }

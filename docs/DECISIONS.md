@@ -93,3 +93,24 @@ uid, so extension kinds get the same audit trail. For agents the two are the sam
 ## ADR-018 YAML parsing with yaml_serde (2026-11-29)
 `serde_yaml` is deprecated. The CLI uses `yaml_serde`, which the YAML Organization maintains as its
 successor.
+
+## ADR-019 Fixes from the M1 reviews (2026-11-29)
+Two independent reviews (correctness and security) found these bugs, reproduced several, and each
+now has a regression test:
+- **Watch streams.** A watch with no starting version hung once a kind had more than 256 objects,
+  because the initial list filled the channel before the response was returned. Now everything is
+  sent from the stream's task. Watch tasks also leaked when a client disconnected from a quiet
+  stream; they now also wait on the channel closing.
+- **Definition races.** Two concurrent `ResourceDefinition`s of one kind could both commit and
+  then stop the daemon from restarting. Definition writes now take a lock exclusively, and object
+  writes take it shared and re-resolve their kind under it. A stored definition that fails to
+  compile is logged and skipped at startup instead of being fatal. A definition's `kind` and
+  `scope` are immutable, since changing them orphaned existing objects.
+- **Request checks.** A malformed `resourceVersion` returns `400` instead of becoming an
+  unconditional write. `/status` is limited to platform admins, which means controllers.
+- **Bounded responses.** List and journal responses are paginated (`limit` up to 1000, plus a
+  `continue` token). Request bodies are capped at 1 MiB. Watch catch-up filters by tenant in SQL,
+  backed by a new index (migration 0002).
+- **Local access.** The daemon sets `umask 077`. It refuses a state or socket directory owned by
+  another uid and tightens one that is group- or world-accessible. It never removes a non-socket at
+  the socket path, and it rejects connections whose `SO_PEERCRED` uid isn't its own.

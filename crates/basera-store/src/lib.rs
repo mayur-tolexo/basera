@@ -283,6 +283,8 @@ impl Store {
         Ok(obj)
     }
 
+    /// `e.uid` must come from an object the server resolved for the caller's tenant, never from
+    /// a request or a sandbox, or a caller could write into another tenant's journal.
     pub fn append(&self, e: NewEvent<'_>) -> Result<StoredEvent> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -305,18 +307,44 @@ impl Store {
         select(&conn, key)
     }
 
-    /// Objects of one kind in one tenant, by name, plus the journal head to start a watch from.
-    pub fn list(&self, tenant: &str, group: &str, kind: &str) -> Result<(Vec<Object>, i64)> {
+    /// Every object of one kind in one tenant, by name, plus the journal head to start a watch from.
+    pub fn list_all(&self, tenant: &str, group: &str, kind: &str) -> Result<(Vec<Object>, i64)> {
+        let (objs, head, _) = self.list_page(tenant, group, kind, None, i64::MAX)?;
+        Ok((objs, head))
+    }
+
+    /// One page of objects with names after `after`, plus the journal head and whether more remain.
+    pub fn list_page(
+        &self,
+        tenant: &str,
+        group: &str,
+        kind: &str,
+        after: Option<&str>,
+        limit: i64,
+    ) -> Result<(Vec<Object>, i64, bool)> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM resources WHERE tenant=?1 AND api_group=?2 AND kind=?3 ORDER BY name"
+            "SELECT {COLUMNS} FROM resources WHERE tenant=?1 AND api_group=?2 AND kind=?3 AND name>?4 \
+             ORDER BY name LIMIT ?5"
         ))?;
-        let objs = stmt
-            .query_map(params![tenant, group, kind], row_to_object)?
+        // Fetch one extra row to learn whether another page exists without a second query.
+        let mut objs = stmt
+            .query_map(
+                params![
+                    tenant,
+                    group,
+                    kind,
+                    after.unwrap_or(""),
+                    limit.saturating_add(1)
+                ],
+                row_to_object,
+            )?
             .collect::<std::result::Result<Vec<_>, _>>()?
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
-        Ok((objs, head(&conn)?))
+        let more = objs.len() as i64 > limit;
+        objs.truncate(limit.max(0) as usize);
+        Ok((objs, head(&conn)?, more))
     }
 
     /// Objects of one kind across every tenant; used to refuse deleting a definition in use.
@@ -347,9 +375,11 @@ impl Store {
         collect_events(stmt.query_map(params![uid, after_object_seq, limit], row_to_event)?)
     }
 
-    /// Events of one kind after a global sequence, oldest first; a watch's catch-up read.
+    /// One tenant's events of one kind after a global sequence, oldest first; a watch's catch-up
+    /// read. Filtering by tenant in SQL keeps a watcher from loading other tenants' payloads.
     pub fn events_after(
         &self,
+        tenant: &str,
         group: &str,
         kind: &str,
         after_seq: i64,
@@ -357,9 +387,12 @@ impl Store {
     ) -> Result<Vec<StoredEvent>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {EVENT_COLUMNS} FROM events WHERE api_group=?1 AND kind=?2 AND seq>?3 ORDER BY seq LIMIT ?4"
+            "SELECT {EVENT_COLUMNS} FROM events WHERE tenant=?1 AND api_group=?2 AND kind=?3 AND seq>?4 \
+             ORDER BY seq LIMIT ?5"
         ))?;
-        collect_events(stmt.query_map(params![group, kind, after_seq, limit], row_to_event)?)
+        collect_events(
+            stmt.query_map(params![tenant, group, kind, after_seq, limit], row_to_event)?,
+        )
     }
 }
 

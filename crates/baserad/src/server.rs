@@ -9,7 +9,8 @@ use std::{future::Future, io, path::Path};
 
 /// Opens the store under `state_dir` and builds every route the daemon serves.
 pub fn app(config: &Config) -> anyhow::Result<Router> {
-    create_private_dir(&config.daemon.state_dir)?;
+    restrict_umask();
+    ensure_private_dir(&config.daemon.state_dir)?;
     let db = config.daemon.state_dir.join("basera.db");
     let store =
         Arc::new(Store::open(&db).map_err(|e| anyhow::anyhow!("open {}: {e}", db.display()))?);
@@ -35,12 +36,46 @@ fn whoami() -> u32 {
     0
 }
 
-fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+/// Files the daemon creates (the database, its WAL, the socket) are private to its user.
+/// Process-wide on purpose: SQLite creates the WAL files lazily, long after open.
+pub fn restrict_umask() {
+    #[cfg(unix)]
+    // SAFETY: umask has no preconditions.
+    unsafe {
+        libc::umask(0o077);
+    }
+}
+
+/// Creates `dir` as 0700, or checks an existing one: it must belong to us, and group or other
+/// access is removed. Directories made by a package manager are often 0755.
+pub fn ensure_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
     b.create(dir)
+        .map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() {
+            anyhow::bail!("{} is not a directory", dir.display());
+        }
+        if meta.uid() != whoami() {
+            anyhow::bail!(
+                "{} is owned by uid {}, not this daemon's uid {}; refusing to use it",
+                dir.display(),
+                meta.uid(),
+                whoami()
+            );
+        }
+        if meta.mode() & 0o077 != 0 {
+            tracing::warn!(dir = %dir.display(), mode = format!("{:o}", meta.mode() & 0o777), "tightening to 0700");
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 async fn doctor() -> Result<Json<HostReport>, (axum::http::StatusCode, String)> {
@@ -51,33 +86,78 @@ async fn doctor() -> Result<Json<HostReport>, (axum::http::StatusCode, String)> 
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// Serves on a Unix socket readable only by the daemon's user, until `shutdown` resolves.
+/// Identity of the process on the other end of the control socket.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub struct PeerCred {
+    pub uid: Option<u32>,
+}
+
+#[cfg(unix)]
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, tokio::net::UnixListener>,
+    > for PeerCred
+{
+    fn connect_info(s: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        PeerCred {
+            uid: s.io().peer_cred().ok().map(|c| c.uid()),
+        }
+    }
+}
+
+/// File modes already keep others out; checking the kernel's view of the peer also fails
+/// closed if the socket is ever exposed by a bind mount or a loose parent directory.
+#[cfg(unix)]
+async fn same_user_only(
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<PeerCred>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if peer.uid == Some(whoami()) {
+        next.run(req).await
+    } else {
+        tracing::warn!(peer_uid = ?peer.uid, "refused connection from another user");
+        (axum::http::StatusCode::FORBIDDEN, "forbidden").into_response()
+    }
+}
+
+/// Serves on a Unix socket only the daemon's user can use, until `shutdown` resolves.
 #[cfg(unix)]
 pub async fn serve_unix(
     socket: &Path,
     app: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
-    // bind() creates the socket under the umask before the chmod below; a 0700 directory
-    // closes that window for directories we create.
+    restrict_umask();
     if let Some(dir) = socket.parent() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+        ensure_private_dir(dir).map_err(io::Error::other)?;
     }
-    match std::fs::remove_file(socket) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    // Only ever remove a stale socket; a regular file or symlink here is someone else's.
+    match std::fs::symlink_metadata(socket) {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(socket)?,
+        Ok(_) => {
+            return Err(io::Error::other(format!(
+                "{} exists and is not a socket",
+                socket.display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let listener = tokio::net::UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     tracing::info!(socket = %socket.display(), "listening");
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let app = app.layer(axum::middleware::from_fn(same_user_only));
+    let result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<PeerCred>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await;
     let _ = std::fs::remove_file(socket);
     result
 }
@@ -95,6 +175,37 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    fn config_db(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        dir.path().join("state/basera.db")
+    }
+
+    #[test]
+    fn existing_dirs_are_tightened_and_files_are_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&open).unwrap();
+        assert_eq!(
+            std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        assert!(ensure_private_dir(&file).is_err());
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let sock = open.join("basera.sock");
+        std::fs::write(&sock, "precious").unwrap();
+        let err = rt
+            .block_on(serve_unix(&sock, Router::new(), async {}))
+            .unwrap_err();
+        assert!(err.to_string().contains("not a socket"), "{err}");
+        assert_eq!(std::fs::read_to_string(&sock).unwrap(), "precious");
     }
 
     #[tokio::test]
@@ -134,6 +245,12 @@ mod tests {
         let report: HostReport = serde_json::from_str(body).unwrap();
         assert_eq!(report.os, std::env::consts::OS);
         assert!(get(&sock, "/apis").await.contains("\"plural\":\"agents\""));
+        let db_mode = std::fs::metadata(config_db(&dir))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(db_mode, 0o600, "database is private");
         tx.send(()).unwrap();
         server.await.unwrap().unwrap();
         assert!(!sock.exists(), "socket removed on shutdown");

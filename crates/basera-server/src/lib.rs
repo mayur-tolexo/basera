@@ -20,7 +20,19 @@ pub use registry::Registry;
 pub struct AppState {
     pub store: Arc<Store>,
     pub registry: Arc<Registry>,
+    /// Serialises definition changes against object writes (see `handlers::put_one`).
+    pub defs: Arc<tokio::sync::RwLock<()>>,
 }
+
+/// Holds the definitions lock for the rest of a handler.
+#[allow(dead_code)]
+pub(crate) enum DefsGuard {
+    Shared(tokio::sync::OwnedRwLockReadGuard<()>),
+    Exclusive(tokio::sync::OwnedRwLockWriteGuard<()>),
+}
+
+/// Largest accepted request body. Specs are configuration, not data.
+pub const MAX_BODY: usize = 1 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -32,7 +44,11 @@ pub enum ServerError {
 /// authentication; the daemon serves these only on its owner-only Unix socket.
 pub fn routes(store: Arc<Store>, principal: Principal) -> Result<Router, ServerError> {
     let registry = Arc::new(Registry::load(&store).map_err(ServerError::Load)?);
-    let state = AppState { store, registry };
+    let state = AppState {
+        store,
+        registry,
+        defs: Arc::default(),
+    };
     Ok(Router::new()
         .route("/apis", get(handlers::discovery))
         .route("/apis/{group}/{version}/{plural}", get(handlers::list))
@@ -50,6 +66,7 @@ pub fn routes(store: Arc<Store>, principal: Principal) -> Result<Router, ServerE
             "/apis/{group}/{version}/{plural}/{name}/events",
             get(handlers::events),
         )
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .layer(axum::Extension(principal))
         .with_state(state))
 }

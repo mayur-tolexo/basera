@@ -78,7 +78,7 @@ fn tenants_never_see_each_other() {
         json!({"class": "go"})
     );
     assert!(s.get(key("initech", "r")).unwrap().is_none());
-    let (acme, _) = s.list("acme", G, "Agent").unwrap();
+    let (acme, _) = s.list_all("acme", G, "Agent").unwrap();
     assert_eq!(acme.len(), 1);
     assert_eq!(acme[0].metadata.tenant.as_deref(), Some("acme"));
     assert!(s.delete(key("initech", "r"), None, "t").is_err());
@@ -225,4 +225,27 @@ fn reopen_and_refuse_newer_schema() {
     drop(s);
     let err = Store::open(&path).unwrap_err();
     assert!(matches!(err, StoreError::SchemaTooNew { .. }), "{err}");
+}
+
+#[test]
+fn pages_and_tenant_scoped_catch_up() {
+    let s = Store::open_in_memory().unwrap();
+    for n in ["a", "b", "c", "d", "e"] {
+        apply(&s, key("acme", n), json!({"class": "py"}), None).unwrap();
+    }
+    apply(&s, key("globex", "z"), json!({"class": "py"}), None).unwrap();
+    let (p1, _, more) = s.list_page("acme", G, "Agent", None, 2).unwrap();
+    assert_eq!(
+        p1.iter()
+            .map(|o| o.metadata.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert!(more);
+    let (p3, _, more) = s.list_page("acme", G, "Agent", Some("d"), 2).unwrap();
+    assert_eq!(p3.len(), 1);
+    assert!(!more);
+    let acme = s.events_after("acme", G, "Agent", 0, 100).unwrap();
+    assert_eq!(acme.len(), 5);
+    assert!(acme.iter().all(|e| e.tenant == "acme"));
 }

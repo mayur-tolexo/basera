@@ -55,6 +55,18 @@ fn event<T: serde::Serialize>(id: i64, data: &T) -> Option<Result<Event, Infalli
         .map(Ok)
 }
 
+/// Next live event, or `None` once the client has gone. Waiting on `closed()` as well as the
+/// broadcast is what ends a watch whose kind or object never changes again.
+async fn next_live(
+    live: &mut broadcast::Receiver<StoredEvent>,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> Option<Result<StoredEvent, broadcast::error::RecvError>> {
+    tokio::select! {
+        _ = tx.closed() => None,
+        r = live.recv() => Some(r),
+    }
+}
+
 pub async fn kind(
     s: AppState,
     info: Arc<KindInfo>,
@@ -66,50 +78,49 @@ pub async fn kind(
     let store = s.store.clone();
     let (group, kind) = (info.group.clone(), info.kind.clone());
 
-    // Without a starting version, send the current objects first, as a list would.
-    let mut last = match since {
-        Some(rv) => rv,
-        None => {
-            let (st, t, g, k) = (store.clone(), tenant.clone(), group.clone(), kind.clone());
-            let (items, head) = tokio::task::spawn_blocking(move || st.list(&t, &g, &k)).await??;
-            for object in items {
-                let id = object.resource_version().unwrap_or(0);
-                let Some(ev) = event(
-                    id,
-                    &WatchEvent {
+    // Everything is sent from the task, after the response is returned, so the channel's
+    // capacity never limits how many objects an initial list can hold.
+    tokio::spawn(async move {
+        let mut last = match since {
+            Some(rv) => rv,
+            None => {
+                let (st, t, g, k) = (store.clone(), tenant.clone(), group.clone(), kind.clone());
+                let Ok(Ok((items, head))) =
+                    tokio::task::spawn_blocking(move || st.list_all(&t, &g, &k)).await
+                else {
+                    return;
+                };
+                for object in items {
+                    let id = object.resource_version().unwrap_or(0);
+                    let added = WatchEvent {
                         kind: WatchEventType::Added,
                         object,
-                    },
-                ) else {
-                    continue;
-                };
-                if tx.send(ev).await.is_err() {
-                    return Ok(sse(rx));
+                    };
+                    if let Some(ev) = event(id, &added)
+                        && tx.send(ev).await.is_err()
+                    {
+                        return;
+                    }
                 }
+                head
             }
-            head
-        }
-    };
-
-    tokio::spawn(async move {
+        };
         let matches = |e: &StoredEvent| e.group == group && e.kind == kind && e.tenant == tenant;
         'outer: loop {
             // Catch up from the journal: at start, and whenever the live channel lagged.
             loop {
-                let (st, g, k) = (store.clone(), group.clone(), kind.clone());
-                let batch =
-                    match tokio::task::spawn_blocking(move || st.events_after(&g, &k, last, BATCH))
-                        .await
-                    {
-                        Ok(Ok(b)) => b,
-                        _ => break 'outer,
-                    };
+                let (st, t, g, k) = (store.clone(), tenant.clone(), group.clone(), kind.clone());
+                let batch = match tokio::task::spawn_blocking(move || {
+                    st.events_after(&t, &g, &k, last, BATCH)
+                })
+                .await
+                {
+                    Ok(Ok(b)) => b,
+                    _ => break 'outer,
+                };
                 let n = batch.len() as i64;
                 for e in batch {
                     last = e.seq;
-                    if !matches(&e) {
-                        continue;
-                    }
                     if let Some(ev) = watch_event(&e).and_then(|w| event(e.seq, &w))
                         && tx.send(ev).await.is_err()
                     {
@@ -121,21 +132,19 @@ pub async fn kind(
                 }
             }
             loop {
-                match live.recv().await {
-                    Ok(e) if e.seq > last => {
+                match next_live(&mut live, &tx).await {
+                    None => break 'outer,
+                    Some(Ok(e)) if e.seq > last && matches(&e) => {
                         last = e.seq;
-                        if !matches(&e) {
-                            continue;
-                        }
                         if let Some(ev) = watch_event(&e).and_then(|w| event(e.seq, &w))
                             && tx.send(ev).await.is_err()
                         {
                             break 'outer;
                         }
                     }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue 'outer,
-                    Err(broadcast::error::RecvError::Closed) => break 'outer,
+                    Some(Ok(_)) => {}
+                    Some(Err(broadcast::error::RecvError::Lagged(_))) => continue 'outer,
+                    Some(Err(broadcast::error::RecvError::Closed)) => break 'outer,
                 }
             }
         }
@@ -174,8 +183,9 @@ pub async fn object(s: AppState, uid: String, since_object_seq: i64) -> Response
                 }
             }
             loop {
-                match live.recv().await {
-                    Ok(e) if e.uid == uid && e.object_seq > last => {
+                match next_live(&mut live, &tx).await {
+                    None => break 'outer,
+                    Some(Ok(e)) if e.uid == uid && e.object_seq > last => {
                         last = e.object_seq;
                         let id = e.object_seq;
                         if let Some(ev) = event(id, &journal_event(e))
@@ -184,9 +194,9 @@ pub async fn object(s: AppState, uid: String, since_object_seq: i64) -> Response
                             break 'outer;
                         }
                     }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue 'outer,
-                    Err(broadcast::error::RecvError::Closed) => break 'outer,
+                    Some(Ok(_)) => {}
+                    Some(Err(broadcast::error::RecvError::Lagged(_))) => continue 'outer,
+                    Some(Err(broadcast::error::RecvError::Closed)) => break 'outer,
                 }
             }
         }

@@ -411,7 +411,7 @@ async fn journal_outlives_the_object() {
     )
     .await;
     let (_, evs) = call(&app, "GET", &format!("{AGENTS}/r/events"), None).await;
-    assert_eq!(evs.as_array().unwrap().len(), 2);
+    assert_eq!(evs["items"].as_array().unwrap().len(), 2);
     call(&app, "DELETE", &format!("{AGENTS}/r"), None).await;
 
     assert_eq!(
@@ -422,6 +422,7 @@ async fn journal_outlives_the_object() {
     );
     let (code, evs) = call(&app, "GET", &format!("{AGENTS}/r/events?uid={uid}"), None).await;
     assert_eq!(code, StatusCode::OK);
+    let evs = evs["items"].clone();
     let types: Vec<_> = evs
         .as_array()
         .unwrap()
@@ -443,7 +444,7 @@ async fn journal_outlives_the_object() {
         None,
     )
     .await;
-    assert_eq!(evs.as_array().unwrap().len(), 1);
+    assert_eq!(evs["items"].as_array().unwrap().len(), 1);
 
     let globex = app_with(store, owner("globex"));
     let (code, _) = call(
@@ -575,4 +576,288 @@ async fn watch_from_a_version_replays_only_newer_writes() {
         .unwrap();
     let evs = sse_data(resp.into_body(), 1).await;
     assert_eq!(evs[0]["object"]["metadata"]["name"], "b");
+}
+
+// Regression tests for the M1 review findings.
+
+#[tokio::test]
+async fn watch_without_version_streams_more_than_the_channel_holds() {
+    let (app, store) = app();
+    for i in 0..300 {
+        let n = format!("a{i:03}");
+        store
+            .apply(basera_store::Apply {
+                key: basera_store::Key {
+                    tenant: "acme",
+                    group: "basera.dev",
+                    kind: "Agent",
+                    name: &n,
+                },
+                api_version: "basera.dev/v1alpha1",
+                spec: &json!({"class": "py"}),
+                labels: &Default::default(),
+                initial_status: json!({"phase": "Created"}),
+                expected_rv: None,
+                principal: "t",
+            })
+            .unwrap();
+    }
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.clone().oneshot(
+            Request::get(format!("{AGENTS}?watch=true"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("watch must answer before its initial list is drained")
+    .unwrap();
+    assert_eq!(sse_data(resp.into_body(), 300).await.len(), 300);
+}
+
+#[tokio::test]
+async fn lagging_watch_recovers_every_event_in_order() {
+    let (app, _) = app();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("{AGENTS}?watch=true&resourceVersion=0"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Not reading the body while writing more than the broadcast holds (1024) forces Lagged.
+    for i in 0..1500 {
+        let n = format!("l{i:04}");
+        call(
+            &app,
+            "PUT",
+            &format!("{AGENTS}/{n}"),
+            Some(agent(&n, json!({"class": "py"}))),
+        )
+        .await;
+    }
+    let evs = sse_data(resp.into_body(), 1500).await;
+    let names: Vec<_> = evs
+        .iter()
+        .map(|e| {
+            e["object"]["metadata"]["name"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let expected: Vec<_> = (0..1500).map(|i| format!("l{i:04}")).collect();
+    assert_eq!(names, expected, "no gaps, no duplicates, in order");
+}
+
+#[tokio::test]
+async fn definition_kind_and_scope_are_immutable() {
+    let (app, _) = app();
+    call(
+        &app,
+        "PUT",
+        &format!("{RDS}/notebooks.example.com"),
+        Some(notebook_rd()),
+    )
+    .await;
+    let mut renamed = notebook_rd();
+    renamed["spec"]["kind"] = json!("Laptop");
+    let (code, body) = call(
+        &app,
+        "PUT",
+        &format!("{RDS}/notebooks.example.com"),
+        Some(renamed),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let mut rescoped = notebook_rd();
+    rescoped["spec"]["scope"] = json!("Platform");
+    let (code, _) = call(
+        &app,
+        "PUT",
+        &format!("{RDS}/notebooks.example.com"),
+        Some(rescoped),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut v2 = notebook_rd();
+    v2["spec"]["versions"][0]["schema"]["properties"]["gpus"] = json!({"type": "integer"});
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            &format!("{RDS}/notebooks.example.com"),
+            Some(v2)
+        )
+        .await
+        .0,
+        StatusCode::OK,
+        "schemas may evolve"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_definitions_of_one_kind_never_corrupt_startup_mt() {
+    for _ in 0..50 {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let app = app_with(store.clone(), owner("acme"));
+        let mut b = notebook_rd();
+        b["metadata"]["name"] = json!("nbs.example.com");
+        b["spec"]["plural"] = json!("nbs");
+        let (app1, app2) = (app.clone(), app.clone());
+        let a = tokio::spawn(async move {
+            call(
+                &app1,
+                "PUT",
+                &format!("{RDS}/notebooks.example.com"),
+                Some(notebook_rd()),
+            )
+            .await
+            .0
+        });
+        let b = tokio::spawn(async move {
+            call(&app2, "PUT", &format!("{RDS}/nbs.example.com"), Some(b))
+                .await
+                .0
+        });
+        let codes = [a.await.unwrap(), b.await.unwrap()];
+        assert!(
+            codes.contains(&StatusCode::CREATED) && codes.contains(&StatusCode::CONFLICT),
+            "{codes:?}"
+        );
+        let _ = routes(store, owner("acme")).expect("a restart still loads");
+    }
+}
+
+#[tokio::test]
+async fn malformed_resource_version_is_rejected() {
+    let (app, _) = app();
+    call(
+        &app,
+        "PUT",
+        &format!("{AGENTS}/r"),
+        Some(agent("r", json!({"class": "py"}))),
+    )
+    .await;
+    let mut b = agent("r", json!({"class": "go"}));
+    b["metadata"]["resourceVersion"] = json!("bogus");
+    let (code, _) = call(&app, "PUT", &format!("{AGENTS}/r"), Some(b)).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        call(&app, "GET", &format!("{AGENTS}/r"), None).await.1["spec"]["class"],
+        "py"
+    );
+}
+
+#[tokio::test]
+async fn only_controllers_write_status() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let tenant_only = app_with(
+        store,
+        Principal {
+            platform_admin: false,
+            ..owner("acme")
+        },
+    );
+    call(
+        &tenant_only,
+        "PUT",
+        &format!("{AGENTS}/r"),
+        Some(agent("r", json!({"class": "py"}))),
+    )
+    .await;
+    let (code, _) = call(
+        &tenant_only,
+        "PUT",
+        &format!("{AGENTS}/r/status"),
+        Some(json!({"status": {"phase": "Running", "worker": "someone-else"}})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn lists_and_journals_are_paginated() {
+    let (app, _) = app();
+    for n in ["a", "b", "c"] {
+        call(
+            &app,
+            "PUT",
+            &format!("{AGENTS}/{n}"),
+            Some(agent(n, json!({"class": "py"}))),
+        )
+        .await;
+    }
+    let (_, p1) = call(&app, "GET", &format!("{AGENTS}?limit=2"), None).await;
+    assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["continue"], "b");
+    let (_, p2) = call(&app, "GET", &format!("{AGENTS}?limit=2&continue=b"), None).await;
+    assert_eq!(p2["items"][0]["metadata"]["name"], "c");
+    assert!(p2.get("continue").is_none());
+    assert_eq!(
+        call(&app, "GET", &format!("{AGENTS}?limit=5000"), None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    call(
+        &app,
+        "PUT",
+        &format!("{AGENTS}/a"),
+        Some(agent("a", json!({"class": "go"}))),
+    )
+    .await;
+    let (_, e1) = call(&app, "GET", &format!("{AGENTS}/a/events?limit=1"), None).await;
+    assert_eq!(e1["continue"], "1");
+    let (_, e2) = call(
+        &app,
+        "GET",
+        &format!("{AGENTS}/a/events?since=1&limit=1"),
+        None,
+    )
+    .await;
+    assert_eq!(e2["items"][0]["objectSeq"], 2);
+}
+
+#[tokio::test]
+async fn oversized_bodies_are_refused() {
+    let (app, _) = app();
+    let big = agent("r", json!({"class": "x".repeat(MAX_BODY + 1)}));
+    let (code, _) = call(&app, "PUT", &format!("{AGENTS}/r"), Some(big)).await;
+    assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn a_bad_stored_definition_does_not_stop_startup() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let mut bad = notebook_rd();
+    bad["spec"]["versions"][0]["schema"] = json!({"type": 12});
+    store
+        .apply(basera_store::Apply {
+            key: basera_store::Key {
+                tenant: "",
+                group: "basera.dev",
+                kind: "ResourceDefinition",
+                name: "notebooks.example.com",
+            },
+            api_version: "basera.dev/v1alpha1",
+            spec: &bad["spec"],
+            labels: &Default::default(),
+            initial_status: json!({}),
+            expected_rv: None,
+            principal: "t",
+        })
+        .unwrap();
+    let app = app_with(store, owner("acme"));
+    assert_eq!(
+        call(&app, "GET", "/apis/example.com/v1/notebooks", None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(call(&app, "GET", AGENTS, None).await.0, StatusCode::OK);
 }

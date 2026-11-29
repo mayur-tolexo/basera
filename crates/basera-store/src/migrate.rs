@@ -2,7 +2,10 @@ use crate::{Result, StoreError};
 use rusqlite::Connection;
 
 /// Forward-only, applied in order; the database's `user_version` records the last one.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_events_tenant_index.sql"),
+];
 
 pub const LATEST_SCHEMA: i64 = MIGRATIONS.len() as i64;
 

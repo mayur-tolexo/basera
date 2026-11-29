@@ -48,7 +48,14 @@ flowchart LR
    spec change bumps `generation`; a status change doesn't.
 5. **Watch.** Watchers subscribe to the broadcast *before* reading history, then drop anything at or
    below the last `seq` they sent. If the broadcast lags, they re-read from the journal, so a slow
-   watcher can't miss an event.
+   watcher can't miss an event. A watch ends as soon as its client goes away.
+
+**Concurrency.** Definition writes and deletes hold a definitions lock exclusively, and object
+writes hold it shared, so a kind can't be redefined or deleted while an object of it is being
+written.
+
+**Limits.** Request bodies are capped at 1 MiB. Lists and journals return at most 1000 items per
+page, with a `continue` token for the next page.
 
 ## Store
 
@@ -85,5 +92,6 @@ Defaults, then `/etc/basera/basera.toml` (or `--config`), then `BASERA_<SECTION>
 
 ## Control socket and state
 
-The socket is mode `0600`, and any directory created for it is `0700`. The state directory holding
-`basera.db` is created `0700`. Until M5, whoever can open the socket acts as the host owner (ADR-013).
+The daemon runs with `umask 077`, so `basera.db` and its WAL files are `0600`. The state directory
+and the socket's directory must belong to the daemon's uid; any group or other access is removed.
+The socket is `0600`, and connections whose `SO_PEERCRED` uid differs from the daemon's are refused. Until M5, whoever can open the socket acts as the host owner (ADR-013).

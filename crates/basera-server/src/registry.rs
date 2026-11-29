@@ -190,13 +190,19 @@ impl Registry {
             schema_of::<AgentSpec>(),
             Builtin::Agent,
         )?)?;
-        let (rds, _) = store.list("", GROUP, RD_KIND).map_err(|e| e.to_string())?;
+        let (rds, _) = store
+            .list_all("", GROUP, RD_KIND)
+            .map_err(|e| e.to_string())?;
         for rd in rds {
-            let spec: ResourceDefinitionSpec = serde_json::from_value(rd.spec.clone())
-                .map_err(|e| format!("{}: {e}", rd.metadata.name))?;
-            let info = compile(&rd.metadata.name, &spec)
-                .map_err(|e| format!("{}: {}", rd.metadata.name, e.join("; ")))?;
-            r.register(info)?;
+            // A bad stored definition must not stop the daemon from starting; its kind is
+            // simply not served until an admin fixes or deletes it.
+            let result = serde_json::from_value::<ResourceDefinitionSpec>(rd.spec.clone())
+                .map_err(|e| e.to_string())
+                .and_then(|spec| compile(&rd.metadata.name, &spec).map_err(|e| e.join("; ")))
+                .and_then(|info| r.register(info));
+            if let Err(e) = result {
+                tracing::warn!(definition = %rd.metadata.name, error = %e, "not serving definition");
+            }
         }
         Ok(r)
     }
