@@ -56,3 +56,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  bench:
+    name: bench (x86_64, informational)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: basera bench (release build, real sandboxes, unprivileged)
+        run: |
+          cargo build -q --release -p basera-cli -p basera-exec
+          export PATH="$PWD/target/release:$PATH"
+          basera up --allow-without-cgroup >"$RUNNER_TEMP/up.log" 2>&1 &
+          for _ in $(seq 100); do [ -S "$HOME/.basera/run/basera.sock" ] && break; sleep 0.1; done
+          basera bench --density 200 | tee "$RUNNER_TEMP/bench.txt"
+          basera bench --density 200 --json >"$RUNNER_TEMP/bench.json"
+          { echo '```'; cat "$RUNNER_TEMP/bench.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-x86_64
+          path: ${{ runner.temp }}/bench.json

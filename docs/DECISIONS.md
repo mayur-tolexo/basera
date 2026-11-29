@@ -181,3 +181,41 @@ Python, Go and Node use it without configuration.
   necessary by removing it. It doesn't need `--privileged`, and the daemon runs as uid 1000.
 - **The egress gateway tries every resolved address, IPv4 first.** In Docker, the first answer was
   often an unreachable IPv6 address, and the connect hung until the timeout.
+
+## ADR-025 Commands are forked by the agent's pid 1, and the journal group-commits (2026-11-29)
+`basera bench` measured the first design: `exec` at 3.8 ms p50 and 554 calls/s, flat from 4
+callers up; `fs_read` at 1,784 calls/s. strace and a no-process comparison found two ceilings:
+- **Per command,** the daemon forked itself, `basera-exec` started from scratch, joined six
+  namespaces, and rebuilt the Landlock ruleset, re-opening every granted path. Forking a
+  multithreaded daemon also contends on its address-space lock, which is why throughput fell as
+  callers were added.
+- **Every call** read the agent and wrote two fsync'd journal entries on one SQLite connection
+  behind a mutex.
+
+Changes:
+- **pid 1 is a zygote.** It prepares seccomp and Landlock once, then serves `Spawn` requests on a
+  `SOCK_SEQPACKET` socket, forking each command from itself. Stdio travels as `SCM_RIGHTS`
+  descriptors. A forked child holds its own copy of the prepared rulesets, so restricting costs
+  microseconds. If a granted path didn't exist yet at start, that layer is rebuilt per command, so
+  a path created later still gets its rule.
+- **Group commit** for agent journal entries, without weakening "journalled before it runs": each
+  caller awaits its own entry's commit.
+- **Read connections** (4, read-only) keep reads off the writer. List-plus-head reads share one
+  transaction.
+- **A fast path** for running agents skips the database. Owner suspend and delete remove an agent
+  from the table before it can be hit.
+
+Result on the same host:
+- exec 1.9 ms p50, and about 3,000 calls/s at 32 callers (4,089 at 64);
+- fs_read 9,000 to 12,700 calls/s;
+- sandbox creation 345/s;
+- the first interpreter call 19 ms (was 38 ms).
+
+Idle memory per agent rose from 193 to 247 KiB PSS, the prepared policy held by pid 1.
+
+**Security.**
+- pid 1 never applies the agent's policy to itself, as before. The control socket is held only by
+  pid 1 and is close-on-exec everywhere else.
+- Children run under seccomp, which denies `ptrace` and `process_vm_*`.
+- `/proc/1/mem` is read-only to them through the platform layer. Reaching pid 1 still means
+  escaping the sandbox first.

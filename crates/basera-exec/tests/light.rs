@@ -437,3 +437,23 @@ async fn measure_cold_start() {
         warm[warm.len() * 95 / 100]
     );
 }
+
+#[tokio::test]
+async fn interpreter_reports_why_python_cannot_start() {
+    let Some(rt) = runtime() else { return };
+    // Read but not execute on the system directories: python3 is refused at execve.
+    let tenant = vec![
+        rule("/usr", &[Read]),
+        rule("/bin", &[Read]),
+        rule("/lib", &[Read]),
+        rule("/lib64", &[Read]),
+        rule("/workspace", &[Read, Write]),
+    ];
+    let a = Agent::start(&rt, "nopython", Some(tenant), None, None).await;
+    let err = rt
+        .interpreter_run(&a.id, "default", "1", Duration::from_secs(10))
+        .await
+        .expect_err("python3 cannot run");
+    assert!(err.to_string().contains("could not start python3"), "{err}");
+    a.stop().await;
+}

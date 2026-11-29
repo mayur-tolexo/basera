@@ -1,0 +1,132 @@
+# Performance
+
+Every number here comes from `basera bench`. It drives a running daemon through the same HTTP API,
+policy checks and journal every client uses, so it measures what a caller actually waits for, not
+an inner loop. Run it on your own host:
+
+```sh
+basera up &                 # or the systemd service
+basera bench                # add --json for machine-readable output
+```
+
+It creates and deletes `bench-*` agents. Pass `--density N` to start more agents at once, and
+`--concurrency N` for more parallel callers.
+
+## Results
+
+Release build, daemon as an unprivileged user, journal fsync on (`synchronous=FULL`), no cgroup
+limits.
+
+| Host | |
+|---|---|
+| **x86_64** | GitHub Actions `ubuntu-24.04` runner, 4 vCPUs, kernel 7.0 (CI's `bench` job, on every pull request) |
+| **arm64** | Docker Desktop Linux VM on an Apple M4 Pro, 12 CPUs, kernel 7.0 |
+
+### Latency (milliseconds)
+
+| Operation | What it includes | x86_64 p50 | x86_64 p99 | arm64 p50 | arm64 p99 |
+|---|---|---|---|---|---|
+| `cold_start` | New agent: create the sandbox (namespaces, root, policy), run `true` | 4.40 | 4.85 | 7.04 | 9.35 |
+| `exec` | Run `true` on a running agent | 1.49 | 1.92 | 1.92 | 2.65 |
+| `fs_write` | Write 4 KiB, journalled | 0.65 | 0.95 | 1.15 | 2.21 |
+| `fs_read` | Read 4 KiB | 0.51 | 0.71 | 0.89 | 1.46 |
+| `interpreter_first` | First Python cell: starts `python3` | 19.96 | | 18.93 | |
+| `interpreter` | Python cell on a warm interpreter | 0.60 | 0.88 | 0.90 | 1.79 |
+| `resume` | Parked agent: new sandbox, first command, workspace intact | 4.93 | 5.53 | 7.91 | 9.98 |
+
+### Throughput and density
+
+| | x86_64 (4 vCPU) | arm64 (12 CPU) |
+|---|---|---|
+| `exec` calls/s, 32 callers over 16 agents | 3,353 | 3,025 (4,089 with 64 callers) |
+| `fs_read` calls/s, 32 callers | 11,063 | 9,045 (12,691 with 64 callers) |
+| Sandboxes started per second (200 agents, 32 at a time) | 554 | 324 |
+| Memory per idle agent (PSS of pid 1 and the egress relay) | 275 KiB | 247 KiB |
+| 1,000 agents running at once | not measured | started in 5.6 s, 238 KiB each |
+| Daemon RSS after the run | 29 MiB | 38 MiB |
+
+### Where the time goes
+
+An `exec` on a running agent is about 1 ms inside the runtime. The rest is the HTTP request, the
+agent lookup, and two durable journal entries (`tool_call` before, `tool_result` after).
+
+```mermaid
+flowchart LR
+    C["client"]:::star -->|"HTTP on the socket"| A["API<br/>policy checks"]:::cp
+    A --> J1[("tool_call<br/>group commit")]:::store
+    J1 --> Z["pid 1 forks<br/>prepared seccomp + Landlock"]:::dp
+    Z --> P["execve true"]:::dp
+    P --> J2[("tool_result<br/>group commit")]:::store
+    J2 --> C
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+## How it got here
+
+The first design measured 3.8 ms per `exec`, and throughput stopped at about 580 calls/s however
+many callers there were. ADR-025 records the investigation. In short:
+
+| Change | Effect |
+|---|---|
+| The agent's pid 1 forks commands itself (a zygote), with seccomp and Landlock prepared once | The daemon no longer forks per command (address-space lock contention), and per-command helper startup, six `setns` calls and ruleset rebuilds are gone. Runtime exec went from 3.1 ms to 1.0 ms. |
+| Group commit for agent journal entries | Concurrent calls share one transaction and one fsync. Each caller still waits for its own entry to be durable. |
+| Read-only connection pool | Reads no longer queue behind a writer's fsync |
+| Running-agent fast path | No database read on calls to a running agent |
+
+| Same arm64 host | Before | After |
+|---|---|---|
+| `exec` p50 | 3.79 ms | 1.92 ms |
+| `exec` calls/s, 32 callers | 554 | 3,025 to 3,636 |
+| `fs_read` calls/s, 32 callers | 1,784 | 9,045 to 9,394 |
+| Sandboxes per second | 196 | 324 to 345 |
+
+## Compared with Agent Substrate
+
+[Agent Substrate](https://github.com/agent-substrate/substrate) runs agents on Kubernetes (GKE),
+with a warm pool of gVisor or Cloud Hypervisor workers and snapshot restore. Its published figures:
+
+| Agent Substrate (published) | Source |
+|---|---|
+| Restores a suspended agent "in under a second" | [GKE docs](https://docs.cloud.google.com/kubernetes-engine/ai-ml/about-agent-substrate) |
+| 90% of sandbox allocations within 200 ms, 300 sandboxes/s per cluster | [GKE launch blog](https://cloud.google.com/blog/products/containers-kubernetes/bringing-you-agent-sandbox-on-gke-and-agent-substrate) (Agent Sandbox on GKE) |
+| Kernel limits from about 800 concurrent sandboxes per node | GKE docs |
+
+These are different things, so this is not a like-for-like race.
+
+| | Basera Light (measured) | Agent Substrate (published) |
+|---|---|---|
+| New sandbox | 4.4 ms p50 (x86), 7.0 ms (arm64) | 200 ms p90 allocation from a warm pool |
+| Wake a parked agent | 4.9 ms p50 (x86): files kept, processes and memory not | under 1 s: files and memory restored from a snapshot |
+| Creation rate | 554/s on one 4-vCPU node | 300/s per cluster |
+| Agents per node | 1,000 measured at about 240 KiB each, no limit hit | about 800 before kernel limits |
+| Isolation | Namespaces, seccomp and Landlock on the host kernel. **Single tenant.** | gVisor or microVM. **Multi-tenant boundary.** |
+| Scope | One host, no Kubernetes | Kubernetes cluster, scheduler, storage |
+
+**What the comparison supports.**
+- For a single trusted owner on one machine, Basera starts and wakes agents 40 to 200 times faster
+  than Agent Substrate's published allocation and restore figures.
+- It runs more agents per node, at a fraction of the memory.
+
+**What it doesn't support.**
+- Basera Light doesn't restore process memory. A woken agent has its files but restarts its
+  processes.
+- It isn't a boundary between tenants. Basera's gVisor tier (M7) will be the like-for-like
+  comparison, and it will pay gVisor's startup cost.
+- These are Basera's measurements next to Agent Substrate's published claims. Neither was run on
+  the other's hardware.
+
+## Caveats
+
+- **arm64 runs inside Docker Desktop's VM**, so they include virtualised I/O. The x86 runner is a
+  shared cloud VM, and its numbers vary between runs by roughly 10 to 20%.
+- **`interpreter_first` is one sample per run.** It is dominated by `python3` start-up.
+- **Memory is PSS** of each agent's pid 1 and relay while idle. It excludes the agent's own
+  programs, which cost what they cost anywhere.
+- **Resource limits were off.** With a delegated cgroup, creating an agent also creates its cgroup
+  leaf, which adds a little to `cold_start`.
+- **Durability is not traded away.** Every `tool_call` is fsync'd before the tool runs. Turning
+  fsync off would be faster and not durable (ADR-014).

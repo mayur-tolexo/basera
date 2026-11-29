@@ -2,7 +2,7 @@
 //! that could undo the sandbox (new namespaces, mounts, ptrace) or reach the kernel's
 //! administrative surface. Everything else an agent's toolchain needs stays available.
 
-use super::{Failure, Result, fail_msg};
+use super::{Result, fail_msg};
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
     SeccompRule, TargetArch,
@@ -76,7 +76,8 @@ fn program(rules: BTreeMap<i64, Vec<SeccompRule>>, errno: u32) -> Result<BpfProg
     BpfProgram::try_from(filter).map_err(|e| fail_msg("seccomp", e.to_string()))
 }
 
-pub fn install() -> Result<()> {
+/// The filters every command gets, compiled once by pid 1.
+pub fn programs() -> Result<Vec<BpfProgram>> {
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
         denied().into_iter().map(|n| (n, vec![])).collect();
     // clone(CLONE_NEWUSER | ...) would create namespaces just like unshare: refuse clone when
@@ -110,12 +111,5 @@ pub fn install() -> Result<()> {
         BTreeMap::from([(libc::SYS_clone3, vec![])]),
         libc::ENOSYS as u32,
     )?;
-    for p in [&deny, &clone3] {
-        seccompiler::apply_filter(p).map_err(|e| Failure {
-            stage: "seccomp",
-            errno: 0,
-            message: e.to_string(),
-        })?;
-    }
-    Ok(())
+    Ok(vec![deny, clone3])
 }

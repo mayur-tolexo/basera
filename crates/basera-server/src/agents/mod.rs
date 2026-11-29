@@ -125,49 +125,120 @@ impl Live {
     }
 }
 
-/// Appends one journal entry for an agent identified by the server, never by a caller.
-async fn append(
-    store: &Arc<Store>,
-    tenant: &str,
-    name: &str,
-    uid: &str,
+/// One journal entry for an agent the server resolved, never one a caller named.
+struct Entry {
+    tenant: String,
+    name: String,
+    uid: String,
     event_type: &'static str,
-    principal: &str,
+    principal: String,
     payload: Value,
-) {
-    let (store, t, n, u, p) = (
-        store.clone(),
-        tenant.to_owned(),
-        name.to_owned(),
-        uid.to_owned(),
-        principal.to_owned(),
-    );
-    let r = tokio::task::spawn_blocking(move || {
-        store.append(NewEvent {
-            key: Key {
-                tenant: &t,
-                group: GROUP,
-                kind: AGENT,
-                name: &n,
-            },
-            uid: &u,
+    done: tokio::sync::oneshot::Sender<()>,
+}
+
+/// Group commit for the journal: entries that arrive while a batch is being written go into the
+/// next one, so concurrent tool calls share one transaction and one fsync. Each caller still
+/// waits until its entry is durable, which is what makes "journalled before it runs" hold.
+#[derive(Clone)]
+struct Journal {
+    tx: tokio::sync::mpsc::Sender<Entry>,
+}
+
+const JOURNAL_BATCH: usize = 256;
+
+impl Journal {
+    fn start(store: Arc<Store>) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Entry>(4096);
+        tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut batch = vec![first];
+                while batch.len() < JOURNAL_BATCH {
+                    match rx.try_recv() {
+                        Ok(e) => batch.push(e),
+                        Err(_) => break,
+                    }
+                }
+                let store = store.clone();
+                let (entries, acks): (Vec<_>, Vec<_>) = batch
+                    .into_iter()
+                    .map(|e| {
+                        (
+                            (
+                                e.tenant,
+                                e.name,
+                                e.uid,
+                                e.event_type,
+                                e.principal,
+                                e.payload,
+                            ),
+                            e.done,
+                        )
+                    })
+                    .unzip();
+                let r = tokio::task::spawn_blocking(move || {
+                    let events: Vec<NewEvent<'_>> = entries
+                        .iter()
+                        .map(|(t, n, u, ty, p, payload)| NewEvent {
+                            key: Key {
+                                tenant: t,
+                                group: GROUP,
+                                kind: AGENT,
+                                name: n,
+                            },
+                            uid: u,
+                            event_type: ty,
+                            principal: p,
+                            payload,
+                        })
+                        .collect();
+                    store.append_batch(&events).map(|_| ())
+                })
+                .await;
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "journal append failed"),
+                    Err(e) => tracing::warn!(error = %e, "journal task failed"),
+                }
+                for a in acks {
+                    let _ = a.send(());
+                }
+            }
+        });
+        Self { tx }
+    }
+
+    async fn append(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        event_type: &'static str,
+        principal: &str,
+        payload: Value,
+    ) {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let entry = Entry {
+            tenant: tenant.to_owned(),
+            name: name.to_owned(),
+            uid: uid.to_owned(),
             event_type,
-            principal: &p,
-            payload: &payload,
-        })
-    })
-    .await;
-    match r {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => tracing::warn!(agent = %name, error = %e, "journal append failed"),
-        Err(e) => tracing::warn!(agent = %name, error = %e, "journal task failed"),
+            principal: principal.to_owned(),
+            payload,
+            done,
+        };
+        if self.tx.send(entry).await.is_ok() {
+            let _ = wait.await;
+        }
     }
 }
 
 pub struct AgentManager {
     store: Arc<Store>,
+    journal: Journal,
     cfg: AgentsConfig,
     live: Mutex<HashMap<String, Arc<Live>>>,
+    /// (tenant, name) → uid of running agents, so a call to one skips the database.
+    by_name: Mutex<HashMap<(String, String), String>>,
     starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -253,11 +324,22 @@ fn limits(class: Option<&Resources>, agent: Option<&Resources>) -> Result<Resour
 impl AgentManager {
     pub fn new(store: Arc<Store>, cfg: AgentsConfig) -> Arc<Self> {
         Arc::new(Self {
+            journal: Journal::start(store.clone()),
             store,
             cfg,
             live: Mutex::default(),
+            by_name: Mutex::default(),
             starting: Mutex::default(),
         })
+    }
+
+    /// Removes a running agent from both tables.
+    fn forget(&self, uid: &str) -> Option<Arc<Live>> {
+        let live = self.live.lock().ok().and_then(|mut l| l.remove(uid))?;
+        if let Ok(mut m) = self.by_name.lock() {
+            m.remove(&(live.tenant.clone(), live.name.clone()));
+        }
+        Some(live)
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -326,6 +408,18 @@ impl AgentManager {
 
     /// The running agent, starting its sandbox if needed (Created or Suspended → Running).
     pub async fn live(&self, tenant: &str, name: &str) -> Result<Arc<Live>, ApiErr> {
+        // Fast path: a running agent. An owner suspend or a delete removes it from the table
+        // (see run_background), so a hit here is still current.
+        let hit = self
+            .by_name
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(tenant.to_owned(), name.to_owned())).cloned());
+        if let Some(uid) = hit
+            && let Some(l) = self.get_live(&uid)
+        {
+            return Ok(l);
+        }
         let agent = self
             .get(tenant, AGENT, name)
             .await?
@@ -426,8 +520,8 @@ impl AgentManager {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<egress::Decision>(256);
             let gw = egress::start(egress::socket_path(&self.cfg.state_dir, &uid), policy, tx)
                 .map_err(ApiErr::internal)?;
-            let (store, t, n, u) = (
-                self.store.clone(),
+            let (journal, t, n, u) = (
+                self.journal.clone(),
                 tenant.to_owned(),
                 name.clone(),
                 uid.clone(),
@@ -440,7 +534,7 @@ impl AgentManager {
                     } else {
                         "net_denied"
                     };
-                    append(&store, &t, &n, &u, kind, "egress", payload).await;
+                    journal.append(&t, &n, &u, kind, "egress", payload).await;
                 }
             });
             let proxy = format!(
@@ -539,7 +633,10 @@ impl AgentManager {
         self.live
             .lock()
             .map_err(|_| ApiErr::internal("lock poisoned"))?
-            .insert(uid, live.clone());
+            .insert(uid.clone(), live.clone());
+        if let Ok(mut m) = self.by_name.lock() {
+            m.insert((tenant.to_owned(), name.clone()), uid);
+        }
         self.set_phase(tenant, &name, Phase::Running, Some(worker.0), None)
             .await;
         Ok(live)
@@ -595,21 +692,21 @@ impl AgentManager {
         principal: &str,
         payload: Value,
     ) {
-        append(
-            &self.store,
-            &live.tenant,
-            &live.name,
-            &live.uid,
-            event_type,
-            principal,
-            payload,
-        )
-        .await;
+        self.journal
+            .append(
+                &live.tenant,
+                &live.name,
+                &live.uid,
+                event_type,
+                principal,
+                payload,
+            )
+            .await;
     }
 
     /// Stops a running agent's sandbox and records Running → Suspending → Suspended.
     pub async fn suspend(&self, uid: &str, reason: &str) {
-        let live = self.live.lock().ok().and_then(|mut l| l.remove(uid));
+        let live = self.forget(uid);
         let Some(live) = live else { return };
         self.set_phase(
             &live.tenant,
@@ -645,7 +742,7 @@ impl AgentManager {
     /// After deletion: stop the sandbox and remove the workspace, so nothing of the agent is left
     /// for the next one.
     async fn scrub(&self, tenant: &str, uid: &str) {
-        let live = self.live.lock().ok().and_then(|mut l| l.remove(uid));
+        let live = self.forget(uid);
         if let Some(live) = live
             && let Err(e) = live.runtime.stop(&live.worker).await
         {

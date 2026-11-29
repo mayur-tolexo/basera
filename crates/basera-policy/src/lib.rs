@@ -5,6 +5,8 @@
 //! computes the same thing in userspace for tiers without Landlock and for explaining a
 //! denial. Its result is never wider than any single layer.
 
+#[cfg(target_os = "linux")]
+pub mod fdpass;
 pub mod wire;
 
 use basera_core::{FsAccess, FsRule, NetProto, NetRule, PolicyLayer, PolicyLayers};

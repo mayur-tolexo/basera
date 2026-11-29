@@ -193,8 +193,23 @@ curl --unix-socket ~/.basera/run/basera.sock \
 | Resources | cgroup v2 CPU, memory and pid limits when the host delegates a cgroup. |
 | Audit | Every tool call, file write, process and denial goes in the journal (`basera events`). |
 
-Measured in a Linux VM: **7.5 ms** to create a sandbox and run the first command, and **3.1 ms**
-per command after that.
+### How fast
+
+Measured with `basera bench`, end to end through the API and the journal, on a 4-vCPU GitHub
+Actions runner (x86_64), release build, unprivileged:
+
+| | p50 |
+|---|---|
+| New agent: create the sandbox, run the first command | 4.4 ms |
+| Command on a running agent (`exec`) | 1.5 ms |
+| File read or write (`fs_read`, `fs_write`) | 0.5 ms, 0.7 ms |
+| Python cell on a warm interpreter | 0.6 ms |
+| Wake a parked agent, files intact | 4.9 ms |
+
+Throughput is 3,353 `exec` calls/s and 11,063 file calls/s. Sandboxes are created at 554 per
+second, and an idle agent costs about 275 KiB. Run `basera bench` to measure
+your own host. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has arm64 numbers, the method, a
+comparison with Agent Substrate, and the caveats.
 
 ## Extend it
 
@@ -297,7 +312,10 @@ and [CONTRIBUTING.md](CONTRIBUTING.md).
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
 | [Extending Basera](docs/EXTENDING.md) | API clients, MCP, templates, custom kinds and controllers, tools, drivers, probes |
 | [Examples](examples) | Runnable clients, manifests and a controller |
+| [Performance](docs/PERFORMANCE.md) | Benchmarks on x86_64 and arm64, method, and a comparison with Agent Substrate |
+| [Installing](docs/INSTALL.md) | The install script, container image, AppArmor, cgroups, release artifacts |
 | [RFC-0001: core model](docs/rfcs/0001-core-model.md) | The design rationale |
+| [RFC-0002: integrations](docs/rfcs/0002-integrations.md) | Cedar tool policies (cedar-for-agents) and agentgateway, proposed for M5 |
 | [Plan](docs/PLAN.md) | Milestones: what is done and what is next |
 | [Decisions](docs/DECISIONS.md) | Every significant decision and why |
 | [Light tier design](docs/design/m2-light-tier.md) | The sandbox's detailed design |

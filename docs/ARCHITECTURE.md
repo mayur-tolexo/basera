@@ -250,17 +250,16 @@ flowchart LR
         D["baserad"]:::cp
     end
     subgraph agent["agent namespaces: user mnt net pid uts ipc"]
-        I["basera-exec init<br/>pid 1 · reaps"]:::dp
+        I["basera-exec as pid 1<br/>prepared seccomp + 3 Landlock rulesets"]:::dp
         RL["egress relay<br/>127.0.0.1:3128"]:::dp
-        C["command child"]:::dp
+        C["forked child<br/>stdio · own process group"]:::dp
         P["the program"]:::star
     end
-    D -->|"fd 3 init request"| I
-    I -->|"fork"| RL
-    D -->|"fd 3 exec request"| E["basera-exec"]:::dp
-    E -->|"setns into all six"| C
-    C -->|"no_new_privs · seccomp<br/>3 Landlock rulesets · execve"| P
-    E -.->|"fd 4 setup failure JSON"| D
+    D -->|"once per agent<br/>fd 3 InitSpec"| I
+    D <-->|"SOCK_SEQPACKET on fd 5<br/>Spawn + stdio fds · Started · Failed · Exited"| I
+    I -->|"fork at start"| RL
+    I -->|"fork per command"| C
+    C -->|"no_new_privs · seccomp<br/>restrict with prepared rulesets · execve"| P
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -268,20 +267,30 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
-**Init**, once per running agent:
+**Init** runs once per agent:
 1. `unshare` the user, mount, net, pid, uts and ipc namespaces, and map the daemon's uid to 0
    inside.
 2. Build a new root on tmpfs: read-only binds of `/usr`, `/bin`, `/sbin`, `/lib*` and `/etc`, a few
    devices, a fresh `/proc` and `/tmp`, the workspace at `/workspace`, and the gateway socket at
    `/run/basera/egress.sock`. Then `pivot_root` and bring loopback up.
-3. Stay as pid 1 to reap orphans. When it dies, the kernel kills everything in the agent.
+3. Prepare the policy once: compile the seccomp programs and build one Landlock ruleset per policy
+   layer. Paths resolve inside the agent's root, exactly as the program will see them.
+4. Stay as pid 1 (a zygote): serve commands, reap orphans, and when the daemon's end of the
+   control socket closes, exit, which makes the kernel end every process in the agent.
 
-**Exec**, once per command:
-1. Open the six namespace files, then `setns` into each.
-2. Fork. In the child: its own process group, `no_new_privs`, the seccomp denylist, one Landlock
-   ruleset per policy layer, then `execve`.
-3. A failure before `execve` goes back to the daemon as JSON on fd 4. That is how "refused" and
-   "not found" are told apart from "ran and exited non-zero".
+**Exec**, for each command:
+1. The daemon sends `Spawn` with the argv, environment, cwd and three descriptors (stdin, stdout,
+   stderr) over the agent's `SOCK_SEQPACKET` control socket.
+2. pid 1 forks. The child takes the descriptors as 0, 1 and 2, puts itself in its own process
+   group, sets `no_new_privs`, installs the prepared seccomp programs, restricts itself with the
+   prepared rulesets, then `execve`s.
+3. pid 1 reports `Started` and later `Exited` (an exit code, or 128 + signal number). A child that
+   fails before `execve` sends `Failed` with the stage and errno itself; datagrams can't
+   interleave. That's how "refused" and "not found" are told apart from "ran and exited non-zero".
+4. Timeouts and signals go back as `Signal`, and pid 1 delivers them to the whole process group.
+
+The daemon doesn't fork per command. The child is forked from pid 1, a small single-threaded
+process, and the policy work is already done. ADR-025 has the measurements.
 
 | Mechanism | Stops |
 |---|---|
@@ -293,8 +302,9 @@ flowchart LR
 | cgroup v2 leaf, if delegated | CPU, memory and pid exhaustion |
 | Process group kill | A timed-out command leaving children behind |
 
-Measured in Docker Desktop's Linux VM: a cold start (create the sandbox and run `true`) takes
-7.5 ms p50, and a command on a running agent takes 3.1 ms p50.
+Measured end to end through the API and journal, `exec` on a running agent takes 1.9 ms p50, and
+sustains about 3,000 calls/s with 32 callers. [PERFORMANCE.md](PERFORMANCE.md) has every number
+and how to reproduce it.
 
 ## 8. Policy layers
 
@@ -387,7 +397,13 @@ flowchart LR
 | `net_allowed`, `net_denied` | Egress gateway | Host, port, reason |
 | `lifecycle` | Manager | Phase and reason, for example `Suspended (idle)` |
 
-**Durability.** WAL with `synchronous=FULL`, plus `fullfsync` on macOS (ADR-014). Migrations are
+**Durability and throughput.**
+- WAL with `synchronous=FULL`, plus `fullfsync` on macOS (ADR-014).
+- Agent journal entries go through group commit: entries that arrive while one batch is being
+  written join the next, so concurrent calls share a transaction and an fsync. Each caller still
+  waits until its entry is durable, so a `tool_call` is on disk before the tool runs.
+- Reads use a pool of read-only connections, which WAL lets proceed while a write is committing.
+  A list and its journal head come from one read transaction, so watches stay exact. Migrations are
 embedded SQL tracked in `PRAGMA user_version`, and a database newer than the binary refuses to
 open. Measured: 6,808 durable events per second in a Linux VM, and 253 per second on macOS with
 `fullfsync`.
