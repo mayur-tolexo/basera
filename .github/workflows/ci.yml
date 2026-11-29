@@ -25,6 +25,9 @@ jobs:
       # rustup reads rust-toolchain.toml, so CI uses the same compiler as developers.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      # Ubuntu 24.04's AppArmor strips capabilities from unprivileged user namespaces; real
+      # Light-tier sandboxes need them. Production hosts install Basera's AppArmor profile.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
