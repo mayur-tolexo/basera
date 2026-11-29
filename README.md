@@ -47,28 +47,85 @@ generic API. The design is in [RFC-0001](docs/rfcs/0001-core-model.md).
 ## Try it
 
 ```sh
-cargo run -p basera-cli -- doctor        # what this host supports
-cargo run -p baserad -- --config dev.toml
+cargo build --release
+export BASERA_SOCKET=/tmp/basera/basera.sock
+BASERA_DAEMON__SOCKET=$BASERA_SOCKET BASERA_DAEMON__STATE_DIR=/tmp/basera/state \
+BASERA_HOST__OWNER_TENANT=me ./target/release/baserad &
+
+./target/release/basera doctor            # what this host supports
+./target/release/basera apply -f agent.yaml
+./target/release/basera get agents
+./target/release/basera events researcher --follow
 ```
+
+with `agent.yaml`:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata:
+  name: researcher
+spec:
+  class: python-dev
+  policy:
+    net:
+      - {proto: tcp, port: 443, host: api.github.com}
+```
+
+```text
+$ basera get agents
+NAME                             PHASE        GENERATION RESOURCE-VERSION
+researcher                       Created      1          1
+$ basera events researcher
+  SEQ  AT                        TYPE       PRINCIPAL        DETAIL
+    1  2026-11-29T10:54:37.395Z  applied    local:501        phase=Created
+```
+
+Sandboxes arrive in M2. Today an agent is a validated, journalled record whose lifecycle is enforced.
 
 `basera doctor` reports the kernel, the Landlock ABI, seccomp, cgroup v2 delegation, user and
 network namespaces, runsc and checkpoint support, KVM and eBPF. Every answer comes from a real
 syscall, not from the kernel version.
 
-A minimal `dev.toml`:
+### Add your own kind
+
+A `ResourceDefinition` adds a kind with a JSON Schema. It gets validation, storage, a journal and
+watch, with no change to Basera:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: ResourceDefinition
+metadata:
+  name: notebooks.example.com
+spec:
+  group: example.com
+  kind: Notebook
+  plural: notebooks
+  scope: Tenant
+  versions:
+    - name: v1
+      schema:
+        type: object
+        required: [image]
+        properties:
+          image: {type: string}
+```
+
+### Configuration
+
+Settings come from `/etc/basera/basera.toml` (or `--config`) and from `BASERA_<SECTION>__<KEY>`
+variables:
 
 ```toml
 [daemon]
-state_dir = "/tmp/basera"
-socket = "/tmp/basera/basera.sock"
-log_level = "debug"
+state_dir = "/var/lib/basera"
+socket = "/run/basera/basera.sock"
+log_level = "info"      # RUST_LOG overrides per module
+log_format = "text"     # or json
 
 [host]
-owner_tenant = "me"
+owner_tenant = "me"     # the only tenant allowed on the Light tier
 ```
-
-Every setting can also be passed as `BASERA_<SECTION>__<KEY>`, for example
-`BASERA_DAEMON__LOG_FORMAT=json`.
 
 ## Develop
 

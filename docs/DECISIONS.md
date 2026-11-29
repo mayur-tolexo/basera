@@ -62,3 +62,34 @@ or distribution names. A probe that can't run reports `unknown` and the reason.
 ## ADR-012 Light tier owner (2026-11-29, assumption)
 "The host owner" in the single-tenant rule is `host.owner_tenant` in configuration, set by
 `basera up`. If it's unset, the Light tier is refused for every tenant.
+
+## ADR-013 Local callers are the host owner until M5 (2026-11-29, assumption)
+Until authentication lands in M5, every request on the daemon's socket acts as principal
+`local:<uid>`, with tenant `host.owner_tenant` and platform-admin rights. The socket is mode `0600`
+in a `0700` directory, so only the daemon's own user can connect. If `owner_tenant` is unset,
+tenant-scoped requests are refused with `no_tenant`. The daemon serves no TCP until M5.
+
+## ADR-014 Durable journal writes on macOS (2026-11-29)
+On macOS the store sets `fullfsync` and `checkpoint_fullfsync`. Without them, `synchronous=FULL`
+measured 23,507 events/s, which is not durable: `fsync` leaves data in the drive cache. With them it
+measured 253 events/s (4 ms p50). That still clears N4 (40/s). Linux uses `fsync`, whose
+durability depends on the disk. A real-host number is still owed.
+
+## ADR-015 Schemas: generated for built-ins, sandboxed for extensions (2026-11-29)
+The JSON Schemas for built-in kinds are generated from the Rust types (`schemars`), so code and
+schema can't drift. `ResourceDefinition` schemas are compiled with `jsonschema` with default
+features off. That leaves no HTTP or file `$ref` resolution, so a user-supplied schema can't make
+the daemon fetch URLs or read local files.
+
+## ADR-016 Only sectioned environment variables are configuration (2026-11-29)
+`baserad` reads `BASERA_<SECTION>__<KEY>` and ignores other `BASERA_*` names, so the CLI's
+`BASERA_SOCKET` and the `BASERA_CONFIG` flag variable can't break startup. A typo inside a section
+still fails, because unknown keys are rejected. Found by running the demo; a regression test covers it.
+
+## ADR-017 The journal sequence is per object (2026-11-29)
+The brief's per-agent sequence is implemented as a gapless `object_seq` for every object, keyed by
+uid, so extension kinds get the same audit trail. For agents the two are the same thing.
+
+## ADR-018 YAML parsing with yaml_serde (2026-11-29)
+`serde_yaml` is deprecated. The CLI uses `yaml_serde`, which the YAML Organization maintains as its
+successor.

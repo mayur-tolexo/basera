@@ -1,12 +1,46 @@
+use crate::config::Config;
 use axum::{Json, Router, routing::get};
 use basera_platform::HostReport;
+use basera_server::Principal;
+use basera_store::Store;
+use std::sync::Arc;
 #[cfg(unix)]
 use std::{future::Future, io, path::Path};
 
-pub fn router() -> Router {
-    Router::new()
+/// Opens the store under `state_dir` and builds every route the daemon serves.
+pub fn app(config: &Config) -> anyhow::Result<Router> {
+    create_private_dir(&config.daemon.state_dir)?;
+    let db = config.daemon.state_dir.join("basera.db");
+    let store =
+        Arc::new(Store::open(&db).map_err(|e| anyhow::anyhow!("open {}: {e}", db.display()))?);
+    // Until M5 authenticates callers, whoever can open the owner-only socket is the host owner.
+    let principal = Principal {
+        name: format!("local:{}", whoami()),
+        tenant: config.host.owner_tenant.clone(),
+        platform_admin: true,
+    };
+    Ok(basera_server::routes(store, principal)?
         .route("/healthz", get(|| async { "ok" }))
-        .route("/doctor", get(doctor))
+        .route("/doctor", get(doctor)))
+}
+
+#[cfg(unix)]
+fn whoami() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn whoami() -> u32 {
+    0
+}
+
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
 }
 
 async fn doctor() -> Result<Json<HostReport>, (axum::http::StatusCode, String)> {
@@ -21,6 +55,7 @@ async fn doctor() -> Result<Json<HostReport>, (axum::http::StatusCode, String)> 
 #[cfg(unix)]
 pub async fn serve_unix(
     socket: &Path,
+    app: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -40,7 +75,7 @@ pub async fn serve_unix(
     let listener = tokio::net::UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     tracing::info!(socket = %socket.display(), "listening");
-    let result = axum::serve(listener, router())
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await;
     let _ = std::fs::remove_file(socket);
@@ -67,10 +102,20 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("run/basera.sock");
+        let mut config = Config::default();
+        config.daemon.state_dir = dir.path().join("state");
+        config.host.owner_tenant = Some(basera_core::TenantId::new("me").unwrap());
+        let app = app(&config).unwrap();
+        let state_mode = std::fs::metadata(&config.daemon.state_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(state_mode, 0o700);
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let s2 = sock.clone();
         let server = tokio::spawn(async move {
-            serve_unix(&s2, async move {
+            serve_unix(&s2, app, async move {
                 let _ = rx.await;
             })
             .await
@@ -88,6 +133,7 @@ mod tests {
         let body = doctor.split("\r\n\r\n").nth(1).unwrap();
         let report: HostReport = serde_json::from_str(body).unwrap();
         assert_eq!(report.os, std::env::consts::OS);
+        assert!(get(&sock, "/apis").await.contains("\"plural\":\"agents\""));
         tx.send(()).unwrap();
         server.await.unwrap().unwrap();
         assert!(!sock.exists(), "socket removed on shutdown");

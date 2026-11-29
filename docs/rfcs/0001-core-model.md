@@ -182,6 +182,7 @@ flowchart LR
     SU -->|"request or spec.state Running"| RE["Resuming"]:::cp
     RE --> RU
     RU -->|"driver error"| FA["Failed"]:::star
+    CR -->|"start fails"| FA
     SG --> FA
     RE --> FA
     FA -->|"retry"| RE
@@ -207,7 +208,8 @@ terminal and keeps the uid's journal for audit until retention expires.
 | Run and wait | `POST /apis/basera.dev/v1alpha1/agents/{name}/exec` |
 | Processes | `POST/GET .../agents/{name}/processes[/{id}[/logs]]`, `DELETE .../processes/{id}` (signal) |
 | Files | `GET/PUT/DELETE .../agents/{name}/fs/{path}`, `POST .../fs:move` |
-| Journal | `GET .../agents/{name}/events?since=N[&watch=true]` |
+| Status (controllers) | `PUT /apis/{group}/{version}/{plural}/{name}/status` |
+| Journal | `GET /apis/{group}/{version}/{plural}/{name}/events?since=N[&watch=true][&uid=U]` (every kind; `uid` reads a deleted object) |
 | Fork | `POST .../agents/{name}/fork` with `{newName, snapshot?, atSeq?}` |
 | MCP | `POST /mcp/agents/{name}` (streamable HTTP) |
 | Health | `GET /healthz`, `GET /doctor` |
@@ -219,7 +221,8 @@ open. Remote clients use rustls TCP.
 ### Journal
 
 One SQLite table holds every event. Each event carries a global `seq`, which serves as
-`resourceVersion` and watch cursor, and a per-agent `agent_seq` that is gapless. Payloads over
+`resourceVersion` and watch cursor, and a per-object `object_seq` that is gapless (for agents, the
+per-agent sequence the brief asks for). Payloads over
 4 KiB (stdout, file contents) go to a content-addressed blob file under
 `blobs/<tenant>/<sha256>`, and the event keeps the hash. UPDATE and DELETE on the events table are
 rejected by triggers. Retention is a background delete by age, the only path allowed past the
@@ -228,8 +231,20 @@ trigger.
 Arithmetic at the N4 ceiling: 20 tool calls/s produce about 2 events each, so 40 events/s, which is
 3.5 M events/day. At about 500 B per row that's about 1.7 GB/day of rows [estimate], before blobs.
 A retention window is therefore a Phase 1 requirement, not an optimisation. The proposed default is
-7 days, about 12 GB (Q3). SQLite in WAL mode with a single writer sustains well over 40 inserts/s
-[estimate]. M1 measures it with `synchronous=FULL` on the target host.
+7 days, about 12 GB (Q3).
+
+Measured in M1 (`crates/basera-store/examples/journal_bench.rs`, one event per transaction, WAL,
+`synchronous=FULL`):
+
+| Host | Events/s | p50 | p99 |
+|---|---|---|---|
+| Apple M4 Pro SSD, macOS, `fullfsync=ON` | 253 | 4.0 ms | 6.0 ms |
+| Docker Desktop Linux VM (virtio disk; flush semantics unverified) | 6,808 | 0.08 ms | 0.55 ms |
+
+Without `fullfsync`, macOS reported 23,507 events/s, because its `fsync` leaves data in the drive
+cache. The store therefore turns `fullfsync` on for macOS. The real-disk worst case is about 6× the
+N4 requirement, not the "well over" this RFC first estimated. Group commit is the first lever if a
+host falls short. It still needs a measurement on a real Linux host.
 
 The ceiling: one SQLite writer on one node. The first change past it is batching the journal writer
 (group commit). After that comes sharding the journal per tenant. Neither changes the API.
@@ -383,7 +398,10 @@ spec:
       handler: {command: {program: /usr/local/bin/run-tests}}
 ```
 
-## Appendix B: store sketch
+## Appendix B: store schema
+
+As built in M1 (`crates/basera-store/migrations/0001_init.sql`). `workers` and blob references
+arrive with the milestones that use them (M4, M2).
 
 ```sql
 CREATE TABLE resources (
@@ -392,20 +410,16 @@ CREATE TABLE resources (
   uid TEXT NOT NULL UNIQUE, api_version TEXT NOT NULL,
   generation INTEGER NOT NULL, resource_version INTEGER NOT NULL,
   spec TEXT NOT NULL, status TEXT NOT NULL, labels TEXT NOT NULL,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL,   -- deleted rows are removed; the journal keeps them
   PRIMARY KEY (tenant, api_group, kind, name)
 );
 CREATE TABLE events (
   seq INTEGER PRIMARY KEY,         -- global, = resourceVersion
-  tenant TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, uid TEXT NOT NULL,
-  agent_seq INTEGER,               -- gapless per agent uid when kind = Agent
+  tenant TEXT NOT NULL, api_group TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, uid TEXT NOT NULL,
+  object_seq INTEGER NOT NULL,     -- gapless per uid
   type TEXT NOT NULL,              -- lifecycle | tool_call | tool_result | fs_write | process_start |
                                    -- process_exit | net_decision | policy_denied | authz_decision | applied | deleted
-  principal TEXT NOT NULL, payload TEXT NOT NULL, blob TEXT, at TEXT NOT NULL,
-  UNIQUE (uid, agent_seq)
-);
-CREATE TABLE workers (
-  id TEXT PRIMARY KEY, pool TEXT NOT NULL, tenant TEXT,
-  agent_uid TEXT, state TEXT NOT NULL, updated_at TEXT NOT NULL
+  principal TEXT NOT NULL, payload TEXT NOT NULL, at TEXT NOT NULL,
+  UNIQUE (uid, object_seq)
 );
 ```

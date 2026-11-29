@@ -14,10 +14,21 @@ rust-version = "1.100"
 basera-core = { path = "crates/basera-core" }
 basera-platform = { path = "crates/basera-platform" }
 basera-linux = { path = "crates/basera-linux" }
+basera-api = { path = "crates/basera-api" }
+basera-store = { path = "crates/basera-store" }
+basera-server = { path = "crates/basera-server" }
 
 anyhow = "1"
 async-trait = "0.1"
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "tracing"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jsonschema = { version = "0.63", default-features = false }
+rusqlite = { version = "0.43", features = ["bundled"] }
+schemars = "1.2"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 clap = { version = "4.6", features = ["derive", "env"] }
 figment = { version = "0.10", features = ["toml", "env"] }
 libc = "0.2"
@@ -25,9 +36,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "net", "signal", "fs"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+yaml_serde = "0.10"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

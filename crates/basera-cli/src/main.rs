@@ -1,6 +1,12 @@
+#[cfg(unix)]
+mod client;
+#[cfg(unix)]
+mod commands;
+
 use basera_platform::{HostReport, ProbeStatus};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Write;
+use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -9,34 +15,91 @@ use std::io::Write;
     about = "Run AI agents in isolated, suspendable sandboxes"
 )]
 struct Cli {
+    /// The daemon's control socket.
+    #[arg(
+        long,
+        global = true,
+        env = "BASERA_SOCKET",
+        default_value = "/run/basera/basera.sock"
+    )]
+    socket: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Output {
+    Table,
+    Yaml,
+    Json,
+}
+
 #[derive(Debug, Subcommand)]
-enum Command {
+pub enum Command {
     /// Report what this host supports: kernel, Landlock ABI, seccomp, cgroups, namespaces, runsc, KVM.
     Doctor {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
+    /// List the kinds the daemon serves.
+    ApiResources,
+    /// Create or update objects from a YAML file (`-` for stdin); documents are separated by `---`.
+    Apply {
+        #[arg(short, long)]
+        filename: PathBuf,
+    },
+    /// Show objects of a kind (plural, kind, or plural.group).
+    Get {
+        resource: String,
+        name: Option<String>,
+        #[arg(short, long, value_enum, default_value_t = Output::Table)]
+        output: Output,
+    },
+    /// Delete one object.
+    Delete { resource: String, name: String },
+    /// Show an object's journal. Defaults to agents.
+    Events {
+        name: String,
+        /// Kind of the object, if not an agent.
+        #[arg(long, default_value = "agents")]
+        resource: String,
+        /// Only entries after this per-object sequence number.
+        #[arg(long, default_value_t = 0)]
+        since: i64,
+        /// Journal of a deleted object.
+        #[arg(long)]
+        uid: Option<String>,
+        /// Keep streaming new entries.
+        #[arg(short, long)]
+        follow: bool,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
-    match Cli::parse().command {
-        Command::Doctor { json } => {
-            let report = baserad::host::report();
-            let mut out = std::io::stdout().lock();
-            if json {
-                serde_json::to_writer_pretty(&mut out, &report)?;
-                writeln!(out)?;
-            } else {
-                write_text(&mut out, &report)?;
-            }
-            Ok(())
-        }
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Doctor { json } => doctor(json),
+        #[cfg(unix)]
+        other => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(commands::run(client::Client::new(cli.socket), other)),
+        #[cfg(not(unix))]
+        _ => anyhow::bail!("only `basera doctor` is available on this platform"),
     }
+}
+
+fn doctor(json: bool) -> anyhow::Result<()> {
+    let report = baserad::host::report();
+    let mut out = std::io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(&mut out, &report)?;
+        writeln!(out)?;
+    } else {
+        write_text(&mut out, &report)?;
+    }
+    Ok(())
 }
 
 fn write_text(out: &mut impl Write, r: &HostReport) -> std::io::Result<()> {

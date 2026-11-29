@@ -70,9 +70,14 @@ impl Config {
             Some(p) => fig = fig.merge(Toml::file_exact(p)),
             None => fig = fig.merge(Toml::file(DEFAULT_CONFIG_PATH)),
         }
-        fig.merge(Env::prefixed("BASERA_").split("__"))
-            .extract()
-            .map_err(|e| ConfigError(Box::new(e)))
+        // Only sectioned keys are config: BASERA_SOCKET (CLI) and BASERA_CONFIG (flag) are not.
+        fig.merge(
+            Env::prefixed("BASERA_")
+                .filter(|k| k.as_str().contains("__"))
+                .split("__"),
+        )
+        .extract()
+        .map_err(|e| ConfigError(Box::new(e)))
     }
 }
 
@@ -106,6 +111,23 @@ mod tests {
             assert_eq!(
                 c.host.owner_tenant.as_ref().map(TenantId::as_str),
                 Some("acme")
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn ignores_basera_variables_that_are_not_config() {
+        Jail::expect_with(|jail| {
+            jail.set_env("BASERA_SOCKET", "/tmp/cli.sock");
+            jail.set_env("BASERA_CONFIG", "/etc/basera/other.toml");
+            jail.set_env("BASERA_DAEMON__SOCKET", "/tmp/d.sock");
+            let c = Config::load(None).map_err(|e| e.to_string())?;
+            assert_eq!(c.daemon.socket, PathBuf::from("/tmp/d.sock"));
+            jail.set_env("BASERA_DAEMON__SOKET", "/tmp/typo.sock");
+            assert!(
+                Config::load(None).is_err(),
+                "typos inside a section still fail"
             );
             Ok(())
         });
