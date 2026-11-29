@@ -1,8 +1,10 @@
-// A dependency-free Basera client for Node 18+: the daemon's API over its Unix socket.
+// A dependency-free Basera client for Node 18+. It speaks to the daemon's Unix socket, or to a
+// remote Basera (Kubernetes, another host) when BASERA_URL and BASERA_TOKEN are set.
 //
 //   node basera-client.mjs        # runs a short demo against agent "node-demo"
 
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import fs from "node:fs";
 
@@ -13,10 +15,20 @@ const socketPath =
     ? "/run/basera/basera.sock"
     : `${os.homedir()}/.basera/run/basera.sock`);
 
+const remote = process.env.BASERA_URL ? new URL(process.env.BASERA_URL) : null;
+
 function request(method, path, body) {
+  const headers = { "content-type": "application/json" };
+  let target = { socketPath };
+  if (remote) {
+    target = { hostname: remote.hostname, port: remote.port || undefined };
+    if (process.env.BASERA_CA) target.ca = fs.readFileSync(process.env.BASERA_CA);
+    if (process.env.BASERA_TOKEN) headers.authorization = `Bearer ${process.env.BASERA_TOKEN}`;
+  }
+  const client = remote?.protocol === "https:" ? https : http;
   return new Promise((resolve, reject) => {
-    const req = http.request(
-      { socketPath, path, method, headers: { "content-type": "application/json" } },
+    const req = client.request(
+      { ...target, path, method, headers },
       (res) => {
         let data = "";
         res.on("data", (c) => (data += c));

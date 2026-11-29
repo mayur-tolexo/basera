@@ -298,6 +298,45 @@ variable.
   verified: the target is up, tool counts are visible, the dashboard is provisioned, and Jaeger
   shows `tool_call` spans with tool and outcome.
 
+## ADR-029 Remote access: bearer tokens, a TCP API with TLS, quotas (2026-11-29)
+- **Tokens** are `bsr_<id>_<secret>`. Only a SHA-256 of the secret is stored, compared in constant
+  time. Each token carries a tenant, an optional platform-admin flag and an optional expiry.
+  Platform admins create, list and revoke them (`POST/GET/DELETE /tokens`, `basera token`); the
+  token is shown once.
+- **The TCP API** (`[api] listen`) serves the same routes as the socket, behind a bearer-token
+  layer that sets the principal. With `tls_cert` and `tls_key` it speaks TLS: rustls with the
+  pure-Rust ring provider, so static musl builds keep working. Without TLS, it refuses
+  non-loopback addresses unless `allow_plaintext = true` says the network is protected otherwise
+  (a service mesh, for example).
+- **The CLI** takes `--url`, `--token` and `--ca` (or `BASERA_URL`, `BASERA_TOKEN`, `BASERA_CA`)
+  and speaks to a remote daemon. Every command works remotely, `basera mcp` included.
+- **Quotas.** A tenant's `Quota` named `default` caps `maxAgents` (checked at creation; updates
+  always pass) and `maxRunning` (checked when a sandbox starts). Only platform admins write
+  quotas. Two concurrent creates can briefly exceed `maxAgents` by one; the count isn't locked.
+- **Tenancy** comes from the token. Access-control runtimes (Light) still serve only
+  `host.owner_tenant`, so other tenants' tokens are for the gvisor runtime.
+
+## ADR-030 Kubernetes, one node per release, through a Helm chart (2026-11-29)
+- **Shape.** One StatefulSet with one replica, and a volume for `~/.basera` (resources, journal,
+  workspaces, checkpoints). Basera keeps its state in local SQLite and files, so one pod is one
+  node. Scaling past one node needs the router and shared storage of M8b, not more replicas.
+- **One image, two variants.** `GVISOR=true` adds `runsc`, downloaded and checked against its
+  sha512. `runtime: gvisor` selects the `-gvisor` tag and runs the pod as root. Light runs as uid
+  1000, as in Docker.
+- **Admin token.** The chart creates a random `bsr_admin_<secret>` Secret, and keeps it across
+  upgrades with `lookup`. The daemon reads `api.admin_token_file` at start and registers it with
+  `register_admin`. That call is idempotent, and it rotates the token when the Secret changes. A
+  non-admin or revoked record with the same id is replaced, never trusted.
+- **Privileges.** Sandboxes need user namespaces, mounts and a fresh `/proc`, which pod defaults
+  block. `privileged` is the default because it works everywhere. `unconfined` grants the same
+  without privileges, using `hostUsers: false` and `procMount: Unmasked` (Kubernetes 1.33+). It is
+  experimental until it's verified on a cluster with user namespaces; kind can't start such pods.
+- **Measured** on kind 1.35, arm64: 5.3 s (Light) and 4.2 s (gVisor) from `helm install` to the
+  first output. In-pod `basera bench` matches the host within noise. Remote exec through
+  port-forward with the admin token, rejection of a bad token, metrics scraped from the Service,
+  workspace persistence across pod deletion, and token stability across `helm upgrade` were all
+  checked by hand. Helm lint and template rendering run in CI.
+
 ## ADR-031 gVisor agents run unprivileged inside the sandbox (2026-11-29)
 - **Found while testing the Helm chart.** gVisor agents ran as uid 0 inside the sandbox, and the
   host's `/etc` is bind-mounted read-only. Mode bits still let root-owned files through, so an

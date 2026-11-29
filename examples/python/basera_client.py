@@ -1,4 +1,5 @@
-"""A dependency-free Basera client: the daemon's API over its Unix socket, standard library only.
+"""A dependency-free Basera client, standard library only. It speaks to the daemon's Unix socket,
+or to a remote Basera (Kubernetes, another host) when BASERA_URL and BASERA_TOKEN are set.
 
     python3 basera_client.py            # runs a short demo against agent "py-demo"
 """
@@ -7,6 +8,8 @@ import http.client
 import json
 import os
 import socket
+import ssl
+import urllib.parse
 
 GROUP = "/apis/basera.dev/v1alpha1"
 
@@ -30,13 +33,28 @@ class BaseraError(Exception):
 
 
 class Basera:
-    def __init__(self, socket_path=None):
+    def __init__(self, socket_path=None, url=None, token=None, ca=None):
+        self.url = url or os.environ.get("BASERA_URL")
+        self.token = token or os.environ.get("BASERA_TOKEN")
+        self.ca = ca or os.environ.get("BASERA_CA")
         self.socket_path = socket_path or os.environ.get("BASERA_SOCKET") or _default_socket()
 
+    def _connect(self):
+        if not self.url:
+            return _UnixConnection(self.socket_path)
+        u = urllib.parse.urlsplit(self.url)
+        if u.scheme == "https":
+            ctx = ssl.create_default_context(cafile=self.ca)
+            return http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=330, context=ctx)
+        return http.client.HTTPConnection(u.hostname, u.port or 80, timeout=330)
+
     def request(self, method, path, body=None):
-        conn = _UnixConnection(self.socket_path)
+        conn = self._connect()
         payload = None if body is None else json.dumps(body)
-        conn.request(method, path, body=payload, headers={"content-type": "application/json"})
+        headers = {"content-type": "application/json"}
+        if self.url and self.token:
+            headers["authorization"] = f"Bearer {self.token}"
+        conn.request(method, path, body=payload, headers=headers)
         resp = conn.getresponse()
         data = resp.read()
         conn.close()

@@ -20,8 +20,8 @@ does is recorded in its journal.
 
 *Basera* (बसेरा) is the place birds roost for the night and leave in the morning.
 
-> **Status: early development.** The Light tier runs on Linux today. The API
-> (`basera.dev/v1alpha1`) may still change.
+> **Status: early development.** The Light and gVisor tiers run on Linux: on a host, in Docker,
+> or on Kubernetes with the Helm chart. The API (`basera.dev/v1alpha1`) may still change.
 
 ```mermaid
 flowchart LR
@@ -38,7 +38,7 @@ flowchart LR
     end
     NET(("internet")):::star
     CC -->|"basera mcp"| API
-    APP -->|"HTTP on a private socket"| API
+    APP -->|"HTTP: private socket,<br/>or TCP with tokens"| API
     API -->|"start · exec · park"| A
     A -->|"allowlisted hosts"| GW
     GW --> NET
@@ -107,6 +107,17 @@ claude mcp add basera -- docker exec -i basera basera mcp --agent my-project
 
 The container doesn't need `--privileged`. The daemon inside runs as an ordinary user, and agents
 can use the image's Python, Node, git, curl and C toolchain.
+
+**Kubernetes** (Helm, one Basera node per release):
+
+```sh
+helm install basera deploy/helm/basera                       # add --set runtime=gvisor for untrusted tenants
+kubectl exec basera-0 -- basera exec demo -- uname -a
+```
+
+The chart includes a persistent volume, an admin token in a Secret, Services for the API and
+`/metrics`, Prometheus annotations, and an optional ServiceMonitor. On kind it takes 5.3 s from
+`helm install` to the first command's output. See [docs/INSTALL.md](docs/INSTALL.md#kubernetes).
 
 **From source:** `cargo build --release`, then put `target/release` on your `PATH`.
 
@@ -194,7 +205,8 @@ spec: {runtimeClass: gvisor, idleTimeout: 1m, suspendAfter: 10m}
 | Command on a running agent | 3.9 ms |
 | Suspended agent back, **memory intact** | 36 ms |
 
-It costs about 21 MiB per idle agent, against about 250 KiB on the Light tier.
+Agent commands run as an unprivileged user inside the sandbox (ADR-031). An idle agent costs
+11 to 21 MiB, against about 250 KiB on the Light tier.
 [docs/rfcs/0003-gvisor-tier.md](docs/rfcs/0003-gvisor-tier.md) has the design.
 
 ### Call it from any language
@@ -207,6 +219,15 @@ curl --unix-socket ~/.basera/run/basera.sock \
   -d '{"program": "node", "args": ["-e", "console.log(6 * 7)"]}'
 # {"stdout":"42\n","stderr":"","exit_code":0,"truncated":false}
 ```
+
+Remotely (another host, Kubernetes), the same request goes over TCP with a token:
+
+```sh
+curl -H "Authorization: Bearer $BASERA_TOKEN" \
+  -X POST $BASERA_URL/apis/basera.dev/v1alpha1/agents/demo/tools/exec -d '{"program": "uname"}'
+```
+
+[examples/](examples) has dependency-free Python and Node clients that do both.
 
 ### What the sandbox enforces
 
@@ -277,6 +298,9 @@ memory per agent  275 KiB PSS (sandbox init + egress relay, idle)
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has arm64 results, how each number is measured, what
 made it fast, and an honest comparison with Agent Substrate.
 
+On Kubernetes the numbers are the same: `basera bench` inside the Helm chart's pod matches the
+host within noise ([PERFORMANCE.md](docs/PERFORMANCE.md#on-kubernetes)).
+
 ## Observe it
 
 Prometheus metrics, OpenTelemetry traces and a ready Grafana dashboard. One command brings up the
@@ -292,6 +316,7 @@ Each part is also available on its own:
 - `basera metrics` prints the metrics in the terminal.
 - `[metrics] listen = "0.0.0.0:9464"` serves them to Prometheus.
 - `[tracing] otlp_endpoint` sends spans to any OpenTelemetry collector.
+- On Kubernetes, the Helm chart annotates the pod for Prometheus and can add a ServiceMonitor.
 
 [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) lists every metric, with suggested alerts.
 
@@ -350,6 +375,8 @@ basera get notebooks stats -o yaml                     # status: {phase: Ready, 
 | `basera apply -f FILE`, `get KIND [NAME] [-o yaml\|json]`, `delete KIND NAME` | Manage any resource, including your own kinds |
 | `basera events NAME [--resource KIND] [-f]` | An object's journal |
 | `basera metrics [FILTER]` | The daemon's Prometheus metrics |
+| `basera token create NAME --tenant T` | Issue an API token (`list`, `revoke`) |
+| `basera --url URL --token T ...` | Any command against a remote daemon |
 | `basera api-resources` | The kinds the daemon serves |
 
 ## Configuration
@@ -372,6 +399,11 @@ cgroups = true                # use a delegated cgroup v2 subtree for per-agent 
 allow_without_cgroup = false  # run agents without limits when no cgroup is delegated
 # exec_path = "/usr/libexec/basera-exec"   # defaults to the one next to baserad
 
+[api]
+# listen = "0.0.0.0:7878"     # network API, bearer tokens required
+# tls_cert = "/etc/basera/tls.crt"
+# tls_key = "/etc/basera/tls.key"
+
 [metrics]
 # listen = "0.0.0.0:9464"     # also serve /metrics over TCP for Prometheus
 
@@ -391,6 +423,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 scripts/linux-test.sh      # in a Linux container: tests, real sandboxes as root and uid 1000, doctor
 scripts/e2e.sh target/debug   # a real daemon and CLI: languages, isolation, egress, MCP, journal
+scripts/k8s-smoke.sh          # the Helm chart on kind: install, exec, remote API, restart, upgrade
 ```
 
 The workspace builds and tests on Linux, macOS and Windows. Agent flows are tested everywhere
@@ -406,7 +439,8 @@ and [CONTRIBUTING.md](CONTRIBUTING.md).
 | [Examples](examples) | Runnable clients, manifests and a controller |
 | [Observability](docs/OBSERVABILITY.md) | Metrics, traces, the Grafana dashboard and alerts |
 | [Performance](docs/PERFORMANCE.md) | Benchmarks on x86_64 and arm64, method, and a comparison with Agent Substrate |
-| [Installing](docs/INSTALL.md) | The install script, container image, AppArmor, cgroups, release artifacts |
+| [Installing](docs/INSTALL.md) | The install script, container image, Kubernetes (Helm), AppArmor, cgroups, release artifacts |
+| [Helm chart](deploy/helm/basera) | Basera on Kubernetes: `values.yaml` documents every option |
 | [RFC-0001: core model](docs/rfcs/0001-core-model.md) | The design rationale |
 | [RFC-0002: integrations](docs/rfcs/0002-integrations.md) | Cedar tool policies (cedar-for-agents) and agentgateway, proposed for M5 |
 | [Plan](docs/PLAN.md) | Milestones: what is done and what is next |

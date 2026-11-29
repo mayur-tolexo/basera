@@ -65,7 +65,21 @@ scrape_configs:
 ```
 
 The TCP listener serves only `/metrics`: aggregate counts, no API and no agent data, so it needs
-no authentication. On Kubernetes, the Helm chart adds a Service and an optional ServiceMonitor.
+no authentication.
+
+### Kubernetes
+
+The Helm chart serves metrics on port 9464 of its Service, and annotates the pod with
+`prometheus.io/scrape`, `port` and `path`, which most Prometheus setups pick up as is. With the
+Prometheus Operator:
+
+```sh
+helm upgrade basera deploy/helm/basera --reuse-values \
+  --set metrics.serviceMonitor.enabled=true \
+  --set tracing.otlpEndpoint=http://otel-collector.observability:4318
+```
+
+Import `dist/grafana/basera-dashboard.json` into Grafana for the dashboard above.
 
 ### Alerts worth having
 

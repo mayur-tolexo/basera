@@ -14,8 +14,9 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | M4 Install anywhere | Release binaries for Linux x86_64 and aarch64, an install script, a container image for macOS and Windows hosts, a systemd unit, and an AppArmor profile | Done |
 | M5 Performance and freezing | Zygote exec, group-commit journal, `basera bench`; idle agents frozen in place (memory kept) | Done |
 | M6 gVisor tier | `gvisor` runtime: tenant boundary, policy as mounts, zygote in the sandbox, suspend by checkpoint and resume by restore (memory kept) | Done |
-| M7 Multi-tenant | PAT authentication and a TCP API; Cedar authorization for tenants and tool calls (cedar-for-agents, RFC-0002); per-tenant quotas; encrypted checkpoints; agentgateway integration (MCP over HTTP, egress chaining with agent identity, trusted endpoints) | Next |
-| M8 Kubernetes | A node agent per node (DaemonSet) running gVisor agents, a router across nodes, Postgres for resources and journal, object storage for checkpoints; Basera kinds served as CRDs | Planned |
+| M7 Multi-tenant | Done: bearer tokens, a TCP API with TLS, per-tenant quotas. Next: Cedar authorization for tenants and tool calls (cedar-for-agents, RFC-0002); encrypted checkpoints; agentgateway integration (MCP over HTTP, egress chaining with agent identity, trusted endpoints) | In progress |
+| M8a Kubernetes, one node | Helm chart: a StatefulSet with a volume, Light or gVisor, an admin token Secret, API and metrics Services, ServiceMonitor | Done |
+| M8b Kubernetes, many nodes | A node agent per node (DaemonSet) running gVisor agents, a router across nodes, Postgres for resources and journal, object storage for checkpoints; Basera kinds served as CRDs | Planned |
 | M9 Snapshots and fork | Named snapshots, fork an agent from a snapshot and a journal position, journal blobs and retention | Planned |
 | M10 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |
 

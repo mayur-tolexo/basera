@@ -3,7 +3,7 @@
 
 use basera_api::kinds::schema_of;
 use basera_api::{
-    AgentClassSpec, AgentSpec, ApiResource, GROUP, PolicySpec, ResourceDefinitionSpec,
+    AgentClassSpec, AgentSpec, ApiResource, GROUP, PolicySpec, QuotaSpec, ResourceDefinitionSpec,
     RuntimeClassSpec, Scope, VERSION,
 };
 use basera_store::Store;
@@ -23,6 +23,7 @@ pub enum Builtin {
     AgentClass,
     RuntimeClass,
     Policy,
+    Quota,
 }
 
 pub struct KindInfo {
@@ -217,6 +218,13 @@ impl Registry {
                 Scope::Tenant,
                 schema_of::<PolicySpec>(),
                 Builtin::Policy,
+            ),
+            (
+                "Quota",
+                "quotas",
+                Scope::Tenant,
+                schema_of::<QuotaSpec>(),
+                Builtin::Quota,
             ),
         ] {
             r.register(builtin(kind, plural, scope, schema, b)?)?;

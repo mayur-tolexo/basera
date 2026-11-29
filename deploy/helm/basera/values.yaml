@@ -1,0 +1,63 @@
+# Which sandbox runtime agents use.
+#   light  - namespaces, seccomp and Landlock on the node's kernel. Fast and light, one trusted
+#            owner (single tenant). Runs as an unprivileged user inside the pod.
+#   gvisor - gVisor's user-space kernel: a tenant boundary, and suspend keeps memory
+#            (checkpoint/restore). Runs as root in the pod and uses the image's -gvisor variant.
+runtime: light
+
+image:
+  repository: ghcr.io/mayur-tolexo/basera
+  # Defaults to the chart's appVersion; the gvisor runtime appends "-gvisor".
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Tenant that owns this installation's agents (the Light runtime serves only this tenant).
+tenant: default
+
+agents:
+  idleTimeout: 1m       # freeze idle agents (processes and memory kept)
+  suspendAfter: 1h      # then release their memory
+
+api:
+  enabled: true
+  port: 7878
+  # A kubernetes.io/tls Secret. Without one the API is plaintext inside the cluster: put it
+  # behind a mesh or NetworkPolicy, or set this.
+  tlsSecretName: ""
+  # The admin token's Secret. Left empty, the chart creates "<release>-admin" with a random
+  # token and keeps it across upgrades.
+  adminTokenSecretName: ""
+
+metrics:
+  enabled: true
+  port: 9464
+  serviceMonitor:
+    enabled: false       # needs the Prometheus Operator CRDs
+    interval: 15s
+
+tracing:
+  otlpEndpoint: ""       # e.g. http://otel-collector.observability:4318
+
+gvisor:
+  # runsc can't manage cgroups from inside a pod on most clusters.
+  ignoreCgroups: true
+  platform: ""           # systrap (default) or kvm
+
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClassName: ""
+
+resources: {}
+
+# How the pod gets what sandboxes need (user namespaces, mounts, a fresh /proc).
+#   unconfined - Light only: no privileges, but seccomp and AppArmor unconfined, an unmasked
+#                /proc and a pod user namespace (hostUsers: false). Needs Kubernetes 1.33+ with
+#                user namespaces on the nodes.
+#   privileged - works everywhere, and is what the gvisor runtime always uses.
+security: privileged
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
