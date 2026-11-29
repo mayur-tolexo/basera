@@ -15,7 +15,9 @@ const AGENTS: &str = "/apis/basera.dev/v1alpha1/agents";
 const CLASS: &str = "bench";
 
 #[derive(Debug, Clone, Copy)]
-pub struct Options {
+pub struct Options<'a> {
+    /// RuntimeClass the bench agents use.
+    pub runtime: &'a str,
     pub samples: usize,
     pub density: usize,
     pub concurrency: usize,
@@ -135,7 +137,12 @@ fn memory() -> (Option<u64>, Option<u64>) {
                 .parse()
                 .ok()
         };
-        if comm == "basera-exec" {
+        // Light: each agent's pid 1 and relay. gVisor: each sandbox's Sentry and gofer.
+        // runsc re-executes itself, so its processes are told apart by argv[0], not comm.
+        let argv0 = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let argv0 = String::from_utf8_lossy(argv0.split(|b| *b == 0).next().unwrap_or_default())
+            .into_owned();
+        if comm == "basera-exec" || argv0 == "runsc-sandbox" || argv0 == "runsc-gofer" {
             if let Some(k) = field("smaps_rollup", "Pss:") {
                 pss += k;
                 found = true;
@@ -184,12 +191,12 @@ async fn measure_throughput(
     done.load(Ordering::Relaxed) as f64 / started.elapsed().as_secs_f64()
 }
 
-pub async fn run(c: Client, opts: Options, as_json: bool) -> Result<()> {
+pub async fn run(c: Client, opts: Options<'_>, as_json: bool) -> Result<()> {
     let (_, host) = c
         .json(Method::GET, "/doctor", None)
         .await
         .context("is the daemon running?")?;
-    let class = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": CLASS}, "spec": {"runtimeClass": "light", "idleTimeout": "1h"}});
+    let class = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": CLASS}, "spec": {"runtimeClass": opts.runtime, "idleTimeout": "1h"}});
     if c.send(
         Method::GET,
         "/apis/basera.dev/v1alpha1/agentclasses/bench",
@@ -304,7 +311,7 @@ pub async fn run(c: Client, opts: Options, as_json: bool) -> Result<()> {
     ));
 
     say("thaw a frozen agent (processes and memory kept)");
-    let fc = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": "bench-freeze"}, "spec": {"runtimeClass": "light", "idleTimeout": "1s", "suspendAfter": "1h"}});
+    let fc = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": "bench-freeze"}, "spec": {"runtimeClass": opts.runtime, "idleTimeout": "1s", "suspendAfter": "1h"}});
     if c.send(
         Method::GET,
         "/apis/basera.dev/v1alpha1/agentclasses/bench-freeze",
@@ -409,7 +416,7 @@ pub async fn run(c: Client, opts: Options, as_json: bool) -> Result<()> {
     }
     latency.push(stat(
         "resume",
-        "suspended agent: new sandbox + first exec, files intact",
+        "suspended agent: back to running + first exec (gvisor restores memory)",
         v,
     ));
     delete(&c, parked).await;
@@ -499,7 +506,7 @@ pub async fn run(c: Client, opts: Options, as_json: bool) -> Result<()> {
     let ok = (opts.density - failed).max(1);
 
     let report = Report {
-        host: json!({"os": host["os"], "arch": host["arch"], "kernel": host["kernel"], "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0)}),
+        host: json!({"runtime": opts.runtime, "os": host["os"], "arch": host["arch"], "kernel": host["kernel"], "cpus": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0)}),
         latency,
         throughput_calls_per_s: throughput,
         throughput_fs_read_per_s: throughput_fs,
@@ -515,6 +522,7 @@ pub async fn run(c: Client, opts: Options, as_json: bool) -> Result<()> {
         return Ok(());
     }
     println!();
+    println!("runtime: {}", opts.runtime);
     println!(
         "host: {} {} kernel {}, {} CPUs",
         report.host["os"].as_str().unwrap_or(""),
@@ -550,7 +558,7 @@ pub async fn run(c: Client, opts: Options, as_json: bool) -> Result<()> {
     );
     if let Some(p) = report.density_pss_kib_per_agent {
         println!(
-            "memory per agent  {:.0} KiB PSS (sandbox init + egress relay, idle)",
+            "memory per agent  {:.0} KiB PSS (idle: pid 1 and relay, or gVisor's Sentry and gofer)",
             p
         );
     }

@@ -20,6 +20,8 @@ fn runtime() -> Option<Arc<LightRuntime>> {
     // These tests must not move the test process between cgroups; light_cgroup.rs covers limits.
     cfg.cgroups = false;
     cfg.allow_without_cgroup = true;
+    // These tests also run as root in a privileged container, on purpose.
+    cfg.allow_root = true;
     let rt = LightRuntime::new(cfg);
     match rt.capabilities().unavailable {
         Some(why) => {
@@ -507,6 +509,28 @@ async fn freeze_pauses_and_keeps_memory() {
     eprintln!(
         "MEASURE light first_thaw_ms={thaw_ms:.3} thaw_plus_exec_p50_ms={:.2} p95_ms={:.2}",
         samples[10], samples[19]
+    );
+    a.stop().await;
+}
+
+/// A command that leaves a background child holding its stdout returns when the command itself
+/// exits, with the output so far; the child keeps running.
+#[tokio::test]
+async fn exec_returns_when_a_background_child_holds_the_pipes() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "bgchild", None, None, None).await;
+    let t = Instant::now();
+    let out = a.sh("sleep 30 & echo started").await;
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "returned after {:?}",
+        t.elapsed()
+    );
+    assert_eq!((out.stdout.as_str(), out.exit_code), ("started\n", 0));
+    assert_eq!(
+        a.sh("ps -eo comm= | grep -c '^sleep$'").await.stdout.trim(),
+        "1",
+        "the child still runs"
     );
     a.stop().await;
 }

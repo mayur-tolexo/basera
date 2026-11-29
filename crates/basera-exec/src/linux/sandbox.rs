@@ -1,0 +1,383 @@
+//! `basera-exec --sandbox SPEC`: pid 1 inside a sandbox someone else built (gVisor). The
+//! sandbox already provides the namespaces and root, and gVisor implements no Landlock, so this
+//! mode only applies the seccomp programs. Descriptors can't cross gVisor's host-socket bridge,
+//! so stdio is framed: each command's output comes back as `Output` messages.
+//!
+//! The control socket is reconnected whenever it ends: after a checkpoint is restored, the old
+//! connection reads EOF while every process, interpreter and pipe in here carries on.
+
+use super::{Failure, Result, SETUP_FAILED, fail_at, fail_msg, last_err, seccomp, start_relay};
+use base64::Engine;
+use basera_policy::wire::{self, FromInit, SandboxInit, ToInit};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// After a command exits, how long to keep collecting output a background child may still be
+/// writing to the same pipes. Then the exit is reported and the pipes are let go.
+const OUTPUT_GRACE: Duration = Duration::from_millis(100);
+
+/// A running command's bookkeeping until its exit is reported.
+struct Job {
+    id: u64,
+    pid: i32,
+    /// Output pipes still open; `Exited` waits until both are drained.
+    open: usize,
+    exit: Option<(i32, std::time::Instant)>,
+    stdin: Option<OwnedFd>,
+}
+
+fn pipe() -> Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 fills a two-element array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(last_err("pipe"));
+    }
+    // SAFETY: both descriptors were just created and are owned by nobody else.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn connect(path: &Path) -> UnixStream {
+    loop {
+        if let Ok(s) = UnixStream::connect(path) {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub fn serve(spec: SandboxInit) -> Result<()> {
+    let seccomp = seccomp::programs()?;
+    if spec.egress {
+        start_relay(-1);
+    }
+    // SIGCHLD through a signalfd, so one poll() covers requests, exits and output.
+    // SAFETY: sigset manipulation on a local set; signalfd with valid arguments.
+    let sfd = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGCHLD);
+        libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK)
+    };
+    if sfd < 0 {
+        return Err(last_err("signalfd"));
+    }
+    let mut ctl = connect(&spec.control);
+    let mut jobs: HashMap<u64, Job> = HashMap::new();
+    // Output pipe -> (job id, 1 or 2).
+    let mut outputs: HashMap<RawFd, (u64, u8, OwnedFd)> = HashMap::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut fds = vec![
+            libc::pollfd {
+                fd: ctl.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: sfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        fds.extend(outputs.keys().map(|fd| libc::pollfd {
+            fd: *fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }));
+        // Wake when the earliest exited job's output grace runs out.
+        let timeout = jobs
+            .values()
+            .filter_map(|j| {
+                j.exit
+                    .map(|(_, at)| OUTPUT_GRACE.saturating_sub(at.elapsed()).as_millis() as i32)
+            })
+            .min()
+            .unwrap_or(-1);
+        // SAFETY: polls descriptors we own.
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
+            continue;
+        }
+        let send = |ctl: &mut UnixStream, msg: &FromInit| {
+            if wire::write_frame(ctl, msg).is_err() {
+                // The daemon is gone or this is a restored checkpoint: reconnect and go on.
+                *ctl = connect(&spec.control);
+            }
+        };
+        for p in &fds[2..] {
+            if p.revents == 0 {
+                continue;
+            }
+            // SAFETY: reads into our buffer from a pipe we own.
+            let n = unsafe { libc::read(p.fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                if let Some((id, which, _)) = outputs.get(&p.fd) {
+                    let msg = FromInit::Output {
+                        id: *id,
+                        fd: *which,
+                        data: B64.encode(&buf[..n as usize]),
+                    };
+                    send(&mut ctl, &msg);
+                }
+                continue;
+            }
+            if let Some((id, _, fd)) = outputs.remove(&p.fd) {
+                drop(fd);
+                if let Some(job) = jobs.get_mut(&id) {
+                    job.open -= 1;
+                    if job.open == 0
+                        && let Some((code, _)) = job.exit
+                    {
+                        jobs.remove(&id);
+                        send(&mut ctl, &FromInit::Exited { id, code });
+                    }
+                }
+            }
+        }
+        if fds[1].revents != 0 {
+            let mut info = [0u8; std::mem::size_of::<libc::signalfd_siginfo>()];
+            // SAFETY: drains the signalfd into a correctly sized buffer.
+            while unsafe { libc::read(sfd, info.as_mut_ptr().cast(), info.len()) } > 0 {}
+            loop {
+                let mut st = 0;
+                // SAFETY: reaps any child; pid 1 adopts every orphan in the sandbox.
+                let pid = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+                if pid <= 0 {
+                    break;
+                }
+                let code = if libc::WIFEXITED(st) {
+                    libc::WEXITSTATUS(st)
+                } else {
+                    128 + libc::WTERMSIG(st)
+                };
+                let Some(id) = jobs.values().find(|j| j.pid == pid).map(|j| j.id) else {
+                    continue;
+                };
+                let done = match jobs.get_mut(&id) {
+                    Some(job) => {
+                        job.exit = Some((code, std::time::Instant::now()));
+                        job.open == 0
+                    }
+                    None => false,
+                };
+                if done {
+                    jobs.remove(&id);
+                    send(&mut ctl, &FromInit::Exited { id, code });
+                }
+            }
+        }
+        // Grace over: report the exit and stop reading pipes a background child still holds.
+        let overdue: Vec<u64> = jobs
+            .values()
+            .filter(|j| j.exit.is_some_and(|(_, at)| at.elapsed() >= OUTPUT_GRACE))
+            .map(|j| j.id)
+            .collect();
+        for id in overdue {
+            if let Some(job) = jobs.remove(&id) {
+                outputs.retain(|_, (owner, _, _)| *owner != id);
+                if let Some((code, _)) = job.exit {
+                    send(&mut ctl, &FromInit::Exited { id, code });
+                }
+            }
+        }
+        if fds[0].revents == 0 {
+            continue;
+        }
+        let req: ToInit = match wire::read_frame(&mut ctl) {
+            Ok(r) => r,
+            Err(_) => {
+                ctl = connect(&spec.control);
+                continue;
+            }
+        };
+        match req {
+            ToInit::Spawn {
+                id,
+                argv,
+                env,
+                cwd,
+                stdin,
+            } => match spawn(&seccomp, &argv, &env, &cwd, stdin) {
+                Ok((pid, out, err, input)) => {
+                    outputs.insert(out.as_raw_fd(), (id, 1, out));
+                    outputs.insert(err.as_raw_fd(), (id, 2, err));
+                    jobs.insert(
+                        id,
+                        Job {
+                            id,
+                            pid,
+                            open: 2,
+                            exit: None,
+                            stdin: input,
+                        },
+                    );
+                    send(&mut ctl, &FromInit::Started { id, pid });
+                }
+                Err(f) => {
+                    let failure = wire::SetupFailure {
+                        stage: f.stage.into(),
+                        errno: f.errno,
+                        message: f.message,
+                    };
+                    send(&mut ctl, &FromInit::Failed { id, failure });
+                    send(
+                        &mut ctl,
+                        &FromInit::Exited {
+                            id,
+                            code: SETUP_FAILED,
+                        },
+                    );
+                }
+            },
+            ToInit::Input { id, data } => {
+                if let (Some(job), Ok(bytes)) = (jobs.get(&id), B64.decode(data))
+                    && let Some(fd) = &job.stdin
+                {
+                    let mut f = std::mem::ManuallyDrop::new(unsafe {
+                        std::fs::File::from_raw_fd(fd.as_raw_fd())
+                    });
+                    let _ = f.write_all(&bytes);
+                }
+            }
+            ToInit::CloseInput { id } => {
+                if let Some(job) = jobs.get_mut(&id) {
+                    job.stdin = None;
+                }
+            }
+            ToInit::Signal { id, signal } => {
+                if let Some(job) = jobs.get(&id) {
+                    // SAFETY: the command leads its own process group.
+                    unsafe { libc::kill(-job.pid, signal) };
+                }
+            }
+            // The gVisor driver freezes with runsc pause, outside the sandbox.
+            ToInit::Freeze { .. } => {}
+        }
+    }
+}
+
+/// Forks and execs one command. A failure before execve comes back through a status pipe the
+/// exec closes, so "not found" and "refused" are told apart from a non-zero exit.
+fn spawn(
+    seccomp: &[seccompiler::BpfProgram],
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    with_stdin: bool,
+) -> Result<(i32, OwnedFd, OwnedFd, Option<OwnedFd>)> {
+    if argv.is_empty() {
+        return Err(fail_msg("request", "empty argv"));
+    }
+    let (out_r, out_w) = pipe()?;
+    let (err_r, err_w) = pipe()?;
+    let (in_r, in_w) = if with_stdin {
+        let (r, w) = pipe()?;
+        (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
+    let (st_r, st_w) = pipe()?;
+    // SAFETY: this pid 1 is single-threaded (the relay is a separate process).
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(last_err("fork"));
+    }
+    if pid == 0 {
+        let f = child(seccomp, argv, env, cwd, in_r.as_ref(), &out_w, &err_w);
+        let body = serde_json::to_vec(&wire::SetupFailure {
+            stage: f.stage.into(),
+            errno: f.errno,
+            message: f.message,
+        })
+        .unwrap_or_default();
+        let mut st =
+            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(st_w.as_raw_fd()) });
+        let _ = st.write_all(&body);
+        // SAFETY: leaves the child without running pid 1's destructors.
+        unsafe { libc::_exit(SETUP_FAILED) }
+    }
+    drop((out_w, err_w, in_r, st_w));
+    let mut status = Vec::new();
+    let _ = std::fs::File::from(st_r).read_to_end(&mut status);
+    if !status.is_empty() {
+        let f: wire::SetupFailure =
+            serde_json::from_slice(&status).map_err(|e| fail_msg("spawn", e.to_string()))?;
+        // The child already exited; reap it here so its exit isn't reported twice.
+        let mut st = 0;
+        // SAFETY: waits for our own child.
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+        return Err(Failure {
+            stage: leak(f.stage),
+            errno: f.errno,
+            message: f.message,
+        });
+    }
+    Ok((pid, out_r, err_r, in_w))
+}
+
+/// Setup failure stages are a handful of fixed words; keep them `'static` like local ones.
+fn leak(s: String) -> &'static str {
+    match s.as_str() {
+        "execve" => "execve",
+        "chdir" => "chdir",
+        "seccomp" => "seccomp",
+        "dup2" => "dup2",
+        _ => "spawn",
+    }
+}
+
+fn child(
+    seccomp: &[seccompiler::BpfProgram],
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    stdin: Option<&OwnedFd>,
+    stdout: &OwnedFd,
+    stderr: &OwnedFd,
+) -> Failure {
+    // SAFETY: descriptor and signal-mask calls in a single-threaded child.
+    unsafe {
+        let null;
+        let input = match stdin {
+            Some(fd) => fd.as_raw_fd(),
+            None => {
+                null = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
+                null
+            }
+        };
+        for (target, fd) in [(0, input), (1, stdout.as_raw_fd()), (2, stderr.as_raw_fd())] {
+            if libc::dup2(fd, target) < 0 {
+                return last_err("dup2");
+            }
+        }
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+        libc::setpgid(0, 0);
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return last_err("no_new_privs");
+        }
+    }
+    if let Err(e) = std::env::set_current_dir(cwd) {
+        return fail_at("chdir", e, cwd.display());
+    }
+    for p in seccomp {
+        if let Err(e) = seccompiler::apply_filter(p) {
+            return fail_msg("seccomp", e.to_string());
+        }
+    }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    let e = cmd.exec();
+    fail_at("execve", e, &argv[0])
+}

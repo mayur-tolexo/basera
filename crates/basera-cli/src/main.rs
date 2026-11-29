@@ -130,6 +130,9 @@ pub enum Command {
     /// Measure this host end to end: cold start, exec, file tools, interpreter, resume,
     /// throughput and density. Run it on the daemon's host; it creates and deletes bench-* agents.
     Bench {
+        /// RuntimeClass to measure: light, or gvisor (needs a root daemon with runsc).
+        #[arg(long, default_value = "light")]
+        runtime: String,
         /// Samples per latency measurement.
         #[arg(long, default_value_t = 30)]
         samples: usize,
@@ -280,23 +283,22 @@ async fn dispatch(socket: PathBuf, cmd: Command) -> anyhow::Result<i32> {
             .map(|_| 0),
         Command::Mcp { agent } => mcp::serve(client, agent).await.map(|_| 0),
         Command::Bench {
+            runtime,
             samples,
             density,
             concurrency,
             seconds,
             json,
-        } => bench::run(
-            client,
-            bench::Options {
+        } => {
+            let opts = bench::Options {
+                runtime: &runtime,
                 samples,
                 density,
                 concurrency,
                 seconds,
-            },
-            json,
-        )
-        .await
-        .map(|_| 0),
+            };
+            bench::run(client, opts, json).await.map(|_| 0)
+        }
         other => commands::run(client, other).await.map(|_| 0),
     }
 }

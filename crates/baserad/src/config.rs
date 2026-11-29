@@ -17,6 +17,31 @@ pub struct Config {
     pub light: LightSection,
     #[serde(default)]
     pub agents: AgentsSection,
+    #[serde(default)]
+    pub gvisor: GvisorSection,
+}
+
+/// The gVisor tier (RFC-0003). Needs root and `runsc`; otherwise it reports itself unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GvisorSection {
+    pub runsc: PathBuf,
+    /// runsc `--platform`: systrap (the default) or kvm.
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// runsc `--ignore-cgroups`, where runsc can't manage cgroups (for example inside a container).
+    #[serde(default)]
+    pub ignore_cgroups: bool,
+}
+
+impl Default for GvisorSection {
+    fn default() -> Self {
+        Self {
+            runsc: "runsc".into(),
+            platform: None,
+            ignore_cgroups: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +54,10 @@ pub struct LightSection {
     pub cgroups: bool,
     /// Run Light agents without resource limits when no cgroup is delegated (M2 design D4).
     pub allow_without_cgroup: bool,
+    /// Let a root daemon run Light agents, which would then run as the host's root. Off: a root
+    /// daemon uses the gvisor runtime.
+    #[serde(default)]
+    pub allow_root: bool,
 }
 
 impl Default for LightSection {
@@ -37,6 +66,7 @@ impl Default for LightSection {
             exec_path: None,
             cgroups: true,
             allow_without_cgroup: false,
+            allow_root: false,
         }
     }
 }
@@ -108,6 +138,19 @@ pub struct ConfigError(#[from] Box<figment::Error>);
 impl Config {
     /// Defaults, then the TOML file if it exists, then `BASERA_*` variables (ADR-008).
     /// An explicit path that does not exist is an error; the default path is optional.
+    /// `self` with `BASERA_<SECTION>__<KEY>` variables applied on top: how `basera up` takes the
+    /// same overrides as the daemon over its own per-user defaults.
+    pub fn with_env(self) -> Result<Self, ConfigError> {
+        Figment::from(Serialized::defaults(self))
+            .merge(
+                Env::prefixed("BASERA_")
+                    .filter(|k| k.as_str().contains("__"))
+                    .split("__"),
+            )
+            .extract()
+            .map_err(|e| ConfigError(Box::new(e)))
+    }
+
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         let mut fig = Figment::from(Serialized::defaults(Config::default()));
         match path {

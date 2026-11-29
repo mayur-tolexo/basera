@@ -239,6 +239,7 @@ dependencies = [
 name = "basera-exec"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "basera-core",
  "basera-linux",
  "basera-platform",
@@ -256,6 +257,7 @@ name = "basera-linux"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64",
  "basera-core",
  "basera-platform",
  "basera-policy",

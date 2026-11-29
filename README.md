@@ -72,7 +72,7 @@ Every tier runs any Linux program, so agents can use whatever language or tool t
 | Tier | Mechanism | Boundary | Status |
 |---|---|---|---|
 | Light | Landlock + seccomp + cgroups v2 + namespaces, no root | Access control on the host kernel. **Single tenant only.** | Available |
-| gVisor | `runsc` user-space kernel | Tenant boundary for untrusted, multi-tenant use | Planned (M7) |
+| gVisor | `runsc` user-space kernel, needs root | Tenant boundary for untrusted, multi-tenant use. Suspend keeps processes and memory (checkpoint and restore). | Available |
 | microVM | Firecracker / Cloud Hypervisor | Strongest isolation, full OS, GPU | Interface only |
 
 ## Install
@@ -174,6 +174,28 @@ basera events researcher | grep net_                # every decision, recorded
 Tools such as curl, pip, npm, git, Python, Go and Node pick up the gateway on their own through
 the standard proxy variables. Loopback, private and link-local addresses (including cloud
 metadata) are refused even if listed.
+
+### Run untrusted agents behind gVisor
+
+On a host where Basera runs as root with [`runsc`](https://gvisor.dev) installed, agents can run
+behind gVisor's user-space kernel. That's a tenant boundary, and suspending such an agent
+checkpoints it to disk with its processes and memory:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: untrusted}
+spec: {runtimeClass: gvisor, idleTimeout: 1m, suspendAfter: 10m}
+```
+
+| gVisor tier | p50 |
+|---|---|
+| New agent, first command | 36 ms |
+| Command on a running agent | 3.9 ms |
+| Suspended agent back, **memory intact** | 36 ms |
+
+It costs about 21 MiB per idle agent, against about 250 KiB on the Light tier.
+[docs/rfcs/0003-gvisor-tier.md](docs/rfcs/0003-gvisor-tier.md) has the design.
 
 ### Call it from any language
 

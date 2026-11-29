@@ -12,10 +12,12 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | M2 Light tier | `basera-exec` (namespaces, seccomp, three stacked Landlock rulesets), the Light runtime, the agent manager (start on demand, idle parking, scrub on delete), the 14 agent tools over HTTP, `basera up`, `exec`, `cp`, `python`, `ps`, `logs`, `kill`, and `basera mcp` | Done |
 | M3 Safe internet | Egress gateway inside each agent's network namespace; per-tenant and per-agent host allowlists; every connection journalled; HTTP(S) proxy environment set for agents | Done |
 | M4 Install anywhere | Release binaries for Linux x86_64 and aarch64, an install script, a container image for macOS and Windows hosts, a systemd unit, and an AppArmor profile | Done |
-| M5 Integrations | Cedar tool policies (cedar-for-agents) and agentgateway: MCP over HTTP, egress chaining with agent identity, trusted endpoints | Next |
-| M6 Snapshots and fork | Workspace snapshots, fork an agent from a snapshot plus a journal position, journal blobs for large payloads, and journal retention | Planned |
-| M7 Multi-tenant | gVisor runtime (the tenant boundary), PAT authentication, OPA authorization that fails closed, per-tenant quotas, TCP API | Planned |
-| M8 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |
+| M5 Performance and freezing | Zygote exec, group-commit journal, `basera bench`; idle agents frozen in place (memory kept) | Done |
+| M6 gVisor tier | `gvisor` runtime: tenant boundary, policy as mounts, zygote in the sandbox, suspend by checkpoint and resume by restore (memory kept) | Done |
+| M7 Multi-tenant | PAT authentication and a TCP API; Cedar authorization for tenants and tool calls (cedar-for-agents, RFC-0002); per-tenant quotas; encrypted checkpoints; agentgateway integration (MCP over HTTP, egress chaining with agent identity, trusted endpoints) | Next |
+| M8 Kubernetes | A node agent per node (DaemonSet) running gVisor agents, a router across nodes, Postgres for resources and journal, object storage for checkpoints; Basera kinds served as CRDs | Planned |
+| M9 Snapshots and fork | Named snapshots, fork an agent from a snapshot and a journal position, journal blobs and retention | Planned |
+| M10 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |
 
 Tier 0 (Wasm) was dropped (ADR-020): it runs only Python and Wasm modules, and Basera's point is
 running anything.

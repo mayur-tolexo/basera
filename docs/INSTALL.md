@@ -4,7 +4,7 @@
 |---|---|---|
 | Linux, kernel 5.13+ | `scripts/install.sh`: static binaries and a systemd user service | Your kernel, under your user |
 | macOS, Windows | The container image | The container runtime's Linux VM |
-| Linux server, many users | Not yet: multi-tenant serving arrives with gVisor and authentication (M7) | |
+| Linux server, untrusted agents | Run `baserad` as root with [`runsc`](https://gvisor.dev/docs/user_guide/install/) installed; agents use `runtimeClass: gvisor` (see "gVisor hosts" below) | gVisor's user-space kernel |
 
 ```mermaid
 flowchart LR
@@ -65,6 +65,30 @@ rm ~/.config/systemd/user/basera.service ~/.local/bin/basera ~/.local/bin/basera
 sudo rm -f /etc/apparmor.d/basera && sudo apparmor_parser -R basera 2>/dev/null
 rm -rf ~/.basera            # agents, workspaces and journals
 ```
+
+## gVisor hosts
+
+The gVisor tier needs root, because `runsc checkpoint` and `restore` refuse to run rootless.
+1. Install `runsc` from gVisor's releases.
+2. Run `baserad` as root, for example from a system service.
+3. Point an `AgentClass` at `runtimeClass: gvisor`.
+
+On a root daemon:
+- **The Light tier is off** unless `light.allow_root = true`, because Light agents would run as the
+  host's root. The default class uses gvisor.
+- **The control socket** is root's (`/run/basera/basera.sock`), so the CLI runs as root until
+  multi-tenant authentication arrives.
+
+```toml
+[gvisor]
+runsc = "/usr/local/bin/runsc"
+# platform = "kvm"          # where /dev/kvm is available; systrap otherwise
+# ignore_cgroups = true     # only inside containers, where runsc can't manage cgroups
+```
+
+`basera doctor` reports whether `runsc` and `runsc checkpoint` are available.
+`basera get runtimeclasses gvisor -o yaml` shows the tier's capabilities on this host, or why it
+is unavailable.
 
 ## Container image
 

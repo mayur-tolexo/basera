@@ -65,7 +65,11 @@ check "logs"            "GET /"             "$basera" logs demo "$pid"
 check "kill"            "signalled"         "$basera" kill demo "$pid"
 
 echo "== isolation"
-refuses "read /etc/shadow"  "$basera" exec demo -- cat /etc/shadow
+if [[ "$(id -u)" != 0 ]]; then
+  refuses "read /etc/shadow"  "$basera" exec demo -- cat /etc/shadow
+else
+  echo "  skip  read /etc/shadow (daemon is root: Light runs as root only with light.allow_root)"
+fi
 check   "host home hidden"  "absent"        "$basera" exec demo -- sh -c "test -e $HOME && echo present || echo absent"
 check   "socket hidden"     "absent"        "$basera" exec demo -- sh -c "test -e $BASERA_SOCKET && echo present || echo absent"
 refuses "write /usr"        "$basera" exec demo -- touch /usr/evil
@@ -109,6 +113,39 @@ mcp_out=$(printf '%s\n' \
 check "initialize"      '"serverInfo"'      echo "$mcp_out"
 check "tools/list"      '"process_start"'   echo "$mcp_out"
 check "tools/call"      'via mcp'           echo "$mcp_out"
+
+if [[ "${E2E_GVISOR:-}" == 1 ]]; then
+  echo "== gVisor tier: freeze, checkpoint, restore with memory"
+  cat >"$HOME/gv.yaml" <<'YAML'
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: gv}
+spec: {runtimeClass: gvisor, idleTimeout: 1s, suspendAfter: 2s}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: gva}
+spec: {class: gv}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: gvnet}
+spec:
+  class: gv
+  policy:
+    net:
+      - {proto: tcp, port: 443, host: pypi.org}
+YAML
+  "$basera" apply -f "$HOME/gv.yaml" >/dev/null
+  check   "runs behind gVisor"      "gvisor-ok"   "$basera" exec gva -- sh -c 'echo gvisor-ok'
+  refuses "host home absent"        "$basera" exec gva -- ls /home/
+  "$basera" python gva -c 'secret = "survives checkpoints"' >/dev/null
+  for _ in $(seq 100); do "$basera" get agents gva -o json | grep -q '"snapshot"' && break; sleep 0.2; done
+  check   "suspended to a checkpoint" '"snapshot"' "$basera" get agents gva -o json
+  check   "memory restored"         "survives checkpoints" "$basera" python gva -c 'print(secret)'
+  check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/
+  refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
+fi
 
 echo "== journal"
 check "events"          "tool_result"       "$basera" events demo

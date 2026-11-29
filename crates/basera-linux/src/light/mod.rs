@@ -40,6 +40,9 @@ pub struct LightConfig {
     pub cgroups: bool,
     /// Run agents without cgroup limits when the host does not delegate (M2 design D4).
     pub allow_without_cgroup: bool,
+    /// Allow a root daemon to run Light agents. Off by default: the agent's uid 0 would be the
+    /// host's root, so it could read every root-only file its grants cover (such as /etc/shadow).
+    pub allow_root: bool,
 }
 
 impl LightConfig {
@@ -49,6 +52,7 @@ impl LightConfig {
             ro_binds: DEFAULT_RO_BINDS.iter().map(PathBuf::from).collect(),
             cgroups: true,
             allow_without_cgroup: false,
+            allow_root: false,
         }
     }
 }
@@ -105,6 +109,13 @@ fn driver(e: impl std::fmt::Display) -> PlatformError {
 /// D1: without user, mount and network namespaces and Landlock, the sandbox would be weaker
 /// than documented, so the runtime reports itself unavailable instead of degrading.
 fn availability(cfg: &LightConfig) -> Option<String> {
+    // SAFETY: plain getter.
+    if unsafe { libc::geteuid() } == 0 && !cfg.allow_root {
+        return Some(
+            "the daemon runs as root, and Light agents would run as the host's root: use the gvisor runtime, or run basera as an ordinary user"
+                .into(),
+        );
+    }
     if !cfg.exec_path.is_file() {
         return Some(format!("helper {} not found", cfg.exec_path.display()));
     }
@@ -150,7 +161,7 @@ impl LightRuntime {
     }
 }
 
-fn base_env(extra: &[String]) -> Vec<(String, String)> {
+pub(crate) fn base_env(extra: &[String]) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = [
         (
             "PATH",
@@ -189,17 +200,27 @@ pub fn resolve_cwd(cwd: Option<&Path>) -> Result<PathBuf, PlatformError> {
     Ok(p)
 }
 
+/// After a command exits, how long to keep collecting output a background child may still be
+/// writing to the same pipes, before returning what arrived.
+const OUTPUT_GRACE: Duration = Duration::from_millis(100);
+
+/// Reads until EOF, or until `stop` fires (the command exited and the grace ran out).
 async fn read_capped(
     mut r: impl AsyncRead + Unpin,
     cap: usize,
     sink: Option<tokio::sync::mpsc::Sender<Chunk>>,
     wrap: fn(Vec<u8>) -> Chunk,
+    mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut truncated = false;
     let mut buf = [0u8; 8192];
     loop {
-        let n = match r.read(&mut buf).await {
+        let read = tokio::select! {
+            r = r.read(&mut buf) => r,
+            _ = stop.wait_for(|s| *s) => break,
+        };
+        let n = match read {
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
@@ -374,17 +395,20 @@ impl Isolator for LightRuntime {
         // pid 1 holds its own copies now; ours would keep the pipes from ever reaching EOF.
         drop((stdin, out_w, err_w));
         let ExecIo { sink, mut signals } = io;
+        let (stop_tx, stop) = tokio::sync::watch::channel(false);
         let out_task = tokio::spawn(read_capped(
             pipe::Receiver::from_owned_fd(out_r)?,
             limits.max_output,
             sink.clone(),
             Chunk::Stdout,
+            stop.clone(),
         ));
         let err_task = tokio::spawn(read_capped(
             pipe::Receiver::from_owned_fd(err_r)?,
             limits.max_output,
             sink,
             Chunk::Stderr,
+            stop,
         ));
         let deadline = tokio::time::sleep(limits.timeout);
         tokio::pin!(deadline);
@@ -393,7 +417,8 @@ impl Isolator for LightRuntime {
         let code = loop {
             tokio::select! {
                 ev = events.recv() => match ev {
-                    Some(FromInit::Started { .. }) => {}
+                    // Output arrives on the pipes in this mode, never as frames.
+                    Some(FromInit::Started { .. }) | Some(FromInit::Output { .. }) => {}
                     Some(FromInit::Failed { failure: f, .. }) => failure = Some(f),
                     Some(FromInit::Exited { code, .. }) => break code,
                     None => {
@@ -412,6 +437,11 @@ impl Isolator for LightRuntime {
                 }
             }
         };
+        // A background child may still hold the pipes; don't wait for it beyond the grace.
+        tokio::spawn(async move {
+            tokio::time::sleep(OUTPUT_GRACE).await;
+            let _ = stop_tx.send(true);
+        });
         let (out, out_trunc) = out_task.await.map_err(driver)?;
         let (err, err_trunc) = err_task.await.map_err(driver)?;
         Ok(ExecOutput {
@@ -491,7 +521,7 @@ impl Isolator for LightRuntime {
                             match ev {
                                 FromInit::Failed { failure, .. } => why = Some(failure.message),
                                 FromInit::Exited { .. } => break,
-                                FromInit::Started { .. } => {}
+                                FromInit::Started { .. } | FromInit::Output { .. } => {}
                             }
                         }
                     })

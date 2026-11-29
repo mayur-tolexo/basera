@@ -332,9 +332,14 @@ To test it:
   `crates/basera-exec/tests/light.rs`.
 - Run `scripts/e2e.sh` against an `AgentClass` that uses your driver.
 
-**Not yet.** `Snapshotter` (checkpoint and restore), `NetPolicy` and `FsPolicy` are defined in
-`basera-platform` but aren't called yet. M6 wires snapshots, and the gVisor driver (M7) is the next
-planned `Isolator`.
+**Two drivers to learn from.**
+- **Light** (`basera-linux/src/light`): host kernel, descriptor-passing zygote.
+- **gVisor** (`basera-linux/src/gvisor`): framed zygote, policy as mounts, and `checkpoint` and
+  `restore` for suspends that keep memory.
+
+Optional trait methods default to `Unsupported`, and a capability flag advertises each: `freeze`
+and `thaw` (`capabilities().freeze`), `checkpoint` and `restore`
+(`capabilities().checkpoint == Checkpoint::Memory`).
 
 ## 7. Add a host probe
 

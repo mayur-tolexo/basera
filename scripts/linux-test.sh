@@ -45,6 +45,17 @@ for l in sys.stdin:
   chmod -R o+rx /work/target/linux && chown -R 1000:1000 /sys/fs/cgroup
   cd /tmp && setpriv --reuid=1000 --regid=1000 --clear-groups env HOME=/tmp "$bin" --nocapture'
 
+echo "== gVisor tier: privileged container, as root, with runsc (skipped without network)"
+run --privileged -e BASERA_TEST_IGNORE_CGROUPS=1 "$image" bash -c '
+  url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+  if ! curl -fsSL -o /tmp/gvisor.tar.zstd "$url/gvisor.tar.zstd" || ! curl -fsSL -o /tmp/gvisor.tar.zstd.sha512 "$url/gvisor.tar.zstd.sha512"; then
+    echo "SKIP: cannot download runsc"; exit 0
+  fi
+  (cd /tmp && sha512sum -c gvisor.tar.zstd.sha512 >/dev/null) || { echo "runsc checksum mismatch"; exit 1; }
+  apt-get update -qq >/dev/null && apt-get install -y -qq zstd >/dev/null
+  mkdir -p /opt/gvisor && tar --zstd -xf /tmp/gvisor.tar.zstd -C /opt/gvisor && cp -r /opt/gvisor/* /usr/local/bin/
+  cargo test -q -p basera-exec --test gvisor -- --test-threads 1'
+
 echo "== doctor: default container (Docker seccomp profile, no extra caps)"
 run "$image" target/linux/debug/basera doctor
 echo "== doctor: privileged container, as root"

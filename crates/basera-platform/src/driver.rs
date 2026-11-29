@@ -239,6 +239,29 @@ pub trait Isolator: Send + Sync {
             hint: "agents are suspended instead",
         })
     }
+    /// Saves the sandbox (files, processes, memory) under `dir` and stops it. Only called when
+    /// `capabilities().checkpoint == Checkpoint::Memory`.
+    async fn checkpoint(&self, _worker: &WorkerId, _dir: &Path) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "checkpoint",
+            platform: "this runtime",
+            hint: "agents are suspended without memory",
+        })
+    }
+    /// Starts a sandbox from a checkpoint written by `checkpoint`.
+    async fn restore(
+        &self,
+        _agent: &AgentRef,
+        _workspace: &Path,
+        _spec: &SandboxSpec,
+        _dir: &Path,
+    ) -> Result<WorkerId, PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "restore",
+            platform: "this runtime",
+            hint: "agents are suspended without memory",
+        })
+    }
     async fn thaw(&self, _worker: &WorkerId) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported {
             what: "freeze",

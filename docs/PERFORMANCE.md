@@ -120,6 +120,28 @@ These are different things, so this is not a like-for-like race.
 - These are Basera's measurements next to Agent Substrate's published claims. Neither was run on
   the other's hardware.
 
+## The gVisor tier
+
+`basera bench --runtime gvisor`, root daemon, same arm64 VM:
+
+| Operation | gVisor p50 | Light p50 |
+|---|---|---|
+| `cold_start` | 35.7 ms | 7.0 ms |
+| `exec` | 3.9 ms | 2.0 ms |
+| `fs_read` / `fs_write` | 0.89 / 1.09 ms | 0.88 / 1.16 ms |
+| `interpreter` (warm) | 1.12 ms | 0.85 ms |
+| `thaw` (after idle) | 8.4 ms (`runsc resume`) | about 4 ms |
+| `resume` from suspend | **36.4 ms, processes and memory restored from a checkpoint** | 7.7 ms, new sandbox, files only |
+| `exec` throughput, 16 callers | 975 calls/s | 3,000+ calls/s |
+| Memory per idle agent | about 21 MiB (Sentry and gofer) | about 250 KiB |
+
+At the runtime level, checkpoint and restore take 33 and 38 ms with 25 MB of interpreter state.
+Restoring 200 MiB of incompressible memory took 77 ms in the RFC's experiment.
+
+Against Agent Substrate's published "restores in under a second", Basera's gVisor tier restores a
+suspended agent with its memory in about 36 ms. The two still differ in scope: one host here, a
+Kubernetes cluster there.
+
 ## Frozen versus suspended
 
 Idle agents are frozen first (ADR-026). The thaw itself costs 0.05 ms. Over the API, a call to a

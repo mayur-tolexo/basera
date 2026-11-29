@@ -268,6 +268,7 @@ fn wire_round_trip() {
         argv: vec!["true".into()],
         env: vec![("PATH".into(), "/usr/bin".into())],
         cwd: "/workspace".into(),
+        stdin: false,
     };
     let text = serde_json::to_string(&spawn).unwrap();
     assert!(text.contains("\"op\":\"spawn\""), "{text}");
@@ -338,4 +339,21 @@ fn wildcard_hosts_narrow_across_layers() {
         "a wildcard does not cover its apex"
     );
     assert!(intersect_ports(&[g("pypi.org")], &[g("*.pypi.org")]).is_empty());
+}
+
+#[test]
+fn frames_round_trip() {
+    let mut buf = vec![];
+    let a = wire::FromInit::Output {
+        id: 3,
+        fd: 1,
+        data: "aGk=".into(),
+    };
+    let b = wire::FromInit::Exited { id: 3, code: 0 };
+    wire::write_frame(&mut buf, &a).unwrap();
+    wire::write_frame(&mut buf, &b).unwrap();
+    let mut r = std::io::Cursor::new(buf);
+    assert_eq!(wire::read_frame::<wire::FromInit>(&mut r).unwrap(), a);
+    assert_eq!(wire::read_frame::<wire::FromInit>(&mut r).unwrap(), b);
+    assert!(wire::read_frame::<wire::FromInit>(&mut r).is_err(), "EOF");
 }

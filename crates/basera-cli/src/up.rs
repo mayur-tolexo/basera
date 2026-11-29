@@ -30,6 +30,9 @@ pub async fn run(
     config.daemon.log_format = LogFormat::Text;
     config.host.owner_tenant = Some(tenant.clone());
     config.light.allow_without_cgroup = allow_without_cgroup;
+    let mut config = config.with_env()?;
+    // The socket and owner are this command's; env overrides elsewhere still apply.
+    config.daemon.socket = socket.clone();
     baserad::logging::init(&config.daemon.log_level, config.daemon.log_format)?;
 
     let report = tokio::task::spawn_blocking(baserad::host::report).await?;
