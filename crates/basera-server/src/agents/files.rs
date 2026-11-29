@@ -76,6 +76,14 @@ pub fn resolve(path: &str, cwd: Option<&str>) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// A workspace-relative path with `/` separators on every OS: the API speaks Linux paths.
+pub fn slash_path(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// The path as the agent sees it, for policy checks and messages.
 pub fn in_sandbox(rel: &Path) -> PathBuf {
     Path::new("/workspace").join(rel)
@@ -140,7 +148,7 @@ pub fn entry(dir: &Dir, rel: &Path) -> Result<Entry> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".".into()),
         kind,
-        path: rel.display().to_string(),
+        path: slash_path(rel),
         size: if meta.is_dir() { 0 } else { meta.len() },
         mode,
         permissions: rwx(mode),
