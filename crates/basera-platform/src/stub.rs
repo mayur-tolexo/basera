@@ -5,7 +5,8 @@ use crate::driver::*;
 use crate::probe::{HostReport, PROBE_NAMES, Probe, ProbeStatus};
 use async_trait::async_trait;
 use basera_core::{Checkpoint, Isolation, PolicyLayers, Tier};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const PLATFORM: &str = std::env::consts::OS;
 
@@ -38,22 +39,39 @@ impl Isolator for StubIsolator {
             isolation: Isolation::TenantBoundary,
             exec: false,
             processes: false,
+            interpreter: false,
+            egress: false,
             checkpoint: Checkpoint::None,
+            unavailable: Some(planned("sandboxes").into()),
         }
     }
-    async fn create(&self, _: &AgentRef, _: &PolicyLayers) -> Result<WorkerId, PlatformError> {
+    async fn create(
+        &self,
+        _: &AgentRef,
+        _: &Path,
+        _: &SandboxSpec,
+    ) -> Result<WorkerId, PlatformError> {
         unsupported("sandboxes")
     }
-    async fn start(&self, _: &WorkerId) -> Result<(), PlatformError> {
+    async fn exec(
+        &self,
+        _: &WorkerId,
+        _: &ExecSpec,
+        _: ExecLimits,
+        _: ExecIo,
+    ) -> Result<ExecOutput, PlatformError> {
         unsupported("sandboxes")
     }
-    async fn exec(&self, _: &WorkerId, _: &ExecSpec) -> Result<ExecOutput, PlatformError> {
+    async fn interpreter_run(
+        &self,
+        _: &WorkerId,
+        _: &str,
+        _: &str,
+        _: Duration,
+    ) -> Result<InterpreterOutput, PlatformError> {
         unsupported("sandboxes")
     }
     async fn stop(&self, _: &WorkerId) -> Result<(), PlatformError> {
-        unsupported("sandboxes")
-    }
-    async fn destroy(&self, _: &WorkerId) -> Result<(), PlatformError> {
         unsupported("sandboxes")
     }
     async fn stats(&self, _: &WorkerId) -> Result<SandboxStats, PlatformError> {
@@ -156,7 +174,7 @@ mod tests {
 
     #[tokio::test]
     async fn stubs_fail_with_unsupported() {
-        let err = StubIsolator.start(&WorkerId("w".into())).await.unwrap_err();
+        let err = StubIsolator.stop(&WorkerId("w".into())).await.unwrap_err();
         assert!(matches!(err, PlatformError::Unsupported { .. }), "{err}");
         let err = StubFsPolicy.scrub(&WorkerId("w".into())).await.unwrap_err();
         assert!(err.to_string().contains(PLATFORM), "{err}");

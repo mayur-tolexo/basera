@@ -1,0 +1,26 @@
+[package]
+name = "basera-exec"
+description = "Basera's policy helper: builds an agent's namespaces, or runs one command under no_new_privs, seccomp and stacked Landlock rulesets."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# Kept deliberately small and synchronous: no async runtime, no network.
+[target.'cfg(target_os = "linux")'.dependencies]
+basera-core.workspace = true
+basera-policy.workspace = true
+landlock = "0.4"
+libc.workspace = true
+seccompiler = "0.5"
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+basera-linux.workspace = true
+basera-platform.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

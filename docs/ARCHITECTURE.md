@@ -3,7 +3,7 @@
 This page describes what exists in the code today. The full design is in
 [RFC-0001](rfcs/0001-core-model.md), and [PLAN.md](PLAN.md) says which milestone adds what.
 
-## Crates (as of M1)
+## Crates (as of M3)
 
 | Crate | Role |
 |---|---|
@@ -56,6 +56,77 @@ written.
 
 **Limits.** Request bodies are capped at 1 MiB. Lists and journals return at most 1000 items per
 page, with a `continue` token for the next page.
+
+## Agents and tools
+
+An agent is a record until something calls one of its tools. Then the agent manager
+(`basera-server/src/agents`) does the following:
+
+1. **Resolves the runtime:** `Agent.spec.class` → `AgentClass` → `RuntimeClass` → a driver. It
+   refuses access-control runtimes (Light) for any tenant but `host.owner_tenant`.
+2. **Builds the policy layers:**
+   - platform: `basera_policy::platform_default()`;
+   - tenant: the tenant's `Policy` named `default`;
+   - agent: `Agent.spec.policy`, or else `AgentClass.spec.policy`.
+3. **Creates the sandbox** on the workspace `state_dir/workspaces/<tenant>/<uid>` and records
+   `Created → Running`, or `Suspended → Resuming → Running`.
+4. **Parks the agent when idle.** After `idleTimeout` without calls, and with no background
+   process running, it stops the sandbox and records `Suspending → Suspended`. The next call
+   resumes it.
+5. **Scrubs on deletion.** It stops the sandbox and removes the workspace, so a recreated agent
+   starts empty.
+
+After a daemon restart, agents that were running are marked suspended, because their sandboxes
+are gone.
+
+The 14 tools are served at `POST /apis/basera.dev/v1alpha1/agents/{name}/tools/{tool}`, and their
+JSON is defined once in `basera_api::tools`.
+
+| Tools | Where they run |
+|---|---|
+| `exec`, `process_*`, `interpreter_run` | Inside the sandbox, through the runtime |
+| `fs_*` | In the daemon, against the workspace through a `cap-std` directory handle (no `..`, absolute or symlink escapes), after a check against the agent's effective policy |
+
+`GET .../tools` lists only what the agent's runtime supports. `exec?stream=true` streams output as
+server-sent events. Every call is journalled as `tool_call` and `tool_result`. A denial Basera
+observes is journalled as `policy_denied`, naming the layer that refused.
+
+## The Light tier
+
+```mermaid
+flowchart LR
+    D["baserad"]:::cp -->|"fd 3: init request"| I["basera-exec --init<br/>pid 1 in new user mnt net pid uts ipc ns"]:::dp
+    D -->|"fd 3: exec request"| E["basera-exec"]:::dp
+    E -->|"setns into the init's namespaces"| C["child"]:::dp
+    C -->|"no_new_privs · seccomp · 3 x Landlock · execve"| P["the program"]:::star
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+**The agent's root** is a tmpfs holding:
+- read-only binds of `/usr`, `/bin`, `/sbin`, `/lib*` and `/etc`;
+- a few devices;
+- a fresh `/proc` and `/tmp`;
+- the workspace at `/workspace`.
+
+Nothing else of the host exists inside: not the daemon's socket, not its state directory, not
+`/home`.
+
+**The network namespace** has only loopback. The way out is the egress gateway (ADR-023). A relay
+on `127.0.0.1:3128` inside the namespace forwards to a per-agent HTTP proxy in the daemon. The
+proxy checks the host against the agent's allowlist, refuses internal addresses, and journals the
+decision. **Commands** run as uid 0 inside the user namespace,
+which maps to the daemon's own uid outside. The seccomp denylist blocks mount, namespace,
+ptrace, BPF and kernel-administration calls.
+
+**Policy layers.** Each layer is one Landlock ruleset, so the kernel computes platform ∩ tenant ∩
+agent. Read grants never imply execute (ADR-021).
+
+**Limits.** When the host delegates a cgroup v2 subtree, each agent gets a leaf with `cpu.max`,
+`memory.max` and `pids.max`. Timeouts kill the program's whole process group.
 
 ## Store
 

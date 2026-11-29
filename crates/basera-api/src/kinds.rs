@@ -102,3 +102,52 @@ mod tests {
         assert_eq!(a.state, DesiredState::Running);
     }
 }
+
+/// A template for agents: which runtime, how much of the machine, and the default agent policy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentClassSpec {
+    /// Name of the RuntimeClass, e.g. `light`.
+    pub runtime_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+    /// The agent layer for agents that do not set their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyLayer>,
+    /// Idle time before an agent is parked, e.g. `10m`. Defaults to 10 minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout: Option<String>,
+    /// Environment for every command, as `KEY=VALUE`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+}
+
+/// A configured sandbox driver. The daemon writes `status` from what the driver reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuntimeClassSpec {
+    /// The driver, e.g. `light`.
+    pub driver: String,
+    /// Refuse to start agents if the kernel's Landlock ABI is lower.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_landlock_abi: Option<u32>,
+}
+
+/// One policy layer. A tenant's layer is its Policy named `default`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PolicySpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs: Option<Vec<basera_core::FsRule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<Vec<basera_core::NetRule>>,
+}
+
+impl From<PolicySpec> for PolicyLayer {
+    fn from(p: PolicySpec) -> Self {
+        PolicyLayer {
+            fs: p.fs,
+            net: p.net,
+        }
+    }
+}

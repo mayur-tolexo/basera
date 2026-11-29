@@ -17,8 +17,8 @@ request wakes it with its files and, on tiers that support it, its memory intact
 
 *Basera* (बसेरा) is the place birds roost for the night and leave in the morning.
 
-> **Status: early development.** Phase 1 targets Linux on a single node. Nothing here is stable
-> yet, including the API (`basera.dev/v1alpha1`).
+> **Status: early development.** The Light tier runs on Linux today; the API (`basera.dev/v1alpha1`)
+> may still change.
 
 ## Concepts
 
@@ -37,28 +37,53 @@ generic API. The design is in [RFC-0001](docs/rfcs/0001-core-model.md).
 
 ## Sandbox tiers
 
-| Tier | Mechanism | Boundary | Phase 1 |
+Every tier runs any Linux program, so agents can use whatever language or tool the task needs.
+
+| Tier | Mechanism | Boundary | Status |
 |---|---|---|---|
-| Light | Landlock + seccomp + cgroups v2 + namespaces, no root | Access control on the host kernel. **Single tenant only.** | Building |
-| Tier 0 | Wasmtime + V8 isolates | Strong default deny, limited tool surface ([findings](poc/FINDINGS.md)) | Interface only |
-| Tier 1 | gVisor (`runsc`) | Tenant boundary | Building |
-| Tier 2 | microVM | Tenant boundary, full OS, GPU | Interface only |
+| Light | Landlock + seccomp + cgroups v2 + namespaces, no root | Access control on the host kernel. **Single tenant only.** | Available |
+| gVisor | `runsc` user-space kernel | Tenant boundary for untrusted, multi-tenant use | Planned (M6) |
+| microVM | Firecracker / Cloud Hypervisor | Strongest isolation, full OS, GPU | Interface only |
 
 ## Try it
 
+On Linux (kernel 5.13+ with unprivileged user namespaces; no root needed):
+
 ```sh
 cargo build --release
-export BASERA_SOCKET=/tmp/basera/basera.sock
-BASERA_DAEMON__SOCKET=$BASERA_SOCKET BASERA_DAEMON__STATE_DIR=/tmp/basera/state \
-BASERA_HOST__OWNER_TENANT=me ./target/release/baserad &
-
-./target/release/basera doctor            # what this host supports
-./target/release/basera apply -f agent.yaml
-./target/release/basera get agents
-./target/release/basera events researcher --follow
+export PATH="$PWD/target/release:$PATH"
+basera up                      # keep this running; state lives in ~/.basera
 ```
 
-with `agent.yaml`:
+In another terminal:
+
+```sh
+basera exec demo -- sh -c 'echo hello from $(hostname); uname -r'
+basera exec demo -- python3 -c 'import sys; print(sys.version)'
+basera cp app.c demo:app.c && basera exec demo -- sh -c 'cc -o app app.c && ./app'
+basera python demo -c 'x = 41'
+basera python demo -c 'x + 1'                       # 42: the interpreter keeps state
+basera start demo -- python3 -m http.server 8000    # background process
+basera ps demo
+basera events demo                                  # everything the agent did
+```
+
+The agent `demo` is created on first use from the `default` class. Its files persist in
+`/workspace` between calls. It parks itself after 10 idle minutes and wakes on the next call.
+
+### Give Claude Code (or any MCP client) a sandbox
+
+```sh
+claude mcp add basera -- basera mcp --agent my-project
+```
+
+The agent gets the 14 tools: `exec`, `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`,
+`fs_remove`, `fs_move`, `process_start`, `process_get`, `process_list`, `process_logs`,
+`process_kill` and `interpreter_run`. Every call runs inside the sandbox and is journalled.
+
+### Let an agent reach the internet, safely
+
+Agents start with no network. Grant hosts in the agent's (or its class's) policy:
 
 ```yaml
 apiVersion: basera.dev/v1alpha1
@@ -66,26 +91,49 @@ kind: Agent
 metadata:
   name: researcher
 spec:
-  class: python-dev
+  class: default
   policy:
     net:
-      - {proto: tcp, port: 443, host: api.github.com}
+      - {proto: tcp, port: 443, host: pypi.org}
+      - {proto: tcp, port: 443, host: "*.pythonhosted.org"}
+      - {proto: tcp, port: 443, host: "*.github.com"}
 ```
 
-```text
-$ basera get agents
-NAME                             PHASE        GENERATION RESOURCE-VERSION
-researcher                       Created      1          1
-$ basera events researcher
-  SEQ  AT                        TYPE       PRINCIPAL        DETAIL
-    1  2026-11-29T10:54:37.395Z  applied    local:501        phase=Created
+```sh
+basera apply -f researcher.yaml
+basera exec researcher -- pip download requests     # allowed
+basera exec researcher -- curl https://example.com  # 403 from the gateway
+basera events researcher | grep net_                # every decision, recorded
 ```
 
-Sandboxes arrive in M2. Today an agent is a validated, journalled record whose lifecycle is enforced.
+Tools such as curl, pip, npm, git, Python, Go and Node pick up the gateway on their own through
+the standard proxy variables. Loopback, private and link-local addresses (including cloud
+metadata) are refused even if listed.
 
-`basera doctor` reports the kernel, the Landlock ABI, seccomp, cgroup v2 delegation, user and
-network namespaces, runsc and checkpoint support, KVM and eBPF. Every answer comes from a real
-syscall, not from the kernel version.
+### Call it from any language
+
+Each tool is one HTTP endpoint on the daemon's socket:
+
+```sh
+curl --unix-socket ~/.basera/run/basera.sock \
+  -X POST http://basera/apis/basera.dev/v1alpha1/agents/demo/tools/exec \
+  -d '{"program": "node", "args": ["-e", "console.log(6 * 7)"]}'
+# {"stdout":"42\n","stderr":"","exit_code":0,"truncated":false}
+```
+
+### What the sandbox enforces
+
+| | |
+|---|---|
+| Files | Only `/workspace` is writable. System directories are read-only, and the rest of the host (your home, the daemon's socket and state) does not exist inside. |
+| Policy | Three stacked Landlock rulesets (platform, tenant, agent). A later layer can only narrow an earlier one. |
+| Network | A private network namespace. The only way out is the egress gateway, which allows the hosts the policy lists and refuses internal addresses such as cloud metadata. |
+| Syscalls | `no_new_privs`, plus a seccomp filter that blocks mount, namespace, ptrace, BPF and kernel-admin calls. |
+| Resources | cgroup v2 CPU, memory and pid limits when the host delegates a cgroup. |
+| Audit | Every tool call, file write, process and denial goes in the journal (`basera events`). |
+
+Measured in a Linux VM: **7.5 ms** to create a sandbox and run the first command, and **3.1 ms**
+per command after that.
 
 ### Add your own kind
 

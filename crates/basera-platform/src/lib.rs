@@ -2,12 +2,14 @@
 //! traits here; each OS crate implements them, and [`stub`] covers the rest.
 
 pub mod driver;
+pub mod kernel;
 pub mod probe;
 pub mod stub;
 
 pub use driver::{
-    AgentRef, ExecOutput, ExecSpec, FsPolicy, FsPolicyCapabilities, Isolator, NetPolicy,
-    NetPolicyCapabilities, PlatformError, RuntimeCapabilities, SandboxStats, SnapshotRef,
-    Snapshotter, WorkerId,
+    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, FsPolicy, FsPolicyCapabilities,
+    InterpreterError, InterpreterOutput, Isolator, NetPolicy, NetPolicyCapabilities, PlatformError,
+    ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure, Signal,
+    SnapshotRef, Snapshotter, WorkerId,
 };
 pub use probe::{HostReport, Probe, ProbeStatus};

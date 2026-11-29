@@ -1,0 +1,780 @@
+//! Runs agents: starts an agent's sandbox on first use, parks it when idle, scrubs it when it is
+//! deleted, and records every lifecycle change in the agent's status and journal.
+//!
+//! There is no warm pool for the Light tier: starting a sandbox measured 7.5 ms p50, so an
+//! agent is started on demand by the first call that needs it (RFC-0001 F5's "claim a worker"
+//! collapses to "create one").
+
+pub mod egress;
+pub mod files;
+pub mod procs;
+pub mod tools;
+
+use crate::error::ApiErr;
+use crate::handlers::check_phase;
+use axum::http::StatusCode;
+use basera_api::{
+    AgentClassSpec, AgentSpec, AgentStatus, GROUP, Object, PolicySpec, Resources, RuntimeClassSpec,
+};
+use basera_core::{AgentName, DesiredState, Isolation, Phase, PolicyLayer, PolicyLayers, TenantId};
+use basera_platform::{AgentRef, Isolator, ResourceLimits, SandboxSpec, WorkerId};
+use basera_policy::{Layer, Layers};
+use basera_store::{EVENT_APPLIED, EVENT_DELETED, Key, NewEvent, Store};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const AGENT: &str = "Agent";
+pub const CONTROLLER: &str = "controller";
+pub const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+pub struct AgentsConfig {
+    pub state_dir: PathBuf,
+    /// The only tenant allowed on access-control runtimes (F10).
+    pub owner_tenant: Option<TenantId>,
+    /// Drivers by name, as `RuntimeClass.spec.driver` refers to them.
+    pub runtimes: HashMap<String, Arc<dyn Isolator>>,
+    pub reap_every: Duration,
+    pub default_idle: Duration,
+}
+
+impl std::fmt::Debug for AgentsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentsConfig")
+            .field("state_dir", &self.state_dir)
+            .field("runtimes", &self.runtimes.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// A running agent.
+pub struct Live {
+    pub uid: String,
+    pub tenant: String,
+    pub name: String,
+    pub runtime: Arc<dyn Isolator>,
+    pub worker: WorkerId,
+    pub layers: Layers,
+    pub effective: Layer,
+    pub workspace: PathBuf,
+    pub env: Vec<String>,
+    pub procs: procs::Table,
+    /// Stops with the agent: dropping it closes the agent's only way out.
+    _gateway: Option<egress::Gateway>,
+    idle: Duration,
+    last_used: Mutex<Instant>,
+    inflight: AtomicUsize,
+    generations: Mutex<HashMap<String, u64>>,
+}
+
+impl std::fmt::Debug for Live {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Live")
+            .field("tenant", &self.tenant)
+            .field("name", &self.name)
+            .field("worker", &self.worker)
+            .finish()
+    }
+}
+
+/// Keeps an agent from being parked while a call is in flight.
+#[derive(Debug)]
+pub struct Busy<'a>(&'a Live);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Live {
+    fn touch(&self) {
+        if let Ok(mut t) = self.last_used.lock() {
+            *t = Instant::now();
+        }
+    }
+
+    pub fn busy(&self) -> Busy<'_> {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        self.touch();
+        Busy(self)
+    }
+
+    fn idle_for(&self) -> Duration {
+        self.last_used
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or_default()
+    }
+
+    /// Interpreter generation for a context; bumped whenever its state is lost.
+    pub fn generation(&self, context: &str, reset: bool) -> u64 {
+        let Ok(mut g) = self.generations.lock() else {
+            return 1;
+        };
+        let e = g.entry(context.to_owned()).or_insert(1);
+        if reset {
+            *e += 1;
+        }
+        *e
+    }
+}
+
+/// Appends one journal entry for an agent identified by the server, never by a caller.
+async fn append(
+    store: &Arc<Store>,
+    tenant: &str,
+    name: &str,
+    uid: &str,
+    event_type: &'static str,
+    principal: &str,
+    payload: Value,
+) {
+    let (store, t, n, u, p) = (
+        store.clone(),
+        tenant.to_owned(),
+        name.to_owned(),
+        uid.to_owned(),
+        principal.to_owned(),
+    );
+    let r = tokio::task::spawn_blocking(move || {
+        store.append(NewEvent {
+            key: Key {
+                tenant: &t,
+                group: GROUP,
+                kind: AGENT,
+                name: &n,
+            },
+            uid: &u,
+            event_type,
+            principal: &p,
+            payload: &payload,
+        })
+    })
+    .await;
+    match r {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(agent = %name, error = %e, "journal append failed"),
+        Err(e) => tracing::warn!(agent = %name, error = %e, "journal task failed"),
+    }
+}
+
+pub struct AgentManager {
+    store: Arc<Store>,
+    cfg: AgentsConfig,
+    live: Mutex<HashMap<String, Arc<Live>>>,
+    starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl std::fmt::Debug for AgentManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentManager")
+            .field("cfg", &self.cfg)
+            .finish()
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, ApiErr> + Send + 'static,
+) -> Result<T, ApiErr> {
+    tokio::task::spawn_blocking(f).await?
+}
+
+/// `500m`, `2`, `1.5` CPUs as millicores.
+pub fn parse_cpu(s: &str) -> Option<u64> {
+    if let Some(m) = s.strip_suffix('m') {
+        return m.parse().ok();
+    }
+    s.parse::<f64>()
+        .ok()
+        .filter(|v| *v > 0.0)
+        .map(|v| (v * 1000.0).round() as u64)
+}
+
+/// `512Mi`, `1Gi`, `2G`, `1048576` as bytes.
+pub fn parse_memory(s: &str) -> Option<u64> {
+    let units: [(&str, u64); 8] = [
+        ("Ki", 1 << 10),
+        ("Mi", 1 << 20),
+        ("Gi", 1 << 30),
+        ("Ti", 1 << 40),
+        ("K", 1000),
+        ("M", 1_000_000),
+        ("G", 1_000_000_000),
+        ("T", 1_000_000_000_000),
+    ];
+    for (u, mult) in units {
+        if let Some(n) = s.strip_suffix(u) {
+            return n.parse::<u64>().ok().and_then(|n| n.checked_mul(mult));
+        }
+    }
+    s.parse().ok()
+}
+
+/// `30s`, `10m`, `1h`, or plain seconds.
+pub fn parse_duration(s: &str) -> Option<Duration> {
+    let (n, mult) = match s.chars().last()? {
+        's' => (&s[..s.len() - 1], 1),
+        'm' => (&s[..s.len() - 1], 60),
+        'h' => (&s[..s.len() - 1], 3600),
+        _ => (s, 1),
+    };
+    n.parse::<u64>().ok().map(|n| Duration::from_secs(n * mult))
+}
+
+fn limits(class: Option<&Resources>, agent: Option<&Resources>) -> Result<ResourceLimits, ApiErr> {
+    let cpu = agent
+        .and_then(|r| r.cpu.as_deref())
+        .or(class.and_then(|r| r.cpu.as_deref()));
+    let mem = agent
+        .and_then(|r| r.memory.as_deref())
+        .or(class.and_then(|r| r.memory.as_deref()));
+    let bad = |what: &str, v: &str| ApiErr::invalid(format!("cannot parse {what} {v:?}"), vec![]);
+    let cpu_millis = cpu
+        .map(|c| parse_cpu(c).ok_or_else(|| bad("cpu", c)))
+        .transpose()?;
+    let memory_bytes = mem
+        .map(|m| parse_memory(m).ok_or_else(|| bad("memory", m)))
+        .transpose()?;
+    // Any limit brings a pid limit too, so a fork bomb hits the cgroup, not the host.
+    let pids = (cpu_millis.is_some() || memory_bytes.is_some()).then_some(4096);
+    Ok(ResourceLimits {
+        cpu_millis,
+        memory_bytes,
+        pids,
+    })
+}
+
+impl AgentManager {
+    pub fn new(store: Arc<Store>, cfg: AgentsConfig) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            cfg,
+            live: Mutex::default(),
+            starting: Mutex::default(),
+        })
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    fn get_live(&self, uid: &str) -> Option<Arc<Live>> {
+        self.live.lock().ok()?.get(uid).cloned()
+    }
+
+    async fn get(&self, tenant: &str, kind: &str, name: &str) -> Result<Option<Object>, ApiErr> {
+        let (store, t, k, n) = (
+            self.store.clone(),
+            tenant.to_owned(),
+            kind.to_owned(),
+            name.to_owned(),
+        );
+        blocking(move || {
+            Ok(store.get(Key {
+                tenant: &t,
+                group: GROUP,
+                kind: &k,
+                name: &n,
+            })?)
+        })
+        .await
+    }
+
+    /// The runtime an agent would run on, without starting it.
+    pub async fn runtime_for(
+        &self,
+        tenant: &str,
+        agent: &Object,
+    ) -> Result<(Arc<dyn Isolator>, AgentClassSpec, RuntimeClassSpec), ApiErr> {
+        let spec: AgentSpec =
+            serde_json::from_value(agent.spec.clone()).map_err(ApiErr::internal)?;
+        let class = self
+            .get(tenant, "AgentClass", &spec.class)
+            .await?
+            .ok_or_else(|| {
+                ApiErr::invalid(
+                    format!("agent class {:?} does not exist", spec.class),
+                    vec![],
+                )
+            })?;
+        let class: AgentClassSpec = serde_json::from_value(class.spec).map_err(ApiErr::internal)?;
+        let rc = self
+            .get("", "RuntimeClass", &class.runtime_class)
+            .await?
+            .ok_or_else(|| {
+                ApiErr::invalid(
+                    format!("runtime class {:?} does not exist", class.runtime_class),
+                    vec![],
+                )
+            })?;
+        let rc: RuntimeClassSpec = serde_json::from_value(rc.spec).map_err(ApiErr::internal)?;
+        let runtime = self.cfg.runtimes.get(&rc.driver).cloned().ok_or_else(|| {
+            ApiErr::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "runtime_unavailable",
+                format!("no driver {:?} in this daemon", rc.driver),
+            )
+        })?;
+        Ok((runtime, class, rc))
+    }
+
+    /// The running agent, starting its sandbox if needed (Created or Suspended → Running).
+    pub async fn live(&self, tenant: &str, name: &str) -> Result<Arc<Live>, ApiErr> {
+        let agent = self
+            .get(tenant, AGENT, name)
+            .await?
+            .ok_or_else(|| ApiErr::not_found(format!("agent {name} not found")))?;
+        let uid = agent.metadata.uid.clone().unwrap_or_default();
+        let spec: AgentSpec =
+            serde_json::from_value(agent.spec.clone()).map_err(ApiErr::internal)?;
+        if spec.state == DesiredState::Suspended {
+            return Err(ApiErr::new(
+                StatusCode::CONFLICT,
+                "agent_suspended",
+                format!("agent {name} is suspended by its owner; set spec.state to Running"),
+            ));
+        }
+        if let Some(l) = self.get_live(&uid) {
+            return Ok(l);
+        }
+        let gate = {
+            let mut s = self
+                .starting
+                .lock()
+                .map_err(|_| ApiErr::internal("lock poisoned"))?;
+            s.entry(uid.clone()).or_default().clone()
+        };
+        let _g = gate.lock().await;
+        if let Some(l) = self.get_live(&uid) {
+            return Ok(l);
+        }
+        self.start(tenant, agent, spec).await
+    }
+
+    async fn start(
+        &self,
+        tenant: &str,
+        agent: Object,
+        spec: AgentSpec,
+    ) -> Result<Arc<Live>, ApiErr> {
+        let name = agent.metadata.name.clone();
+        let uid = agent.metadata.uid.clone().unwrap_or_default();
+        let (runtime, class, rc) = self.runtime_for(tenant, &agent).await?;
+        let caps = runtime.capabilities();
+        if let Some(why) = caps.unavailable {
+            return Err(ApiErr::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "runtime_unavailable",
+                format!("runtime {:?} cannot run on this host: {why}", rc.driver),
+            ));
+        }
+        if caps.isolation == Isolation::AccessControl
+            && self.cfg.owner_tenant.as_ref().map(|t| t.as_str()) != Some(tenant)
+        {
+            return Err(ApiErr::forbidden(
+                "single_tenant_runtime",
+                format!(
+                    "runtime {:?} shares the host kernel and serves only the host owner's tenant",
+                    rc.driver
+                ),
+            ));
+        }
+        let tenant_layer: PolicyLayer = match self.get(tenant, "Policy", "default").await? {
+            Some(p) => serde_json::from_value::<PolicySpec>(p.spec)
+                .map_err(ApiErr::internal)?
+                .into(),
+            None => PolicyLayer::default(),
+        };
+        let agent_layer = spec
+            .policy
+            .clone()
+            .or(class.policy.clone())
+            .unwrap_or_default();
+        let layers = basera_policy::validate(&PolicyLayers {
+            platform: basera_policy::platform_default(),
+            tenant: tenant_layer,
+            agent: agent_layer,
+        })
+        .map_err(|e| ApiErr::invalid("invalid policy", vec![e.to_string()]))?;
+        let effective = basera_policy::effective(&layers);
+        let wants_ports = effective.net.as_ref().is_some_and(|n| !n.is_empty())
+            || layers.iter().any(|(_, l)| l.net.is_some());
+        let min_abi = rc
+            .min_landlock_abi
+            .unwrap_or(1)
+            .max(if wants_ports { 4 } else { 1 });
+        let resources = limits(class.resources.as_ref(), spec.resources.as_ref())?;
+        let idle = spec
+            .idle_timeout
+            .as_deref()
+            .or(class.idle_timeout.as_deref())
+            .and_then(parse_duration)
+            .unwrap_or(self.cfg.default_idle);
+
+        let mut env = class.env.clone();
+        let gateway = if caps.egress {
+            let net = effective.net.clone();
+            let policy: egress::Policy = Arc::new(move |host: &str, port: u16| {
+                basera_policy::egress_allowed(&net, host, port)
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<egress::Decision>(256);
+            let gw = egress::start(egress::socket_path(&self.cfg.state_dir, &uid), policy, tx)
+                .map_err(ApiErr::internal)?;
+            let (store, t, n, u) = (
+                self.store.clone(),
+                tenant.to_owned(),
+                name.clone(),
+                uid.clone(),
+            );
+            tokio::spawn(async move {
+                while let Some(d) = rx.recv().await {
+                    let payload = json!({"host": d.host, "port": d.port, "allowed": d.allowed, "reason": d.reason});
+                    let kind = if d.allowed {
+                        "net_allowed"
+                    } else {
+                        "net_denied"
+                    };
+                    append(&store, &t, &n, &u, kind, "egress", payload).await;
+                }
+            });
+            let proxy = format!(
+                "http://127.0.0.1:{}",
+                basera_policy::wire::EGRESS_PROXY_PORT
+            );
+            for k in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                env.push(format!("{k}={proxy}"));
+            }
+            env.push("NO_PROXY=localhost,127.0.0.1,::1".into());
+            env.push("no_proxy=localhost,127.0.0.1,::1".into());
+            // Node's fetch ignores the proxy variables unless told to honour them.
+            env.push("NODE_USE_ENV_PROXY=1".into());
+            Some(gw)
+        } else {
+            None
+        };
+
+        let workspace = self
+            .cfg
+            .state_dir
+            .join("workspaces")
+            .join(tenant)
+            .join(&uid);
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&workspace).map_err(ApiErr::internal)?;
+
+        let from: Phase =
+            serde_json::from_value(agent.status["phase"].clone()).unwrap_or(Phase::Created);
+        if matches!(from, Phase::Suspended | Phase::Failed) {
+            self.set_phase(tenant, &name, Phase::Resuming, None, None)
+                .await;
+        }
+        let agent_ref = AgentRef {
+            tenant: TenantId::new(tenant).map_err(ApiErr::internal)?,
+            name: AgentName::new(&name).map_err(ApiErr::internal)?,
+            uid: uid.clone(),
+        };
+        let sandbox = SandboxSpec {
+            layers: layers.clone(),
+            resources,
+            min_landlock_abi: min_abi,
+            egress_socket: gateway.as_ref().map(|g| g.socket.clone()),
+        };
+        // A sandbox that cannot start must fail the call, not hang it.
+        let created = tokio::time::timeout(
+            START_TIMEOUT,
+            runtime.create(&agent_ref, &workspace, &sandbox),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(basera_platform::PlatformError::Timeout(format!(
+                "the sandbox did not start within {}s",
+                START_TIMEOUT.as_secs()
+            )))
+        });
+        let worker = match created {
+            Ok(w) => w,
+            Err(e) => {
+                self.set_phase(tenant, &name, Phase::Failed, None, Some(e.to_string()))
+                    .await;
+                return Err(ApiErr::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "start_failed",
+                    e.to_string(),
+                ));
+            }
+        };
+        let live = Arc::new(Live {
+            uid: uid.clone(),
+            tenant: tenant.to_owned(),
+            name: name.clone(),
+            runtime,
+            worker: worker.clone(),
+            layers,
+            effective,
+            workspace,
+            env,
+            procs: procs::Table::default(),
+            _gateway: gateway,
+            idle,
+            last_used: Mutex::new(Instant::now()),
+            inflight: AtomicUsize::new(0),
+            generations: Mutex::default(),
+        });
+        self.live
+            .lock()
+            .map_err(|_| ApiErr::internal("lock poisoned"))?
+            .insert(uid, live.clone());
+        self.set_phase(tenant, &name, Phase::Running, Some(worker.0), None)
+            .await;
+        Ok(live)
+    }
+
+    async fn set_phase(
+        &self,
+        tenant: &str,
+        name: &str,
+        phase: Phase,
+        worker: Option<String>,
+        message: Option<String>,
+    ) {
+        let status = AgentStatus {
+            phase,
+            worker,
+            snapshot: None,
+            message,
+        };
+        let Ok(value) = serde_json::to_value(status) else {
+            return;
+        };
+        let (store, t, n) = (self.store.clone(), tenant.to_owned(), name.to_owned());
+        let r = tokio::task::spawn_blocking(move || {
+            store.update_status(
+                Key {
+                    tenant: &t,
+                    group: GROUP,
+                    kind: AGENT,
+                    name: &n,
+                },
+                value,
+                None,
+                CONTROLLER,
+                check_phase,
+            )
+        })
+        .await;
+        match r {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(agent = %name, ?phase, error = %e, "status update refused")
+            }
+            Err(e) => tracing::warn!(agent = %name, error = %e, "status update task failed"),
+        }
+    }
+
+    /// Appends to an agent's journal. The uid comes from the running agent, never a caller.
+    pub async fn journal(
+        &self,
+        live: &Live,
+        event_type: &'static str,
+        principal: &str,
+        payload: Value,
+    ) {
+        append(
+            &self.store,
+            &live.tenant,
+            &live.name,
+            &live.uid,
+            event_type,
+            principal,
+            payload,
+        )
+        .await;
+    }
+
+    /// Stops a running agent's sandbox and records Running → Suspending → Suspended.
+    pub async fn suspend(&self, uid: &str, reason: &str) {
+        let live = self.live.lock().ok().and_then(|mut l| l.remove(uid));
+        let Some(live) = live else { return };
+        self.set_phase(
+            &live.tenant,
+            &live.name,
+            Phase::Suspending,
+            None,
+            Some(reason.into()),
+        )
+        .await;
+        for p in live.procs.all() {
+            p.finish(procs::State::Killed, None);
+        }
+        if let Err(e) = live.runtime.stop(&live.worker).await {
+            tracing::warn!(agent = %live.name, error = %e, "stop failed");
+        }
+        self.set_phase(
+            &live.tenant,
+            &live.name,
+            Phase::Suspended,
+            None,
+            Some(reason.into()),
+        )
+        .await;
+        self.journal(
+            &live,
+            "lifecycle",
+            CONTROLLER,
+            json!({"phase": "Suspended", "reason": reason}),
+        )
+        .await;
+    }
+
+    /// After deletion: stop the sandbox and remove the workspace, so nothing of the agent is left
+    /// for the next one.
+    async fn scrub(&self, tenant: &str, uid: &str) {
+        let live = self.live.lock().ok().and_then(|mut l| l.remove(uid));
+        if let Some(live) = live
+            && let Err(e) = live.runtime.stop(&live.worker).await
+        {
+            tracing::warn!(agent = %live.name, error = %e, "stop failed");
+        }
+        let ws = self.cfg.state_dir.join("workspaces").join(tenant).join(uid);
+        if ws.exists()
+            && let Err(e) = std::fs::remove_dir_all(&ws)
+        {
+            tracing::warn!(workspace = %ws.display(), error = %e, "could not scrub workspace");
+        }
+        if let Ok(mut s) = self.starting.lock() {
+            s.remove(uid);
+        }
+    }
+
+    /// Agents that were running when the daemon stopped have lost their sandboxes.
+    pub async fn recover(&self) {
+        let store = self.store.clone();
+        let Ok(Ok(agents)) =
+            tokio::task::spawn_blocking(move || store.list_kind(GROUP, AGENT)).await
+        else {
+            return;
+        };
+        for a in agents {
+            let tenant = a.metadata.tenant.clone().unwrap_or_default();
+            let phase: Phase =
+                serde_json::from_value(a.status["phase"].clone()).unwrap_or(Phase::Created);
+            let msg = Some("the daemon restarted".to_string());
+            match phase {
+                Phase::Running => {
+                    self.set_phase(
+                        &tenant,
+                        &a.metadata.name,
+                        Phase::Suspending,
+                        None,
+                        msg.clone(),
+                    )
+                    .await;
+                    self.set_phase(&tenant, &a.metadata.name, Phase::Suspended, None, msg)
+                        .await;
+                }
+                Phase::Suspending => {
+                    self.set_phase(&tenant, &a.metadata.name, Phase::Suspended, None, msg)
+                        .await
+                }
+                Phase::Resuming => {
+                    self.set_phase(&tenant, &a.metadata.name, Phase::Failed, None, msg)
+                        .await
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Parks idle agents and reacts to deletions and owner suspends.
+    pub fn run_background(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(me.cfg.reap_every);
+            loop {
+                tick.tick().await;
+                let idle: Vec<String> = me
+                    .live
+                    .lock()
+                    .map(|l| {
+                        l.values()
+                            .filter(|a| {
+                                a.inflight.load(Ordering::SeqCst) == 0
+                                    && a.procs.running() == 0
+                                    && a.idle_for() >= a.idle
+                            })
+                            .map(|a| a.uid.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for uid in idle {
+                    me.suspend(&uid, "idle").await;
+                }
+            }
+        });
+        let me = self.clone();
+        let mut events = self.store.subscribe();
+        tokio::spawn(async move {
+            loop {
+                let e = match events.recv().await {
+                    Ok(e) => e,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
+                if e.group != GROUP || e.kind != AGENT {
+                    continue;
+                }
+                match e.event_type.as_str() {
+                    EVENT_DELETED => me.scrub(&e.tenant, &e.uid).await,
+                    EVENT_APPLIED
+                        if e.payload["spec"]["state"] == "Suspended"
+                            && me.get_live(&e.uid).is_some() =>
+                    {
+                        me.suspend(&e.uid, "suspended by owner").await
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    pub fn running(&self) -> usize {
+        self.live.lock().map(|l| l.len()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsing() {
+        assert_eq!(parse_cpu("500m"), Some(500));
+        assert_eq!(parse_cpu("2"), Some(2000));
+        assert_eq!(parse_cpu("1.5"), Some(1500));
+        assert_eq!(parse_cpu("x"), None);
+        assert_eq!(parse_memory("512Mi"), Some(512 << 20));
+        assert_eq!(parse_memory("1G"), Some(1_000_000_000));
+        assert_eq!(parse_memory("4096"), Some(4096));
+        assert_eq!(parse_memory("lots"), None);
+        assert_eq!(parse_duration("10m"), Some(Duration::from_secs(600)));
+        assert_eq!(parse_duration("45"), Some(Duration::from_secs(45)));
+        assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
+        assert_eq!(parse_duration("soon"), None);
+    }
+}

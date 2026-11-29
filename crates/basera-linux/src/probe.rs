@@ -217,25 +217,104 @@ fn unshare_in_child(flags: libc::c_int) -> io::Result<i32> {
 fn apparmor_userns_note() -> String {
     match std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") {
         Ok(v) if v.trim() == "1" => {
-            "; AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1)".into()
+            "; AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns=1): install Basera's AppArmor profile or set that sysctl to 0".into()
         }
         _ => String::new(),
     }
 }
 
+/// Creates a user namespace and maps our uid in it, in a forked child. Creating it is not
+/// enough: Ubuntu's AppArmor lets unshare succeed but strips the new namespace's capabilities,
+/// so the uid map write is what actually proves user namespaces are usable.
+fn userns_child(also: libc::c_int) -> io::Result<i32> {
+    // SAFETY: plain getters, read before forking.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    // SAFETY: the child only makes raw syscalls and _exit; it allocates nothing.
+    unsafe {
+        match libc::fork() {
+            -1 => Err(io::Error::last_os_error()),
+            0 => {
+                let code = if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                    errno()
+                } else {
+                    let write = |path: &[u8], data: &[u8]| -> bool {
+                        let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY);
+                        if fd < 0 {
+                            return false;
+                        }
+                        let ok = libc::write(fd, data.as_ptr().cast(), data.len())
+                            == data.len() as isize;
+                        libc::close(fd);
+                        ok
+                    };
+                    let mut uid_map = [0u8; 32];
+                    let mut gid_map = [0u8; 32];
+                    let u = fmt_map(&mut uid_map, uid);
+                    let g = fmt_map(&mut gid_map, gid);
+                    if !write(b"/proc/self/setgroups\0", b"deny")
+                        || !write(b"/proc/self/uid_map\0", u)
+                        || !write(b"/proc/self/gid_map\0", g)
+                    {
+                        libc::EPERM
+                    } else if also != 0 && libc::unshare(also) != 0 {
+                        errno()
+                    } else {
+                        0
+                    }
+                };
+                libc::_exit(code)
+            }
+            pid => {
+                let mut status = 0;
+                if libc::waitpid(pid, &mut status, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    -1
+                })
+            }
+        }
+    }
+}
+
+/// "0 <id> 1" without allocating, for use between fork and exit.
+fn fmt_map(buf: &mut [u8; 32], id: u32) -> &[u8] {
+    let mut digits = [0u8; 10];
+    let mut n = id;
+    let mut len = 0;
+    loop {
+        digits[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf[0] = b'0';
+    buf[1] = b' ';
+    for i in 0..len {
+        buf[2 + i] = digits[len - 1 - i];
+    }
+    buf[2 + len] = b' ';
+    buf[3 + len] = b'1';
+    &buf[..4 + len]
+}
+
 fn user_namespaces(root: bool) -> Probe {
     let how = if root { "as root" } else { "unprivileged" };
-    match unshare_in_child(libc::CLONE_NEWUSER) {
+    match userns_child(0) {
         Ok(0) => Probe::new(
             "user-namespaces",
             ProbeStatus::Ok,
-            format!("unshare(CLONE_NEWUSER) works {how}"),
+            format!("created and mapped a user namespace {how}"),
         ),
         Ok(e) => Probe::new(
             "user-namespaces",
             ProbeStatus::Disabled,
             format!(
-                "unshare(CLONE_NEWUSER) {how} failed: {}{}",
+                "cannot create and map a user namespace {how}: {}{}",
                 io::Error::from_raw_os_error(e),
                 apparmor_userns_note()
             ),
@@ -249,17 +328,18 @@ fn user_namespaces(root: bool) -> Probe {
 }
 
 fn network_namespaces(root: bool) -> Probe {
-    let flags = if root {
-        libc::CLONE_NEWNET
-    } else {
-        libc::CLONE_NEWUSER | libc::CLONE_NEWNET
-    };
+    let flags = libc::CLONE_NEWNET;
     let how = if root {
         "as root"
     } else {
         "inside a user namespace"
     };
-    match unshare_in_child(flags) {
+    let result = if root {
+        unshare_in_child(flags)
+    } else {
+        userns_child(flags)
+    };
+    match result {
         Ok(0) => Probe::new(
             "network-namespaces",
             ProbeStatus::Ok,
@@ -417,5 +497,16 @@ mod tests {
             assert!(r.probe(n).is_some(), "missing probe {n}");
         }
         assert_eq!(r.probes.len(), PROBE_NAMES.len());
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    #[test]
+    fn formats_id_maps() {
+        let mut b = [0u8; 32];
+        assert_eq!(super::fmt_map(&mut b, 1000), b"0 1000 1");
+        assert_eq!(super::fmt_map(&mut b, 0), b"0 0 1");
+        assert_eq!(super::fmt_map(&mut b, 4294967295), b"0 4294967295 1");
     }
 }

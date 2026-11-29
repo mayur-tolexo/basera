@@ -1,0 +1,477 @@
+//! The egress gateway: an HTTP proxy per agent, reached from inside the sandbox through a Unix
+//! socket bind-mounted into its root. It is the agent's only way out, since the network
+//! namespace has no route.
+//!
+//! - `CONNECT host:port` (HTTPS and anything else tunnelled) and absolute-URI HTTP requests are
+//!   checked against the agent's host allowlist before any connection is made.
+//! - Destinations that resolve to loopback, link-local (cloud metadata), private or other
+//!   internal addresses are refused even when allowlisted, and the gateway connects to the
+//!   exact address it checked, so DNS cannot be used to swap in another one.
+//! - Each plain-HTTP connection carries one request, so keep-alive cannot reach a second host
+//!   unchecked.
+
+use std::net::IpAddr;
+#[cfg(unix)]
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
+use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::sync::mpsc;
+
+#[cfg(unix)]
+const MAX_HEAD: usize = 16 * 1024;
+#[cfg(unix)]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One allow or deny, for the agent's journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub host: String,
+    pub port: u16,
+    pub allowed: bool,
+    pub reason: String,
+}
+
+pub type Policy = Arc<dyn Fn(&str, u16) -> bool + Send + Sync>;
+
+#[cfg(unix)]
+/// Stops the gateway when dropped.
+#[derive(Debug)]
+pub struct Gateway {
+    pub socket: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// Addresses an agent must never reach through the gateway, whatever its allowlist says.
+pub fn internal(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 carrier-grade NAT
+                || o[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return internal(IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link local
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn start(
+    socket: PathBuf,
+    policy: Policy,
+    decisions: mpsc::Sender<Decision>,
+) -> std::io::Result<Gateway> {
+    if let Some(dir) = socket.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket)?;
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((conn, _)) = listener.accept().await else {
+                return;
+            };
+            let (policy, decisions) = (policy.clone(), decisions.clone());
+            tokio::spawn(async move {
+                if let Err(e) = handle(conn, policy, decisions).await {
+                    tracing::debug!(error = %e, "egress connection ended");
+                }
+            });
+        }
+    });
+    Ok(Gateway { socket, task })
+}
+
+#[cfg(unix)]
+struct Head {
+    method: String,
+    target: String,
+    version: String,
+    headers: Vec<(String, String)>,
+    rest: Vec<u8>,
+}
+
+#[cfg(unix)]
+async fn read_head(conn: &mut UnixStream) -> std::io::Result<Option<Head>> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        if buf.len() > MAX_HEAD {
+            return Ok(None);
+        }
+        let n = conn.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let text = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let mut lines = text.split("\r\n");
+    let mut first = lines.next().unwrap_or("").split_whitespace();
+    let (Some(method), Some(target), Some(version)) = (first.next(), first.next(), first.next())
+    else {
+        return Ok(None);
+    };
+    let headers = lines
+        .filter_map(|l| {
+            l.split_once(':')
+                .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect();
+    Ok(Some(Head {
+        method: method.to_string(),
+        target: target.to_string(),
+        version: version.to_string(),
+        headers,
+        rest: buf[end + 4..].to_vec(),
+    }))
+}
+
+/// `host:port`, `[v6]:port`, or `host` with a default port.
+pub fn split_authority(a: &str, default_port: u16) -> Option<(String, u16)> {
+    if let Some(rest) = a.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse().ok()?,
+            None => default_port,
+        };
+        return Some((h.to_string(), port));
+    }
+    match a.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), p.parse().ok()?)),
+        None => Some((a.to_string(), default_port)),
+    }
+}
+
+#[cfg(unix)]
+async fn reply(conn: &mut UnixStream, status: &str, msg: &str) -> std::io::Result<()> {
+    let body = format!("{msg}\n");
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\nX-Basera-Egress: denied\r\n\r\n{body}",
+        body.len()
+    );
+    conn.write_all(resp.as_bytes()).await
+}
+
+#[cfg(unix)]
+/// Resolves and checks every address; returns the first acceptable one to connect to.
+async fn resolve(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("cannot resolve {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("{host} has no addresses"));
+    }
+    // Refuse if any address is internal: a name that also points inward is not trustworthy.
+    if let Some(bad) = addrs.iter().find(|a| internal(a.ip())) {
+        return Err(format!("{host} resolves to internal address {}", bad.ip()));
+    }
+    Ok(addrs[0])
+}
+
+#[cfg(unix)]
+async fn handle(
+    mut conn: UnixStream,
+    policy: Policy,
+    decisions: mpsc::Sender<Decision>,
+) -> std::io::Result<()> {
+    let Some(head) = read_head(&mut conn).await? else {
+        return reply(
+            &mut conn,
+            "400 Bad Request",
+            "basera egress: malformed request",
+        )
+        .await;
+    };
+    let connect = head.method.eq_ignore_ascii_case("CONNECT");
+    let (host, port, path) = if connect {
+        match split_authority(&head.target, 443) {
+            Some((h, p)) => (h, p, String::new()),
+            None => {
+                return reply(
+                    &mut conn,
+                    "400 Bad Request",
+                    "basera egress: bad CONNECT target",
+                )
+                .await;
+            }
+        }
+    } else {
+        let Some(rest) = head.target.strip_prefix("http://") else {
+            return reply(
+                &mut conn,
+                "400 Bad Request",
+                "basera egress: use an absolute http:// URL or CONNECT",
+            )
+            .await;
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], rest[i..].to_string()),
+            None => (rest, "/".to_string()),
+        };
+        match split_authority(authority, 80) {
+            Some((h, p)) => (h, p, path),
+            None => return reply(&mut conn, "400 Bad Request", "basera egress: bad URL").await,
+        }
+    };
+
+    let decide = |allowed: bool, reason: String| Decision {
+        host: host.clone(),
+        port,
+        allowed,
+        reason,
+    };
+    if !policy(&host, port) {
+        let _ = decisions
+            .send(decide(false, "not in the allowlist".into()))
+            .await;
+        return reply(
+            &mut conn,
+            "403 Forbidden",
+            &format!("basera egress: {host}:{port} is not in this agent's allowlist"),
+        )
+        .await;
+    }
+    let addr = match resolve(&host, port).await {
+        Ok(a) => a,
+        Err(why) => {
+            let _ = decisions.send(decide(false, why.clone())).await;
+            return reply(&mut conn, "403 Forbidden", &format!("basera egress: {why}")).await;
+        }
+    };
+    let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let _ = decisions
+                .send(decide(false, format!("connect failed: {e}")))
+                .await;
+            return reply(
+                &mut conn,
+                "502 Bad Gateway",
+                &format!("basera egress: cannot reach {host}:{port}: {e}"),
+            )
+            .await;
+        }
+        Err(_) => {
+            let _ = decisions
+                .send(decide(false, "connect timed out".into()))
+                .await;
+            return reply(
+                &mut conn,
+                "504 Gateway Timeout",
+                &format!("basera egress: {host}:{port} timed out"),
+            )
+            .await;
+        }
+    };
+    let _ = decisions
+        .send(decide(true, format!("connected to {}", addr.ip())))
+        .await;
+
+    if connect {
+        conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await?;
+        if !head.rest.is_empty() {
+            upstream.write_all(&head.rest).await?;
+        }
+    } else {
+        let mut out = format!("{} {} {}\r\n", head.method, path, head.version);
+        for (k, v) in &head.headers {
+            let lk = k.to_ascii_lowercase();
+            if lk.starts_with("proxy-") || lk == "connection" || lk == "keep-alive" {
+                continue;
+            }
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("Connection: close\r\n\r\n");
+        upstream.write_all(out.as_bytes()).await?;
+        upstream.write_all(&head.rest).await?;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut conn, &mut upstream).await;
+    Ok(())
+}
+
+/// Egress needs Unix sockets; elsewhere agents get no network at all.
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct Gateway {
+    pub socket: PathBuf,
+}
+
+#[cfg(not(unix))]
+pub fn start(_: PathBuf, _: Policy, _: mpsc::Sender<Decision>) -> std::io::Result<Gateway> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "egress needs Unix sockets",
+    ))
+}
+
+/// Where the gateway socket for an agent lives on the host.
+pub fn socket_path(state_dir: &Path, uid: &str) -> PathBuf {
+    state_dir.join("egress").join(format!("{uid}.sock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[test]
+    fn internal_addresses() {
+        for (ip, bad) in [
+            ("127.0.0.1", true),
+            ("10.1.2.3", true),
+            ("172.16.0.1", true),
+            ("192.168.1.1", true),
+            ("169.254.169.254", true),
+            ("100.64.0.1", true),
+            ("0.0.0.0", true),
+            ("::1", true),
+            ("fd00::1", true),
+            ("fe80::1", true),
+            ("::ffff:127.0.0.1", true),
+            ("1.1.1.1", false),
+            ("151.101.0.223", false),
+            ("2606:4700::1111", false),
+        ] {
+            assert_eq!(internal(ip.parse().unwrap()), bad, "{ip}");
+        }
+    }
+
+    #[test]
+    fn authorities() {
+        assert_eq!(
+            split_authority("pypi.org:443", 80),
+            Some(("pypi.org".into(), 443))
+        );
+        assert_eq!(
+            split_authority("pypi.org", 80),
+            Some(("pypi.org".into(), 80))
+        );
+        assert_eq!(
+            split_authority("[2606:4700::1111]:443", 80),
+            Some(("2606:4700::1111".into(), 443))
+        );
+        assert_eq!(split_authority("host:notaport", 80), None);
+    }
+
+    #[cfg(unix)]
+    async fn gateway(policy: Policy) -> (Gateway, mpsc::Receiver<Decision>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel(16);
+        let g = start(dir.path().join("e.sock"), policy, tx).unwrap();
+        (g, rx, dir)
+    }
+
+    #[cfg(unix)]
+    async fn ask(socket: &Path, req: &str) -> String {
+        let mut c = UnixStream::connect(socket).await.unwrap();
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut first = String::new();
+        BufReader::new(c).read_line(&mut first).await.unwrap();
+        first
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn denies_outside_the_allowlist_and_records_it() {
+        let (g, mut rx, _d) = gateway(Arc::new(|h: &str, p| h == "allowed.test" && p == 443)).await;
+        let line = ask(
+            &g.socket,
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .await;
+        assert!(line.starts_with("HTTP/1.1 403"), "{line}");
+        let d = rx.recv().await.unwrap();
+        assert_eq!(
+            (d.host.as_str(), d.port, d.allowed),
+            ("example.com", 443, false)
+        );
+        let line = ask(
+            &g.socket,
+            "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .await;
+        assert!(line.starts_with("HTTP/1.1 403"), "{line}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refuses_internal_destinations_even_when_allowed() {
+        let (g, mut rx, _d) = gateway(Arc::new(|_: &str, _| true)).await;
+        for target in [
+            "127.0.0.1:22",
+            "169.254.169.254:80",
+            "localhost:8080",
+            "[::1]:22",
+        ] {
+            let line = ask(&g.socket, &format!("CONNECT {target} HTTP/1.1\r\n\r\n")).await;
+            assert!(line.starts_with("HTTP/1.1 403"), "{target}: {line}");
+            let d = rx.recv().await.unwrap();
+            assert!(
+                !d.allowed && d.reason.contains("internal"),
+                "{target}: {d:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_malformed_requests() {
+        let (g, _rx, _d) = gateway(Arc::new(|_: &str, _| true)).await;
+        assert!(
+            ask(&g.socket, "GET /relative HTTP/1.1\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+        assert!(
+            ask(&g.socket, "garbage\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stops_when_dropped() {
+        let (g, _rx, _d) = gateway(Arc::new(|_: &str, _| true)).await;
+        let path = g.socket.clone();
+        drop(g);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(UnixStream::connect(&path).await.is_err());
+    }
+}

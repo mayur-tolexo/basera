@@ -203,3 +203,48 @@ pub async fn object(s: AppState, uid: String, since_object_seq: i64) -> Response
     });
     sse(rx)
 }
+
+/// `exec` as a stream: `{"type":"stdout"|"stderr","data":...}` as output arrives, then
+/// `{"type":"result","output":...}` or `{"type":"error","error":...}`.
+pub fn exec_stream(
+    mgr: Arc<crate::agents::AgentManager>,
+    tenant: String,
+    name: String,
+    principal: String,
+    input: serde_json::Value,
+) -> Response {
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<basera_platform::Chunk>(256);
+        let forward_tx = tx.clone();
+        let forward = tokio::spawn(async move {
+            let mut n = 0i64;
+            while let Some(c) = chunk_rx.recv().await {
+                let (stream, data) = match c {
+                    basera_platform::Chunk::Stdout(d) => ("stdout", d),
+                    basera_platform::Chunk::Stderr(d) => ("stderr", d),
+                };
+                n += 1;
+                let msg =
+                    serde_json::json!({"type": stream, "data": String::from_utf8_lossy(&data)});
+                if let Some(ev) = event(n, &msg)
+                    && forward_tx.send(ev).await.is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let result =
+            crate::agents::tools::exec_stream(&mgr, &tenant, &name, &principal, input, chunk_tx)
+                .await;
+        let _ = forward.await;
+        let last = match result {
+            Ok(out) => serde_json::json!({"type": "result", "output": out}),
+            Err(e) => serde_json::json!({"type": "error", "error": e.1}),
+        };
+        if let Some(ev) = event(i64::MAX, &last) {
+            let _ = tx.send(ev).await;
+        }
+    });
+    sse(rx)
+}

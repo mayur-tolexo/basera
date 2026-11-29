@@ -1,6 +1,7 @@
 //! The generic resource API (RFC-0001, "API"). Every kind, built-in or defined by a
 //! `ResourceDefinition`, goes through the same handlers, store and journal.
 
+pub mod agents;
 mod error;
 mod handlers;
 mod principal;
@@ -22,6 +23,8 @@ pub struct AppState {
     pub registry: Arc<Registry>,
     /// Serialises definition changes against object writes (see `handlers::put_one`).
     pub defs: Arc<tokio::sync::RwLock<()>>,
+    /// Runs agents' sandboxes; `None` in a daemon that serves only the resource API.
+    pub agents: Option<Arc<agents::AgentManager>>,
 }
 
 /// Holds the definitions lock for the rest of a handler.
@@ -43,11 +46,21 @@ pub enum ServerError {
 /// Routes for the resource API. `principal` is every caller's identity until M5 adds
 /// authentication; the daemon serves these only on its owner-only Unix socket.
 pub fn routes(store: Arc<Store>, principal: Principal) -> Result<Router, ServerError> {
+    routes_with_agents(store, principal, None)
+}
+
+/// Routes plus the agent tools, served by `agents`.
+pub fn routes_with_agents(
+    store: Arc<Store>,
+    principal: Principal,
+    agents: Option<Arc<agents::AgentManager>>,
+) -> Result<Router, ServerError> {
     let registry = Arc::new(Registry::load(&store).map_err(ServerError::Load)?);
     let state = AppState {
         store,
         registry,
         defs: Arc::default(),
+        agents,
     };
     Ok(Router::new()
         .route("/apis", get(handlers::discovery))
@@ -66,10 +79,20 @@ pub fn routes(store: Arc<Store>, principal: Principal) -> Result<Router, ServerE
             "/apis/{group}/{version}/{plural}/{name}/events",
             get(handlers::events),
         )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/tools",
+            get(handlers::list_tools),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/tools/{tool}",
+            axum::routing::post(handlers::call_tool),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .layer(axum::Extension(principal))
         .with_state(state))
 }
 
+#[cfg(test)]
+mod agents_tests;
 #[cfg(test)]
 mod tests;

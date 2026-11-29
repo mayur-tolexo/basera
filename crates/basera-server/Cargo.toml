@@ -11,17 +11,24 @@ rust-version.workspace = true
 basera-api.workspace = true
 basera-core.workspace = true
 basera-store.workspace = true
+basera-platform.workspace = true
+basera-policy.workspace = true
 axum.workspace = true
+base64 = "0.23"
+cap-std = "4"
+chrono.workspace = true
 futures-util.workspace = true
 jsonschema.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-stream.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
+async-trait.workspace = true
 http-body-util.workspace = true
 tower = { version = "0.5", features = ["util"] }
 

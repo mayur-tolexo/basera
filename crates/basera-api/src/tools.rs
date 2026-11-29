@@ -1,0 +1,233 @@
+//! The agent tools: one `POST .../agents/{name}/tools/{tool}` endpoint per tool, taking and
+//! returning the JSON below. The MCP server exposes exactly these, so an agent can move
+//! between a hosted sandbox and a local one by changing only its endpoint (RFC-0001 F9).
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+/// What a tool needs from the agent's runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Needs {
+    /// Works on every runtime (the daemon serves it from the workspace).
+    Workspace,
+    Exec,
+    Processes,
+    Interpreter,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Tool {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    #[serde(rename = "inputSchema")]
+    pub input_schema: Value,
+    #[serde(skip)]
+    pub needs: Needs,
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
+}
+
+fn path_props(extra: Value) -> Value {
+    let mut p = json!({
+        "path": {"type": "string", "description": "Path relative to cwd, or absolute under /workspace."},
+        "cwd": {"type": "string", "description": "Directory relative paths start from; defaults to /workspace."}
+    });
+    if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+        p.extend(e.clone());
+    }
+    p
+}
+
+fn argv_props() -> Value {
+    json!({
+        "program": {"type": "string", "description": "Program to run; looked up on PATH unless it contains a slash."},
+        "args": {"type": ["null", "array"], "items": {"type": "string"}, "description": "Arguments, not including the program."},
+        "env": {"type": ["null", "array"], "items": {"type": "string"}, "description": "Extra environment as KEY=VALUE."},
+        "cwd": {"type": "string", "description": "Working directory, relative to /workspace or absolute inside it."}
+    })
+}
+
+pub fn catalog() -> Vec<Tool> {
+    vec![
+        Tool {
+            name: "exec",
+            title: "Run a program",
+            description: "Run any program in the agent's sandbox and wait for it: returns stdout, stderr and exit code. The sandbox keeps files and background processes between calls. A non-zero exit is reported, not an error. Calls run concurrently. Use process_start for anything that does not exit on its own.",
+            input_schema: {
+                let mut p = argv_props();
+                p["timeout_ms"] = json!({"type": "integer", "minimum": 1, "description": "Kill the program and fail after this long; defaults to 300000."});
+                obj(p, &["program"])
+            },
+            needs: Needs::Exec,
+        },
+        Tool {
+            name: "fs_read",
+            title: "Read a file",
+            description: "Read a file from the workspace, optionally a byte range. Text is returned as UTF-8; use encoding=base64 for binary files.",
+            input_schema: obj(
+                path_props(json!({
+                    "offset": {"type": "integer", "minimum": 0, "description": "First byte to read."},
+                    "length": {"type": "integer", "minimum": 0, "description": "Bytes to read; defaults to the rest of the file, at most 8 MiB."},
+                    "encoding": {"type": "string", "enum": ["utf-8", "base64"], "description": "How content is returned; defaults to utf-8."}
+                })),
+                &["path"],
+            ),
+            needs: Needs::Workspace,
+        },
+        Tool {
+            name: "fs_write",
+            title: "Write a file",
+            description: "Create or replace a file in the workspace, creating parent directories. With offset, write into the existing file at that byte instead.",
+            input_schema: obj(
+                path_props(json!({
+                    "content": {"type": "string", "description": "Content to write."},
+                    "offset": {"type": ["null", "integer"], "minimum": 0, "description": "Write at this byte instead of replacing the file."},
+                    "encoding": {"type": "string", "enum": ["utf-8", "base64"], "description": "How content is encoded; defaults to utf-8."}
+                })),
+                &["path", "content"],
+            ),
+            needs: Needs::Workspace,
+        },
+        Tool {
+            name: "fs_list",
+            title: "List a directory",
+            description: "List a workspace directory with each entry's type, size, permissions and modification time.",
+            input_schema: obj(
+                path_props(json!({
+                    "recursive": {"type": "boolean", "description": "Include everything beneath, not just direct children."},
+                    "max_count": {"type": "integer", "minimum": 1, "description": "Stop after this many entries; defaults to 1000."}
+                })),
+                &[],
+            ),
+            needs: Needs::Workspace,
+        },
+        Tool {
+            name: "fs_stat",
+            title: "Describe a path",
+            description: "Return one entry's type, size, permissions, modification time and symlink target.",
+            input_schema: obj(path_props(json!({})), &["path"]),
+            needs: Needs::Workspace,
+        },
+        Tool {
+            name: "fs_exists",
+            title: "Check a path exists",
+            description: "Report whether a path exists in the workspace, with its entry when it does.",
+            input_schema: obj(path_props(json!({})), &["path"]),
+            needs: Needs::Workspace,
+        },
+        Tool {
+            name: "fs_remove",
+            title: "Remove a path",
+            description: "Delete a file, or a directory with recursive=true. Removing something that does not exist is not an error.",
+            input_schema: obj(
+                path_props(
+                    json!({"recursive": {"type": "boolean", "description": "Delete a directory and everything in it."}}),
+                ),
+                &["path"],
+            ),
+            needs: Needs::Workspace,
+        },
+        Tool {
+            name: "fs_move",
+            title: "Move a path",
+            description: "Rename or move a file or directory within the workspace, creating the destination's parents.",
+            input_schema: obj(
+                json!({
+                    "source": {"type": "string", "description": "Path to move."},
+                    "destination": {"type": "string", "description": "New path."},
+                    "cwd": {"type": "string", "description": "Directory relative paths start from; defaults to /workspace."}
+                }),
+                &["source", "destination"],
+            ),
+            needs: Needs::Workspace,
+        },
+        Tool {
+            name: "process_start",
+            title: "Start a background process",
+            description: "Start a program in the background and return its process_id at once: dev servers, watchers, long builds. Read its output with process_logs and stop it with process_kill.",
+            input_schema: {
+                let mut p = argv_props();
+                p["max_lifetime_ms"] = json!({"type": "integer", "minimum": 1, "description": "Kill it after this long; defaults to 24 hours."});
+                obj(p, &["program"])
+            },
+            needs: Needs::Processes,
+        },
+        Tool {
+            name: "process_get",
+            title: "Get a process",
+            description: "Return a background process's state and, once it has ended, its exit code. With wait=true, block until it ends.",
+            input_schema: obj(
+                json!({"process_id": {"type": "string"}, "wait": {"type": "boolean", "description": "Wait for the process to end (up to 5 minutes)."}}),
+                &["process_id"],
+            ),
+            needs: Needs::Processes,
+        },
+        Tool {
+            name: "process_list",
+            title: "List processes",
+            description: "List the agent's background processes with their program, arguments, state and exit code.",
+            input_schema: obj(json!({}), &[]),
+            needs: Needs::Processes,
+        },
+        Tool {
+            name: "process_logs",
+            title: "Read process output",
+            description: "Read a background process's stdout and stderr from a cursor. Pass the returned cursor next time to get only new output.",
+            input_schema: obj(
+                json!({"process_id": {"type": "string"}, "cursor": {"type": "integer", "minimum": 0, "description": "Byte cursor from the previous call; 0 for the start."}}),
+                &["process_id"],
+            ),
+            needs: Needs::Processes,
+        },
+        Tool {
+            name: "process_kill",
+            title: "Signal a process",
+            description: "Send a signal to a background process and everything it started; defaults to SIGTERM. Use 9 for SIGKILL.",
+            input_schema: obj(
+                json!({"process_id": {"type": "string"}, "signal": {"type": "integer", "enum": [0, 1, 2, 3, 9, 15], "description": "Signal number; 0 or omitted means SIGTERM."}}),
+                &["process_id"],
+            ),
+            needs: Needs::Processes,
+        },
+        Tool {
+            name: "interpreter_run",
+            title: "Run Python",
+            description: "Run Python in a persistent interpreter inside the sandbox. Variables and imports survive between calls with the same context_id; the value of a final expression is printed.",
+            input_schema: obj(
+                json!({
+                    "code": {"type": "string", "description": "Python source to run."},
+                    "context_id": {"type": "string", "description": "Interpreter to use; each has its own state. Defaults to \"default\"."}
+                }),
+                &["code"],
+            ),
+            needs: Needs::Interpreter,
+        },
+    ]
+}
+
+pub fn find(name: &str) -> Option<Tool> {
+    catalog().into_iter().find(|t| t.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_is_unique_and_schemas_are_objects() {
+        let c = catalog();
+        assert_eq!(c.len(), 14);
+        let mut names: Vec<_> = c.iter().map(|t| t.name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 14);
+        for t in &c {
+            assert_eq!(t.input_schema["type"], "object", "{}", t.name);
+            assert_eq!(t.input_schema["additionalProperties"], false, "{}", t.name);
+        }
+    }
+}
