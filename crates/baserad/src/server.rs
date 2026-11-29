@@ -100,6 +100,27 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             }
         });
     }
+    if let Some(addr) = &config.gateway.listen {
+        basera_core::TenantId::new(&config.gateway.tenant)
+            .map_err(|e| anyhow::anyhow!("gateway.tenant: {e}"))?;
+        let router = basera_server::gateway::router(
+            agents.clone(),
+            basera_server::gateway::GatewayConfig {
+                tenant: config.gateway.tenant.clone(),
+                agent_header: config.gateway.agent_header.to_ascii_lowercase(),
+            },
+        );
+        let listener = std::net::TcpListener::bind(addr)
+            .map_err(|e| anyhow::anyhow!("gateway listener on {addr}: {e}"))?;
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        tracing::info!(addr = %addr, tenant = %config.gateway.tenant, "serving gateway tool calls");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router).await {
+                tracing::warn!(error = %e, "gateway listener stopped");
+            }
+        });
+    }
     let recovering = agents.clone();
     tokio::spawn(async move { recovering.recover().await });
     agents.run_background();

@@ -43,6 +43,11 @@ spec:
             {{- if .Values.metrics.enabled }}
             - {name: BASERA_METRICS__LISTEN, value: "0.0.0.0:{{ .Values.metrics.port }}"}
             {{- end }}
+            {{- if .Values.gateway.enabled }}
+            - {name: BASERA_GATEWAY__LISTEN, value: "0.0.0.0:{{ .Values.gateway.port }}"}
+            - {name: BASERA_GATEWAY__TENANT, value: {{ .Values.gateway.tenant | quote }}}
+            - {name: BASERA_GATEWAY__AGENT_HEADER, value: {{ .Values.gateway.agentHeader | quote }}}
+            {{- end }}
             {{- with .Values.tracing.otlpEndpoint }}
             - {name: BASERA_TRACING__OTLP_ENDPOINT, value: {{ . | quote }}}
             {{- end }}
@@ -59,6 +64,9 @@ spec:
             {{- end }}
             {{- if .Values.metrics.enabled }}
             - {name: metrics, containerPort: {{ .Values.metrics.port }}}
+            {{- end }}
+            {{- if .Values.gateway.enabled }}
+            - {name: gateway, containerPort: {{ .Values.gateway.port }}}
             {{- end }}
           readinessProbe:
             exec: {command: ["basera", "api-resources"]}

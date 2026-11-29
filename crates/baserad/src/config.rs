@@ -27,6 +27,8 @@ pub struct Config {
     pub tracing: TracingSection,
     #[serde(default)]
     pub images: ImagesSection,
+    #[serde(default)]
+    pub gateway: GatewaySection,
 }
 
 /// The network API: every request needs a bearer token (`basera token create`). Off unless
@@ -121,6 +123,39 @@ impl Default for LightSection {
             cgroups: true,
             allow_without_cgroup: false,
             allow_root: false,
+        }
+    }
+}
+
+/// A listener for a trusted gateway in front of Basera, speaking the sandbox-daemon tool
+/// protocol. Off unless `listen` is set; only the gateway must be able to reach it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySection {
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// The tenant gateway agents live in.
+    #[serde(default = "default_gateway_tenant")]
+    pub tenant: String,
+    /// The header the gateway names the agent in.
+    #[serde(default = "default_agent_header")]
+    pub agent_header: String,
+}
+
+fn default_gateway_tenant() -> String {
+    "gateway".into()
+}
+
+fn default_agent_header() -> String {
+    "x-sandbox-id".into()
+}
+
+impl Default for GatewaySection {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            tenant: default_gateway_tenant(),
+            agent_header: default_agent_header(),
         }
     }
 }

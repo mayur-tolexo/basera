@@ -4,6 +4,7 @@
 pub mod agents;
 pub mod auth;
 mod error;
+pub mod gateway;
 mod handlers;
 pub mod metrics;
 mod principal;

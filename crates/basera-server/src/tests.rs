@@ -933,6 +933,16 @@ mod remote_auth {
             send(&remote, "GET", "/apis", None, None).await.0,
             StatusCode::UNAUTHORIZED
         );
+        // The same token in X-Basera-Token, as a proxy that uses Authorization itself sends it.
+        let req = Request::builder()
+            .uri("/apis")
+            .header("x-basera-token", token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            remote.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
         assert_eq!(
             send(&remote, "GET", "/apis", Some("bsr_x_y"), None).await.0,
             StatusCode::UNAUTHORIZED

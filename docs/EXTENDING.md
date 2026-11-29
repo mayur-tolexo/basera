@@ -96,6 +96,32 @@ The contract every client relies on:
 - **A non-zero exit is a result, not an error.** `exec` returns `200` with `exit_code`. Errors are
   reserved for calls Basera itself could not complete.
 
+### Behind a gateway
+
+A platform that already authenticates callers and routes them (an API gateway, a service mesh)
+can put Basera behind it without its clients changing. Basera then acts as a thin runtime:
+
+```toml
+[gateway]
+listen = "0.0.0.0:44772"      # reachable only by the gateway (NetworkPolicy)
+tenant = "gateway"            # one tenant: the platform owns tenancy
+agent_header = "x-sandbox-id" # set by the gateway, never by the caller
+
+[agents]
+journal_sync = "off"          # the platform keeps its own audit trail
+idle_timeout = "off"          # the platform pauses and resumes agents itself
+suspend_after = "off"
+```
+
+The listener speaks the sandbox-daemon tool protocol:
+- `POST /v1/tools/call` with `{"tool": "fs.read", "args": {...}}`, answered with
+  `{"result": ...}` or `{"reason_code", "message"}`;
+- `POST /v1/tools/list`;
+- `X-Protocol-Version` 1 to 3.
+
+The platform manages agents through the normal API with a token: create, set `spec.state` to
+pause or resume, and delete.
+
 ## 2. MCP for agent frameworks
 
 ```sh

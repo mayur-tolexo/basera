@@ -12,3 +12,6 @@ spec:
     {{- if .Values.metrics.enabled }}
     - {name: metrics, port: {{ .Values.metrics.port }}, targetPort: metrics}
     {{- end }}
+    {{- if .Values.gateway.enabled }}
+    - {name: gateway, port: {{ .Values.gateway.port }}, targetPort: gateway}
+    {{- end }}

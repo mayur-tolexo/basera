@@ -429,3 +429,18 @@ variable.
   `kill -9` of a sandbox under `Always` is journalled and restarted unasked; a Python variable
   survives a SIGTERM restart of the daemon.
 
+## ADR-036 A trusted gateway listener (2026-11-30)
+- **Need.** A platform with its own edge (authentication, routing, tenancy) should be able to use
+  Basera as its sandbox runtime without changing its clients or doing work twice.
+- **Shape.** `[gateway] listen` serves `POST /v1/tools/call` and `/v1/tools/list` in the
+  sandbox-daemon protocol: dotted tool names, `{"result": ...}` on success, `{reason_code,
+  message}` with the matching status on errors, and `X-Protocol-Version` 1 to 3. The agent comes
+  from a header the gateway sets. Every gateway agent lives in one tenant, and calls go through
+  the same `tools::call` as the API. A gateway's cell `deadline` argument is dropped.
+- **No credentials on this listener.** The gateway has already authenticated the caller. Only the
+  gateway may reach the port, through a NetworkPolicy or a private bind. The management API
+  keeps its tokens.
+- **Thin mode.** `journal_sync = "off"` skips tool-call journal entries; `idle_timeout` and
+  `suspend_after = "off"` leave pausing to the platform. A call then costs a header read, an
+  in-memory agent lookup and the fork in the sandbox.
+
