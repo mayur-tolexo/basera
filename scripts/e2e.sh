@@ -148,6 +148,11 @@ YAML
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
 fi
 
+echo "== observability"
+check "metrics: tool calls"     'basera_tool_calls_total{tool="exec",outcome="ok"}' "$basera" metrics tool_calls
+check "metrics: denials"        "basera_policy_denials_total" "$basera" metrics policy_denials
+check "metrics: agents by phase" 'basera_agents{phase="Running"}' "$basera" metrics basera_agents
+
 echo "== journal"
 check "events"          "tool_result"       "$basera" events demo
 check "policy denial"   "policy_denied"     bash -c "$basera tool demo fs_read '{\"path\":\"/etc/passwd\"}' >/dev/null 2>&1; $basera events demo"

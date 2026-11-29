@@ -1,0 +1,6 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: basera
+    static_configs:
+      - targets: ["basera:9464"]

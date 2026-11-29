@@ -277,6 +277,24 @@ memory per agent  275 KiB PSS (sandbox init + egress relay, idle)
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has arm64 results, how each number is measured, what
 made it fast, and an honest comparison with Agent Substrate.
 
+## Observe it
+
+Prometheus metrics, OpenTelemetry traces and a ready Grafana dashboard. One command brings up the
+whole stack:
+
+```sh
+cd examples/observability && docker compose up -d --build
+```
+
+![The Basera dashboard in Grafana](docs/assets/grafana-dashboard.png)
+
+Each part is also available on its own:
+- `basera metrics` prints the metrics in the terminal.
+- `[metrics] listen = "0.0.0.0:9464"` serves them to Prometheus.
+- `[tracing] otlp_endpoint` sends spans to any OpenTelemetry collector.
+
+[docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) lists every metric, with suggested alerts.
+
 ## Extend it
 
 | You want to | Use | Guide |
@@ -331,6 +349,7 @@ basera get notebooks stats -o yaml                     # status: {phase: Ready, 
 | `basera new AGENT [--class C]` | Create an agent |
 | `basera apply -f FILE`, `get KIND [NAME] [-o yaml\|json]`, `delete KIND NAME` | Manage any resource, including your own kinds |
 | `basera events NAME [--resource KIND] [-f]` | An object's journal |
+| `basera metrics [FILTER]` | The daemon's Prometheus metrics |
 | `basera api-resources` | The kinds the daemon serves |
 
 ## Configuration
@@ -352,6 +371,12 @@ owner_tenant = "me"           # the only tenant allowed on the Light tier
 cgroups = true                # use a delegated cgroup v2 subtree for per-agent limits
 allow_without_cgroup = false  # run agents without limits when no cgroup is delegated
 # exec_path = "/usr/libexec/basera-exec"   # defaults to the one next to baserad
+
+[metrics]
+# listen = "0.0.0.0:9464"     # also serve /metrics over TCP for Prometheus
+
+[tracing]
+# otlp_endpoint = "http://otel-collector:4318"   # OpenTelemetry traces over OTLP/HTTP
 
 [agents]
 idle_timeout = "1m"           # freeze agents (processes and memory kept) after this long idle
@@ -379,6 +404,7 @@ and [CONTRIBUTING.md](CONTRIBUTING.md).
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
 | [Extending Basera](docs/EXTENDING.md) | API clients, MCP, templates, custom kinds and controllers, tools, drivers, probes |
 | [Examples](examples) | Runnable clients, manifests and a controller |
+| [Observability](docs/OBSERVABILITY.md) | Metrics, traces, the Grafana dashboard and alerts |
 | [Performance](docs/PERFORMANCE.md) | Benchmarks on x86_64 and arm64, method, and a comparison with Agent Substrate |
 | [Installing](docs/INSTALL.md) | The install script, container image, AppArmor, cgroups, release artifacts |
 | [RFC-0001: core model](docs/rfcs/0001-core-model.md) | The design rationale |

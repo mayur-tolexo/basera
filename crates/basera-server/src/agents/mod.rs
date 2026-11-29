@@ -181,6 +181,10 @@ impl Journal {
                 let store = store.clone();
                 let (writes, acks): (Vec<_>, Vec<_>) =
                     batch.into_iter().map(|e| (e.write, e.done)).unzip();
+                crate::metrics::get()
+                    .journal_batch
+                    .observe(writes.len() as f64);
+                let committing = Instant::now();
                 let r = tokio::task::spawn_blocking(move || {
                     let items: Vec<BatchItem<'_>> = writes
                         .iter()
@@ -224,6 +228,9 @@ impl Journal {
                     store.commit_batch(items)
                 })
                 .await;
+                crate::metrics::get()
+                    .journal_commit
+                    .observe(committing.elapsed().as_secs_f64());
                 match r {
                     Ok(Ok(results)) => {
                         for e in results.into_iter().filter_map(|r| r.err()) {
@@ -315,6 +322,28 @@ impl Journal {
         )
         .await;
     }
+}
+
+/// A phase message as a metric label: one of the fixed reasons, never free text such as an
+/// error message, which would make the label unbounded.
+fn reason_label(message: Option<&str>) -> &'static str {
+    match message {
+        None => "",
+        Some("idle") => "idle",
+        Some("suspended by owner") => "owner",
+        Some("frozen too long") => "frozen_too_long",
+        Some("the daemon restarted") => "restart",
+        Some("thaw failed") => "thaw_failed",
+        Some(_) => "error",
+    }
+}
+
+/// A runtime's name for metric labels: its tier, `light` or `gvisor`.
+fn runtime_label(rt: &dyn Isolator) -> String {
+    serde_json::to_value(rt.capabilities().tier)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }
 
 pub struct AgentManager {
@@ -423,7 +452,15 @@ impl AgentManager {
     async fn awake(&self, l: Arc<Live>) -> Result<Arc<Live>, ApiErr> {
         let mut park = l.park.lock().await;
         if park.is_some() {
-            if let Err(e) = l.runtime.thaw(&l.worker).await {
+            let thawing = Instant::now();
+            let thawed = l.runtime.thaw(&l.worker).await;
+            crate::metrics::get().start(
+                &runtime_label(l.runtime.as_ref()),
+                "thaw",
+                thawing.elapsed(),
+            );
+            crate::metrics::get().transition("Running", "thaw");
+            if let Err(e) = thawed {
                 drop(park);
                 self.suspend(&l.uid, "thaw failed").await;
                 return Err(ApiErr::new(
@@ -598,6 +635,7 @@ impl AgentManager {
         self.start(tenant, agent, spec).await
     }
 
+    #[tracing::instrument(name = "agent_start", skip(self, agent, spec), fields(agent = %agent.metadata.name))]
     async fn start(
         &self,
         tenant: &str,
@@ -682,6 +720,12 @@ impl AgentManager {
             tokio::spawn(async move {
                 while let Some(d) = rx.recv().await {
                     let payload = json!({"host": d.host, "port": d.port, "allowed": d.allowed, "reason": d.reason});
+                    crate::metrics::get()
+                        .egress
+                        .get_or_create(&crate::metrics::EgressLabels {
+                            allowed: d.allowed.to_string(),
+                        })
+                        .inc();
                     let kind = if d.allowed {
                         "net_allowed"
                     } else {
@@ -748,11 +792,19 @@ impl AgentManager {
         if let Some(dir) =
             snapshot.filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory)
         {
+            let restoring = Instant::now();
             let restored = tokio::time::timeout(
                 START_TIMEOUT,
                 runtime.restore(&agent_ref, &workspace, &sandbox, &dir),
             )
             .await;
+            if matches!(restored, Ok(Ok(_))) {
+                crate::metrics::get().start(
+                    &runtime_label(runtime.as_ref()),
+                    "restore",
+                    restoring.elapsed(),
+                );
+            }
             let _ = std::fs::remove_dir_all(&dir);
             match restored {
                 Ok(Ok(w)) => {
@@ -781,6 +833,7 @@ impl AgentManager {
             }
         }
         // A sandbox that cannot start must fail the call, not hang it.
+        let creating = Instant::now();
         let created = tokio::time::timeout(
             START_TIMEOUT,
             runtime.create(&agent_ref, &workspace, &sandbox),
@@ -792,9 +845,19 @@ impl AgentManager {
                 START_TIMEOUT.as_secs()
             )))
         });
+        let rt_label = runtime_label(runtime.as_ref());
         let worker = match created {
-            Ok(w) => w,
+            Ok(w) => {
+                crate::metrics::get().start(&rt_label, "create", creating.elapsed());
+                w
+            }
             Err(e) => {
+                crate::metrics::get()
+                    .sandbox_start_failures
+                    .get_or_create(&crate::metrics::RuntimeLabel {
+                        runtime: rt_label.clone(),
+                    })
+                    .inc();
                 self.set_phase(tenant, &name, Phase::Failed, None, Some(e.to_string()))
                     .await;
                 return Err(ApiErr::new(
@@ -880,6 +943,7 @@ impl AgentManager {
         worker: Option<String>,
         message: Option<String>,
     ) {
+        crate::metrics::get().transition(&format!("{phase:?}"), reason_label(message.as_deref()));
         self.journal
             .phase(tenant, name, phase, worker, message, true)
             .await;
@@ -906,6 +970,7 @@ impl AgentManager {
     }
 
     /// Stops a running agent's sandbox and records Running → Suspending → Suspended.
+    #[tracing::instrument(name = "agent_suspend", skip(self))]
     pub async fn suspend(&self, uid: &str, reason: &str) {
         let live = self.forget(uid);
         let Some(live) = live else { return };
@@ -924,7 +989,15 @@ impl AgentManager {
         let mut snapshot = None;
         if live.runtime.capabilities().checkpoint == basera_core::Checkpoint::Memory {
             let dir = self.checkpoint_dir(&live.tenant, &live.uid);
-            match live.runtime.checkpoint(&live.worker, &dir).await {
+            let checkpointing = Instant::now();
+            let saved = live.runtime.checkpoint(&live.worker, &dir).await;
+            crate::metrics::get()
+                .checkpoint_duration
+                .get_or_create(&crate::metrics::RuntimeLabel {
+                    runtime: runtime_label(live.runtime.as_ref()),
+                })
+                .observe(checkpointing.elapsed().as_secs_f64());
+            match saved {
                 Ok(()) => snapshot = Some(dir.to_string_lossy().into_owned()),
                 Err(e) => {
                     tracing::warn!(agent = %live.name, error = %e, "checkpoint failed; stopping instead")
@@ -947,6 +1020,7 @@ impl AgentManager {
             snapshot,
             message: Some(reason.into()),
         };
+        crate::metrics::get().transition("Suspended", reason_label(Some(reason)));
         self.journal
             .status(&live.tenant, &live.name, status, true)
             .await;
@@ -1097,6 +1171,17 @@ impl AgentManager {
 
     pub fn running(&self) -> usize {
         self.live.lock().map(|l| l.len()).unwrap_or(0)
+    }
+
+    /// Agents with a sandbox (running or frozen), by runtime, for the metrics.
+    pub fn live_by_runtime(&self) -> HashMap<String, usize> {
+        let mut out = HashMap::new();
+        if let Ok(l) = self.live.lock() {
+            for a in l.values() {
+                *out.entry(runtime_label(a.runtime.as_ref())).or_default() += 1;
+            }
+        }
+        out
     }
 }
 

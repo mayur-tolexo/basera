@@ -19,6 +19,28 @@ pub struct Config {
     pub agents: AgentsSection,
     #[serde(default)]
     pub gvisor: GvisorSection,
+    #[serde(default)]
+    pub metrics: MetricsSection,
+    #[serde(default)]
+    pub tracing: TracingSection,
+}
+
+/// Prometheus metrics. They are always served on the control socket at `/metrics`; `listen`
+/// also serves them over TCP for a scraper, for example `0.0.0.0:9464` in a Kubernetes pod.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsSection {
+    #[serde(default)]
+    pub listen: Option<String>,
+}
+
+/// OpenTelemetry traces over OTLP/HTTP, for example `http://otel-collector:4318`. Off when unset;
+/// the standard `OTEL_EXPORTER_OTLP_ENDPOINT` variable also turns it on.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TracingSection {
+    #[serde(default)]
+    pub otlp_endpoint: Option<String>,
 }
 
 /// The gVisor tier (RFC-0003). Needs root and `runsc`; otherwise it reports itself unavailable.

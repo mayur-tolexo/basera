@@ -4,6 +4,7 @@
 pub mod agents;
 mod error;
 mod handlers;
+pub mod metrics;
 mod principal;
 mod registry;
 mod watch;
@@ -87,6 +88,8 @@ pub fn routes_with_agents(
             "/apis/{group}/{version}/{plural}/{name}/tools/{tool}",
             axum::routing::post(handlers::call_tool),
         )
+        .route("/metrics", get(serve_metrics))
+        .layer(axum::middleware::from_fn(count_requests))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .layer(axum::Extension(principal))
         .with_state(state))
@@ -96,3 +99,83 @@ pub fn routes_with_agents(
 mod agents_tests;
 #[cfg(test)]
 mod tests;
+
+/// Request counts and latency, labelled by the matched route template so agent names never
+/// become label values.
+async fn count_requests(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method().to_string();
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_else(|| "unmatched".into());
+    let started = std::time::Instant::now();
+    let resp = next.run(req).await;
+    let m = metrics::get();
+    m.http_requests
+        .get_or_create(&metrics::HttpLabels {
+            method,
+            route: route.clone(),
+            status: resp.status().as_u16(),
+        })
+        .inc();
+    m.http_duration
+        .get_or_create(&metrics::RuntimeLabel { runtime: route })
+        .observe(started.elapsed().as_secs_f64());
+    resp
+}
+
+/// `GET /metrics`: Prometheus text format. Agent counts are taken at scrape time.
+async fn serve_metrics(
+    axum::extract::State(s): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    let m = metrics::get();
+    let store = s.store.clone();
+    if let Ok(Ok(agents)) =
+        tokio::task::spawn_blocking(move || store.list_kind(basera_api::GROUP, "Agent")).await
+    {
+        m.agents.clear();
+        for a in agents {
+            let phase = a.status["phase"].as_str().unwrap_or("Created").to_owned();
+            m.agents
+                .get_or_create(&metrics::PhaseLabels { phase })
+                .inc();
+        }
+    }
+    if let Some(mgr) = &s.agents {
+        m.live_agents.clear();
+        for (runtime, n) in mgr.live_by_runtime() {
+            m.live_agents
+                .get_or_create(&metrics::RuntimeLabel { runtime })
+                .set(n as i64);
+        }
+    }
+    axum::response::Response::builder()
+        .header(
+            "content-type",
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+        )
+        .body(axum::body::Body::from(m.encode()))
+        .unwrap_or_default()
+}
+
+/// A router with only `GET /metrics`, for a TCP listener Prometheus can scrape. It exposes no
+/// API and no agent data beyond aggregate counts, so it needs no authentication.
+pub fn metrics_router(
+    store: Arc<Store>,
+    agents: Option<Arc<agents::AgentManager>>,
+) -> Result<Router, ServerError> {
+    let registry = Arc::new(Registry::load(&store).map_err(ServerError::Load)?);
+    let state = AppState {
+        store,
+        registry,
+        defs: Arc::default(),
+        agents,
+    };
+    Ok(Router::new()
+        .route("/metrics", get(serve_metrics))
+        .with_state(state))
+}
