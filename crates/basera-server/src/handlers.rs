@@ -265,7 +265,7 @@ pub async fn put_one(
             new_kind = Some(compiled);
             json!({})
         }
-        None => json!({}),
+        _ => json!({}),
     };
 
     let store = s.store.clone();

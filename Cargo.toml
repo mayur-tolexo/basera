@@ -17,6 +17,7 @@ basera-linux = { path = "crates/basera-linux" }
 basera-api = { path = "crates/basera-api" }
 basera-store = { path = "crates/basera-store" }
 basera-server = { path = "crates/basera-server" }
+basera-policy = { path = "crates/basera-policy" }
 
 anyhow = "1"
 async-trait = "0.1"

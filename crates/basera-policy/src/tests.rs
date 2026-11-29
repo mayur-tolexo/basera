@@ -1,0 +1,266 @@
+use super::*;
+use basera_core::{FsAccess::*, FsRule, NetRule, PolicyLayer};
+
+fn rule(path: &str, access: &[basera_core::FsAccess]) -> FsRule {
+    FsRule {
+        path: path.into(),
+        access: access.to_vec(),
+    }
+}
+
+fn layers(
+    platform: Vec<FsRule>,
+    tenant: Option<Vec<FsRule>>,
+    agent: Option<Vec<FsRule>>,
+) -> Layers {
+    validate(&PolicyLayers {
+        platform: PolicyLayer {
+            fs: Some(platform),
+            net: None,
+        },
+        tenant: PolicyLayer {
+            fs: tenant,
+            net: None,
+        },
+        agent: PolicyLayer {
+            fs: agent,
+            net: None,
+        },
+    })
+    .unwrap()
+}
+
+#[test]
+fn paths_must_be_normal_and_absolute() {
+    for (p, ok) in [
+        ("/workspace", true),
+        ("/usr/lib", true),
+        ("/", true),
+        ("workspace", false),
+        ("/a/../etc", false),
+        ("/a/./b", false),
+        ("//etc", false),
+        ("/a//b", false),
+    ] {
+        assert_eq!(is_normal_absolute(Path::new(p)), ok, "{p}");
+    }
+    let bad = PolicyLayers {
+        agent: PolicyLayer {
+            fs: Some(vec![rule("/w/../etc", &[Read])]),
+            net: None,
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        validate(&bad),
+        Err(PolicyError::BadPath { layer: "agent", .. })
+    ));
+    let empty = PolicyLayers {
+        tenant: PolicyLayer {
+            fs: Some(vec![rule("/w", &[])]),
+            net: None,
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        validate(&empty),
+        Err(PolicyError::NoAccess { .. })
+    ));
+}
+
+#[test]
+fn beneath_compares_components() {
+    assert!(is_beneath(Path::new("/usr/lib"), Path::new("/usr")));
+    assert!(is_beneath(Path::new("/usr"), Path::new("/usr")));
+    assert!(!is_beneath(Path::new("/usrx"), Path::new("/usr")));
+}
+
+#[test]
+fn agent_layer_cannot_widen_tenant_layer() {
+    let l = layers(
+        vec![
+            rule("/workspace", &[Read, Write]),
+            rule("/usr", &[Read, Execute]),
+        ],
+        Some(vec![rule("/workspace", &[Read])]),
+        Some(vec![
+            rule("/workspace", &[Read, Write]),
+            rule("/etc", &[Read]),
+        ]),
+    );
+    let eff = effective(&l);
+    assert_eq!(
+        allowed(&eff.fs, Path::new("/workspace/x")),
+        Access::READ,
+        "write was removed by the tenant"
+    );
+    assert!(
+        allowed(&eff.fs, Path::new("/etc/passwd")).is_empty(),
+        "the platform never granted /etc"
+    );
+    assert!(
+        allowed(&eff.fs, Path::new("/usr/bin/sh")).is_empty(),
+        "the tenant never granted /usr"
+    );
+    assert_eq!(
+        denied_by(&l, Path::new("/workspace/x"), Access::WRITE),
+        Some("tenant")
+    );
+    assert_eq!(
+        denied_by(&l, Path::new("/etc/passwd"), Access::READ),
+        Some("platform")
+    );
+}
+
+#[test]
+fn deeper_grant_narrows() {
+    let l = layers(
+        vec![rule("/workspace", &[Read, Write])],
+        Some(vec![rule("/workspace/out", &[Read, Write])]),
+        None,
+    );
+    let eff = effective(&l);
+    assert!(allowed(&eff.fs, Path::new("/workspace/in")).is_empty());
+    assert_eq!(
+        allowed(&eff.fs, Path::new("/workspace/out/a")),
+        Access::READ | Access::WRITE
+    );
+}
+
+#[test]
+fn omitted_layers_do_not_restrict_but_empty_ones_deny() {
+    let l = layers(vec![rule("/workspace", &[Read])], None, None);
+    assert_eq!(
+        allowed(&effective(&l).fs, Path::new("/workspace/a")),
+        Access::READ
+    );
+    let l = layers(vec![rule("/workspace", &[Read])], Some(vec![]), None);
+    assert!(allowed(&effective(&l).fs, Path::new("/workspace/a")).is_empty());
+}
+
+#[test]
+fn ports_and_hosts_intersect() {
+    let tcp = |port, host: Option<&str>| NetRule {
+        proto: NetProto::Tcp,
+        port: Some(port),
+        host: host.map(Into::into),
+    };
+    let l = validate(&PolicyLayers {
+        platform: PolicyLayer {
+            fs: None,
+            net: Some(vec![tcp(443, None), tcp(80, None)]),
+        },
+        tenant: PolicyLayer {
+            fs: None,
+            net: Some(vec![
+                tcp(443, Some("api.github.com")),
+                tcp(443, Some("pypi.org")),
+            ]),
+        },
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(vec![tcp(443, Some("api.github.com")), tcp(22, None)]),
+        },
+    })
+    .unwrap();
+    let eff = effective(&l);
+    assert_eq!(
+        eff.net,
+        Some(vec![PortGrant {
+            proto: NetProto::Tcp,
+            port: 443,
+            host: Some("api.github.com".into())
+        }]),
+        "port 80 and 22 are not granted by every layer, and pypi.org is not asked for by the agent"
+    );
+}
+
+/// Property: for many generated layer sets, every effective grant is allowed by each layer.
+#[test]
+fn effective_is_never_wider_than_any_layer() {
+    let paths = [
+        "/",
+        "/workspace",
+        "/workspace/a",
+        "/workspace/a/b",
+        "/usr",
+        "/usr/lib",
+        "/etc",
+        "/tmp",
+    ];
+    let accesses = [
+        Access::READ,
+        Access::WRITE,
+        Access::EXECUTE,
+        Access::READ | Access::WRITE,
+        Access::READ | Access::EXECUTE,
+    ];
+    let mut seed: u64 = 0x9e3779b97f4a7c15;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let gen_layer = |next: &mut dyn FnMut() -> u64| -> Option<Vec<Grant>> {
+        if next().is_multiple_of(5) {
+            return None;
+        }
+        Some(
+            (0..next() % 4)
+                .map(|_| Grant {
+                    path: paths[(next() % 8) as usize].into(),
+                    access: accesses[(next() % 5) as usize],
+                })
+                .collect(),
+        )
+    };
+    for _ in 0..2000 {
+        let l = Layers {
+            platform: Layer {
+                fs: gen_layer(&mut next),
+                ..Default::default()
+            },
+            tenant: Layer {
+                fs: gen_layer(&mut next),
+                ..Default::default()
+            },
+            agent: Layer {
+                fs: gen_layer(&mut next),
+                ..Default::default()
+            },
+        };
+        let eff = effective(&l);
+        for probe in paths
+            .iter()
+            .chain(["/workspace/a/b/c", "/usr/lib/x"].iter())
+        {
+            let got = allowed(&eff.fs, Path::new(probe));
+            for (name, layer) in l.iter() {
+                let cap = allowed(&layer.fs, Path::new(probe));
+                assert!(
+                    cap.contains(got),
+                    "{name} grants {cap:?} on {probe} but effective grants {got:?}: {l:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wire_round_trip() {
+    let req = wire::Request {
+        version: wire::VERSION,
+        mode: wire::Mode::Exec(wire::ExecSpec {
+            init_pid: 42,
+            cgroup: None,
+            layers: layers(vec![rule("/workspace", &[Read])], None, None),
+            min_landlock_abi: 1,
+            argv: vec!["true".into()],
+            env: vec![("PATH".into(), "/usr/bin".into())],
+            cwd: "/workspace".into(),
+        }),
+    };
+    let back: wire::Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+    assert_eq!(back, req);
+}

@@ -114,3 +114,29 @@ now has a regression test:
 - **Local access.** The daemon sets `umask 077`. It refuses a state or socket directory owned by
   another uid and tightens one that is group- or world-accessible. It never removes a non-socket at
   the socket path, and it rejects connections whose `SO_PEERCRED` uid isn't its own.
+
+## ADR-020 Tier 0 is dropped from the roadmap (2026-11-29)
+Basera is meant to be language-agnostic. Tier 0 runs only Python and programs compiled to Wasm
+(`poc/FINDINGS.md`), so its millisecond start doesn't justify a tier. ADR-004 is superseded. The
+Light tier covers trusted single-owner use, and gVisor (Tier 1) is the planned tenant boundary.
+Both run any Linux program. The PoC and its numbers stay as a record.
+
+## ADR-021 Landlock read grants never include execute (2026-11-29)
+The `landlock` crate's `AccessFs::from_read()` includes `Execute`. Built from it, every read
+grant was also an execute grant, and a test that expected `/workspace/tool.sh` to be refused
+watched it run. `basera-exec` now maps read to `ReadFile | ReadDir` only, and execute must be
+granted explicitly. Rights are requested through ABI 9 on a best-effort basis; ABI 9 adds
+`ResolveUnix`, which also guards `connect()` to Unix sockets on kernels that have it.
+
+## ADR-022 Light tier mechanics as built (2026-11-29)
+- **Bind sources.** They're opened as `O_PATH` descriptors before the new root's tmpfs is mounted,
+  and bound from `/proc/self/fd/N`. The host often keeps workspaces under the very directory the
+  tmpfs hides.
+- **Namespace files.** All of them are opened before the first `setns`, because after joining the
+  mount namespace `/proc` belongs to the agent.
+- **The status pipe** (fd 4) is close-on-exec and closed in pid 1, so it reaches EOF exactly when
+  the program starts.
+- **Signals.** The helper puts the program in its own process group and maps the daemon's signals
+  onto it: USR1 → TERM, USR2 → INT, and TERM → KILL, which is what timeouts send.
+- **Measured** in Docker Desktop's Linux VM, as root and as uid 1000: cold start (create, then
+  first `true`) 7.5 ms p50 / 25 ms p95; exec on a running agent 3.1 ms p50.

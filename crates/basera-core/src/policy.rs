@@ -44,10 +44,12 @@ pub struct NetRule {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PolicyLayer {
-    #[serde(default)]
-    pub fs: Vec<FsRule>,
-    #[serde(default)]
-    pub net: Vec<NetRule>,
+    /// Omitted: this layer adds no filesystem restriction. Empty: no filesystem access at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs: Option<Vec<FsRule>>,
+    /// Omitted: this layer adds no network restriction. Empty: no connections at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<Vec<NetRule>>,
 }
 
 /// Applied in field order; each layer may only narrow the ones before it.

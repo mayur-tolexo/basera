@@ -2,4 +2,6 @@
 //! on macOS and Windows.
 
 #[cfg(target_os = "linux")]
+pub mod light;
+#[cfg(target_os = "linux")]
 pub mod probe;

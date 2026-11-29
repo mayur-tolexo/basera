@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use basera_core::{AgentName, Checkpoint, Isolation, PolicyLayers, TenantId, Tier};
+use basera_policy::Layers;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
@@ -18,6 +20,8 @@ pub enum PlatformError {
     },
     #[error("sandbox {0} not found")]
     NotFound(String),
+    #[error("{0}")]
+    Timeout(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -47,13 +51,100 @@ pub struct ExecSpec {
     pub cwd: Option<PathBuf>,
 }
 
-/// Mirrors the `exec` tool's output in the MCP catalogue.
+/// Mirrors the `exec` tool's output in the MCP catalogue, plus what Basera observed itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    /// The program never started: the sandbox refused or could not set it up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_failure: Option<SetupFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupFailure {
+    pub stage: String,
+    pub errno: i32,
+    pub message: String,
+}
+
+impl SetupFailure {
+    /// Refused by policy, as opposed to missing or broken.
+    pub fn is_denial(&self) -> bool {
+        self.errno == 13 || self.errno == 1
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Chunk {
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
+}
+
+/// Signals a running program can be sent while `exec` is in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Signal {
+    Term,
+    Int,
+    Kill,
+}
+
+/// Where output goes and how to signal the program while it runs.
+#[derive(Debug, Default)]
+pub struct ExecIo {
+    pub sink: Option<tokio::sync::mpsc::Sender<Chunk>>,
+    pub signals: Option<tokio::sync::mpsc::Receiver<Signal>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecLimits {
+    pub timeout: Duration,
+    /// Per stream; output beyond it is dropped and `truncated` is set.
+    pub max_output: usize,
+}
+
+impl Default for ExecLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(300),
+            max_output: 1 << 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpreterOutput {
+    pub stdout: String,
+    pub stderr: String,
+    /// The exception the cell raised, if any.
+    #[serde(default)]
+    pub error: Option<InterpreterError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpreterError {
+    pub name: String,
+    pub value: String,
+    pub traceback: String,
+}
+
+/// Limits from `spec.resources`, already parsed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceLimits {
+    pub cpu_millis: Option<u64>,
+    pub memory_bytes: Option<u64>,
+    pub pids: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxSpec {
+    pub layers: Layers,
+    pub resources: ResourceLimits,
+    pub min_landlock_abi: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,12 +162,19 @@ pub struct SnapshotRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RuntimeCapabilities {
     pub tier: Tier,
     pub isolation: Isolation,
+    /// Arbitrary programs (`exec`).
     pub exec: bool,
     pub processes: bool,
+    /// A persistent Python interpreter (`interpreter_run`).
+    pub interpreter: bool,
     pub checkpoint: Checkpoint,
+    /// Why the runtime cannot run on this host, if it cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,19 +191,35 @@ pub struct FsPolicyCapabilities {
     pub stacked_layers: bool,
 }
 
-/// Runs sandboxes for one tier.
+/// Runs sandboxes for one tier. A worker is created already running; `stop` ends every
+/// process in it and leaves the agent's workspace alone.
 #[async_trait]
 pub trait Isolator: Send + Sync {
     fn capabilities(&self) -> RuntimeCapabilities;
     async fn create(
         &self,
         agent: &AgentRef,
-        layers: &PolicyLayers,
+        workspace: &Path,
+        spec: &SandboxSpec,
     ) -> Result<WorkerId, PlatformError>;
-    async fn start(&self, worker: &WorkerId) -> Result<(), PlatformError>;
-    async fn exec(&self, worker: &WorkerId, spec: &ExecSpec) -> Result<ExecOutput, PlatformError>;
+    /// Output is streamed to `io.sink` as it arrives, and also returned, capped, at the end.
+    async fn exec(
+        &self,
+        worker: &WorkerId,
+        spec: &ExecSpec,
+        limits: ExecLimits,
+        io: ExecIo,
+    ) -> Result<ExecOutput, PlatformError>;
+    /// Runs Python in one of the worker's persistent interpreters, chosen by `context`;
+    /// state survives between calls to the same context.
+    async fn interpreter_run(
+        &self,
+        worker: &WorkerId,
+        context: &str,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<InterpreterOutput, PlatformError>;
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError>;
-    async fn destroy(&self, worker: &WorkerId) -> Result<(), PlatformError>;
     async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError>;
 }
 

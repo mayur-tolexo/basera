@@ -2,7 +2,10 @@
 //! `ResourceDefinition`s, so the extension path is the one the core itself uses.
 
 use basera_api::kinds::schema_of;
-use basera_api::{AgentSpec, ApiResource, GROUP, ResourceDefinitionSpec, Scope, VERSION};
+use basera_api::{
+    AgentClassSpec, AgentSpec, ApiResource, GROUP, PolicySpec, ResourceDefinitionSpec,
+    RuntimeClassSpec, Scope, VERSION,
+};
 use basera_store::Store;
 use jsonschema::Validator;
 use std::collections::HashMap;
@@ -17,6 +20,9 @@ pub const AGENT_KIND: &str = "Agent";
 pub enum Builtin {
     ResourceDefinition,
     Agent,
+    AgentClass,
+    RuntimeClass,
+    Policy,
 }
 
 pub struct KindInfo {
@@ -190,6 +196,31 @@ impl Registry {
             schema_of::<AgentSpec>(),
             Builtin::Agent,
         )?)?;
+        for (kind, plural, scope, schema, b) in [
+            (
+                "AgentClass",
+                "agentclasses",
+                Scope::Tenant,
+                schema_of::<AgentClassSpec>(),
+                Builtin::AgentClass,
+            ),
+            (
+                "RuntimeClass",
+                "runtimeclasses",
+                Scope::Platform,
+                schema_of::<RuntimeClassSpec>(),
+                Builtin::RuntimeClass,
+            ),
+            (
+                "Policy",
+                "policies",
+                Scope::Tenant,
+                schema_of::<PolicySpec>(),
+                Builtin::Policy,
+            ),
+        ] {
+            r.register(builtin(kind, plural, scope, schema, b)?)?;
+        }
         let (rds, _) = store
             .list_all("", GROUP, RD_KIND)
             .map_err(|e| e.to_string())?;
