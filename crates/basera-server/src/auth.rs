@@ -43,6 +43,40 @@ fn parse(token: &str) -> Option<(&str, &str)> {
     token.strip_prefix(PREFIX)?.split_once('_')
 }
 
+/// Registers `token` (`bsr_<id>_<secret>`) as an admin token for `tenant`, replacing a record
+/// with the same id: the daemon's way to accept a token generated outside it, such as a
+/// Kubernetes Secret.
+pub fn register_admin(
+    store: &basera_store::Store,
+    token: &str,
+    tenant: &str,
+) -> Result<(), String> {
+    let (id, secret) =
+        parse(token.trim()).ok_or("the admin token must look like bsr_<id>_<secret>")?;
+    if id.is_empty() || secret.len() < 32 {
+        return Err("the admin token's secret must be at least 32 characters".into());
+    }
+    if let Ok(Some(existing)) = store.token(id)
+        && existing.revoked_at.is_none()
+        && existing.platform_admin
+        && existing.tenant == tenant
+        && constant_time_eq(&existing.secret_sha256, &sha256_hex(secret))
+    {
+        return Ok(());
+    }
+    let rec = TokenRecord {
+        id: id.to_owned(),
+        name: "admin".into(),
+        tenant: tenant.to_owned(),
+        platform_admin: true,
+        secret_sha256: sha256_hex(secret),
+        created_at: chrono::Utc::now(),
+        expires_at: None,
+        revoked_at: None,
+    };
+    store.put_token(&rec).map_err(|e| e.to_string())
+}
+
 /// The principal a bearer token stands for, or why not.
 pub fn verify(store: &basera_store::Store, token: &str) -> Result<Principal, &'static str> {
     let (id, secret) = parse(token).ok_or("malformed token")?;
@@ -235,5 +269,22 @@ mod tests {
                 && !constant_time_eq("abc", "abd")
                 && !constant_time_eq("abc", "ab")
         );
+    }
+
+    #[test]
+    fn admin_tokens_register_idempotently_and_rotate() {
+        let store = basera_store::Store::open_in_memory().unwrap();
+        let t1 = format!("bsr_adm1n_{}", "a".repeat(40));
+        register_admin(&store, &t1, "acme").unwrap();
+        register_admin(&store, &t1, "acme").unwrap();
+        let p = verify(&store, &t1).unwrap();
+        assert!(p.platform_admin);
+        assert_eq!(p.tenant.unwrap().as_str(), "acme");
+        // A new secret under the same id replaces the old one.
+        let t2 = format!("bsr_adm1n_{}", "b".repeat(40));
+        register_admin(&store, &t2, "acme").unwrap();
+        assert!(verify(&store, &t2).is_ok());
+        assert!(verify(&store, &t1).is_err());
+        assert!(register_admin(&store, "bsr_x_short", "acme").is_err());
     }
 }

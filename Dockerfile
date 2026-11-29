@@ -22,6 +22,17 @@ COPY dist/bin/${TARGETARCH}/ /out/
 
 FROM ${BIN_STAGE} AS bins
 
+# gVisor's runsc, checksum-verified, only for the gvisor variant (--build-arg GVISOR=true).
+FROM debian:trixie-slim AS gvisor
+ARG GVISOR=false
+RUN mkdir -p /out && if [ "$GVISOR" = true ]; then \
+      apt-get update && apt-get install -y --no-install-recommends ca-certificates curl zstd && \
+      url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m) && \
+      curl -fsSL -o /tmp/gvisor.tar.zstd "$url/gvisor.tar.zstd" && \
+      curl -fsSL -o /tmp/gvisor.tar.zstd.sha512 "$url/gvisor.tar.zstd.sha512" && \
+      cd /tmp && sha512sum -c gvisor.tar.zstd.sha512 && tar --zstd -xf gvisor.tar.zstd -C /out; \
+    fi
+
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq less procps tini \
@@ -31,6 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 1000 basera
 COPY --from=bins /out/ /usr/local/bin/
+COPY --from=gvisor /out/ /usr/local/bin/
 USER basera
 WORKDIR /home/basera
 # Must exist, owned by basera, before VOLUME, or a fresh volume is created owned by root.

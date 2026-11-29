@@ -205,7 +205,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 env,
                 cwd,
                 stdin,
-            } => match spawn(&seccomp, &argv, &env, &cwd, stdin) {
+            } => match spawn(&seccomp, (spec.uid, spec.gid), &argv, &env, &cwd, stdin) {
                 Ok((pid, out, err, input)) => {
                     outputs.insert(out.as_raw_fd(), (id, 1, out));
                     outputs.insert(err.as_raw_fd(), (id, 2, err));
@@ -268,6 +268,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
 /// exec closes, so "not found" and "refused" are told apart from a non-zero exit.
 fn spawn(
     seccomp: &[seccompiler::BpfProgram],
+    ids: (u32, u32),
     argv: &[String],
     env: &[(String, String)],
     cwd: &Path,
@@ -291,7 +292,15 @@ fn spawn(
         return Err(last_err("fork"));
     }
     if pid == 0 {
-        let f = child(seccomp, argv, env, cwd, in_r.as_ref(), &out_w, &err_w);
+        let f = child(
+            seccomp,
+            ids,
+            argv,
+            env,
+            cwd,
+            in_r.as_ref(),
+            [&out_w, &err_w],
+        );
         let body = serde_json::to_vec(&wire::SetupFailure {
             stage: f.stage.into(),
             errno: f.errno,
@@ -330,18 +339,21 @@ fn leak(s: String) -> &'static str {
         "chdir" => "chdir",
         "seccomp" => "seccomp",
         "dup2" => "dup2",
+        "setgroups" => "setgroups",
+        "setgid" => "setgid",
+        "setuid" => "setuid",
         _ => "spawn",
     }
 }
 
 fn child(
     seccomp: &[seccompiler::BpfProgram],
+    (uid, gid): (u32, u32),
     argv: &[String],
     env: &[(String, String)],
     cwd: &Path,
     stdin: Option<&OwnedFd>,
-    stdout: &OwnedFd,
-    stderr: &OwnedFd,
+    [stdout, stderr]: [&OwnedFd; 2],
 ) -> Failure {
     // SAFETY: descriptor and signal-mask calls in a single-threaded child.
     unsafe {
@@ -362,6 +374,17 @@ fn child(
         libc::sigemptyset(&mut set);
         libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
         libc::setpgid(0, 0);
+        if uid != 0 {
+            if libc::setgroups(0, std::ptr::null()) != 0 {
+                return last_err("setgroups");
+            }
+            if libc::setgid(gid) != 0 {
+                return last_err("setgid");
+            }
+            if libc::setuid(uid) != 0 {
+                return last_err("setuid");
+            }
+        }
         if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             return last_err("no_new_privs");
         }

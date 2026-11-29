@@ -142,6 +142,26 @@ Against Agent Substrate's published "restores in under a second", Basera's gViso
 suspended agent with its memory in about 36 ms. The two still differ in scope: one host here, a
 Kubernetes cluster there.
 
+## On Kubernetes
+
+The Helm chart on kind (Kubernetes 1.35, a single node on the same arm64 VM), with `basera bench`
+run inside the pod:
+
+| | Light | gVisor |
+|---|---|---|
+| `helm install` to the first command's output | **5.3 s** | **4.2 s** |
+| `cold_start` p50 | 6.0 ms | 36.8 ms |
+| `exec` p50 / p99 | 2.05 / 3.17 ms | 3.83 / 5.60 ms |
+| `thaw` p50 | 4.2 ms | 9.2 ms |
+| `resume` p50 | 6.8 ms (files only) | 39.3 ms (memory restored) |
+| `exec` throughput, 32 callers | 3,632 calls/s | 956 calls/s |
+| 100 agents started concurrently | 0.22 s (458/s) | 0.86 s (116/s) |
+| Memory per idle agent | 263 KiB | 10.5 MiB |
+
+Running in a pod costs nothing measurable: every row is within run-to-run noise of the host
+numbers above. The install time assumes the image is already on the node, so add its pull time
+(about 240 MB compressed) on a fresh node.
+
 ## Frozen versus suspended
 
 Idle agents are frozen first (ADR-026). The thaw itself costs 0.05 ms. Over the API, a call to a

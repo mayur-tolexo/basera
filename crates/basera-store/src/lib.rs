@@ -460,6 +460,30 @@ impl Store {
         Ok(())
     }
 
+    /// Inserts or replaces a token by id, clearing any revocation: for tokens whose secret
+    /// comes from outside the daemon and may be rotated under the same id.
+    pub fn put_token(&self, t: &TokenRecord) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            &format!(
+                "INSERT INTO tokens ({TOKEN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL) \
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, tenant=excluded.tenant, \
+                 platform_admin=excluded.platform_admin, secret_sha256=excluded.secret_sha256, \
+                 created_at=excluded.created_at, expires_at=excluded.expires_at, revoked_at=NULL"
+            ),
+            params![
+                t.id,
+                t.name,
+                t.tenant,
+                t.platform_admin as i64,
+                t.secret_sha256,
+                t.created_at.to_rfc3339(),
+                t.expires_at.map(|d| d.to_rfc3339())
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn token(&self, id: &str) -> Result<Option<TokenRecord>> {
         let conn = self.read()?;
         let mut stmt =

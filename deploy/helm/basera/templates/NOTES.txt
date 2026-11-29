@@ -1,0 +1,20 @@
+Basera is starting ({{ .Values.runtime }} runtime).
+
+Run a command in an agent, from inside the pod:
+
+  kubectl exec -n {{ .Release.Namespace }} {{ include "basera.fullname" . }}-0 -- basera exec demo -- uname -a
+
+{{- if .Values.api.enabled }}
+
+Or from your machine, through the API:
+
+  kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "basera.fullname" . }} {{ .Values.api.port }}:{{ .Values.api.port }} &
+  export BASERA_URL={{ if .Values.api.tlsSecretName }}https{{ else }}http{{ end }}://localhost:{{ .Values.api.port }}
+  export BASERA_TOKEN=$(kubectl get secret -n {{ .Release.Namespace }} {{ include "basera.adminSecret" . }} -o jsonpath='{.data.token}' | base64 -d)
+  basera exec demo -- uname -a
+  basera token create ci --tenant {{ .Values.tenant }} --ttl 30d     # a narrower token for CI
+{{- end }}
+{{- if .Values.metrics.enabled }}
+
+Metrics: svc/{{ include "basera.fullname" . }} port {{ .Values.metrics.port }}, path /metrics (pods carry prometheus.io annotations).
+{{- end }}

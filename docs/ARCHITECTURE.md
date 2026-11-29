@@ -345,7 +345,7 @@ as Light. The differences:
 | | Light | gVisor |
 |---|---|---|
 | Boundary | Host kernel with namespaces, seccomp, Landlock | gVisor's Sentry, a user-space kernel: a tenant boundary |
-| Runs as | Any user (root only with `light.allow_root`) | root |
+| Runs as | Any user (root only with `light.allow_root`) | The daemon as root; inside the sandbox pid 1 is root with only `CAP_SETUID`/`CAP_SETGID`, and agent commands run as uid 1000, which owns the workspace |
 | File policy | Three Landlock rulesets | The effective policy as mounts: ungranted paths absent, `ro` and `noexec` where not granted |
 | Commands | pid 1 forks them, stdio passed as descriptors | pid 1 forks them, stdio framed over a host socket |
 | Freeze | cgroup freezer, 0.05 ms | `runsc pause`, a few ms |
@@ -504,4 +504,34 @@ reports what happened (ADR-011).
 | Agent → host | The sandbox (section 7). The Light tier shares the host kernel, so it serves only `host.owner_tenant` (ADR-012). |
 | Agent → other agents | Separate namespaces, roots and workspaces. Each workspace is visible only in its own agent. |
 | Agent → network | The egress gateway (section 9) |
-| Caller → tenant | Tenant comes from the principal, never from the request body. Until M7 adds authentication, whoever can open the socket is the host owner (ADR-013). |
+| Caller → tenant | Tenant comes from the principal, never from the request body. On the socket, whoever can open it is the host owner (ADR-013). Over TCP, the principal comes from a bearer token, stored only as a SHA-256 (ADR-029). |
+| gVisor agent → host files | Pid 1 has only `CAP_SETUID`/`CAP_SETGID`. Commands run as uid 1000, so root-only host files under read-only mounts stay unreadable (ADR-031). |
+
+## 14. Deployment on Kubernetes
+
+```mermaid
+flowchart LR
+    U["CLI · apps · MCP clients"]:::cp -->|"bearer token<br/>TLS optional"| SVC["Service<br/>api 7878 · metrics 9464"]:::cp
+    PROM["Prometheus"]:::store -->|"scrape /metrics"| SVC
+    subgraph pod["StatefulSet basera, one pod"]
+        D["basera up<br/>baserad"]:::cp
+        A["agents<br/>Light or gVisor"]:::dp
+    end
+    SVC --> D
+    D -->|"start · exec · park"| A
+    SEC[("Secret<br/>admin token")]:::store -->|"api.admin_token_file"| D
+    PVC[("PersistentVolume<br/>store · journal · workspaces · checkpoints")]:::star --- D
+    D -->|"OTLP"| OT["collector"]:::store
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+The Helm chart (`deploy/helm/basera`, ADR-030) runs one Basera node per release. All state lives
+on the pod's volume, so a restarted pod comes back with its agents, workspaces and journal. The
+chart creates the admin token, and the daemon registers it at start. `runtime` picks the image
+variant: Light runs as uid 1000, gVisor as root with `runsc`. Scaling across nodes needs a router
+and shared storage (M8b in the plan), not more replicas.
+

@@ -315,3 +315,46 @@ variable.
   quotas. Two concurrent creates can briefly exceed `maxAgents` by one; the count isn't locked.
 - **Tenancy** comes from the token. Access-control runtimes (Light) still serve only
   `host.owner_tenant`, so other tenants' tokens are for the gvisor runtime.
+
+## ADR-030 Kubernetes, one node per release, through a Helm chart (2026-11-29)
+- **Shape.** One StatefulSet with one replica, and a volume for `~/.basera` (resources, journal,
+  workspaces, checkpoints). Basera keeps its state in local SQLite and files, so one pod is one
+  node. Scaling past one node needs the router and shared storage of M8b, not more replicas.
+- **One image, two variants.** `GVISOR=true` adds `runsc`, downloaded and checked against its
+  sha512. `runtime: gvisor` selects the `-gvisor` tag and runs the pod as root. Light runs as uid
+  1000, as in Docker.
+- **Admin token.** The chart creates a random `bsr_admin_<secret>` Secret, and keeps it across
+  upgrades with `lookup`. The daemon reads `api.admin_token_file` at start and registers it with
+  `register_admin`. That call is idempotent, and it rotates the token when the Secret changes. A
+  non-admin or revoked record with the same id is replaced, never trusted.
+- **Privileges.** Sandboxes need user namespaces, mounts and a fresh `/proc`, which pod defaults
+  block. `privileged` is the default because it works everywhere. `unconfined` grants the same
+  without privileges, using `hostUsers: false` and `procMount: Unmasked` (Kubernetes 1.33+). It is
+  experimental until it's verified on a cluster with user namespaces; kind can't start such pods.
+- **Measured** on kind 1.35, arm64: 5.3 s (Light) and 4.2 s (gVisor) from `helm install` to the
+  first output. In-pod `basera bench` matches the host within noise. Remote exec through
+  port-forward with the admin token, rejection of a bad token, metrics scraped from the Service,
+  workspace persistence across pod deletion, and token stability across `helm upgrade` were all
+  checked by hand. Helm lint and template rendering run in CI.
+
+## ADR-031 gVisor agents run unprivileged inside the sandbox (2026-11-29)
+- **Found while testing the Helm chart.** gVisor agents ran as uid 0 inside the sandbox, and the
+  host's `/etc` is bind-mounted read-only. Mode bits still let root-owned files through, so an
+  agent could read the host's `/etc/shadow`, SSH host keys, and anything else only root can read.
+  That breaks the tenant boundary. The e2e suite had skipped its `/etc/shadow` check on root
+  daemons, which is how this went unseen.
+- **Fix.**
+  - Pid 1 (`basera-exec --sandbox`) keeps root inside the sandbox, but the OCI spec now grants it
+    only `CAP_SETUID` and `CAP_SETGID`.
+  - Each command clears its supplementary groups, then `setgid`/`setuid` to `SANDBOX_UID` (1000)
+    before `no_new_privs`, seccomp and exec, so commands hold no capabilities.
+  - The workspace is handed to that uid on the host: recursively, once, for workspaces from
+    before. Files the API writes take the workspace owner's uid and gid.
+  - The sandbox's `/` is mode 0755 so the agent user can walk it.
+- **Compatibility.** `SandboxInit.uid`/`gid` are `serde(default)` 0. An older zygote reading a
+  newer request ignores them, and a newer zygote reading an older request keeps the old behaviour.
+  A checkpoint taken before the change restores with its processes still root. They become
+  unprivileged at the next fresh start.
+- **Tests.** The gVisor section of `scripts/e2e.sh` now checks `id -u` is 1000, that
+  `/etc/shadow` is refused, and that the agent can edit a file the API wrote. The whole suite
+  passes as root with the gVisor tier.

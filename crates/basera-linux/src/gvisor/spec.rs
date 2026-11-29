@@ -77,6 +77,12 @@ pub fn config(
             "env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
             "cwd": "/",
             "noNewPrivileges": true,
+            // Only what pid 1 needs to start commands as the agent user, who has none.
+            "capabilities": {
+                "bounding": ["CAP_SETUID", "CAP_SETGID"],
+                "effective": ["CAP_SETUID", "CAP_SETGID"],
+                "permitted": ["CAP_SETUID", "CAP_SETGID"],
+            },
         },
         "root": {"path": rootfs, "readonly": false},
         "hostname": hostname,

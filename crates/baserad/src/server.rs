@@ -48,6 +48,19 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             })?,
         },
     );
+    if let Some(file) = &config.api.admin_token_file {
+        let token = std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("api.admin_token_file {}: {e}", file.display()))?;
+        let tenant = config
+            .host
+            .owner_tenant
+            .as_ref()
+            .map(|t| t.as_str().to_owned())
+            .unwrap_or_else(|| "admin".into());
+        basera_server::auth::register_admin(&store, &token, &tenant)
+            .map_err(|e| anyhow::anyhow!("api.admin_token_file: {e}"))?;
+        tracing::info!(tenant = %tenant, "registered the admin token from api.admin_token_file");
+    }
     if let Some(addr) = &config.api.listen {
         let router = basera_server::routes_remote(store.clone(), Some(agents.clone()))?;
         spawn_remote_api(addr, &config.api, router)?;

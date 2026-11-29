@@ -1,0 +1,131 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "basera.fullname" . }}
+  labels: {{- include "basera.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ include "basera.fullname" . }}
+  selector:
+    matchLabels: {{- include "basera.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "basera.selector" . | nindent 8 }}
+      annotations:
+        {{- if .Values.metrics.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{- end }}
+    spec:
+      containers:
+        - name: basera
+          image: {{ include "basera.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["basera", "up", "--tenant", {{ .Values.tenant | quote }}, "--allow-without-cgroup"]
+          env:
+            - {name: HOME, value: /home/basera}
+            - {name: BASERA_AGENTS__IDLE_TIMEOUT, value: {{ .Values.agents.idleTimeout | quote }}}
+            - {name: BASERA_AGENTS__SUSPEND_AFTER, value: {{ .Values.agents.suspendAfter | quote }}}
+            {{- if .Values.api.enabled }}
+            - {name: BASERA_API__LISTEN, value: "0.0.0.0:{{ .Values.api.port }}"}
+            - {name: BASERA_API__ADMIN_TOKEN_FILE, value: /etc/basera/admin/token}
+            {{- if .Values.api.tlsSecretName }}
+            - {name: BASERA_API__TLS_CERT, value: /etc/basera/tls/tls.crt}
+            - {name: BASERA_API__TLS_KEY, value: /etc/basera/tls/tls.key}
+            {{- else }}
+            - {name: BASERA_API__ALLOW_PLAINTEXT, value: "true"}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - {name: BASERA_METRICS__LISTEN, value: "0.0.0.0:{{ .Values.metrics.port }}"}
+            {{- end }}
+            {{- with .Values.tracing.otlpEndpoint }}
+            - {name: BASERA_TRACING__OTLP_ENDPOINT, value: {{ . | quote }}}
+            {{- end }}
+            {{- if eq .Values.runtime "gvisor" }}
+            - {name: BASERA_GVISOR__IGNORE_CGROUPS, value: {{ .Values.gvisor.ignoreCgroups | quote }}}
+            {{- with .Values.gvisor.platform }}
+            - {name: BASERA_GVISOR__PLATFORM, value: {{ . | quote }}}
+            {{- end }}
+            {{- end }}
+          ports:
+            {{- if .Values.api.enabled }}
+            - {name: api, containerPort: {{ .Values.api.port }}}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - {name: metrics, containerPort: {{ .Values.metrics.port }}}
+            {{- end }}
+          readinessProbe:
+            exec: {command: ["basera", "api-resources"]}
+            periodSeconds: 5
+          livenessProbe:
+            exec: {command: ["basera", "api-resources"]}
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          securityContext:
+            {{- if or (eq .Values.runtime "gvisor") (eq .Values.security "privileged") }}
+            privileged: true
+            {{- else }}
+            allowPrivilegeEscalation: false
+            procMount: Unmasked
+            seccompProfile: {type: Unconfined}
+            appArmorProfile: {type: Unconfined}
+            {{- end }}
+            {{- if eq .Values.runtime "gvisor" }}
+            runAsUser: 0
+            runAsGroup: 0
+            {{- else }}
+            runAsUser: 1000
+            runAsGroup: 1000
+            {{- end }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /home/basera/.basera}
+            {{- if .Values.api.enabled }}
+            - {name: admin-token, mountPath: /etc/basera/admin, readOnly: true}
+            {{- end }}
+            {{- if .Values.api.tlsSecretName }}
+            - {name: tls, mountPath: /etc/basera/tls, readOnly: true}
+            {{- end }}
+      {{- if and (ne .Values.runtime "gvisor") (eq .Values.security "unconfined") }}
+      hostUsers: false
+      {{- end }}
+      securityContext:
+        fsGroup: {{ if eq .Values.runtime "gvisor" }}0{{ else }}1000{{ end }}
+      volumes:
+        {{- if .Values.api.enabled }}
+        - name: admin-token
+          secret: {secretName: {{ include "basera.adminSecret" . }}}
+        {{- end }}
+        {{- if .Values.api.tlsSecretName }}
+        - name: tls
+          secret: {secretName: {{ .Values.api.tlsSecretName }}}
+        {{- end }}
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

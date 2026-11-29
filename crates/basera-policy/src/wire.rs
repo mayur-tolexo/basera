@@ -39,7 +39,16 @@ pub struct SandboxInit {
     pub control: PathBuf,
     /// Start the egress relay (see [`EGRESS_SOCKET`]).
     pub egress: bool,
+    /// The user and group commands run as. Pid 1 stays root inside the sandbox; commands never
+    /// are, so the read-only host files root alone can read (`/etc/shadow`) stay unreadable.
+    #[serde(default)]
+    pub uid: u32,
+    #[serde(default)]
+    pub gid: u32,
 }
+
+/// The gVisor tier's agent user and group, which also own its workspace on the host.
+pub const SANDBOX_UID: u32 = 1000;
 
 /// Where the gVisor tier mounts its per-agent run directory inside the sandbox.
 pub const SANDBOX_RUN_DIR: &str = "/run/basera";

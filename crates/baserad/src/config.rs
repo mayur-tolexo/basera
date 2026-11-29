@@ -44,6 +44,10 @@ pub struct ApiSection {
     /// encrypts). Without TLS and without this, only loopback addresses are accepted.
     #[serde(default)]
     pub allow_plaintext: bool,
+    /// A file holding a token (`bsr_<id>_<secret>`) to register as an admin token for the
+    /// owner tenant at startup: how a Kubernetes Secret bootstraps access to a fresh install.
+    #[serde(default)]
+    pub admin_token_file: Option<PathBuf>,
 }
 
 /// Prometheus metrics. They are always served on the control socket at `/metrics`; `listen`

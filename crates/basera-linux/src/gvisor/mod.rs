@@ -17,6 +17,7 @@ use basera_platform::{
 use basera_policy::wire::{self, FromInit, Mode, Request, SandboxInit};
 use control::{Events, FramedControl};
 use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,6 +70,26 @@ impl std::fmt::Debug for GvisorRuntime {
             .field("unavailable", &self.unavailable)
             .finish()
     }
+}
+
+/// Hands the workspace to the sandbox's agent user. A workspace from before agents ran
+/// unprivileged is root's throughout, so it's handed over recursively, once.
+fn own_workspace(ws: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, lchown};
+    let id = Some(wire::SANDBOX_UID);
+    if std::fs::symlink_metadata(ws)?.uid() == wire::SANDBOX_UID {
+        return Ok(());
+    }
+    let mut stack = vec![ws.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        lchown(&p, id, id)?;
+        if std::fs::symlink_metadata(&p)?.is_dir() {
+            for e in std::fs::read_dir(&p)? {
+                stack.push(e?.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn driver(e: impl std::fmt::Display) -> PlatformError {
@@ -187,12 +208,18 @@ impl GvisorRuntime {
         for d in [&run, &rootfs] {
             std::fs::create_dir_all(d).map_err(driver)?;
         }
+        // The sandbox's `/`: the agent user must be able to walk it.
+        std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o755))
+            .map_err(driver)?;
         std::fs::copy(&self.cfg.exec_path, run.join("basera-exec")).map_err(driver)?;
+        own_workspace(workspace).map_err(driver)?;
         let init = Request {
             version: wire::VERSION,
             mode: Mode::Sandbox(SandboxInit {
                 control: Path::new(wire::SANDBOX_RUN_DIR).join("control.sock"),
                 egress: spec.egress_socket.is_some(),
+                uid: wire::SANDBOX_UID,
+                gid: wire::SANDBOX_UID,
             }),
         };
         std::fs::write(
