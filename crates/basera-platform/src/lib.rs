@@ -9,7 +9,7 @@ pub mod stub;
 pub use driver::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, FsPolicy, FsPolicyCapabilities,
     InterpreterError, InterpreterOutput, Isolator, NetPolicy, NetPolicyCapabilities, PlatformError,
-    ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure, Signal,
-    SnapshotRef, Snapshotter, WorkerId,
+    ResourceLimits, RuntimeCapabilities, SandboxImage, SandboxSpec, SandboxStats, SetupFailure,
+    Signal, SnapshotRef, Snapshotter, WorkerId,
 };
 pub use probe::{HostReport, Probe, ProbeStatus};

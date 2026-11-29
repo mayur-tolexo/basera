@@ -28,6 +28,8 @@ spec:
             - {name: HOME, value: /home/basera}
             - {name: BASERA_AGENTS__IDLE_TIMEOUT, value: {{ .Values.agents.idleTimeout | quote }}}
             - {name: BASERA_AGENTS__SUSPEND_AFTER, value: {{ .Values.agents.suspendAfter | quote }}}
+            - {name: BASERA_AGENTS__JOURNAL_SYNC, value: {{ .Values.agents.journalSync | quote }}}
+            - {name: BASERA_AGENTS__JOURNAL_INTERVAL, value: {{ .Values.agents.journalInterval | quote }}}
             {{- if .Values.api.enabled }}
             - {name: BASERA_API__LISTEN, value: "0.0.0.0:{{ .Values.api.port }}"}
             - {name: BASERA_API__ADMIN_TOKEN_FILE, value: /etc/basera/admin/token}
@@ -46,6 +48,7 @@ spec:
             {{- end }}
             {{- if eq .Values.runtime "gvisor" }}
             - {name: BASERA_GVISOR__IGNORE_CGROUPS, value: {{ .Values.gvisor.ignoreCgroups | quote }}}
+            - {name: BASERA_GVISOR__CGROUPS, value: {{ .Values.gvisor.cgroups | quote }}}
             {{- with .Values.gvisor.platform }}
             - {name: BASERA_GVISOR__PLATFORM, value: {{ . | quote }}}
             {{- end }}

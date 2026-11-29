@@ -132,6 +132,16 @@ pub struct InterpreterError {
     pub traceback: String,
 }
 
+/// A pulled image, ready to be a sandbox's root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxImage {
+    /// The shared, read-only unpacked image.
+    pub rootfs: PathBuf,
+    /// This agent's own directory on local disk for writes outside the workspace (runsc keeps
+    /// an unlinked filestore there). Kept across suspend, removed with the agent.
+    pub overlay: PathBuf,
+}
+
 /// Limits from `spec.resources`, already parsed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceLimits {
@@ -148,6 +158,9 @@ pub struct SandboxSpec {
     /// Host path of this agent's egress gateway socket, mounted into the sandbox.
     #[serde(default)]
     pub egress_socket: Option<PathBuf>,
+    /// An unpacked OCI image to use as the root filesystem instead of the host's.
+    #[serde(default)]
+    pub image: Option<SandboxImage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +193,9 @@ pub struct RuntimeCapabilities {
     /// Can freeze a running agent in place (memory and processes kept) and thaw it.
     #[serde(default)]
     pub freeze: bool,
+    /// Can use an OCI image as the root filesystem (`spec.image`).
+    #[serde(default)]
+    pub images: bool,
     pub checkpoint: Checkpoint,
     /// Why the runtime cannot run on this host, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,6 +248,17 @@ pub trait Isolator: Send + Sync {
     async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError>;
     /// Pauses every process of the sandbox, keeping its memory. Only called when
     /// `capabilities().freeze`.
+    /// Becomes true when the sandbox's pid 1 is gone: crashed, killed, or checkpointed. `None`
+    /// where the runtime can't tell.
+    fn exited(&self, _worker: &WorkerId) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
+
+    /// Why an exited sandbox stopped, as far as the runtime can tell: `OOMKilled` or `exited`.
+    fn exit_reason(&self, _worker: &WorkerId) -> &'static str {
+        "exited"
+    }
+
     async fn freeze(&self, _worker: &WorkerId) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported {
             what: "freeze",

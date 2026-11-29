@@ -69,9 +69,26 @@ rm -rf ~/.basera            # agents, workspaces and journals
 ## gVisor hosts
 
 The gVisor tier needs root, because `runsc checkpoint` and `restore` refuse to run rootless.
+One command sets it up:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh -s -- --gvisor
+sudo basera exec demo -- uname -a        # 4.19.0-gvisor
+```
+
+It installs the binaries to `/usr/local/bin`, then a checksum-verified `runsc`. It runs Basera as
+the system service `basera-gvisor` (state in `/var/lib/basera`, socket `/run/basera/basera.sock`),
+with:
+- **per-sandbox cgroups** (`Delegate=yes`, `gvisor.cgroups = true`), so each agent's
+  `resources` are enforced by the kernel;
+- **a 60 s stop timeout.** On stop, running agents are checkpointed with their memory, so
+  upgrades and restarts lose nothing.
+
+To do it by hand:
 1. Install `runsc` from gVisor's releases.
-2. Run `baserad` as root, for example from a system service.
-3. Point an `AgentClass` at `runtimeClass: gvisor`.
+2. Run `baserad` as root, for example from a system service with `Delegate=yes`.
+3. Set `gvisor.cgroups = true`.
+4. Point an `AgentClass` at `runtimeClass: gvisor`.
 
 On a root daemon:
 - **The Light tier is off** unless `light.allow_root = true`, because Light agents would run as the
@@ -82,9 +99,46 @@ On a root daemon:
 ```toml
 [gvisor]
 runsc = "/usr/local/bin/runsc"
+cgroups = true              # each sandbox gets its own cgroup: resources are enforced
 # platform = "kvm"          # where /dev/kvm is available; systrap otherwise
-# ignore_cgroups = true     # only inside containers, where runsc can't manage cgroups
+# ignore_cgroups = true     # only where runsc can't manage cgroups at all
 ```
+
+Without `cgroups = true`, agents' `resources` are not enforced on the gVisor tier: Basera logs a
+warning at start, and runsc manages cgroups as it always has.
+
+### OCI images
+
+On the gVisor tier an agent (or its class) can name an image as its root filesystem:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: py}
+spec: {runtimeClass: gvisor, image: docker.io/library/python:3.12, resources: {cpu: "1", memory: 2Gi}}
+```
+
+- **Pulls.** Basera pulls the image for the host's architecture. Layers download in parallel and
+  are checked against their digests. They are unpacked into a cache on local disk, shared
+  read-only by every agent using that image. A reference pulled once starts offline afterwards.
+- **Writes.** Writes outside `/workspace` go to the agent's own overlay on local disk. They are
+  kept across suspend and removed with the agent. Commands run as uid 1000, so files only root
+  can read in the image stay unreadable.
+- **Untrusted input.** Images are treated as untrusted. Every path is resolved inside the image
+  root, so symlinks can't reach the host. Downloads stop at the declared size. Unpacked size and
+  file count are bounded. Only the registries in `[images] registries` are allowed.
+- **Policy.** An image agent needs a policy that allows writing and executing in `/tmp`. Its
+  root adds nothing beyond that scratch space, so a tenant that narrowed `/tmp` can't be escaped
+  this way.
+
+### Crashes and restarts
+
+| Event | What happens |
+|---|---|
+| A sandbox dies (crash, OOM kill) | The agent becomes `Failed` with the reason (`sandbox exited: OOMKilled`), journalled as `sandbox_exited`. The class's `restartPolicy` decides what's next: `OnDemand` (default) starts it on the next call, `Always` restarts it at once with backoff (1 s doubling to 5 min), `Never` waits until the agent is updated. |
+| The daemon stops cleanly | Running gVisor agents are checkpointed with their memory first, then the journal is flushed. After the restart they resume with processes and memory. |
+| The daemon crashes | Agents become `Suspended`; their files are kept and the next call starts them. Processes and memory survive only for agents that already had a checkpoint. |
+| A critical daemon task panics | The daemon exits so systemd or Kubernetes restarts it cleanly. |
 
 `basera doctor` reports whether `runsc` and `runsc checkpoint` are available.
 `basera get runtimeclasses gvisor -o yaml` shows the tier's capabilities on this host, or why it
@@ -171,8 +225,9 @@ The Helm chart in `deploy/helm/basera` runs one Basera node: a StatefulSet with 
 persistent volume for agents, workspaces and the journal, and a Service for the API and metrics.
 
 ```sh
-helm install basera deploy/helm/basera                       # Light, single tenant
-helm install basera deploy/helm/basera --set runtime=gvisor  # gVisor, multi-tenant
+# From a release (OCI chart on ghcr.io), or from a checkout: deploy/helm/basera
+helm install basera oci://ghcr.io/mayur-tolexo/charts/basera                       # Light, single tenant
+helm install basera oci://ghcr.io/mayur-tolexo/charts/basera --set runtime=gvisor  # gVisor, multi-tenant
 kubectl exec basera-0 -- basera exec demo -- uname -a
 ```
 
@@ -209,6 +264,8 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `security` | `privileged` | `unconfined`: Light without privileges, on Kubernetes 1.33+ with user namespaces (see below) |
 | `tenant` | `default` | The tenant that owns the installation |
 | `agents.idleTimeout`, `agents.suspendAfter` | `1m`, `1h` | When idle agents freeze, then suspend |
+| `agents.journalSync`, `agents.journalInterval` | `always`, `5ms` | `interval`: calls don't wait for journal fsyncs; a crash loses at most the interval |
+| `gvisor.cgroups` | `true` | Per-sandbox CPU, memory and pid limits under the pod's cgroup |
 | `persistence.size`, `persistence.storageClassName` | `10Gi`, cluster default | The volume for agents and journals |
 | `api.tlsSecretName`, `api.adminTokenSecretName` | | Bring your own TLS certificate or admin token |
 | `resources`, `nodeSelector`, `tolerations`, `affinity` | | Usual pod placement and sizing |
@@ -235,7 +292,11 @@ Each release (`.github/workflows/release.yml`, triggered by a `v*` tag) publishe
 | `basera-x86_64-unknown-linux-musl.tar.gz`, `basera-aarch64-unknown-linux-musl.tar.gz` | Static binaries, `LICENSE`, `README.md`, the systemd unit and the AppArmor profile |
 | `*.tar.gz.sha256` | Checksums, verified by `install.sh` |
 | `install.sh` | The installer, pinned to the release |
-| `ghcr.io/mayur-tolexo/basera:VERSION` and `:latest` | The multi-arch image (amd64, arm64) |
+| `ghcr.io/mayur-tolexo/basera:VERSION` and `:latest` | The multi-arch image (amd64, arm64), Light tier |
+| `ghcr.io/mayur-tolexo/basera:VERSION-gvisor` and `:gvisor` | The same with `runsc`, for the gVisor tier |
+| `oci://ghcr.io/mayur-tolexo/charts/basera` (`VERSION`) and `basera-VERSION.tgz` | The Helm chart |
+| `basera-dashboard.json` | The Grafana dashboard |
+| `SHA256SUMS` | Checksums of every release asset |
 
 Before publishing, each architecture's tarball is installed on a stock Ubuntu 24.04 runner with
 AppArmor's restriction on, and `scripts/e2e.sh` runs against it.

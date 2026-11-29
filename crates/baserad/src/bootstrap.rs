@@ -36,6 +36,7 @@ impl Isolator for Unavailable {
             interpreter: true,
             egress: true,
             freeze: false,
+            images: false,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: Some(self.0.clone()),
         }
@@ -110,6 +111,7 @@ pub fn runtimes(config: &Config) -> HashMap<String, Arc<dyn Isolator>> {
             .unwrap_or_else(default_exec_path),
         state_dir: config.daemon.state_dir.join("gvisor"),
         platform: config.gvisor.platform.clone(),
+        cgroups: config.gvisor.cgroups,
         ignore_cgroups: config.gvisor.ignore_cgroups,
     });
     if let Some(why) = basera_platform::Isolator::capabilities(&gvisor).unavailable {

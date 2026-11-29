@@ -162,6 +162,40 @@ Running in a pod costs nothing measurable: every row is within run-to-run noise 
 numbers above. The install time assumes the image is already on the node, so add its pull time
 (about 240 MB compressed) on a fresh node.
 
+## On a 32-core x86 server
+
+`basera bench --runtime gvisor` in the Helm chart's pod on a 32-core x86 server (kernel 6.8, local
+NVMe), with per-sandbox cgroups (1 CPU, 2 GiB, 4096 pids) and `journal_sync = "interval"`:
+
+| Operation | p50 |
+|---|---|
+| New sandbox, first command | 33 ms |
+| `exec` on a running sandbox | 2.8 ms |
+| `fs_read` / `fs_write` 4 KiB | 0.06 ms |
+| Warm interpreter call | 0.1 ms |
+| Thaw a frozen sandbox | 0.17 ms |
+| Resume a suspended sandbox, memory restored | 59 ms |
+| Throughput | 2,212 `exec`/s, 14,722 `fs_read`/s |
+| 100 sandboxes started concurrently | 0.33 s |
+| Memory per idle sandbox | 17 MiB |
+
+Measured over HTTP from another machine in the same cluster: a new sandbox to its first command
+in 33–36 ms, pause to a durable checkpoint in 49–59 ms, resume to the first call in 50–51 ms.
+
+**From an OCI image.** First pull and unpack, then a cached start, measured from another machine:
+
+| Image (compressed) | First use | Cached |
+|---|---|---|
+| python:3.12-slim (43 MB) | 3.3 s | 0.04 s |
+| python:3.12 (412 MB) | 8.0 s | 0.04 s |
+| node:20-bookworm (398 MB) | 8.5 s | 0.04 s |
+| tensorflow:2.17.0 (561 MB) | 23.3 s (9.8 s in an earlier run) | 0.04 s |
+
+A first pull is dominated by registry bandwidth. A cached image starts as fast as no image, and
+without contacting the registry.
+
+`journal_sync = "always"` adds two fsyncs per call; on this server's NVMe, 10 ms.
+
 ## Frozen versus suspended
 
 Idle agents are frozen first (ADR-026). The thaw itself costs 0.05 ms. Over the API, a call to a

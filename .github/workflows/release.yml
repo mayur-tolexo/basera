@@ -1,8 +1,11 @@
 name: release
 
 # A tag v* builds static binaries for Linux x86_64 and aarch64, tests them end to end, and
-# publishes them with checksums as a GitHub release, plus a multi-arch container image on
-# ghcr.io. A manual run builds and tests everything without publishing.
+# publishes, with checksums:
+#   - the binaries (tarballs), install.sh and the Grafana dashboard, as a GitHub release;
+#   - multi-arch images on ghcr.io: VERSION and latest (Light), VERSION-gvisor and gvisor;
+#   - the Helm chart, attached to the release and as an OCI chart on ghcr.io/<owner>/charts.
+# A manual run builds and tests everything without publishing.
 on:
   push:
     tags: ["v*"]
@@ -46,7 +49,11 @@ jobs:
           path: dist/bin/
 
   image:
+    name: image (${{ matrix.variant }})
     needs: binaries
+    strategy:
+      matrix:
+        variant: [light, gvisor]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -70,22 +77,48 @@ jobs:
       - id: tags
         run: |
           image=ghcr.io/${GITHUB_REPOSITORY,,}
+          if [[ "${{ matrix.variant }}" == gvisor ]]; then suffix=-gvisor; latest=gvisor; else suffix=; latest=latest; fi
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "tags=$image:${GITHUB_REF_NAME#v},$image:latest" >>"$GITHUB_OUTPUT"
+            echo "tags=$image:${GITHUB_REF_NAME#v}$suffix,$image:$latest" >>"$GITHUB_OUTPUT"
           else
-            echo "tags=$image:dev" >>"$GITHUB_OUTPUT"
+            echo "tags=$image:dev$suffix" >>"$GITHUB_OUTPUT"
           fi
       - uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          build-args: BIN_STAGE=prebuilt
+          build-args: |
+            BIN_STAGE=prebuilt
+            GVISOR=${{ matrix.variant == 'gvisor' }}
           tags: ${{ steps.tags.outputs.tags }}
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
+  chart:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v4
+      - name: package the chart at the release version
+        run: |
+          v=${GITHUB_REF_NAME#v}; [[ "$GITHUB_REF" == refs/tags/v* ]] || v=0.0.0-dev
+          helm lint deploy/helm/basera
+          helm package deploy/helm/basera --version "$v" --app-version "$v" -d out
+      - if: startsWith(github.ref, 'refs/tags/v')
+        name: push it as an OCI chart
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push out/basera-*.tgz "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-chart
+          path: out/*.tgz
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [binaries, image]
+    needs: [binaries, image, chart]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -99,4 +132,7 @@ jobs:
       - name: create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" out/* scripts/install.sh --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: |
+          cp scripts/install.sh dist/grafana/basera-dashboard.json out/
+          (cd out && sha256sum * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" out/* --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

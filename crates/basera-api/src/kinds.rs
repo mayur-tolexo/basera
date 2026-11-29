@@ -62,6 +62,10 @@ pub struct AgentSpec {
     /// stopped, files kept), e.g. `1h`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_after: Option<String>,
+    /// An OCI image (`registry/repo:tag` or `@sha256:`) as the sandbox's root filesystem,
+    /// overriding the class. Runtimes that can't run images refuse it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -125,9 +129,26 @@ pub struct AgentClassSpec {
     /// How long a frozen agent keeps its memory before it is fully suspended, e.g. `1h`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_after: Option<String>,
+    /// An OCI image as the root filesystem of this class's agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// What happens when an agent's sandbox dies (crash, OOM kill): `OnDemand` (the default)
+    /// starts it again on the next call, `Always` restarts it at once with backoff, `Never`
+    /// leaves it `Failed` until the agent is updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_policy: Option<RestartPolicy>,
     /// Environment for every command, as `KEY=VALUE`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
+}
+
+/// See [`AgentClassSpec::restart_policy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum RestartPolicy {
+    #[default]
+    OnDemand,
+    Always,
+    Never,
 }
 
 /// A configured sandbox driver. The daemon writes `status` from what the driver reports.

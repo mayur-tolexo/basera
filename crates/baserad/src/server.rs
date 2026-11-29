@@ -29,6 +29,23 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 config.agents.idle_timeout
             )
         })?;
+    let journal_sync = match config.agents.journal_sync.as_str() {
+        "always" => basera_server::agents::JournalSync::Always,
+        "interval" => basera_server::agents::JournalSync::Interval(
+            basera_server::agents::parse_duration(&config.agents.journal_interval).ok_or_else(
+                || {
+                    anyhow::anyhow!(
+                        "agents.journal_interval {:?} is not a duration like 5ms",
+                        config.agents.journal_interval
+                    )
+                },
+            )?,
+        ),
+        "off" => basera_server::agents::JournalSync::Off,
+        other => anyhow::bail!(
+            "agents.journal_sync {other:?} must be \"always\", \"interval\" or \"off\""
+        ),
+    };
     let agents = basera_server::agents::AgentManager::new(
         store.clone(),
         basera_server::agents::AgentsConfig {
@@ -46,6 +63,11 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                     config.agents.suspend_after
                 )
             })?,
+            journal_sync,
+            images: basera_image::ImagePolicy {
+                registries: config.images.registries.clone(),
+                ..Default::default()
+            },
         },
     );
     if let Some(file) = &config.api.admin_token_file {
@@ -222,6 +244,9 @@ pub async fn serve_unix(
     .with_graceful_shutdown(shutdown)
     .await;
     let _ = std::fs::remove_file(socket);
+    // Running gVisor agents are checkpointed so they come back with their memory, and an
+    // interval journal is flushed.
+    basera_server::agents::shutdown_all(std::time::Duration::from_secs(25)).await;
     result
 }
 

@@ -13,6 +13,8 @@ use tokio::sync::mpsc;
 
 pub struct Control {
     fd: AsyncFd<OwnedFd>,
+    /// True once pid 1 has gone.
+    closed: tokio::sync::watch::Sender<bool>,
     pending: Mutex<HashMap<u64, mpsc::UnboundedSender<FromInit>>>,
     next: AtomicU64,
 }
@@ -41,6 +43,7 @@ impl Control {
         let fd = unsafe { AsyncFd::register(fd)? };
         let me = Arc::new(Self {
             fd,
+            closed: tokio::sync::watch::channel(false).0,
             pending: Mutex::default(),
             next: AtomicU64::new(1),
         });
@@ -65,6 +68,7 @@ impl Control {
                     if let Ok(mut p) = me.pending.lock() {
                         p.clear();
                     }
+                    me.closed.send_replace(true);
                     return;
                 };
                 if let Ok(ev) = serde_json::from_slice::<FromInit>(&buf[..n]) {
@@ -82,6 +86,10 @@ impl Control {
             }
         });
         Ok(me)
+    }
+
+    pub fn closed(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.closed.subscribe()
     }
 
     async fn send(&self, msg: &ToInit, fds: &[RawFd]) -> io::Result<()> {

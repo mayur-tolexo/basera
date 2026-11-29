@@ -358,3 +358,74 @@ variable.
 - **Tests.** The gVisor section of `scripts/e2e.sh` now checks `id -u` is 1000, that
   `/etc/shadow` is refused, and that the agent can edit a file the API wrote. The whole suite
   passes as root with the gVisor tier.
+
+## ADR-032 Journal durability is configurable (2026-11-30)
+- **Measured cost.** With `journal_sync = "always"` every tool call waits for two fsyncs, its call
+  and its result. On a test node's NVMe (no power-loss protection) each fsync is 5 ms, so 10 ms of every
+  call was disk: `fs_read` took 10.9 ms, against 0.4 ms of actual work.
+- **`interval`** answers first. The writer waits one `journal_interval` after the first queued
+  entry, then commits everything queued, in 256-entry transactions back to back, so the delay
+  stays one window under any load. Phase changes still wait, as do flushes. A clean stop flushes
+  everything; a crash loses at most the window.
+- **Default stays `always`.** The Helm chart and the benchmark use `interval`. With it, `exec`
+  went from 14.3 to 2.2 ms and file calls from 11–16 to 0.4 ms on that node.
+
+## ADR-033 Per-sandbox cgroups for the gVisor tier, opt-in (2026-11-30)
+- **Mechanism.** Each gVisor sandbox gets a leaf under the daemon's cgroup with `cpu.max`,
+  `memory.max` and `pids.max`. `linux.cgroupsPath` points runsc at it, so the Sentry and gofer are
+  inside it and the kernel enforces the limits. The daemon's cgroup is taken over once per
+  process and shared with the Light tier (`Cgroups::shared`).
+- **Opt-in (`gvisor.cgroups = true`).** Taking over a cgroup on hosts that didn't delegate one
+  would change existing installs, so the default is off and a warning says limits aren't
+  enforced. With the setting on and no delegation, agents asking for limits are refused.
+- **Over the limit the whole sandbox is OOM-killed,** as a pod would be. The agent then reports
+  `sandbox exited: OOMKilled` (ADR-035).
+- **Verified** on a cluster node: the leaf of a 1 CPU / 2 GiB agent reads `100000 100000`, `2147483648` and
+  `4096`, with the sandbox's processes inside. In tests, a 128 MiB agent can allocate 32 MiB and
+  is killed allocating 400 MiB.
+
+## ADR-034 OCI images as gVisor roots, treated as untrusted input (2026-11-30)
+- **Pull.** `basera-image` uses oci-client over rustls with the host's platform. Layers download
+  in parallel to scratch files, each capped at its declared size and checked against its digest.
+  They are unpacked in order with OCI whiteouts and published by rename under
+  `images/<digest>/rootfs`. A per-digest lock and a unique scratch directory per pull stop two
+  references to the same digest from corrupting the cache. A reference→digest index lets a
+  cached image start without the registry: an outage or a rate limit doesn't stop a resume.
+- **Security, from a review that found a host-file deletion bug before release.** Every path an
+  image names is resolved inside the image root: symlinks are followed but confined, absolute
+  targets restart at the root and `..` stops there, as with `openat2(RESOLVE_IN_ROOT)`.
+  Whiteout names are validated. Existing entries are removed, never followed, before being
+  replaced. Hard links are made by Basera inside the root. Unpacked size (8 GiB) and entry count
+  (2M) are bounded, pulls time out after 10 min, and only allowlisted registries are contacted.
+  Tests cover each attack: opaque dirs, whiteouts, files and directories through a link to the
+  host, implicit parents, relative links climbing out, and hard links re-created by later layers.
+- **Runtime.** The image is the sandbox's read-only root. Writes go to a per-agent overlay
+  (`--overlay2=root:dir=`) on local disk, kept across suspend and removed with the agent. Host
+  paths aren't bound in. The image's `Env` comes first in each command's environment, so classes
+  and the egress gateway can override it.
+- **Policy.** An image agent needs write and execute on `/tmp` in its effective policy: its root
+  adds nothing beyond that scratch space, and a tenant that narrowed `/tmp` can't be escaped this
+  way.
+- **The sandbox helper must run in any image.** Release builds of `basera-exec` are static musl.
+  A debug build needs the image's libc to match.
+- **Measured** on a 32-core x86 server: a first pull of a 400 MB image to the first command took
+  8.0–8.5 s; from the cache, 0.04 s. Details in PERFORMANCE.md.
+
+## ADR-035 Sandbox death, restart policies and clean restarts (2026-11-30)
+- **Detection.** Both runtimes signal when a sandbox's pid 1 goes away (its control channel
+  closes). The manager drops the dead sandbox under the agent's start gate (a new sandbox reuses
+  the worker id, so a racing start waits). It records `sandbox_exited` with the reason (`OOMKilled`
+  from the cgroup's `memory.events`, else `exited`) and marks the agent `Failed`. A sandbox that
+  went away because Basera suspended or deleted it is no longer live, and is ignored.
+- **`restartPolicy`** on AgentClass: `OnDemand` (default) starts it on the next call; `Always`
+  restarts it through the background loop after 1 s doubling to 5 min, reset after ten minutes up,
+  like a kubelet's backoff; `Never` refuses calls (`agent_failed`) until the agent is updated.
+- **Clean stops keep memory.** On SIGTERM, running agents on runtimes that checkpoint memory are
+  suspended in parallel within 25 s, then the journal is flushed. Interpreter reattach ids are
+  saved with the checkpoint, so a restarted daemon reattaches interpreters too.
+- **Critical tasks are supervised.** If the journal writer, the reaper or the restart loop ever
+  panics, the process exits so the service manager restarts it, instead of running half-alive.
+- **Verified end to end on gVisor:** an OOM-killed agent reports it and restarts on the next call;
+  `kill -9` of a sandbox under `Always` is journalled and restarted unasked; a Python variable
+  survives a SIGTERM restart of the daemon.
+

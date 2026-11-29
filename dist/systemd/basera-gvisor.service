@@ -1,0 +1,30 @@
+# Basera as a system service for the gVisor tier: `systemctl enable --now basera-gvisor`.
+# scripts/install.sh --gvisor fills in @BINDIR@ and installs this to /etc/systemd/system/.
+#
+# gVisor checkpoint and restore need root. Delegate=yes gives the daemon its own cgroup
+# subtree, so each sandbox gets its own CPU, memory and pid limits. On stop the daemon
+# checkpoints running agents (memory included) before exiting, so they come back after a
+# restart or an upgrade; TimeoutStopSec leaves time for that.
+[Unit]
+Description=Basera agent sandboxes (gVisor)
+Documentation=https://github.com/mayur-tolexo/basera
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/var/lib/basera
+Environment=BASERA_GVISOR__CGROUPS=true
+ExecStart=@BINDIR@/basera up --socket /run/basera/basera.sock
+RuntimeDirectory=basera
+RuntimeDirectoryMode=0700
+StateDirectory=basera
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+Delegate=yes
+KillMode=mixed
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -63,6 +63,8 @@ printf 'apiVersion: basera.dev/v1alpha1\nkind: AgentClass\nmetadata: {name: quic
 for _ in $(seq 60); do "$basera" get agents napper -o json | grep -q '"phase": *"Frozen"' && break; sleep 0.2; done
 check "parked as Frozen"  '"Frozen"'          "$basera" get agents napper -o json
 check "memory kept"       "still here"        "$basera" python napper -c 'print(remembered)'
+# The thaw is recorded without holding up the call, so give the status a moment to land.
+for _ in $(seq 20); do "$basera" get agents napper -o json | grep -q '"Running"' && break; sleep 0.1; done
 check "running again"     '"Running"'         "$basera" get agents napper -o json
 
 echo "== background processes"
@@ -103,12 +105,14 @@ YAML
 "$basera" apply -f "$HOME/net.yaml" >/dev/null
 # %{http_connect} is the gateway's answer to CONNECT: 200 means Basera opened the tunnel,
 # whatever the site behind it then says (api.github.com rate-limits shared CI addresses).
-check   "allowed host (curl)"   "200"     "$basera" exec net -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/
+check   "allowed host (curl)"   "200"     "$basera" exec net -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
 check   "allowed wildcard"      "200"     "$basera" exec net -- curl -sS -o /dev/null -w '%{http_connect}' https://api.github.com/zen
-check   "allowed host (python)" "200"     "$basera" exec net -- python3 -c 'import urllib.request; print(urllib.request.urlopen("https://pypi.org/simple/").status)'
+check   "allowed host (python)" "200"     "$basera" exec net -- python3 -c 'import urllib.request; print(urllib.request.urlopen("https://pypi.org/simple/pip/").status)'
 refuses "other host denied"     "$basera" exec net -- curl -sSf -o /dev/null https://example.com
 refuses "metadata denied"       "$basera" exec net -- curl -sSf -o /dev/null http://169.254.169.254/
-refuses "default agent offline" "$basera" exec demo -- curl -sSf -o /dev/null https://pypi.org/simple/
+refuses "default agent offline" "$basera" exec demo -- curl -sSf -o /dev/null https://pypi.org/simple/pip/
+# With an interval journal the entry lands within one window of the call.
+for _ in $(seq 20); do "$basera" events net 2>/dev/null | grep -q net_denied && break; sleep 0.1; done
 check   "decisions journalled"  "net_denied" "$basera" events net
 check   "allowed journalled"    "net_allowed" "$basera" events net
 
@@ -156,8 +160,93 @@ YAML
   for _ in $(seq 100); do "$basera" get agents gva -o json | grep -q '"snapshot"' && break; sleep 0.2; done
   check   "suspended to a checkpoint" '"snapshot"' "$basera" get agents gva -o json
   check   "memory restored"         "survives checkpoints" "$basera" python gva -c 'print(secret)'
-  check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/
+  check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
+
+  echo "== gVisor tier: per-sandbox limits, OCI images"
+  # The image must be able to run basera-exec: release builds are static; a debug build needs
+  # the image's libc to match the build host's.
+  image="${E2E_IMAGE:-docker.io/library/ubuntu:24.04}"
+  image_id="${E2E_IMAGE_ID:-ubuntu}"
+  cat >"$HOME/img.yaml" <<YAML
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: small}
+spec: {runtimeClass: gvisor, resources: {cpu: 500m, memory: 128Mi}}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: lim}
+spec: {class: small}
+---
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: img}
+spec: {runtimeClass: gvisor, image: "$image"}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: imga}
+spec: {class: img}
+YAML
+  "$basera" apply -f "$HOME/img.yaml" >/dev/null
+  check   "within the memory limit"  "ok"        "$basera" exec lim -- python3 -c 'b = bytearray(32 << 20); print("ok")'
+  refuses "over the memory limit"    "$basera" exec lim -- python3 -c 'b = bytearray(400 << 20); b[::4096] = b"x" * len(b[::4096]); print("allocated")'
+  check   "image is the root"        "ID=$image_id" "$basera" exec imga -- cat /etc/os-release
+  check   "image: unprivileged"      "1000"      "$basera" exec imga -- id -u
+  refuses "image: /etc/shadow"       "$basera" exec imga -- cat /etc/shadow
+  check   "image: workspace writable" "ws-ok"    "$basera" exec imga -- sh -c 'echo ws-ok > note && cat note'
+  check   "image: writes persist"    "kept"      "$basera" exec imga -- sh -c 'echo kept > /var/tmp/k; cat /var/tmp/k'
+  "$basera" start imga -- sh -c 'echo $$ > /var/tmp/pid; exec sleep 1000' >/dev/null
+  # A running process keeps an agent awake, so suspend it as its owner would.
+  sed 's/spec: {class: img}/spec: {class: img, state: Suspended}/' "$HOME/img.yaml" | "$basera" apply -f - >/dev/null
+  for _ in $(seq 100); do "$basera" get agents imga -o json | grep -q '"snapshot"' && break; sleep 0.2; done
+  check   "image: suspended"         '"snapshot"' "$basera" get agents imga -o json
+  "$basera" apply -f "$HOME/img.yaml" >/dev/null
+  check   "image: process restored"  "alive"     "$basera" exec imga -- sh -c 'kill -0 $(cat /var/tmp/pid) && echo alive'
+  check   "image: overlay restored"  "kept"      "$basera" exec imga -- cat /var/tmp/k
+  check   "image: cached second use" "again"     "$basera" exec imga -- echo again
+
+  echo "== gVisor tier: crashes, restart policies, clean restarts"
+  # The over-limit allocation above killed lim's whole sandbox.
+  check   "OOM kill reported"        "OOMKilled" "$basera" get agents lim -o json
+  check   "restarted on the next call" "back"    "$basera" exec lim -- echo back
+  cat >"$HOME/crash.yaml" <<'YAML'
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: always}
+spec: {runtimeClass: gvisor, restartPolicy: Always}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: phoenix}
+spec: {class: always}
+---
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: keep}
+spec: {runtimeClass: gvisor, idleTimeout: 10m}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: keeper}
+spec: {class: keep}
+YAML
+  "$basera" apply -f "$HOME/crash.yaml" >/dev/null
+  "$basera" exec phoenix -- true >/dev/null
+  uid=$("$basera" get agents phoenix -o json | jq -r .metadata.uid)
+  pkill -9 -f "runsc-sandbox.*basera-$uid" || true
+  for _ in $(seq 100); do "$basera" events phoenix 2>/dev/null | grep -q sandbox_exited && break; sleep 0.1; done
+  check   "a crash is journalled"    "sandbox_exited" "$basera" events phoenix
+  for _ in $(seq 100); do "$basera" get agents phoenix -o json | grep -q '"Running"' && break; sleep 0.1; done
+  check   "Always restarts it unasked" '"Running"' "$basera" get agents phoenix -o json
+  check   "and it works"             "alive"     "$basera" exec phoenix -- echo alive
+  "$basera" python keeper -c 'kept = 6 * 7' >/dev/null
+  kill -TERM "$daemon"; wait "$daemon" 2>/dev/null || true
+  BASERA_API__LISTEN=127.0.0.1:17878 "$basera" up --allow-without-cgroup >>"$HOME/up.log" 2>&1 &
+  daemon=$!
+  for _ in $(seq 100); do [[ -S "$BASERA_SOCKET" ]] && break; sleep 0.1; done
+  check   "memory survives a clean restart" "42" "$basera" python keeper -c 'print(kept)'
 fi
 
 echo "== remote API with tokens ($api_url)"
@@ -176,6 +265,9 @@ check   "remote MCP"             "via remote mcp" echo "$mcp_remote"
 refuses "revoked token refused"  env BASERA_TOKEN="$token" "$basera" "${remote[@]}" get agents
 
 echo "== observability"
+# Counters live in the daemon, which the gVisor section may have restarted: make some first.
+"$basera" exec demo -- true >/dev/null 2>&1 || true
+"$basera" tool demo fs_read '{"path":"/etc/passwd"}' >/dev/null 2>&1 || true
 check "metrics: tool calls"     'basera_tool_calls_total{tool="exec",outcome="ok"}' "$basera" metrics tool_calls
 check "metrics: denials"        "basera_policy_denials_total" "$basera" metrics policy_denials
 check "metrics: agents by phase" 'basera_agents{phase="Running"}' "$basera" metrics basera_agents

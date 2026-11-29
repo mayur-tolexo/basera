@@ -111,7 +111,7 @@ can use the image's Python, Node, git, curl and C toolchain.
 **Kubernetes** (Helm, one Basera node per release):
 
 ```sh
-helm install basera deploy/helm/basera                       # add --set runtime=gvisor for untrusted tenants
+helm install basera oci://ghcr.io/mayur-tolexo/charts/basera   # add --set runtime=gvisor for untrusted tenants
 kubectl exec basera-0 -- basera exec demo -- uname -a
 ```
 
@@ -196,8 +196,16 @@ checkpoints it to disk with its processes and memory:
 apiVersion: basera.dev/v1alpha1
 kind: AgentClass
 metadata: {name: untrusted}
-spec: {runtimeClass: gvisor, idleTimeout: 1m, suspendAfter: 10m}
+spec:
+  runtimeClass: gvisor
+  image: docker.io/library/python:3.12   # optional: any OCI image as the root filesystem
+  resources: {cpu: "1", memory: 2Gi}     # enforced per sandbox (gvisor.cgroups = true)
+  restartPolicy: Always                  # restart a crashed or OOM-killed sandbox, with backoff
+  idleTimeout: 1m
+  suspendAfter: 10m
 ```
+
+`install.sh --gvisor` sets up such a host in one command (see [INSTALL.md](docs/INSTALL.md#gvisor-hosts)).
 
 | gVisor tier | p50 |
 |---|---|
@@ -300,6 +308,10 @@ made it fast, and an honest comparison with Agent Substrate.
 
 On Kubernetes the numbers are the same: `basera bench` inside the Helm chart's pod matches the
 host within noise ([PERFORMANCE.md](docs/PERFORMANCE.md#on-kubernetes)).
+
+On a 32-core x86 server with per-sandbox limits on, the gVisor tier starts a sandbox in 33 ms,
+starts one from a cached 400 MB image in 40 ms, and pauses and resumes it with its memory in about
+50 ms each ([PERFORMANCE.md](docs/PERFORMANCE.md#on-a-32-core-x86-server)).
 
 ## Observe it
 
@@ -413,7 +425,22 @@ allow_without_cgroup = false  # run agents without limits when no cgroup is dele
 [agents]
 idle_timeout = "1m"           # freeze agents (processes and memory kept) after this long idle
 suspend_after = "1h"          # then release their memory after this long frozen
+journal_sync = "always"       # or "interval": calls don't wait for the disk (see below)
+journal_interval = "5ms"      # with interval: how much journal a crash can lose
+
+[gvisor]
+runsc = "/usr/local/bin/runsc"
+cgroups = false               # true: each sandbox gets its own cgroup, so resources are enforced
+# ignore_cgroups = true       # only where runsc can't manage cgroups at all
+
+[images]                      # spec.image (gVisor tier)
+registries = ["docker.io", "ghcr.io", "quay.io", "registry.k8s.io", "public.ecr.aws", "mcr.microsoft.com", "gcr.io"]
 ```
+
+**Journal durability.** With `always`, a tool call answers once its journal entries are on disk.
+Each call waits for two fsyncs, about 10 ms on a drive without power-loss protection. With
+`interval`, the journal is written in the background every `journal_interval`. Calls don't wait,
+and a crash loses at most that window. A clean stop flushes everything.
 
 ## Develop
 

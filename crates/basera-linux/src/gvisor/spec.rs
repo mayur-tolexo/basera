@@ -23,6 +23,15 @@ fn bind(dest: &str, src: &Path, access: Access) -> Value {
 
 /// Builds `config.json`. `run_dir` holds the zygote binary, its request and the control socket;
 /// `egress_socket` is the gateway's socket for this agent, if it has one.
+/// Where the sandbox sits on the host, beyond its mounts.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Host<'a> {
+    /// Its own cgroup, as runsc's `linux.cgroupsPath`.
+    pub cgroups_path: Option<&'a str>,
+    /// The root is an OCI image, so host paths aren't bound in.
+    pub image_root: bool,
+}
+
 pub fn config(
     hostname: &str,
     rootfs: &Path,
@@ -30,7 +39,12 @@ pub fn config(
     run_dir: &Path,
     egress_socket: Option<&Path>,
     effective: &Layer,
+    host: Host<'_>,
 ) -> Value {
+    let Host {
+        cgroups_path,
+        image_root,
+    } = host;
     let mut mounts = vec![
         json!({"destination": "/proc", "type": "proc", "source": "proc"}),
         json!({"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]}),
@@ -50,6 +64,10 @@ pub fn config(
             .iter()
             .any(|p| Path::new(dest) == Path::new(p) || g.path.starts_with(p))
         {
+            continue;
+        }
+        // With an image as root, host paths stay out: the image brings its own /usr and /etc.
+        if image_root && !g.path.starts_with("/workspace") {
             continue;
         }
         if let Ok(rel) = g.path.strip_prefix("/workspace") {
@@ -87,8 +105,18 @@ pub fn config(
         "root": {"path": rootfs, "readonly": false},
         "hostname": hostname,
         "mounts": mounts,
-        "linux": {"namespaces": [{"type": "pid"}, {"type": "network"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}]},
+        "linux": linux(cgroups_path),
     })
+}
+
+/// The sandbox's namespaces, and its own cgroup when the daemon has one to give: runsc puts
+/// the Sentry and gofer there, so the kernel enforces the agent's limits on all of it.
+fn linux(cgroups_path: Option<&str>) -> Value {
+    let mut l = json!({"namespaces": [{"type": "pid"}, {"type": "network"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}]});
+    if let Some(p) = cgroups_path {
+        l["cgroupsPath"] = json!(p);
+    }
+    l
 }
 
 #[cfg(test)]
@@ -129,7 +157,12 @@ mod tests {
             Path::new("/run-a"),
             None,
             &eff,
+            Host {
+                cgroups_path: Some("/basera/agent-a"),
+                image_root: false,
+            },
         );
+        assert_eq!(c["linux"]["cgroupsPath"], "/basera/agent-a");
         let opts = |d: &str| {
             find(&c, d).unwrap()["options"]
                 .as_array()

@@ -1,7 +1,7 @@
 //! Agent lifecycle and tools against a fake runtime, so they run on every OS. The real Light
 //! tier is exercised by crates/basera-exec/tests/light.rs.
 
-use crate::agents::{AgentManager, AgentsConfig};
+use crate::agents::{AgentManager, AgentsConfig, JournalSync};
 use crate::{Principal, routes_with_agents};
 use async_trait::async_trait;
 use axum::Router;
@@ -22,9 +22,22 @@ struct Fake {
     isolation: Option<Isolation>,
     no_exec: bool,
     can_freeze: bool,
+    can_image: bool,
     created: Mutex<Vec<String>>,
     stopped: Mutex<Vec<String>>,
     frozen: Mutex<Vec<String>>,
+    /// One per started sandbox: sending true is the sandbox dying.
+    deaths: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    oom: std::sync::atomic::AtomicBool,
+}
+
+impl Fake {
+    fn kill(&self, worker: &str, oom: bool) {
+        self.oom.store(oom, std::sync::atomic::Ordering::SeqCst);
+        if let Some(tx) = self.deaths.lock().unwrap().get(worker) {
+            tx.send_replace(true);
+        }
+    }
 }
 
 #[async_trait]
@@ -38,6 +51,7 @@ impl Isolator for Fake {
             interpreter: true,
             egress: false,
             freeze: self.can_freeze,
+            images: self.can_image,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: None,
         }
@@ -50,7 +64,25 @@ impl Isolator for Fake {
     ) -> Result<WorkerId, PlatformError> {
         assert!(workspace.is_dir());
         self.created.lock().unwrap().push(agent.name.to_string());
+        self.deaths
+            .lock()
+            .unwrap()
+            .insert(agent.uid.clone(), tokio::sync::watch::channel(false).0);
         Ok(WorkerId(agent.uid.clone()))
+    }
+    fn exited(&self, worker: &WorkerId) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.deaths
+            .lock()
+            .unwrap()
+            .get(&worker.0)
+            .map(|t| t.subscribe())
+    }
+    fn exit_reason(&self, _: &WorkerId) -> &'static str {
+        if self.oom.load(std::sync::atomic::Ordering::SeqCst) {
+            "OOMKilled"
+        } else {
+            "exited"
+        }
     }
     async fn exec(
         &self,
@@ -147,6 +179,10 @@ fn owner(t: &str) -> Principal {
 }
 
 async fn env_with(fake: Fake, principal: Principal, idle: Duration) -> Env {
+    env_with_sync(fake, principal, idle, JournalSync::Always).await
+}
+
+async fn env_with_sync(fake: Fake, principal: Principal, idle: Duration, sync: JournalSync) -> Env {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = tempfile::tempdir().unwrap();
     let fake = Arc::new(fake);
@@ -161,6 +197,8 @@ async fn env_with(fake: Fake, principal: Principal, idle: Duration) -> Env {
             reap_every: Duration::from_millis(50),
             default_idle: idle,
             default_suspend_after: Duration::from_secs(3600),
+            journal_sync: sync,
+            images: Default::default(),
         },
     );
     mgr.run_background();
@@ -257,6 +295,182 @@ async fn first_tool_call_starts_the_agent_and_is_journalled() {
         types.ends_with(&["tool_call".into(), "tool_result".into()]),
         "{types:?}"
     );
+}
+
+#[tokio::test]
+async fn interval_journal_answers_first_and_commits_within_the_window() {
+    let window = Duration::from_millis(300);
+    let e = env_with_sync(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Interval(window),
+    )
+    .await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    // Starting waits for its phase change; calls on a running agent don't wait at all.
+    tool(&e, "a", "exec", json!({"program": "true"})).await;
+    let t = std::time::Instant::now();
+    let (code, _) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(
+        t.elapsed() < window,
+        "the call waited for the journal: {:?}",
+        t.elapsed()
+    );
+    let mut types = journal_types(&e, "a").await;
+    for _ in 0..50 {
+        if types.ends_with(&["tool_call".into(), "tool_result".into()]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        types = journal_types(&e, "a").await;
+    }
+    assert!(
+        types.ends_with(&["tool_call".into(), "tool_result".into()]),
+        "{types:?}"
+    );
+}
+
+#[tokio::test]
+async fn interval_journal_keeps_up_beyond_one_batch_and_flushes() {
+    let window = Duration::from_millis(200);
+    let e = env_with_sync(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Interval(window),
+    )
+    .await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "exec", json!({"program": "true"})).await;
+    // 300 calls is 600 entries, more than two batches, inside one window.
+    let calls = (0..300).map(|_| tool(&e, "a", "exec", json!({"program": "true"})));
+    futures_util::future::join_all(calls).await;
+    crate::agents::flush_all().await;
+    let n = journal_types(&e, "a")
+        .await
+        .iter()
+        .filter(|t| *t == "tool_result")
+        .count();
+    assert_eq!(n, 301, "every result is durable after a flush");
+}
+
+#[tokio::test]
+async fn images_need_a_runtime_and_a_policy_that_allow_them() {
+    let e = env().await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "image": "docker.io/library/alpine:3.20"}),
+    )
+    .await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "true"})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("can't run images"),
+        "{out}"
+    );
+
+    let e = env_with(
+        Fake {
+            can_image: true,
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+    )
+    .await;
+    // The agent's own layer narrows /tmp to read-only: an image root would undo that.
+    agent(
+        &e,
+        "b",
+        json!({"class": "default", "image": "docker.io/library/alpine:3.20",
+               "policy": {"fs": [{"path": "/tmp", "access": ["read"]}, {"path": "/workspace", "access": ["read", "write", "execute"]}]}}),
+    )
+    .await;
+    let (code, out) = tool(&e, "b", "exec", json!({"program": "true"})).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{out}");
+    assert!(out["message"].as_str().unwrap().contains("/tmp"), "{out}");
+}
+
+async fn uid_of(e: &Env, name: &str) -> String {
+    call(e, "GET", &format!("{A}/{name}"), None).await.1["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn class_with_restart(e: &Env, policy: &str) {
+    put(e, "/apis/basera.dev/v1alpha1/agentclasses/default", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": "default"}, "spec": {"runtimeClass": "fake", "restartPolicy": policy}})).await;
+}
+
+#[tokio::test]
+async fn a_dead_sandbox_fails_the_agent_and_restarts_on_demand() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    let uid = uid_of(&e, "a").await;
+    e.fake.kill(&uid, false);
+    wait_phase(&e, "a", "Failed").await;
+    assert!(
+        journal_types(&e, "a")
+            .await
+            .contains(&"sandbox_exited".to_string())
+    );
+    assert!(
+        e.fake.stopped.lock().unwrap().contains(&uid),
+        "dead sandbox cleaned up"
+    );
+    let (code, _) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "the next call starts it again");
+    assert_eq!(e.fake.created.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn restart_policy_always_restarts_with_the_oom_reason_recorded() {
+    let e = env().await;
+    class_with_restart(&e, "Always").await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    let uid = uid_of(&e, "a").await;
+    e.fake.kill(&uid, true);
+    wait_phase(&e, "a", "Failed").await;
+    let (_, a) = call(&e, "GET", &format!("{A}/a"), None).await;
+    assert_eq!(a["status"]["message"], "sandbox exited: OOMKilled");
+    // The first restart comes after a 1 s backoff, with no call needed.
+    wait_phase(&e, "a", "Running").await;
+    assert_eq!(e.fake.created.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn restart_policy_never_holds_the_agent_until_it_is_updated() {
+    let e = env().await;
+    class_with_restart(&e, "Never").await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    let uid = uid_of(&e, "a").await;
+    e.fake.kill(&uid, false);
+    wait_phase(&e, "a", "Failed").await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["code"], "agent_failed");
+    // Updating the agent (a new generation) lets it start again.
+    agent(&e, "a", json!({"class": "default", "idleTimeout": "5m"})).await;
+    let (code, _) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[test]
+fn restart_backoff_doubles_to_five_minutes() {
+    use crate::agents::backoff_for_tests as b;
+    assert_eq!(b(0), Duration::from_secs(1));
+    assert_eq!(b(1), Duration::from_secs(2));
+    assert_eq!(b(5), Duration::from_secs(32));
+    assert_eq!(b(30), Duration::from_secs(300));
 }
 
 #[tokio::test]
@@ -629,6 +843,8 @@ async fn restart_marks_running_agents_suspended() {
             reap_every: Duration::from_secs(60),
             default_idle: Duration::from_secs(60),
             default_suspend_after: Duration::from_secs(3600),
+            journal_sync: JournalSync::Always,
+            images: Default::default(),
         },
     );
     fresh.recover().await;
@@ -726,6 +942,8 @@ async fn restart_marks_frozen_agents_suspended() {
             reap_every: Duration::from_secs(60),
             default_idle: Duration::from_secs(60),
             default_suspend_after: Duration::from_secs(3600),
+            journal_sync: JournalSync::Always,
+            images: Default::default(),
         },
     );
     fresh.recover().await;

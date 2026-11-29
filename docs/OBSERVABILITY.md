@@ -39,7 +39,7 @@ journal.
 | `checkpoint_duration_seconds` | histogram | `runtime` | Time to checkpoint on suspend (gVisor) |
 | `agents` | gauge | `phase` | Agents by phase, counted at scrape time |
 | `live_agents` | gauge | `runtime` | Agents with a sandbox (running or frozen) |
-| `agent_transitions_total` | counter | `to`, `reason` | Phase changes; `reason` is `idle`, `owner`, `frozen_too_long`, `restart`, `thaw`, `error` or empty |
+| `agent_transitions_total` | counter | `to`, `reason` | Phase changes; `reason` is `idle`, `owner`, `frozen_too_long`, `restart`, `thaw`, `shutdown`, `oom_killed`, `crashed`, `error` or empty |
 | `egress_decisions_total` | counter | `allowed` | Egress gateway decisions |
 | `policy_denials_total` | counter | `layer` | Denials Basera observed: `platform`, `tenant`, `agent`, `workspace` or `sandbox` |
 | `journal_batch_size` | histogram | | Writes per group commit; above 1 means calls are sharing fsyncs |
@@ -96,6 +96,9 @@ groups:
       - alert: BaseraSlowExec
         expr: histogram_quantile(0.95, sum by (le) (rate(basera_tool_call_duration_seconds_bucket{tool="exec"}[5m]))) > 0.5
         for: 10m
+      - alert: BaseraSandboxesDying
+        expr: sum(rate(basera_agent_transitions_total{to="Failed",reason=~"oom_killed|crashed"}[10m])) > 0
+        for: 10m
       - alert: BaseraSlowJournal
         expr: histogram_quantile(0.95, sum by (le) (rate(basera_journal_commit_duration_seconds_bucket[5m]))) > 0.05
         for: 10m
@@ -124,6 +127,7 @@ Metrics say how many and how fast. The journal says exactly what happened to one
 call, durably. See [ARCHITECTURE.md](ARCHITECTURE.md#10-journal-and-store) for its event types.
 
 ```sh
-basera events my-agent              # tool calls, results, denials, egress decisions, phases
+basera events my-agent              # tool calls, results, denials, egress decisions, phases,
+                                    # and sandbox_exited with its reason (OOMKilled, exited)
 basera events my-agent -f           # follow live
 ```

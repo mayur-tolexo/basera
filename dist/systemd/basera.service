@@ -13,6 +13,8 @@ ExecStart=@BINDIR@/basera up
 Restart=on-failure
 RestartSec=2
 Delegate=yes
+# Time for the journal to flush on stop.
+TimeoutStopSec=30
 
 [Install]
 WantedBy=default.target
