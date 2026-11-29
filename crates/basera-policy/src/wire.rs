@@ -23,10 +23,26 @@ pub struct Request {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// One request per process, parsed once: the size difference doesn't matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Mode {
     /// Create the agent's namespaces and root, then stay as its pid 1 and serve commands.
     Init(InitSpec),
+    /// Inside a sandbox someone else built (gVisor): serve commands over a stream socket, with
+    /// stdio framed in messages since descriptors can't cross into the sandbox.
+    Sandbox(SandboxInit),
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxInit {
+    /// The daemon's per-agent socket, as seen inside the sandbox. Reconnected after a restore.
+    pub control: PathBuf,
+    /// Start the egress relay (see [`EGRESS_SOCKET`]).
+    pub egress: bool,
+}
+
+/// Where the gVisor tier mounts its per-agent run directory inside the sandbox.
+pub const SANDBOX_RUN_DIR: &str = "/run/basera";
 
 /// The control socket pid 1 serves requests on.
 pub const CONTROL_FD: i32 = 5;
@@ -43,12 +59,19 @@ pub enum ToInit {
         argv: Vec<String>,
         env: Vec<(String, String)>,
         cwd: PathBuf,
+        /// Framed mode only: give the command a stdin pipe fed by `Input`.
+        #[serde(default)]
+        stdin: bool,
     },
     /// Signal a running command's whole process group.
     Signal { id: u64, signal: i32 },
     /// Stop (true) or continue (false) every process of the agent but pid 1: the freezer for
     /// hosts that delegate no cgroup.
     Freeze { frozen: bool },
+    /// Framed mode: bytes for a command's stdin, base64.
+    Input { id: u64, data: String },
+    /// Framed mode: close a command's stdin.
+    CloseInput { id: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,11 +86,60 @@ pub enum FromInit {
         id: u64,
         failure: SetupFailure,
     },
-    /// Exit status, or 128 + signal number.
+    /// Exit status, or 128 + signal number. In framed mode, sent after the last `Output`.
     Exited {
         id: u64,
         code: i32,
     },
+    /// Framed mode: output from a command; `fd` is 1 (stdout) or 2 (stderr), `data` base64.
+    Output {
+        id: u64,
+        fd: u8,
+        data: String,
+    },
+}
+
+impl FromInit {
+    /// The command this message is about.
+    pub fn id(&self) -> u64 {
+        match self {
+            FromInit::Started { id, .. }
+            | FromInit::Failed { id, .. }
+            | FromInit::Exited { id, .. }
+            | FromInit::Output { id, .. } => *id,
+        }
+    }
+}
+
+/// Framed mode's wire format: a 4-byte big-endian length, then that many bytes of JSON.
+pub fn write_frame<T: Serialize>(w: &mut impl std::io::Write, msg: &T) -> std::io::Result<()> {
+    let body = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+    if body.len() > MAX_MESSAGE * 2 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "frame too large",
+        ));
+    }
+    let mut buf = Vec::with_capacity(4 + body.len());
+    buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&body);
+    w.write_all(&buf)
+}
+
+pub fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut impl std::io::Read) -> std::io::Result<T> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_MESSAGE * 2 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    serde_json::from_slice(&body)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

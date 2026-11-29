@@ -78,3 +78,31 @@ jobs:
         with:
           name: bench-x86_64
           path: ${{ runner.temp }}/bench.json
+
+  gvisor:
+    name: gvisor (root, real sandboxes, checkpoint/restore)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: install runsc (checksum verified)
+        run: |
+          url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+          curl -fsSL -o gvisor.tar.zstd "$url/gvisor.tar.zstd"
+          curl -fsSL -o gvisor.tar.zstd.sha512 "$url/gvisor.tar.zstd.sha512"
+          sha512sum -c gvisor.tar.zstd.sha512
+          sudo mkdir -p /opt/gvisor && sudo tar --zstd -xf gvisor.tar.zstd -C /opt/gvisor
+          sudo cp -r /opt/gvisor/* /usr/local/bin/ && runsc --version
+      - name: gVisor tests as root
+        run: |
+          cargo build -q -p basera-cli -p basera-exec
+          bin=$(cargo test -q -p basera-exec --test gvisor --no-run --message-format=json 2>/dev/null \
+            | python3 -c "import sys, json
+          for l in sys.stdin:
+              try: m = json.loads(l)
+              except ValueError: continue
+              if m.get('reason') == 'compiler-artifact' and m.get('executable') and m['target']['name'] == 'gvisor': print(m['executable'])")
+          sudo "$bin" --nocapture --test-threads 1
+      - name: end to end as root, with the gVisor tier
+        run: sudo env E2E_HOME=/tmp/root-e2e E2E_GVISOR=1 BASERA_LIGHT__ALLOW_ROOT=true PATH="$PATH" scripts/e2e.sh target/debug

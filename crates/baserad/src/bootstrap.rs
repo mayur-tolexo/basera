@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const LIGHT: &str = "light";
+pub const GVISOR: &str = "gvisor";
 
 /// Stands in for a driver this host cannot run, so callers get the reason instead of a
 /// missing-driver error.
@@ -94,11 +95,30 @@ pub fn runtimes(config: &Config) -> HashMap<String, Arc<dyn Isolator>> {
     );
     cfg.cgroups = config.light.cgroups;
     cfg.allow_without_cgroup = config.light.allow_without_cgroup;
+    cfg.allow_root = config.light.allow_root;
     let light = LightRuntime::new(cfg);
     if let Some(why) = basera_platform::Isolator::capabilities(&light).unavailable {
         tracing::warn!(reason = %why, "the Light tier is unavailable on this host");
     }
-    HashMap::from([(LIGHT.to_string(), Arc::new(light) as Arc<dyn Isolator>)])
+    use basera_linux::gvisor::{GvisorConfig, GvisorRuntime};
+    let gvisor = GvisorRuntime::new(GvisorConfig {
+        runsc: config.gvisor.runsc.clone(),
+        exec_path: config
+            .light
+            .exec_path
+            .clone()
+            .unwrap_or_else(default_exec_path),
+        state_dir: config.daemon.state_dir.join("gvisor"),
+        platform: config.gvisor.platform.clone(),
+        ignore_cgroups: config.gvisor.ignore_cgroups,
+    });
+    if let Some(why) = basera_platform::Isolator::capabilities(&gvisor).unavailable {
+        tracing::info!(reason = %why, "the gVisor tier is unavailable on this host");
+    }
+    HashMap::from([
+        (LIGHT.to_string(), Arc::new(light) as Arc<dyn Isolator>),
+        (GVISOR.to_string(), Arc::new(gvisor) as Arc<dyn Isolator>),
+    ])
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -141,6 +161,20 @@ fn ensure(
     Ok(())
 }
 
+/// Light where it can run; on a root daemon (a gVisor host) the default class uses gvisor.
+fn default_runtime(runtimes: &HashMap<String, Arc<dyn Isolator>>) -> &'static str {
+    let ok = |name: &str| {
+        runtimes
+            .get(name)
+            .is_some_and(|r| r.capabilities().unavailable.is_none())
+    };
+    if !ok(LIGHT) && ok(GVISOR) {
+        GVISOR
+    } else {
+        LIGHT
+    }
+}
+
 pub fn ensure_defaults(
     store: &Store,
     runtimes: &HashMap<String, Arc<dyn Isolator>>,
@@ -169,7 +203,7 @@ pub fn ensure_defaults(
             owner.as_str(),
             "AgentClass",
             "default",
-            json!({"runtimeClass": LIGHT, "idleTimeout": config.agents.idle_timeout}),
+            json!({"runtimeClass": default_runtime(runtimes), "idleTimeout": config.agents.idle_timeout}),
         )?;
     }
     Ok(())

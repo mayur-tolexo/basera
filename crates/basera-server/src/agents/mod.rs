@@ -287,12 +287,21 @@ impl Journal {
         message: Option<String>,
         wait: bool,
     ) {
-        let status = AgentStatus {
-            phase,
-            worker,
-            snapshot: None,
-            message,
-        };
+        self.status(
+            tenant,
+            name,
+            AgentStatus {
+                phase,
+                worker,
+                snapshot: None,
+                message,
+            },
+            wait,
+        )
+        .await;
+    }
+
+    async fn status(&self, tenant: &str, name: &str, status: AgentStatus, wait: bool) {
         let Ok(status) = serde_json::to_value(status) else {
             return;
         };
@@ -733,6 +742,44 @@ impl AgentManager {
             min_landlock_abi: min_abi,
             egress_socket: gateway.as_ref().map(|g| g.socket.clone()),
         };
+        // A suspended agent with a checkpoint comes back with its processes and memory; if that
+        // fails it starts fresh over the same files.
+        let snapshot = agent.status["snapshot"].as_str().map(PathBuf::from);
+        if let Some(dir) =
+            snapshot.filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory)
+        {
+            let restored = tokio::time::timeout(
+                START_TIMEOUT,
+                runtime.restore(&agent_ref, &workspace, &sandbox, &dir),
+            )
+            .await;
+            let _ = std::fs::remove_dir_all(&dir);
+            match restored {
+                Ok(Ok(w)) => {
+                    return self
+                        .finish_start(
+                            tenant,
+                            &name,
+                            &uid,
+                            runtime,
+                            w,
+                            layers,
+                            effective,
+                            workspace,
+                            env,
+                            gateway,
+                            idle,
+                            suspend_after,
+                            caps.freeze,
+                        )
+                        .await;
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(agent = %name, error = %e, "restore failed; starting fresh")
+                }
+                Err(_) => tracing::warn!(agent = %name, "restore timed out; starting fresh"),
+            }
+        }
         // A sandbox that cannot start must fail the call, not hang it.
         let created = tokio::time::timeout(
             START_TIMEOUT,
@@ -757,10 +804,46 @@ impl AgentManager {
                 ));
             }
         };
+        self.finish_start(
+            tenant,
+            &name,
+            &uid,
+            runtime,
+            worker,
+            layers,
+            effective,
+            workspace,
+            env,
+            gateway,
+            idle,
+            suspend_after,
+            caps.freeze,
+        )
+        .await
+    }
+
+    /// Registers a started (or restored) sandbox as the running agent.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_start(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        runtime: Arc<dyn Isolator>,
+        worker: WorkerId,
+        layers: Layers,
+        effective: Layer,
+        workspace: PathBuf,
+        env: Vec<String>,
+        gateway: Option<egress::Gateway>,
+        idle: Duration,
+        suspend_after: Duration,
+        can_freeze: bool,
+    ) -> Result<Arc<Live>, ApiErr> {
         let live = Arc::new(Live {
-            uid: uid.clone(),
+            uid: uid.to_owned(),
             tenant: tenant.to_owned(),
-            name: name.clone(),
+            name: name.to_owned(),
             runtime,
             worker: worker.clone(),
             layers,
@@ -771,7 +854,7 @@ impl AgentManager {
             _gateway: gateway,
             idle,
             suspend_after,
-            can_freeze: caps.freeze,
+            can_freeze,
             park: tokio::sync::Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             inflight: AtomicUsize::new(0),
@@ -780,11 +863,11 @@ impl AgentManager {
         self.live
             .lock()
             .map_err(|_| ApiErr::internal("lock poisoned"))?
-            .insert(uid.clone(), live.clone());
+            .insert(uid.to_owned(), live.clone());
         if let Ok(mut m) = self.by_name.lock() {
-            m.insert((tenant.to_owned(), name.clone()), uid);
+            m.insert((tenant.to_owned(), name.to_owned()), uid.to_owned());
         }
-        self.set_phase(tenant, &name, Phase::Running, Some(worker.0), None)
+        self.set_phase(tenant, name, Phase::Running, Some(worker.0), None)
             .await;
         Ok(live)
     }
@@ -837,24 +920,51 @@ impl AgentManager {
         for p in live.procs.all() {
             p.finish(procs::State::Killed, None);
         }
-        if let Err(e) = live.runtime.stop(&live.worker).await {
+        // Runtimes that can checkpoint keep the agent's processes and memory on disk.
+        let mut snapshot = None;
+        if live.runtime.capabilities().checkpoint == basera_core::Checkpoint::Memory {
+            let dir = self.checkpoint_dir(&live.tenant, &live.uid);
+            match live.runtime.checkpoint(&live.worker, &dir).await {
+                Ok(()) => snapshot = Some(dir.to_string_lossy().into_owned()),
+                Err(e) => {
+                    tracing::warn!(agent = %live.name, error = %e, "checkpoint failed; stopping instead")
+                }
+            }
+        }
+        if snapshot.is_none()
+            && let Err(e) = live.runtime.stop(&live.worker).await
+        {
             tracing::warn!(agent = %live.name, error = %e, "stop failed");
         }
-        self.set_phase(
-            &live.tenant,
-            &live.name,
-            Phase::Suspended,
-            None,
-            Some(reason.into()),
-        )
-        .await;
+        let kept = if snapshot.is_some() {
+            "memory"
+        } else {
+            "files"
+        };
+        let status = AgentStatus {
+            phase: Phase::Suspended,
+            worker: None,
+            snapshot,
+            message: Some(reason.into()),
+        };
+        self.journal
+            .status(&live.tenant, &live.name, status, true)
+            .await;
         self.journal(
             &live,
             "lifecycle",
             CONTROLLER,
-            json!({"phase": "Suspended", "reason": reason}),
+            json!({"phase": "Suspended", "reason": reason, "kept": kept}),
         )
         .await;
+    }
+
+    fn checkpoint_dir(&self, tenant: &str, uid: &str) -> PathBuf {
+        self.cfg
+            .state_dir
+            .join("checkpoints")
+            .join(tenant)
+            .join(uid)
     }
 
     /// After deletion: stop the sandbox and remove the workspace, so nothing of the agent is left
@@ -865,6 +975,14 @@ impl AgentManager {
             && let Err(e) = live.runtime.stop(&live.worker).await
         {
             tracing::warn!(agent = %live.name, error = %e, "stop failed");
+        }
+        // A suspended agent has no live sandbox, but may have a checkpoint and runtime state.
+        let ckpt = self.checkpoint_dir(tenant, uid);
+        if ckpt.exists() {
+            let _ = std::fs::remove_dir_all(&ckpt);
+        }
+        for rt in self.cfg.runtimes.values() {
+            let _ = rt.stop(&WorkerId(uid.to_owned())).await;
         }
         let ws = self.cfg.state_dir.join("workspaces").join(tenant).join(uid);
         if ws.exists()

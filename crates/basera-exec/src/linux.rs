@@ -78,12 +78,35 @@ pub fn main() {
     // started) and must never leak into the agent's processes.
     // SAFETY: fcntl on a descriptor number; harmless if fd 4 is not open.
     unsafe { libc::fcntl(wire::STATUS_FD, libc::F_SETFD, libc::FD_CLOEXEC) };
+    // gVisor starts us as the container's entrypoint with the request in a file.
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[1] == "--sandbox" {
+        let spec = std::fs::read(&args[2])
+            .map_err(|e| fail_at("read request", e, &args[2]))
+            .and_then(|b| {
+                serde_json::from_slice::<Request>(&b)
+                    .map_err(|e| fail_msg("parse request", e.to_string()))
+            });
+        let result = match spec.map(|r| r.mode) {
+            Ok(Mode::Sandbox(s)) => sandbox::serve(s),
+            Ok(_) => Err(fail_msg("request", "--sandbox needs a Sandbox request")),
+            Err(f) => Err(f),
+        };
+        if let Err(f) = result {
+            report(f)
+        }
+        return;
+    }
     let req = match read_request() {
         Ok(r) => r,
         Err(f) => report(f),
     };
     let result = match req.mode {
         Mode::Init(spec) => init(spec),
+        Mode::Sandbox(_) => Err(fail_msg(
+            "request",
+            "a Sandbox request comes with --sandbox",
+        )),
     };
     if let Err(f) = result {
         report(f)
@@ -473,6 +496,7 @@ fn init(spec: InitSpec) -> Result<()> {
 /// daemon's egress gateway, which decides what may be reached. Runs as a child of pid 1, so it
 /// dies with the agent.
 fn start_relay(ready_fd: RawFd) {
+    // ready_fd is -1 when there is no ready pipe to close (the sandbox mode).
     // SAFETY: still single-threaded here; the child becomes the relay.
     let pid = unsafe { libc::fork() };
     if pid != 0 {
@@ -672,6 +696,8 @@ fn serve(mut prepared: Prepared) -> ! {
             continue;
         };
         match req {
+            // Framed mode only (gVisor); this mode passes stdio as descriptors.
+            ToInit::Input { .. } | ToInit::CloseInput { .. } => {}
             ToInit::Freeze { frozen } => {
                 // kill(-1) from pid 1 reaches every process in the namespace except pid 1.
                 // SAFETY: plain kill.
@@ -683,7 +709,9 @@ fn serve(mut prepared: Prepared) -> ! {
                     unsafe { libc::kill(-*pid, signal) };
                 }
             }
-            ToInit::Spawn { id, argv, env, cwd } => {
+            ToInit::Spawn {
+                id, argv, env, cwd, ..
+            } => {
                 if received.len() != 3 || argv.is_empty() {
                     send(&FromInit::Failed {
                         id,
@@ -887,4 +915,5 @@ fn enforce(rs: landlock::RulesetCreated) -> Result<()> {
     Ok(())
 }
 
+mod sandbox;
 mod seccomp;

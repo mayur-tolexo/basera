@@ -1,0 +1,578 @@
+//! The gVisor tier (RFC-0003): each agent in a `runsc` sandbox, behind gVisor's user-space
+//! kernel. A tenant boundary, and suspend keeps memory: a checkpoint restores processes, memory
+//! and interpreter state in tens of milliseconds. Requires root, because `runsc restore` does.
+
+mod control;
+mod spec;
+
+use crate::light::{base_env, resolve_cwd};
+use async_trait::async_trait;
+use base64::Engine;
+use basera_core::{Checkpoint, Isolation, Tier};
+use basera_platform::{
+    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
+    PlatformError, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure, Signal, WorkerId,
+    kernel,
+};
+use basera_policy::wire::{self, FromInit, Mode, Request, SandboxInit};
+use control::{Events, FramedControl};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+const CONNECT_WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct GvisorConfig {
+    pub runsc: PathBuf,
+    /// The `basera-exec` binary, copied into each sandbox as its pid 1.
+    pub exec_path: PathBuf,
+    /// Where bundles, runsc state and per-agent run directories live.
+    pub state_dir: PathBuf,
+    /// runsc `--platform` (systrap by default; kvm where available).
+    pub platform: Option<String>,
+    /// runsc `--ignore-cgroups`, for hosts (and containers) where runsc can't manage cgroups.
+    pub ignore_cgroups: bool,
+}
+
+struct Kernel {
+    id: u64,
+    events: Events,
+    line: Vec<u8>,
+}
+
+struct Worker {
+    cid: String,
+    control: Arc<FramedControl>,
+    kernels: tokio::sync::Mutex<HashMap<String, Kernel>>,
+}
+
+/// Interpreters of a checkpointed agent: their processes live on in the checkpoint, so their
+/// ids are kept to reattach after a restore.
+struct Parked {
+    kernels: Vec<(String, u64)>,
+    next_id: u64,
+}
+
+pub struct GvisorRuntime {
+    cfg: GvisorConfig,
+    unavailable: Option<String>,
+    workers: Mutex<HashMap<String, Arc<Worker>>>,
+    parked: Mutex<HashMap<String, Parked>>,
+}
+
+impl std::fmt::Debug for GvisorRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GvisorRuntime")
+            .field("unavailable", &self.unavailable)
+            .finish()
+    }
+}
+
+fn driver(e: impl std::fmt::Display) -> PlatformError {
+    PlatformError::Driver(e.to_string())
+}
+
+fn availability(cfg: &GvisorConfig) -> Option<String> {
+    // SAFETY: plain getter.
+    if unsafe { libc::geteuid() } != 0 {
+        return Some(
+            "the gVisor tier needs root: runsc checkpoint and restore refuse to run rootless"
+                .into(),
+        );
+    }
+    if !cfg.exec_path.is_file() {
+        return Some(format!("helper {} not found", cfg.exec_path.display()));
+    }
+    match std::process::Command::new(&cfg.runsc)
+        .arg("--version")
+        .output()
+    {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some(format!(
+            "runsc --version failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => Some(format!("runsc not found ({}): {e}", cfg.runsc.display())),
+    }
+}
+
+impl GvisorRuntime {
+    pub fn new(cfg: GvisorConfig) -> Self {
+        let unavailable = availability(&cfg);
+        let rt = Self {
+            cfg,
+            unavailable,
+            workers: Mutex::default(),
+            parked: Mutex::default(),
+        };
+        if rt.unavailable.is_none() {
+            rt.reap_stale();
+        }
+        rt
+    }
+
+    fn root(&self) -> PathBuf {
+        self.cfg.state_dir.join("runsc")
+    }
+
+    fn runsc(&self) -> tokio::process::Command {
+        let mut c = tokio::process::Command::new(&self.cfg.runsc);
+        c.arg(format!("--root={}", self.root().display()));
+        if self.cfg.ignore_cgroups {
+            c.arg("--ignore-cgroups");
+        }
+        if let Some(p) = &self.cfg.platform {
+            c.arg(format!("--platform={p}"));
+        }
+        c.kill_on_drop(true);
+        c
+    }
+
+    /// Sandboxes left by a previous daemon have lost their control connection; remove them.
+    /// Agents that were running are marked suspended by the manager on start.
+    fn reap_stale(&self) {
+        let out = std::process::Command::new(&self.cfg.runsc)
+            .arg(format!("--root={}", self.root().display()))
+            .args(["list", "-quiet"])
+            .output();
+        if let Ok(o) = out {
+            for cid in String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|l| l.starts_with("basera-"))
+            {
+                let _ = std::process::Command::new(&self.cfg.runsc)
+                    .arg(format!("--root={}", self.root().display()))
+                    .args(["delete", "-force", cid])
+                    .output();
+            }
+        }
+    }
+
+    async fn run_runsc(&self, args: &[&str], what: &str) -> Result<(), PlatformError> {
+        let mut c = self.runsc();
+        c.args(args);
+        let o = c.output().await.map_err(driver)?;
+        if !o.status.success() {
+            return Err(driver(format!(
+                "runsc {what} failed: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    fn worker(&self, id: &WorkerId) -> Result<Arc<Worker>, PlatformError> {
+        self.workers
+            .lock()
+            .map_err(|_| driver("worker table poisoned"))?
+            .get(&id.0)
+            .cloned()
+            .ok_or_else(|| PlatformError::NotFound(id.0.clone()))
+    }
+
+    /// Writes the bundle and run directory, and listens for the zygote. Identical for a fresh
+    /// start and a restore, as runsc requires.
+    fn prepare(
+        &self,
+        agent: &AgentRef,
+        workspace: &Path,
+        spec: &SandboxSpec,
+    ) -> Result<(PathBuf, PathBuf, tokio::net::UnixListener), PlatformError> {
+        let dir = self.cfg.state_dir.join("agents").join(&agent.uid);
+        let run = dir.join("run");
+        let rootfs = dir.join("rootfs");
+        for d in [&run, &rootfs] {
+            std::fs::create_dir_all(d).map_err(driver)?;
+        }
+        std::fs::copy(&self.cfg.exec_path, run.join("basera-exec")).map_err(driver)?;
+        let init = Request {
+            version: wire::VERSION,
+            mode: Mode::Sandbox(SandboxInit {
+                control: Path::new(wire::SANDBOX_RUN_DIR).join("control.sock"),
+                egress: spec.egress_socket.is_some(),
+            }),
+        };
+        std::fs::write(
+            run.join("init.json"),
+            serde_json::to_vec(&init).map_err(driver)?,
+        )
+        .map_err(driver)?;
+        let effective = basera_policy::effective(&spec.layers);
+        let config = spec::config(
+            &agent.name.to_string(),
+            &rootfs,
+            workspace,
+            &run,
+            spec.egress_socket.as_deref(),
+            &effective,
+        );
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&config).map_err(driver)?,
+        )
+        .map_err(driver)?;
+        let sock = run.join("control.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).map_err(driver)?;
+        Ok((dir, run, listener))
+    }
+
+    async fn launch(
+        &self,
+        agent: &AgentRef,
+        workspace: &Path,
+        spec: &SandboxSpec,
+        image: Option<&Path>,
+    ) -> Result<(Arc<Worker>, u64), PlatformError> {
+        if let Some(why) = &self.unavailable {
+            return Err(driver(format!(
+                "the gVisor tier is unavailable on this host: {why}"
+            )));
+        }
+        std::fs::create_dir_all(self.root()).map_err(driver)?;
+        let (dir, _run, listener) = self.prepare(agent, workspace, spec)?;
+        let cid = format!("basera-{}", agent.uid);
+        let bundle = dir.to_string_lossy().into_owned();
+        let log = dir.join("runsc.log").to_string_lossy().into_owned();
+        let mut args: Vec<String> = vec![
+            format!("--log={log}"),
+            "--network=none".into(),
+            "--host-uds=open".into(),
+        ];
+        match image {
+            None => args.extend([
+                "run".into(),
+                "--bundle".into(),
+                bundle,
+                "-detach".into(),
+                cid.clone(),
+            ]),
+            Some(img) => args.extend([
+                "restore".into(),
+                "--bundle".into(),
+                bundle,
+                format!("--image-path={}", img.display()),
+                "-detach".into(),
+                cid.clone(),
+            ]),
+        }
+        // A detached sandbox inherits runsc's stdio and keeps it open for its whole life, so
+        // capturing it would wait forever: send it to a file and wait only for runsc's exit.
+        let out = std::fs::File::create(dir.join("runsc.out")).map_err(driver)?;
+        let err = out.try_clone().map_err(driver)?;
+        let mut c = self.runsc();
+        c.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(out)
+            .stderr(err);
+        let status = c.status().await.map_err(driver)?;
+        if !status.success() {
+            let what = if image.is_some() { "restore" } else { "run" };
+            let detail = std::fs::read_to_string(dir.join("runsc.out")).unwrap_or_default();
+            return Err(driver(format!("runsc {what} failed: {}", detail.trim())));
+        }
+        let next_id = match image {
+            Some(_) => self
+                .parked
+                .lock()
+                .ok()
+                .and_then(|p| p.get(&agent.uid).map(|p| p.next_id))
+                .unwrap_or(1),
+            None => 1,
+        };
+        let control = match FramedControl::accept(&listener, CONNECT_WAIT, next_id).await {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = self.run_runsc(&["delete", "-force", &cid], "delete").await;
+                let tail = std::fs::read_to_string(&log).unwrap_or_default();
+                let tail: String = tail.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
+                return Err(driver(format!(
+                    "the sandbox did not start: {e}; runsc: {tail}"
+                )));
+            }
+        };
+        let w = Arc::new(Worker {
+            cid,
+            control,
+            kernels: tokio::sync::Mutex::new(HashMap::new()),
+        });
+        Ok((w, next_id))
+    }
+
+    fn register(&self, uid: &str, w: Arc<Worker>) -> Result<WorkerId, PlatformError> {
+        self.workers
+            .lock()
+            .map_err(|_| driver("worker table poisoned"))?
+            .insert(uid.to_owned(), w);
+        Ok(WorkerId(uid.to_owned()))
+    }
+}
+
+#[async_trait]
+impl Isolator for GvisorRuntime {
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            tier: Tier::Gvisor,
+            isolation: Isolation::TenantBoundary,
+            exec: true,
+            processes: true,
+            interpreter: true,
+            egress: true,
+            freeze: true,
+            checkpoint: Checkpoint::Memory,
+            unavailable: self.unavailable.clone(),
+        }
+    }
+
+    async fn create(
+        &self,
+        agent: &AgentRef,
+        workspace: &Path,
+        spec: &SandboxSpec,
+    ) -> Result<WorkerId, PlatformError> {
+        let (w, _) = self.launch(agent, workspace, spec, None).await?;
+        self.register(&agent.uid, w)
+    }
+
+    async fn exec(
+        &self,
+        worker: &WorkerId,
+        spec: &ExecSpec,
+        limits: ExecLimits,
+        io: ExecIo,
+    ) -> Result<ExecOutput, PlatformError> {
+        let w = self.worker(worker)?;
+        let cwd = resolve_cwd(spec.cwd.as_deref())?;
+        let mut argv = vec![spec.program.clone()];
+        argv.extend(spec.args.iter().cloned());
+        let (id, mut events) = w
+            .control
+            .spawn(argv, base_env(&spec.env), cwd, false)
+            .await
+            .map_err(driver)?;
+        let ExecIo { sink, mut signals } = io;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut truncated = false;
+        let mut failure = None;
+        let mut timed_out = false;
+        let deadline = tokio::time::sleep(limits.timeout);
+        tokio::pin!(deadline);
+        let code = loop {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Some(FromInit::Output { fd, data, .. }) => {
+                        let bytes = B64.decode(data).unwrap_or_default();
+                        if let Some(s) = &sink {
+                            let _ = s.send(if fd == 1 { Chunk::Stdout(bytes.clone()) } else { Chunk::Stderr(bytes.clone()) }).await;
+                        }
+                        let buf = if fd == 1 { &mut out } else { &mut err };
+                        let room = limits.max_output.saturating_sub(buf.len());
+                        truncated |= bytes.len() > room;
+                        buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                    }
+                    Some(FromInit::Failed { failure: f, .. }) => failure = Some(f),
+                    Some(FromInit::Started { .. }) => {}
+                    Some(FromInit::Exited { code, .. }) => break code,
+                    None => return Err(driver("the agent's sandbox stopped")),
+                },
+                _ = &mut deadline, if !timed_out => {
+                    timed_out = true;
+                    w.control.signal(id, libc::SIGKILL).await;
+                }
+                Some(sig) = async { match signals.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
+                    let n = match sig { Signal::Term => libc::SIGTERM, Signal::Int => libc::SIGINT, Signal::Kill => libc::SIGKILL };
+                    w.control.signal(id, n).await;
+                }
+            }
+        };
+        Ok(ExecOutput {
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+            exit_code: code,
+            truncated,
+            timed_out,
+            setup_failure: failure.map(|f| SetupFailure {
+                stage: f.stage,
+                errno: f.errno,
+                message: f.message,
+            }),
+        })
+    }
+
+    async fn interpreter_run(
+        &self,
+        worker: &WorkerId,
+        context: &str,
+        code: &str,
+        timeout: Duration,
+    ) -> Result<InterpreterOutput, PlatformError> {
+        let w = self.worker(worker)?;
+        let mut kernels = w.kernels.lock().await;
+        if !kernels.contains_key(context) {
+            let argv = vec![
+                "python3".into(),
+                "-u".into(),
+                "-c".into(),
+                kernel::SCRIPT.into(),
+            ];
+            let (id, events) = w
+                .control
+                .spawn(argv, base_env(&[]), PathBuf::from("/workspace"), true)
+                .await
+                .map_err(driver)?;
+            kernels.insert(
+                context.to_owned(),
+                Kernel {
+                    id,
+                    events,
+                    line: Vec::new(),
+                },
+            );
+        }
+        let Some(k) = kernels.get_mut(context) else {
+            return Err(driver("interpreter missing"));
+        };
+        w.control
+            .input(k.id, kernel::request_line(code).as_bytes())
+            .await
+            .map_err(driver)?;
+        let read = async {
+            loop {
+                if let Some(pos) = k.line.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = k.line.drain(..=pos).collect();
+                    return Ok(String::from_utf8_lossy(&line).into_owned());
+                }
+                match k.events.recv().await {
+                    Some(FromInit::Output { fd: 1, data, .. }) => {
+                        k.line.extend(B64.decode(data).unwrap_or_default())
+                    }
+                    Some(FromInit::Failed { failure, .. }) => return Err(failure.message),
+                    Some(FromInit::Exited { .. }) | None => {
+                        return Err("the interpreter exited".to_string());
+                    }
+                    Some(_) => {}
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, read).await {
+            Ok(Ok(line)) => kernel::parse_response(&line).map_err(driver),
+            outcome => {
+                if let Some(k) = kernels.remove(context) {
+                    w.control.signal(k.id, libc::SIGKILL).await;
+                }
+                Err(match outcome {
+                    Err(_) => PlatformError::Timeout(
+                        "the interpreter timed out; its state was reset".into(),
+                    ),
+                    Ok(Err(why)) if why.contains("No such file") || why.contains("denied") => {
+                        driver(format!("could not start python3 in the sandbox: {why}"))
+                    }
+                    _ => driver("the interpreter exited; its state was reset"),
+                })
+            }
+        }
+    }
+
+    async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError> {
+        let w = self
+            .workers
+            .lock()
+            .map_err(|_| driver("worker table poisoned"))?
+            .remove(&worker.0);
+        if let Some(w) = &w {
+            let _ = self
+                .run_runsc(&["delete", "-force", &w.cid], "delete")
+                .await;
+        }
+        // Also for an agent with no live sandbox (suspended, then deleted): its bundle and the
+        // ids of its checkpointed interpreters.
+        let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("agents").join(&worker.0));
+        if let Ok(mut p) = self.parked.lock() {
+            p.remove(&worker.0);
+        }
+        Ok(())
+    }
+
+    async fn stats(&self, _worker: &WorkerId) -> Result<SandboxStats, PlatformError> {
+        Ok(SandboxStats::default())
+    }
+
+    async fn freeze(&self, worker: &WorkerId) -> Result<(), PlatformError> {
+        let w = self.worker(worker)?;
+        self.run_runsc(&["pause", &w.cid], "pause").await
+    }
+
+    async fn thaw(&self, worker: &WorkerId) -> Result<(), PlatformError> {
+        let w = self.worker(worker)?;
+        self.run_runsc(&["resume", &w.cid], "resume").await
+    }
+
+    async fn checkpoint(&self, worker: &WorkerId, dir: &Path) -> Result<(), PlatformError> {
+        let w = self.worker(worker)?;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(driver)?;
+        // A frozen sandbox must run again to be checkpointed.
+        let _ = self.run_runsc(&["resume", &w.cid], "resume").await;
+        let img = format!("--image-path={}", dir.display());
+        self.run_runsc(&["checkpoint", &img, &w.cid], "checkpoint")
+            .await?;
+        let kernels = w
+            .kernels
+            .lock()
+            .await
+            .iter()
+            .map(|(ctx, k)| (ctx.clone(), k.id))
+            .collect();
+        if let Ok(mut p) = self.parked.lock() {
+            p.insert(
+                worker.0.clone(),
+                Parked {
+                    kernels,
+                    next_id: w.control.next_id(),
+                },
+            );
+        }
+        let _ = self
+            .run_runsc(&["delete", "-force", &w.cid], "delete")
+            .await;
+        if let Ok(mut t) = self.workers.lock() {
+            t.remove(&worker.0);
+        }
+        Ok(())
+    }
+
+    async fn restore(
+        &self,
+        agent: &AgentRef,
+        workspace: &Path,
+        spec: &SandboxSpec,
+        dir: &Path,
+    ) -> Result<WorkerId, PlatformError> {
+        let (w, _) = self.launch(agent, workspace, spec, Some(dir)).await?;
+        // Interpreters live on inside the restored sandbox; route their replies again.
+        let parked = self
+            .parked
+            .lock()
+            .ok()
+            .and_then(|mut p| p.remove(&agent.uid));
+        if let Some(parked) = parked {
+            let mut kernels = w.kernels.lock().await;
+            for (ctx, id) in parked.kernels {
+                if let Ok(events) = w.control.subscribe(id) {
+                    kernels.insert(
+                        ctx,
+                        Kernel {
+                            id,
+                            events,
+                            line: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+        self.register(&agent.uid, w)
+    }
+}

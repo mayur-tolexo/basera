@@ -14,6 +14,7 @@ fn runtime() -> Option<LightRuntime> {
     let mut cfg = LightConfig::new(PathBuf::from(env!("CARGO_BIN_EXE_basera-exec")));
     cfg.cgroups = true;
     cfg.allow_without_cgroup = false;
+    cfg.allow_root = true;
     let rt = LightRuntime::new(cfg);
     match rt.capabilities().unavailable {
         Some(why) => {

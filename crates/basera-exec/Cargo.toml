@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 # Kept deliberately small and synchronous: no async runtime, no network.
 [target.'cfg(target_os = "linux")'.dependencies]
+base64 = "0.23"
 basera-core.workspace = true
 basera-policy.workspace = true
 landlock = "0.4"

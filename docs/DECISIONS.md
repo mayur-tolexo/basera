@@ -245,3 +245,38 @@ Details:
 
 **Not addressed:** freezing keeps memory in RAM. Keeping it across a full suspend (on disk) needs a
 checkpoint, which the gVisor tier (`runsc checkpoint`) will provide.
+
+## ADR-027 The gVisor tier as built (2026-11-29)
+RFC-0003 is implemented as the `gvisor` runtime (`basera-linux/src/gvisor`).
+- **Zygote in the sandbox.** `basera-exec --sandbox` is the sandbox's pid 1. It connects to the
+  daemon's per-agent socket through `--host-uds=open`, forks each command, and frames its output.
+  Descriptors can't cross gVisor's host-socket bridge. After a restore, the old connection reads
+  EOF, and the zygote reconnects with every process and pipe intact.
+- **Policy as mounts.** gVisor implements no Landlock, so the effective policy becomes the mount
+  table: an ungranted path is absent, read-only grants are `ro`, and grants without execute are
+  `noexec`. The network is `--network=none`, with the egress relay going to the gateway over a
+  host socket.
+- **Suspend checkpoints.** The manager suspends a runtime that advertises `Checkpoint::Memory` with
+  `checkpoint`, records the image in `status.snapshot`, and resumes with `restore`, falling back
+  to a fresh sandbox. Interpreter ids are parked across the checkpoint and re-subscribed on
+  restore, so Python state survives a suspend.
+- **Detached runsc.** `runsc run -detach` leaves processes holding its stdio, so the driver sends
+  that stdio to a file and waits only for `runsc` to exit. Capturing it hung forever.
+- **Exit reporting (both tiers).** A command's exit is reported after its output reaches EOF, or
+  100 ms after it exits. Without that, `sh -c 'sleep 30 & echo started'` held the call open until
+  the background child exited.
+- **Root and the Light tier.** A root daemon refuses Light agents unless `light.allow_root` is set,
+  because uid 0 in the agent's user namespace would be the host's root and could read every
+  root-only file its grants cover. Without Light, the default class on a root daemon is `gvisor`.
+
+Measured end to end with `basera bench --runtime gvisor` (arm64 VM, root):
+
+| | gVisor | Light |
+|---|---|---|
+| New agent, first command | 35.7 ms | 7.0 ms |
+| exec | 3.9 ms | 2.0 ms |
+| Suspend, then back | 36.4 ms, memory restored | 7.7 ms, files only |
+| Idle memory per agent | about 21 MiB | about 250 KiB |
+
+At the runtime level, checkpoint takes 33 ms and restore 37.6 ms with a 25.6 MB interpreter
+variable.

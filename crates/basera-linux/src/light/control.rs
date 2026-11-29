@@ -28,14 +28,6 @@ impl std::fmt::Debug for Control {
 /// Replies for one command. Ends (yields `None`) if the agent's pid 1 goes away.
 pub type Events = mpsc::UnboundedReceiver<FromInit>;
 
-fn id_of(e: &FromInit) -> u64 {
-    match e {
-        FromInit::Started { id, .. }
-        | FromInit::Failed { id, .. }
-        | FromInit::Exited { id, .. } => *id,
-    }
-}
-
 impl Control {
     /// Takes the daemon's end of the socket and starts routing replies.
     pub fn start(fd: OwnedFd) -> io::Result<Arc<Self>> {
@@ -76,7 +68,7 @@ impl Control {
                     return;
                 };
                 if let Ok(ev) = serde_json::from_slice::<FromInit>(&buf[..n]) {
-                    let id = id_of(&ev);
+                    let id = ev.id();
                     let done = matches!(ev, FromInit::Exited { .. });
                     if let Ok(mut p) = me.pending.lock() {
                         if let Some(tx) = p.get(&id) {
@@ -125,7 +117,19 @@ impl Control {
             .map_err(|_| io::Error::other("control table poisoned"))?
             .insert(id, tx);
         let fds = stdio.map(|f| f.as_raw_fd());
-        if let Err(e) = self.send(&ToInit::Spawn { id, argv, env, cwd }, &fds).await {
+        if let Err(e) = self
+            .send(
+                &ToInit::Spawn {
+                    id,
+                    argv,
+                    env,
+                    cwd,
+                    stdin: false,
+                },
+                &fds,
+            )
+            .await
+        {
             if let Ok(mut p) = self.pending.lock() {
                 p.remove(&id);
             }

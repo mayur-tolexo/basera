@@ -316,6 +316,42 @@ Measured end to end through the API and journal, `exec` on a running agent takes
 sustains about 3,000 calls/s with 32 callers. [PERFORMANCE.md](PERFORMANCE.md) has every number
 and how to reproduce it.
 
+## 7b. The gVisor sandbox
+
+```mermaid
+flowchart LR
+    D["baserad as root"]:::cp -->|"runsc run · pause<br/>checkpoint · restore"| G["gVisor Sentry<br/>user-space kernel"]:::star
+    subgraph sb["sandbox: network none · policy as mounts"]
+        Z["basera-exec --sandbox<br/>pid 1"]:::dp
+        P["agent programs"]:::dp
+        R["egress relay"]:::dp
+    end
+    G --- sb
+    D <-->|"host Unix socket<br/>framed Spawn · Output · Exited"| Z
+    Z -->|"fork + exec"| P
+    R -->|"host Unix socket"| GW["egress gateway"]:::cp
+    D -->|"suspend"| CK[("checkpoint image<br/>processes + memory")]:::store
+    CK -->|"resume · restore"| G
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+The `gvisor` runtime (RFC-0003, ADR-027) uses the same tools, phases, journal and egress gateway
+as Light. The differences:
+
+| | Light | gVisor |
+|---|---|---|
+| Boundary | Host kernel with namespaces, seccomp, Landlock | gVisor's Sentry, a user-space kernel: a tenant boundary |
+| Runs as | Any user (root only with `light.allow_root`) | root |
+| File policy | Three Landlock rulesets | The effective policy as mounts: ungranted paths absent, `ro` and `noexec` where not granted |
+| Commands | pid 1 forks them, stdio passed as descriptors | pid 1 forks them, stdio framed over a host socket |
+| Freeze | cgroup freezer, 0.05 ms | `runsc pause`, a few ms |
+| Suspend | Processes stop, files kept | Checkpoint: processes and memory kept on disk |
+| Resume | New sandbox, about 7 ms | Restore, about 36 ms, memory intact |
+
 ## 8. Policy layers
 
 ```mermaid
