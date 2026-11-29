@@ -1,0 +1,365 @@
+# Extending Basera
+
+Basera is built to be extended the way Kubernetes is: data as typed resources, behaviour in
+controllers that watch them, and a small set of driver traits underneath. This guide covers every
+extension point, from the one that needs no code to the ones that need a pull request.
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how the pieces fit, and every snippet below comes from
+a runnable file in [`examples/`](../examples).
+
+```mermaid
+flowchart LR
+    subgraph nocode["No Basera code changes"]
+        U1["1 · call the API<br/>from any language"]:::cp
+        U2["2 · MCP<br/>for agent frameworks"]:::cp
+        U3["3 · classes and policies<br/>YAML"]:::cp
+        U4["4 · custom kinds<br/>ResourceDefinition + controller"]:::star
+    end
+    subgraph code["In this repository"]
+        C1["5 · a new tool"]:::dp
+        C2["6 · a new sandbox driver<br/>Isolator"]:::dp
+        C3["7 · a host probe"]:::dp
+    end
+    U1 --> API["baserad API"]:::cp
+    U2 --> API
+    U3 --> API
+    U4 --> API
+    C1 --> API
+    C2 --> API
+    C3 --> API
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+| You want to | Use | Code in Basera |
+|---|---|---|
+| Drive agents from your app or agent loop | The HTTP API (1) or MCP (2) | None |
+| Give a team a standard sandbox: network, env, limits | `AgentClass` and `Policy` (3) | None |
+| Model your own concept (notebooks, evals, jobs) with lifecycle and audit | `ResourceDefinition` plus a controller (4) | None |
+| Add a capability every agent gets | A tool (5) | A few dozen lines |
+| Run agents on a new isolation technology | A driver (6) | One trait |
+| Teach `basera doctor` about a host feature | A probe (7) | One function |
+
+## 1. Call the API from any language
+
+The daemon speaks plain HTTP and JSON on a Unix socket, so any language with an HTTP client
+works. There is no SDK to install.
+
+| Where | Socket |
+|---|---|
+| `basera up` | `~/.basera/run/basera.sock` |
+| A system daemon | `/run/basera/basera.sock` |
+| Override | `$BASERA_SOCKET` |
+
+```sh
+S=~/.basera/run/basera.sock
+A=http://basera/apis/basera.dev/v1alpha1/agents
+
+curl -s --unix-socket $S -X PUT $A/demo \
+  -d '{"apiVersion":"basera.dev/v1alpha1","kind":"Agent","metadata":{"name":"demo"},"spec":{"class":"default"}}'
+curl -s --unix-socket $S -X POST $A/demo/tools/exec -d '{"program":"uname","args":["-a"]}'
+curl -s --unix-socket $S -N -X POST "$A/demo/tools/exec?stream=true" -d '{"program":"sh","args":["-c","for i in 1 2 3; do echo $i; sleep 1; done"]}'
+curl -s --unix-socket $S $A/demo/tools                  # tools this agent supports, with schemas
+curl -s --unix-socket $S $A/demo/events                 # the journal
+```
+
+Ready-made clients using only the standard library:
+
+| Language | File |
+|---|---|
+| Python 3.8+ | [`examples/python/basera_client.py`](../examples/python/basera_client.py) |
+| Node 18+ | [`examples/node/basera-client.mjs`](../examples/node/basera-client.mjs) |
+
+```python
+from basera_client import Basera
+b = Basera()
+b.agent("demo")
+b.tool("demo", "fs_write", path="hello.rs", content='fn main() { println!("hi"); }')
+print(b.exec("demo", "sh", "-c", "rustc hello.rs && ./hello")["stdout"])
+```
+
+The contract every client relies on:
+
+- **Tool JSON** is defined once in [`basera_api::tools`](../crates/basera-api/src/tools.rs), and
+  `GET .../tools` returns the same schemas. Field names follow the hosted sandbox catalogue, so a
+  client can move between the two by changing only its endpoint.
+- **Errors** are `{code, message, details}` with stable codes (ARCHITECTURE section 6). Branch on
+  `code`, not on `message`.
+- **A non-zero exit is a result, not an error.** `exec` returns `200` with `exit_code`. Errors are
+  reserved for calls Basera itself could not complete.
+
+## 2. MCP for agent frameworks
+
+```sh
+claude mcp add basera -- basera mcp --agent my-project      # Claude Code
+```
+
+For any other client that launches stdio servers:
+
+```json
+{"mcpServers": {"basera": {"command": "basera", "args": ["mcp", "--agent", "my-project"]}}}
+```
+
+```mermaid
+flowchart LR
+    C["MCP client"]:::star -->|"JSON-RPC on stdio<br/>initialize · tools/list · tools/call"| B["basera mcp<br/>one per session"]:::cp
+    B -->|"GET tools"| D["baserad"]:::cp
+    B -->|"POST tools/NAME"| D
+    D --> S["agent sandbox"]:::dp
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **The bridge is thin.** `tools/list` is the agent's own `GET .../tools`, so a runtime that lacks
+  a capability never advertises its tool.
+- **Failures come back as results.** A failing call returns a tool result with `isError: true`
+  and the message, so the model can read it and recover.
+- **One agent per project.** Use a separate `--agent` for each project or session. Each one gets
+  its own workspace, journal and network policy.
+
+## 3. Templates: AgentClass and Policy
+
+An `AgentClass` is a reusable sandbox definition. A `Policy` named `default` is the tenant layer
+that every agent of the tenant is narrowed by.
+[`examples/manifests/data-agent.yaml`](../examples/manifests/data-agent.yaml) has all three
+working together:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: data}
+spec:
+  runtimeClass: light
+  idleTimeout: 30m
+  env: ["PYTHONUNBUFFERED=1"]
+  policy:                       # the agent layer for agents that don't set their own
+    net:
+      - {proto: tcp, port: 443, host: pypi.org}
+      - {proto: tcp, port: 443, host: "*.pythonhosted.org"}
+```
+
+| Field | Effect |
+|---|---|
+| `runtimeClass` | Which driver runs the agents (`light` today) |
+| `policy.fs` | File rules, `{path, access: [read, write, execute]}`. Unset means "no restriction from this layer". |
+| `policy.net` | Egress grants, `{proto: tcp, port, host}`. `host` may be `*.example.com`. No grant anywhere means no egress. |
+| `env` | `KEY=VALUE` for every command |
+| `idleTimeout` | How long the agent stays running without calls (`30s`, `10m`, `1h`) |
+| `resources` | `cpu` (`500m`, `2`) and `memory` (`512Mi`, `2Gi`). These need a delegated cgroup; an agent that asks for limits on a host without one is refused rather than run unlimited. |
+
+An agent's own `spec.policy` replaces the class policy as the agent layer. Neither can widen the
+tenant layer, and the tenant layer can't widen the platform layer.
+
+## 4. Custom kinds and controllers
+
+This is the main extension point. A `ResourceDefinition` gives your concept everything a built-in
+kind has:
+- schema validation;
+- storage, with optimistic concurrency;
+- a journal;
+- watch streams;
+- a `/status` subresource;
+- `basera get`, `apply` and `delete`.
+
+A controller is any program that watches those objects and does the work, usually through agent
+tools.
+
+```mermaid
+flowchart LR
+    U["user<br/>basera apply"]:::cp -->|"PUT notebooks/stats"| API["baserad<br/>validates against your schema"]:::cp
+    API --> J[("store + journal")]:::store
+    J -->|"watch=true<br/>ADDED · MODIFIED · DELETED"| CTL["your controller<br/>any language"]:::star
+    CTL -->|"PUT agents/nb-stats<br/>POST tools/exec"| API
+    API --> SB["agent sandbox<br/>does the work"]:::dp
+    CTL -->|"PUT notebooks/stats/status"| API
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+The definition, from [`examples/controller/notebook.yaml`](../examples/controller/notebook.yaml):
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: ResourceDefinition
+metadata:
+  name: notebooks.example.com       # must be {plural}.{group}
+spec:
+  group: example.com                # basera.dev is reserved
+  kind: Notebook
+  plural: notebooks
+  scope: Tenant                     # or Platform
+  versions:
+    - name: v1
+      schema:                       # JSON Schema 2020-12 for spec, no remote $ref
+        type: object
+        required: [packages]
+        properties:
+          packages: {type: array, items: {type: string}}
+          setup: {type: string}
+```
+
+After `basera apply -f notebook.yaml`, notebooks are served at `/apis/example.com/v1/notebooks`.
+[`notebook_controller.py`](../examples/controller/notebook_controller.py) is a complete
+controller in about 60 lines. For each notebook it:
+1. creates an agent with PyPI-only egress;
+2. installs the packages inside the sandbox;
+3. runs the setup code;
+4. writes the result to status.
+
+```sh
+basera apply -f examples/controller/notebook.yaml
+python3 examples/controller/notebook_controller.py &
+basera get notebooks stats -o yaml        # status: {phase: Ready, output: "1,234,567"}
+```
+
+The rules a controller must follow:
+
+| Rule | Why |
+|---|---|
+| Treat watch events as hints and reconcile to the object's current spec | You may see one change or several merged into one, and a restart replays every current object as `ADDED` |
+| Write results to `/status` with the `resourceVersion` you read | A `409` means the object changed while you worked. Its new version is already on the stream. |
+| Record `observedGeneration` in status | `generation` changes only with the spec, so you can skip work you have already done |
+| Name the agents you create after your object, and delete them on `DELETED` | Agents are workspaces. Deleting one scrubs its files. |
+| Keep secrets out of `spec` | Specs are journalled verbatim |
+
+The journal is free audit for your kind: `basera events stats --resource notebooks` shows every
+change and who made it.
+
+**Compatibility.** A served version can't change its kind or scope. Add a new version to the
+`versions` list instead. Deleting a definition is refused while objects of its kind exist.
+
+## 5. Add a tool
+
+Tools are the verbs agents get. Adding one touches four places, and the MCP server, `GET .../tools`
+and `basera tool` all pick it up automatically.
+
+```mermaid
+flowchart LR
+    T1["1 · catalogue<br/>basera-api/src/tools.rs"]:::cp --> T2["2 · dispatch<br/>basera-server/src/agents/tools.rs"]:::cp
+    T2 --> T3["3 · driver work<br/>if it runs in the sandbox"]:::dp
+    T2 --> T4["4 · tests<br/>agents_tests.rs with the fake runtime"]:::star
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+1. **Catalogue.** Append a `Tool` to `catalog()` with its name, title, description and input
+   schema. `needs` says what the runtime must support (`Workspace`, `Exec`, `Processes` or
+   `Interpreter`). Tools that run in the daemon against the workspace work on every runtime.
+2. **Dispatch.** Add an arm to `dispatch()`. Parse input into a struct with
+   `#[serde(deny_unknown_fields)]`, so typos are `422` and not silently ignored. Return JSON.
+   - **Journal side effects.** Record anything the tool changes with `mgr.journal(...)`.
+     `tool_call` and `tool_result` are recorded for you.
+   - **Denials.** Report a denial Basera observes as `policy_denied` with the layer, using
+     `check_fs` for paths.
+3. **Driver work.** If the tool needs something new from the sandbox, add a method to `Isolator`
+   with a default that returns `PlatformError::Unsupported`, and a capability flag, so other
+   drivers keep compiling and don't advertise the tool.
+4. **Tests.** Test the tool end to end through the router with the fake runtime in
+   `crates/basera-server/src/agents_tests.rs`. These run on every OS. Add a real-sandbox case to
+   `crates/basera-exec/tests/light.rs` if the driver changed.
+
+Keep tool names and fields compatible with the hosted sandbox catalogue where one exists, and
+make new fields optional. Clients written against an older daemon must keep working.
+
+## 6. Add a sandbox driver
+
+A driver turns an agent into an isolated place to run programs. The Light runtime
+(`crates/basera-linux/src/light`) is the reference implementation.
+
+```rust
+#[async_trait]
+pub trait Isolator: Send + Sync {
+    /// What this driver can do on this host. `unavailable: Some(reason)` disables it with a reason.
+    fn capabilities(&self) -> RuntimeCapabilities;
+    /// Start a sandbox for `agent` with `workspace` at /workspace, under `spec`'s policy layers and limits.
+    async fn create(&self, agent: &AgentRef, workspace: &Path, spec: &SandboxSpec) -> Result<WorkerId, PlatformError>;
+    /// Run one program. Stream output to `io.sink` and honour `io.signals`, `limits.timeout` and `limits.max_output`.
+    async fn exec(&self, worker: &WorkerId, spec: &ExecSpec, limits: ExecLimits, io: ExecIo) -> Result<ExecOutput, PlatformError>;
+    /// Run Python in a persistent interpreter keyed by `context`.
+    async fn interpreter_run(&self, worker: &WorkerId, context: &str, code: &str, timeout: Duration) -> Result<InterpreterOutput, PlatformError>;
+    /// Tear the sandbox down. Nothing it started may survive.
+    async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError>;
+    async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError>;
+}
+```
+
+```mermaid
+flowchart LR
+    RC["RuntimeClass<br/>spec.driver: yours"]:::cp --> BOOT["baserad bootstrap<br/>runtimes map"]:::cp
+    BOOT --> MGR["agent manager"]:::cp
+    MGR -->|"create · exec · stop"| DRV["your Isolator"]:::star
+    DRV --> ISO["your isolation<br/>gVisor · microVM · remote"]:::dp
+    DRV -->|"capabilities()"| ST[("RuntimeClass status")]:::store
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+What the manager expects of a driver:
+
+| Contract | Detail |
+|---|---|
+| Report isolation honestly | `Isolation::AccessControl` (shared kernel, single tenant: the manager serves only `host.owner_tenant`) or `TenantBoundary` |
+| Enforce every layer | `spec.layers` holds platform, tenant and agent separately. Enforce their intersection, not just the agent layer. `basera_policy::effective` computes it if your mechanism can't stack. |
+| Fail closed | If the host can't provide what `spec` asks (a Landlock ABI, resource limits), return an error from `create`. Don't silently run with less. |
+| Tell setup failures from exits | Fill `ExecOutput::setup_failure` when the program never started. Errno 13 or 1 means a denial. |
+| Kill whole trees | A timeout or `stop` must not leave descendants running |
+| Use the gateway | If `capabilities().egress`, mount `spec.egress_socket` and route proxy traffic to it. Otherwise give the sandbox no network at all. |
+| Be restart-safe | After a daemon restart the manager marks running agents suspended and calls `create` again. Don't depend on in-memory state surviving. |
+
+To register it:
+1. Implement the trait in a crate of your own, or under `basera-linux`.
+2. Add it to `bootstrap::runtimes()` in `crates/baserad/src/bootstrap.rs` under a driver name.
+   Bootstrap creates its `RuntimeClass` and publishes its capabilities.
+3. Point an `AgentClass` at it with `runtimeClass: NAME`.
+
+To test it:
+- Run the manager's behaviour against a fake (`agents_tests.rs` shows the shape).
+- Add real-sandbox tests that skip with a reason when the host lacks the feature, like
+  `crates/basera-exec/tests/light.rs`.
+- Run `scripts/e2e.sh` against an `AgentClass` that uses your driver.
+
+**Not yet.** `Snapshotter` (checkpoint and restore), `NetPolicy` and `FsPolicy` are defined in
+`basera-platform` but aren't called yet. M5 wires snapshots, and the gVisor driver (M6) is the next
+planned `Isolator`.
+
+## 7. Add a host probe
+
+Probes make the real call and report what happened. They never infer from version numbers
+(ADR-011). Add a function to `crates/basera-linux/src/probe.rs` that returns
+`Probe::new(name, ProbeStatus::{Ok, Disabled, Missing, Unknown, Unsupported}, detail)`, and add
+it to the report. A probe that can disturb the host (namespaces, mounts) must run in a forked
+child, and the detail should tell the operator how to fix a `Disabled` result.
+
+## Building and testing
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace                # every OS, using the fake runtime for agent flows
+scripts/linux-test.sh                 # Linux container: tests, real sandboxes as root and uid 1000, doctor
+scripts/e2e.sh target/debug           # a real daemon and CLI: languages, isolation, egress, MCP, journal
+```
+
+| Rule | Why |
+|---|---|
+| No `unwrap()` outside tests | `thiserror` in libraries, `anyhow` only in binaries |
+| `basera-exec` stays synchronous, single-threaded and small | It runs between `fork` and `execve` with privileges in hand |
+| The daemon's `pre_exec` may only `dup2` | Anything else between `fork` and `exec` in a multithreaded process can deadlock |
+| Tests that need a kernel feature skip with a printed reason | CI and laptops differ. A silent pass hides a missing feature. |
+| Record decisions in [DECISIONS.md](DECISIONS.md) | The next contributor needs the why, not just the what |
+
+See [CONTRIBUTING.md](../CONTRIBUTING.md) for commits and pull requests.
