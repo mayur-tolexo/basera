@@ -1,0 +1,33 @@
+# A custom kind and one object of it. Apply with: basera apply -f notebook.yaml
+apiVersion: basera.dev/v1alpha1
+kind: ResourceDefinition
+metadata:
+  name: notebooks.example.com
+spec:
+  group: example.com
+  kind: Notebook
+  plural: notebooks
+  scope: Tenant
+  versions:
+    - name: v1
+      schema:
+        type: object
+        required: [packages]
+        additionalProperties: false
+        properties:
+          packages:
+            type: array
+            items: {type: string, pattern: "^[A-Za-z0-9_.-]+$"}
+          setup:
+            type: string
+            description: Python to run once the packages are installed.
+---
+apiVersion: example.com/v1
+kind: Notebook
+metadata:
+  name: stats
+spec:
+  packages: [humanize]
+  setup: |
+    import humanize
+    print(humanize.intcomma(1234567))

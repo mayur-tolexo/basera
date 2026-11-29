@@ -1,33 +1,147 @@
 # Architecture
 
-This page describes what exists in the code today. The full design is in
-[RFC-0001](rfcs/0001-core-model.md), and [PLAN.md](PLAN.md) says which milestone adds what.
+This is the high-level design of what exists in the code today. The reasoning behind it is in
+[RFC-0001](rfcs/0001-core-model.md) and [DECISIONS.md](DECISIONS.md). [PLAN.md](PLAN.md) says
+which milestone adds what. To extend Basera, read [EXTENDING.md](EXTENDING.md).
 
-## Crates (as of M3)
+Diagram colours are the same throughout:
 
-| Crate | Role |
+| Colour | Meaning |
 |---|---|
-| `basera-core` | Validated names (`TenantId`, `AgentName`), `Phase` and its transition table, `DesiredState`, `Tier`, `Isolation`, policy rule types. No I/O. JSON Schema derives behind the `schema` feature. |
-| `basera-api` | Wire types: the object envelope, `ObjectMeta`, built-in kind specs (`AgentSpec`, `AgentStatus`, `ResourceDefinitionSpec`), watch and journal events, `ApiError`. |
-| `basera-store` | SQLite: the `resources` table, the append-only `events` journal, migrations, live event broadcast. |
-| `basera-server` | The generic resource API: kind registry, handlers, `status` and `events` subresources, SSE watch. |
-| `basera-platform` | Driver traits (`Isolator`, `Snapshotter`, `NetPolicy`, `FsPolicy`), capability types, `HostReport`, stubs for systems without a backend. |
-| `basera-linux` | Linux host probes. The Light and gVisor drivers land here in M2 and M3. |
-| `baserad` | Daemon: configuration, logging, opens the store, serves everything on a private Unix socket. |
-| `basera-cli` | The `basera` binary: `doctor`, `api-resources`, `apply`, `get`, `delete`, `events`. |
+| Indigo | Control plane: the daemon's API, the manager and its decisions |
+| Teal | Data plane: sandboxes and the processes inside them |
+| Gold | External, or the one critical hop in a flow |
+| Slate | Persistent state |
 
-Dependencies point one way: binaries → server → store → api → core. The core never depends on an
-OS crate.
-
-## Request path
+## 1. System context
 
 ```mermaid
 flowchart LR
-    CLI["basera CLI"]:::star -->|"HTTP over 0600 socket"| H["handler<br/>resolve kind · tenant from principal"]:::cp
-    H --> V["validate spec<br/>JSON Schema + kind rules"]:::cp
+    subgraph clients["Clients (any language)"]
+        CLI["basera CLI"]:::cp
+        MCP["MCP client<br/>Claude Code · Cursor · ..."]:::cp
+        HTTP["your program<br/>HTTP over the socket"]:::cp
+    end
+    subgraph daemon["baserad (one per host, unprivileged)"]
+        API["resource API<br/>/apis/..."]:::cp
+        MGR["agent manager"]:::cp
+        GW["egress gateway<br/>one per agent"]:::cp
+        DB[("SQLite<br/>resources + journal")]:::store
+    end
+    subgraph sandboxes["Light sandboxes"]
+        A1["agent demo<br/>/workspace"]:::dp
+        A2["agent researcher<br/>/workspace"]:::dp
+    end
+    NET(("internet")):::star
+
+    CLI -->|"0600 Unix socket"| API
+    MCP -->|"stdio · basera mcp"| CLI
+    HTTP -->|"0600 Unix socket"| API
+    API --> DB
+    API --> MGR
+    MGR -->|"basera-exec"| A1
+    MGR -->|"basera-exec"| A2
+    A2 -->|"relay 127.0.0.1:3128"| GW
+    GW -->|"allowlisted hosts only"| NET
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **The daemon** runs as an ordinary user. It owns one SQLite file and one Unix socket that only
+  its own uid can open.
+- **Clients** talk HTTP over that socket. `basera mcp` is a stdio bridge for MCP clients. Nothing
+  else needs to be installed.
+- **Agents** are records. A sandbox exists only while an agent has work, and the record, its
+  workspace and its journal outlive the sandbox.
+
+## 2. Crates
+
+```mermaid
+flowchart LR
+    CLI["basera-cli<br/>basera binary"]:::cp --> D["baserad<br/>config · bootstrap · socket"]:::cp
+    D --> S["basera-server<br/>API · agents · tools · egress"]:::cp
+    S --> ST["basera-store<br/>SQLite · journal"]:::store
+    S --> PL["basera-platform<br/>driver traits"]:::cp
+    S --> PO["basera-policy<br/>layers · wire format"]:::cp
+    D --> LX["basera-linux<br/>probes · Light runtime"]:::dp
+    LX --> PL
+    LX --> PO
+    LX -.->|"spawns"| EX["basera-exec<br/>helper binary"]:::star
+    EX --> PO
+    ST --> API["basera-api<br/>wire types · tool catalogue"]:::cp
+    S --> API
+    API --> CORE["basera-core<br/>names · phases · rule types"]:::cp
+    PL --> CORE
+    PO --> CORE
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+| Crate | Role |
+|---|---|
+| `basera-core` | Validated names (`TenantId`, `AgentName`), `Phase` and its transition table, `DesiredState`, `Tier`, `Isolation`, and policy rule types. No I/O, and it builds everywhere. |
+| `basera-api` | Wire types: the object envelope, built-in kind specs, the 14-tool catalogue, and watch and journal events. JSON Schemas are generated from these types. |
+| `basera-store` | SQLite: the `resources` table, the append-only `events` journal, migrations, and a live event broadcast. |
+| `basera-policy` | Validates policy layers, intersects them, answers "is this allowed", and defines the request format `basera-exec` reads. |
+| `basera-platform` | The driver traits (`Isolator`, `Snapshotter`, `NetPolicy`, `FsPolicy`), capability types, the Python interpreter protocol, and `HostReport`. |
+| `basera-linux` | Host probes and the Light runtime, which drives `basera-exec`. |
+| `basera-exec` | The policy helper. Small, synchronous, single-threaded. It applies namespaces, seccomp and Landlock, then `execve`s. |
+| `basera-server` | The generic resource API, the agent manager, the tool endpoints, file tools, background processes and the egress gateway. |
+| `baserad` | The daemon: configuration, logging, bootstrap defaults, and the private socket. |
+| `basera-cli` | The `basera` binary, including `up` (a per-user daemon) and `mcp`. |
+
+Dependencies point one way, from the binaries down to the core. Only `basera-linux` and
+`basera-exec` contain Linux-specific code; everything else builds and tests on macOS and Windows.
+
+## 3. Resource model
+
+Everything is an object with `apiVersion`, `kind`, `metadata`, `spec` and `status`, served at
+`/apis/{group}/{version}/{plural}[/{name}]`.
+
+```mermaid
+flowchart LR
+    AG["Agent<br/>spec.class · state · policy"]:::cp -->|"spec.class"| AC["AgentClass<br/>runtimeClass · resources<br/>policy · env · idleTimeout"]:::cp
+    AC -->|"spec.runtimeClass"| RC["RuntimeClass<br/>driver · minLandlockAbi<br/>status.capabilities"]:::cp
+    RC -->|"spec.driver"| DRV["driver in baserad<br/>light"]:::dp
+    POL["Policy default<br/>the tenant layer"]:::cp -.->|"narrows"| AG
+    RD["ResourceDefinition<br/>your kinds"]:::star -.->|"registers"| REG["kind registry"]:::cp
+    AG --> J[("journal<br/>per-agent history")]:::store
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+| Kind | Scope | Who writes it | Purpose |
+|---|---|---|---|
+| `Agent` | Tenant | user | A durable agent: class, desired state (`Running` or `Suspended`), its own policy layer |
+| `AgentClass` | Tenant | user, bootstrap (`default`) | A template: runtime class, resources, default policy, environment, idle timeout |
+| `RuntimeClass` | Platform | bootstrap, admin | Names a driver; the daemon writes the driver's capabilities into `status` on every start |
+| `Policy` | Tenant | user | One policy layer. The one named `default` is the tenant layer for every agent of the tenant |
+| `ResourceDefinition` | Platform | admin | Adds a kind with a JSON Schema (section 9) |
+
+`metadata` carries `name`, `tenant`, `uid` (a UUIDv7, never reused), `generation` (bumped by spec
+changes), `resourceVersion` (the journal `seq` of the last write), `labels`, `createdAt` and
+`updatedAt`.
+
+## 4. Resource API request path
+
+```mermaid
+flowchart LR
+    C["client"]:::star -->|"HTTP over 0600 socket"| P["peer check<br/>SO_PEERCRED uid"]:::cp
+    P --> H["handler<br/>resolve kind · tenant from principal"]:::cp
+    H --> V["validate<br/>JSON Schema + kind rules"]:::cp
     V --> T[("one transaction<br/>resource row + journal event")]:::store
     T -->|"broadcast"| W["watch streams"]:::cp
     T -.->|"catch-up and lag recovery"| W
+    T -->|"broadcast"| M["agent manager<br/>reacts to deletes and suspends"]:::cp
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -36,69 +150,48 @@ flowchart LR
 ```
 
 1. **Resolve.** The handler finds the kind by `(group, plural)` and checks the version is served.
-2. **Tenant.** Tenant-scoped kinds use the principal's tenant; platform-scoped kinds need a platform
-   admin. A body naming another tenant is refused (`403 tenant_mismatch`).
-3. **Validate.** The spec is checked against the version's JSON Schema. Kind rules then apply:
-   - an `Agent` name must be a DNS label, and a new agent starts in `Phase::Created`;
-   - a `ResourceDefinition` must be named `{plural}.{group}`, can't use the reserved `basera.dev`
-     group, and must have valid version names and compilable schemas;
-   - a group can't serve one kind under two plurals.
-4. **Write.** The store writes the row and its journal event in one transaction, and the event's
-   global `seq` becomes the object's `resourceVersion`. A stale `resourceVersion` returns `409`. A
-   spec change bumps `generation`; a status change doesn't.
-5. **Watch.** Watchers subscribe to the broadcast *before* reading history, then drop anything at or
-   below the last `seq` they sent. If the broadcast lags, they re-read from the journal, so a slow
-   watcher can't miss an event. A watch ends as soon as its client goes away.
+2. **Tenant.** Tenant-scoped kinds use the principal's tenant. Platform-scoped kinds need a
+   platform admin. A body naming another tenant is refused (`403 tenant_mismatch`).
+3. **Validate.** The spec is checked against the version's JSON Schema, then kind rules apply. An
+   `Agent` name must be a DNS label. A `ResourceDefinition` must be named `{plural}.{group}`, can't
+   use the reserved `basera.dev` group, and can't change its kind or scope.
+4. **Write.** The row and its journal event go in one transaction, and the event's `seq` becomes
+   the object's `resourceVersion`. A stale `resourceVersion` returns `409`.
+5. **Watch.** `?watch=true` streams server-sent events. Watchers subscribe before reading history
+   and drop anything at or below the last `seq` they sent. A lagging watcher re-reads from the
+   journal, so a slow one can't miss an event.
 
-**Concurrency.** Definition writes and deletes hold a definitions lock exclusively, and object
-writes hold it shared, so a kind can't be redefined or deleted while an object of it is being
-written.
-
-**Limits.** Request bodies are capped at 1 MiB. Lists and journals return at most 1000 items per
-page, with a `continue` token for the next page.
-
-## Agents and tools
-
-An agent is a record until something calls one of its tools. Then the agent manager
-(`basera-server/src/agents`) does the following:
-
-1. **Resolves the runtime:** `Agent.spec.class` → `AgentClass` → `RuntimeClass` → a driver. It
-   refuses access-control runtimes (Light) for any tenant but `host.owner_tenant`.
-2. **Builds the policy layers:**
-   - platform: `basera_policy::platform_default()`;
-   - tenant: the tenant's `Policy` named `default`;
-   - agent: `Agent.spec.policy`, or else `AgentClass.spec.policy`.
-3. **Creates the sandbox** on the workspace `state_dir/workspaces/<tenant>/<uid>` and records
-   `Created → Running`, or `Suspended → Resuming → Running`.
-4. **Parks the agent when idle.** After `idleTimeout` without calls, and with no background
-   process running, it stops the sandbox and records `Suspending → Suspended`. The next call
-   resumes it.
-5. **Scrubs on deletion.** It stops the sandbox and removes the workspace, so a recreated agent
-   starts empty.
-
-After a daemon restart, agents that were running are marked suspended, because their sandboxes
-are gone.
-
-The 14 tools are served at `POST /apis/basera.dev/v1alpha1/agents/{name}/tools/{tool}`, and their
-JSON is defined once in `basera_api::tools`.
-
-| Tools | Where they run |
+| Endpoint | Does |
 |---|---|
-| `exec`, `process_*`, `interpreter_run` | Inside the sandbox, through the runtime |
-| `fs_*` | In the daemon, against the workspace through a `cap-std` directory handle (no `..`, absolute or symlink escapes), after a check against the agent's effective policy |
+| `GET /apis` | Discovery: every served kind, its plural, scope and versions |
+| `GET .../{plural}` | List, paginated (`limit`, `continue`). With `?watch=true`, stream changes |
+| `GET` / `PUT` / `DELETE .../{plural}/{name}` | Read, create or update (optimistic with `metadata.resourceVersion`), delete |
+| `PUT .../{name}/status` | Status, platform admins and controllers only |
+| `GET .../{name}/events` | The object's journal (`since`, `limit`, `watch`, `uid` for deleted objects) |
+| `GET .../agents/{name}/tools` | The tools this agent's runtime supports, with input schemas |
+| `POST .../agents/{name}/tools/{tool}` | Call a tool. `exec?stream=true` streams output |
 
-`GET .../tools` lists only what the agent's runtime supports. `exec?stream=true` streams output as
-server-sent events. Every call is journalled as `tool_call` and `tool_result`. A denial Basera
-observes is journalled as `policy_denied`, naming the layer that refused.
+**Concurrency.** Definition writes hold a definitions lock exclusively and object writes hold it
+shared, so a kind can't be redefined or deleted mid-write. **Limits.** Bodies are capped at 1 MiB,
+and pages hold at most 1000 items.
 
-## The Light tier
+## 5. Agent lifecycle
 
 ```mermaid
 flowchart LR
-    D["baserad"]:::cp -->|"fd 3: init request"| I["basera-exec --init<br/>pid 1 in new user mnt net pid uts ipc ns"]:::dp
-    D -->|"fd 3: exec request"| E["basera-exec"]:::dp
-    E -->|"setns into the init's namespaces"| C["child"]:::dp
-    C -->|"no_new_privs · seccomp · 3 x Landlock · execve"| P["the program"]:::star
+    CR(["Created"]):::cp -->|"first tool call"| RU(["Running"]):::dp
+    RU -->|"idle timeout<br/>or spec.state Suspended"| SG(["Suspending"]):::cp
+    SG --> SD(["Suspended"]):::store
+    SD -->|"next tool call"| RS(["Resuming"]):::cp
+    RS --> RU
+    CR -->|"sandbox failed"| FA(["Failed"]):::star
+    RU -->|"sandbox failed"| FA
+    RS -->|"sandbox failed"| FA
+    FA -->|"next tool call"| RS
+    RU -->|"delete"| DE(["Deleted"]):::store
+    SD -->|"delete"| DE
+    CR -->|"delete"| DE
+    FA -->|"delete"| DE
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -106,63 +199,247 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
-**The agent's root** is a tmpfs holding:
-- read-only binds of `/usr`, `/bin`, `/sbin`, `/lib*` and `/etc`;
-- a few devices;
-- a fresh `/proc` and `/tmp`;
-- the workspace at `/workspace`.
+- **`spec.state`** is what the owner wants. **`status.phase`** is what is true, and only the
+  manager writes it. The store refuses any edge not in `Phase::can_transition_to`.
+- **Idle parking** happens after `idleTimeout` (default 10 minutes) with no call in flight and no
+  background process running. The workspace survives and the next call resumes the agent.
+- **Owner suspend** (`spec.state: Suspended`) parks a running agent and refuses calls with
+  `409 agent_suspended` until it is set back to `Running`.
+- **Delete** stops the sandbox and removes the workspace, so a recreated agent with the same name
+  starts empty. Its journal stays readable by uid.
+- **Daemon restart.** Running agents are marked `Suspended` (their sandboxes are gone). An agent
+  caught in `Resuming` is marked `Failed`.
 
-Nothing else of the host exists inside: not the daemon's socket, not its state directory, not
-`/home`.
+## 6. A tool call
 
-**The network namespace** has only loopback. The way out is the egress gateway (ADR-023). A relay
-on `127.0.0.1:3128` inside the namespace forwards to a per-agent HTTP proxy in the daemon. The
-proxy checks the host against the agent's allowlist, refuses internal addresses, and journals the
-decision. **Commands** run as uid 0 inside the user namespace,
-which maps to the daemon's own uid outside. The seccomp denylist blocks mount, namespace,
-ptrace, BPF and kernel-administration calls.
+```mermaid
+flowchart LR
+    C["client"]:::star -->|"POST tools/exec"| R["resolve agent<br/>start or resume if needed"]:::cp
+    R --> CAP{"runtime supports<br/>this tool"}:::cp
+    CAP -->|"no"| E501["501 unsupported"]:::store
+    CAP -->|"yes"| J1[("journal tool_call")]:::store
+    J1 --> K{"which tool"}:::cp
+    K -->|"exec · process_* · interpreter_run"| SB["runtime<br/>inside the sandbox"]:::dp
+    K -->|"fs_*"| FS["policy check<br/>then cap-std on the workspace"]:::cp
+    SB --> J2[("journal tool_result<br/>or policy_denied")]:::store
+    FS --> J2
+    J2 -->|"JSON or SSE"| C
 
-**Policy layers.** Each layer is one Landlock ruleset, so the kernel computes platform ∩ tenant ∩
-agent. Read grants never imply execute (ADR-021).
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
 
-**Limits.** When the host delegates a cgroup v2 subtree, each agent gets a leaf with `cpu.max`,
-`memory.max` and `pids.max`. Timeouts kill the program's whole process group.
+| Tools | Where they run | Notes |
+|---|---|---|
+| `exec` | In the sandbox | Waits for the program. A non-zero exit is a result, not an error. Default timeout 300 s, after which the whole process group is killed. Output capped at 1 MiB. |
+| `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process keeps its agent from being parked. |
+| `interpreter_run` | In the sandbox | A persistent `python3` per `context_id`. A timeout resets the context and bumps its `generation`. |
+| `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`, `fs_remove`, `fs_move` | In the daemon | Through a `cap-std` handle on the workspace, so `..`, absolute paths and symlinks can't leave it. Checked against the agent's effective policy first. |
 
-## Store
+Errors use one shape, `{code, message, details}`, and the codes are stable: `policy_denied`,
+`outside_workspace`, `exec_failed`, `deadline_exceeded`, `agent_suspended`,
+`single_tenant_runtime`, `runtime_unavailable` and `unsupported`.
+
+## 7. The Light sandbox
+
+```mermaid
+flowchart LR
+    subgraph host["host, as the daemon's uid"]
+        D["baserad"]:::cp
+    end
+    subgraph agent["agent namespaces: user mnt net pid uts ipc"]
+        I["basera-exec init<br/>pid 1 · reaps"]:::dp
+        RL["egress relay<br/>127.0.0.1:3128"]:::dp
+        C["command child"]:::dp
+        P["the program"]:::star
+    end
+    D -->|"fd 3 init request"| I
+    I -->|"fork"| RL
+    D -->|"fd 3 exec request"| E["basera-exec"]:::dp
+    E -->|"setns into all six"| C
+    C -->|"no_new_privs · seccomp<br/>3 Landlock rulesets · execve"| P
+    E -.->|"fd 4 setup failure JSON"| D
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+**Init**, once per running agent:
+1. `unshare` the user, mount, net, pid, uts and ipc namespaces, and map the daemon's uid to 0
+   inside.
+2. Build a new root on tmpfs: read-only binds of `/usr`, `/bin`, `/sbin`, `/lib*` and `/etc`, a few
+   devices, a fresh `/proc` and `/tmp`, the workspace at `/workspace`, and the gateway socket at
+   `/run/basera/egress.sock`. Then `pivot_root` and bring loopback up.
+3. Stay as pid 1 to reap orphans. When it dies, the kernel kills everything in the agent.
+
+**Exec**, once per command:
+1. Open the six namespace files, then `setns` into each.
+2. Fork. In the child: its own process group, `no_new_privs`, the seccomp denylist, one Landlock
+   ruleset per policy layer, then `execve`.
+3. A failure before `execve` goes back to the daemon as JSON on fd 4. That is how "refused" and
+   "not found" are told apart from "ran and exited non-zero".
+
+| Mechanism | Stops |
+|---|---|
+| New root on tmpfs | Seeing the host: your home, the daemon's socket and state don't exist inside |
+| User namespace | Real root. uid 0 inside is the daemon's own uid outside |
+| Landlock, three rulesets | Reading, writing or executing outside the grants, and TCP connects or binds to ungranted ports |
+| seccomp denylist | mount, `unshare`/`setns`, ptrace, BPF, keyctl, kexec, modules, perf, userfaultfd and the new mount API |
+| Network namespace | Any network except loopback and the relay |
+| cgroup v2 leaf, if delegated | CPU, memory and pid exhaustion |
+| Process group kill | A timed-out command leaving children behind |
+
+Measured in Docker Desktop's Linux VM: a cold start (create the sandbox and run `true`) takes
+7.5 ms p50, and a command on a running agent takes 3.1 ms p50.
+
+## 8. Policy layers
+
+```mermaid
+flowchart LR
+    PL["platform layer<br/>platform_default()"]:::cp --> X{"intersect<br/>path-beneath"}:::cp
+    TL["tenant layer<br/>Policy default"]:::cp --> X
+    AL["agent layer<br/>Agent.spec.policy<br/>or AgentClass.spec.policy"]:::cp --> X
+    X --> EF["effective policy"]:::cp
+    EF -->|"fs_* checks · egress allowlist"| DMN["daemon"]:::cp
+    PL -->|"one ruleset each"| LL["kernel Landlock<br/>enforces all three"]:::star
+    TL --> LL
+    AL --> LL
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- A layer that leaves `fs` or `net` unset doesn't restrict it. An empty list grants nothing.
+- Each layer can only narrow the one before it. Inside the sandbox this isn't Basera's arithmetic:
+  each layer is its own Landlock ruleset, and the kernel enforces their intersection.
+- File access is `read`, `write` and `execute`, and read never implies execute (ADR-021). Network
+  grants are `{proto, port, host}`, where `host` may be `*.example.com`.
+- A denial Basera observes is journalled as `policy_denied`, naming the layer that refused it.
+
+The platform layer grants read and execute on system directories, read on `/etc` and `/proc`,
+read and write on `/dev`, and everything on `/tmp` and `/workspace`. It leaves the network to the
+tenant and agent layers. With no network grant anywhere, an agent has no egress.
+
+## 9. Egress
+
+```mermaid
+flowchart LR
+    P["program<br/>curl · pip · git · node"]:::dp -->|"HTTPS_PROXY"| RL["relay<br/>127.0.0.1:3128 in the netns"]:::dp
+    RL -->|"/run/basera/egress.sock<br/>bind-mounted"| GW["gateway in baserad<br/>CONNECT or absolute URL"]:::cp
+    GW --> A{"host and port<br/>in the allowlist"}:::cp
+    A -->|"no"| D403["403 · net_denied"]:::store
+    A -->|"yes"| RES{"resolves to a<br/>public address"}:::cp
+    RES -->|"no: loopback · private<br/>link-local · CGNAT · ULA"| D403
+    RES -->|"yes"| UP(("upstream<br/>the checked IP")):::star
+    GW -.-> J[("journal<br/>net_allowed · net_denied")]:::store
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **No route, no root.** The agent's network namespace has no route out, and the daemon needs no
+  privileges: there is no veth and no NAT (ADR-023).
+- **Proxy variables.** Agents get `HTTP(S)_PROXY`, `ALL_PROXY`, `NO_PROXY` and
+  `NODE_USE_ENV_PROXY`, so common tools use the gateway with no configuration.
+- **What only the gateway enforces.**
+  - Internal addresses are refused even when allowlisted. The gateway connects to the address it
+    checked, so a second DNS answer can't swap in another one.
+  - Plain HTTP carries one request per connection, so keep-alive can't reach a second host
+    unchecked.
+- **Raw traffic stays in.** UDP, raw sockets and DNS have no way out of the namespace.
+
+## 10. Journal and store
+
+```mermaid
+flowchart LR
+    W["writer<br/>API · manager · gateway"]:::cp -->|"one transaction"| R[("resources<br/>current state")]:::store
+    W -->|"same transaction"| E[("events<br/>append-only")]:::store
+    E -->|"seq is resourceVersion"| R
+    E -->|"broadcast"| WA["watchers · manager"]:::cp
+    E -->|"basera events NAME"| H["history<br/>per uid, gapless object_seq"]:::star
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
 
 | Table | Holds |
 |---|---|
 | `resources` | Current state, keyed by `(tenant, api_group, kind, name)`. Platform kinds use tenant `''`. |
-| `events` | The journal. A global `seq`, a gapless per-uid `object_seq`, and the full object snapshot for resource writes. Triggers reject UPDATE and DELETE. |
+| `events` | The journal: a global `seq`, a gapless per-uid `object_seq`, type, principal, time and payload. Triggers reject `UPDATE` and `DELETE`. |
 
-Pragmas: WAL, `synchronous=FULL`, and on macOS `fullfsync` (ADR-014). Migrations are embedded SQL
-tracked in `PRAGMA user_version`. A database newer than the binary refuses to open.
+| Event type | Written by | Payload |
+|---|---|---|
+| `applied`, `status`, `deleted` | API, manager | The full object without its `resourceVersion` |
+| `tool_call`, `tool_result` | Tools | Tool, input (file contents redacted to a size), output summary or error |
+| `policy_denied` | Tools | Tool, path or program, action, the layer that refused |
+| `fs_write`, `fs_remove`, `fs_move` | File tools | Paths and sizes |
+| `process_start`, `process_exit` | Process tools | Process id, program, final state and exit code |
+| `net_allowed`, `net_denied` | Egress gateway | Host, port, reason |
+| `lifecycle` | Manager | Phase and reason, for example `Suspended (idle)` |
 
-Deleting an object removes its row and appends a `deleted` event carrying its last state. Its
-journal stays readable through `.../events?uid=<uid>`, scoped to the same tenant, kind and name.
+**Durability.** WAL with `synchronous=FULL`, plus `fullfsync` on macOS (ADR-014). Migrations are
+embedded SQL tracked in `PRAGMA user_version`, and a database newer than the binary refuses to
+open. Measured: 6,808 durable events per second in a Linux VM, and 253 per second on macOS with
+`fullfsync`.
 
-## Host probes
+## 11. Daemon startup
+
+```mermaid
+flowchart LR
+    CFG["config<br/>defaults · TOML · BASERA_ env"]:::cp --> DIR["state dir 0700<br/>umask 077"]:::cp
+    DIR --> DB[("open SQLite<br/>run migrations")]:::store
+    DB --> RT["build runtimes<br/>probe the host"]:::cp
+    RT --> BOOT["bootstrap<br/>RuntimeClass light + capabilities<br/>AgentClass default for the owner"]:::cp
+    BOOT --> REC["recover<br/>Running to Suspended"]:::cp
+    REC --> BG["background<br/>idle reaper · delete watcher"]:::cp
+    BG --> SOCK["serve 0600 socket<br/>peer uid check"]:::star
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **Configuration** is applied in order: defaults, then `/etc/basera/basera.toml` (or `--config`),
+  then `BASERA_<SECTION>__<KEY>` variables. Unknown keys are rejected (ADR-016).
+- **`basera up`** runs the same daemon in the foreground with per-user defaults: state in
+  `~/.basera/state`, socket at `~/.basera/run/basera.sock`, and your user name as the owner tenant.
+- **On a host that can't run the Light tier** (macOS, Windows, or Linux without user namespaces),
+  the `light` RuntimeClass reports why in `status.capabilities.unavailable`, and agent calls return
+  `503 runtime_unavailable` with that reason.
+
+## 12. Host probes
 
 `basera doctor` and `GET /doctor` return the same `HostReport`. Each probe makes the real call and
-reports what happened (ADR-011):
+reports what happened (ADR-011).
 
 | Probe | How |
 |---|---|
-| landlock | `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` |
+| landlock | `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` gives the ABI |
 | seccomp | `seccomp(SECCOMP_GET_ACTION_AVAIL, 0, SECCOMP_RET_KILL_PROCESS)` |
-| cgroup-v2 | The cgroup2 mount from `/proc/self/mountinfo`, our cgroup from `/proc/self/cgroup`, then whether that directory is writable |
-| user-namespaces, network-namespaces | `unshare()` in a forked child |
+| cgroup-v2 | The cgroup2 mount, our cgroup, and whether its directory is writable |
+| user-namespaces | Creates a user namespace and writes its uid map in a child. Ubuntu's AppArmor lets `unshare` succeed but fails the map write, so `unshare` alone proves nothing. |
+| network-namespaces | `unshare(CLONE_NEWNET)`, inside a mapped user namespace when unprivileged |
 | runsc, runsc-checkpoint | `runsc --version`, `runsc help checkpoint` |
 | kvm | Opens `/dev/kvm` read-write |
 | ebpf | Reads `kernel.unprivileged_bpf_disabled`. Reported only. |
 
-## Configuration
+## 13. Trust boundaries
 
-Defaults, then `/etc/basera/basera.toml` (or `--config`), then `BASERA_<SECTION>__<KEY>` variables
-(ADR-016). Unknown keys are rejected.
-
-## Control socket and state
-
-The daemon runs with `umask 077`, so `basera.db` and its WAL files are `0600`. The state directory
-and the socket's directory must belong to the daemon's uid; any group or other access is removed.
-The socket is `0600`, and connections whose `SO_PEERCRED` uid differs from the daemon's are refused. Until M5, whoever can open the socket acts as the host owner (ADR-013).
+| Boundary | Enforced by |
+|---|---|
+| Other host users → daemon | The socket is `0600` and refuses peers whose `SO_PEERCRED` uid differs. The state dir is `0700`. |
+| Agent → host | The sandbox (section 7). The Light tier shares the host kernel, so it serves only `host.owner_tenant` (ADR-012). |
+| Agent → other agents | Separate namespaces, roots and workspaces. Each workspace is visible only in its own agent. |
+| Agent → network | The egress gateway (section 9) |
+| Caller → tenant | Tenant comes from the principal, never from the request body. Until M6 adds authentication, whoever can open the socket is the host owner (ADR-013). |

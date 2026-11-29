@@ -6,7 +6,9 @@ reports from `basera doctor` on unusual kernels, and reviews of the design docum
 ## Before you write code
 
 Anything that changes the API, the storage format or a driver trait starts as a discussion or an
-RFC in `docs/rfcs/`. Smaller changes can go straight to a pull request.
+RFC in `docs/rfcs/`. Smaller changes can go straight to a pull request. Start with
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the pieces fit and
+[docs/EXTENDING.md](docs/EXTENDING.md) for where new tools, drivers and kinds plug in.
 
 ## Rules the code follows
 

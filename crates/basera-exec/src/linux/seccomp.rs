@@ -9,6 +9,14 @@ use seccompiler::{
 };
 use std::collections::BTreeMap;
 
+/// musl's libc lacks this name on some architectures; the numbers are the kernel's own.
+#[cfg(target_arch = "x86_64")]
+const SYS_KEXEC_FILE_LOAD: i64 = 320;
+#[cfg(target_arch = "aarch64")]
+const SYS_KEXEC_FILE_LOAD: i64 = 294;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const SYS_KEXEC_FILE_LOAD: i64 = libc::SYS_kexec_file_load;
+
 fn denied() -> Vec<i64> {
     #[allow(unused_mut)]
     let mut v = vec![
@@ -25,7 +33,7 @@ fn denied() -> Vec<i64> {
         libc::SYS_add_key,
         libc::SYS_request_key,
         libc::SYS_kexec_load,
-        libc::SYS_kexec_file_load,
+        SYS_KEXEC_FILE_LOAD,
         libc::SYS_init_module,
         libc::SYS_finit_module,
         libc::SYS_delete_module,
