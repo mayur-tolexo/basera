@@ -1,0 +1,24 @@
+[package]
+name = "basera-platform"
+description = "Driver traits, capability and host-probe types, and non-Linux stubs for Basera."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+basera-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

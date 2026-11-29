@@ -1,0 +1,22 @@
+[package]
+name = "basera-cli"
+description = "The basera command-line tool."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "basera"
+path = "src/main.rs"
+
+[dependencies]
+baserad = { path = "../baserad" }
+basera-platform.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

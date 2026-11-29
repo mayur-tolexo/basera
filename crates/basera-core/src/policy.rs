@@ -1,0 +1,51 @@
+//! Policy rules as written by users. Resolution and intersection live in `basera-policy` (M2).
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FsAccess {
+    Read,
+    Write,
+    Execute,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsRule {
+    pub path: PathBuf,
+    pub access: Vec<FsAccess>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetProto {
+    Tcp,
+    Udp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetRule {
+    pub proto: NetProto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Enforced only by the egress gateway; kernels see addresses, not names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyLayer {
+    #[serde(default)]
+    pub fs: Vec<FsRule>,
+    #[serde(default)]
+    pub net: Vec<NetRule>,
+}
+
+/// Applied in field order; each layer may only narrow the ones before it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyLayers {
+    pub platform: PolicyLayer,
+    pub tenant: PolicyLayer,
+    pub agent: PolicyLayer,
+}

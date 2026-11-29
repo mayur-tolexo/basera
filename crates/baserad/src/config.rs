@@ -1,0 +1,125 @@
+use basera_core::TenantId;
+use figment::Figment;
+use figment::providers::{Env, Format, Serialized, Toml};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/basera/basera.toml";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub daemon: DaemonConfig,
+    #[serde(default)]
+    pub host: HostConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    pub state_dir: PathBuf,
+    /// Control socket for the CLI. Only the daemon's user may open it.
+    pub socket: PathBuf,
+    pub log_level: String,
+    pub log_format: LogFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostConfig {
+    /// The only tenant allowed to use access-control runtimes such as the Light tier.
+    /// Unset refuses those runtimes for everyone (ADR-012).
+    pub owner_tenant: Option<TenantId>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: "/var/lib/basera".into(),
+            socket: "/run/basera/basera.sock".into(),
+            log_level: "info".into(),
+            log_format: LogFormat::Text,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("configuration: {0}")]
+pub struct ConfigError(#[from] Box<figment::Error>);
+
+impl Config {
+    /// Defaults, then the TOML file if it exists, then `BASERA_*` variables (ADR-008).
+    /// An explicit path that does not exist is an error; the default path is optional.
+    pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut fig = Figment::from(Serialized::defaults(Config::default()));
+        match path {
+            Some(p) if !p.exists() => {
+                return Err(ConfigError(Box::new(figment::Error::from(format!(
+                    "config file {} does not exist",
+                    p.display()
+                )))));
+            }
+            Some(p) => fig = fig.merge(Toml::file_exact(p)),
+            None => fig = fig.merge(Toml::file(DEFAULT_CONFIG_PATH)),
+        }
+        fig.merge(Env::prefixed("BASERA_").split("__"))
+            .extract()
+            .map_err(|e| ConfigError(Box::new(e)))
+    }
+}
+
+#[cfg(test)]
+// figment::Jail fixes the closure error type; it is large by design.
+#[allow(clippy::result_large_err)]
+mod tests {
+    use super::*;
+    use figment::Jail;
+
+    #[test]
+    fn file_then_env() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "b.toml",
+                r#"
+                [daemon]
+                state_dir = "/tmp/basera"
+                log_level = "debug"
+                [host]
+                owner_tenant = "acme"
+                "#,
+            )?;
+            jail.set_env("BASERA_DAEMON__LOG_FORMAT", "json");
+            jail.set_env("BASERA_DAEMON__LOG_LEVEL", "warn");
+            let c = Config::load(Some(Path::new("b.toml"))).map_err(|e| e.to_string())?;
+            assert_eq!(c.daemon.state_dir, PathBuf::from("/tmp/basera"));
+            assert_eq!(c.daemon.log_level, "warn");
+            assert_eq!(c.daemon.log_format, LogFormat::Json);
+            assert_eq!(c.daemon.socket, PathBuf::from("/run/basera/basera.sock"));
+            assert_eq!(
+                c.host.owner_tenant.as_ref().map(TenantId::as_str),
+                Some("acme")
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        Jail::expect_with(|jail| {
+            jail.create_file("bad-tenant.toml", "[host]\nowner_tenant = \"Not/Valid\"\n")?;
+            assert!(Config::load(Some(Path::new("bad-tenant.toml"))).is_err());
+            jail.create_file("typo.toml", "[daemon]\nstate_dri = \"/x\"\n")?;
+            assert!(Config::load(Some(Path::new("typo.toml"))).is_err());
+            assert!(Config::load(Some(Path::new("missing.toml"))).is_err());
+            Ok(())
+        });
+    }
+}

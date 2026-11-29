@@ -1,0 +1,15 @@
+[package]
+name = "basera-linux"
+description = "Linux backends for Basera: host probes now; Landlock, namespaces, cgroups and runsc drivers later."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+basera-platform.workspace = true
+libc.workspace = true
+
+[lints]
+workspace = true
