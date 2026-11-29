@@ -23,6 +23,18 @@ run "$image" bash -c 'rustup component add clippy rustfmt >/dev/null 2>&1;
   cargo test --workspace &&
   cargo build -q -p basera-cli'
 
+echo "== Light tier: privileged container, as root"
+run --privileged "$image" cargo test -q -p basera-exec --test light -- --test-threads 4
+echo "== Light tier: privileged container, as an unprivileged user (uid 1000)"
+run --privileged "$image" bash -c 'bin=$(cargo test -q -p basera-exec --test light --no-run --message-format=json 2>/dev/null \
+  | python3 -c "import sys, json
+for l in sys.stdin:
+    try: m = json.loads(l)
+    except ValueError: continue
+    if m.get(\"reason\") == \"compiler-artifact\" and m.get(\"executable\") and m[\"target\"][\"name\"] == \"light\": print(m[\"executable\"])")
+  chmod -R o+rx /work/target/linux
+  cd /tmp && setpriv --reuid=1000 --regid=1000 --clear-groups env HOME=/tmp "$bin" --test-threads 4'
+
 echo "== doctor: default container (Docker seccomp profile, no extra caps)"
 run "$image" target/linux/debug/basera doctor
 echo "== doctor: privileged container, as root"

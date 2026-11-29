@@ -20,9 +20,33 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         tenant: config.host.owner_tenant.clone(),
         platform_admin: true,
     };
-    Ok(basera_server::routes(store, principal)?
-        .route("/healthz", get(|| async { "ok" }))
-        .route("/doctor", get(doctor)))
+    let runtimes = crate::bootstrap::runtimes(config);
+    crate::bootstrap::ensure_defaults(&store, &runtimes, config)?;
+    let default_idle = basera_server::agents::parse_duration(&config.agents.idle_timeout)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "agents.idle_timeout {:?} is not a duration like 10m",
+                config.agents.idle_timeout
+            )
+        })?;
+    let agents = basera_server::agents::AgentManager::new(
+        store.clone(),
+        basera_server::agents::AgentsConfig {
+            state_dir: config.daemon.state_dir.clone(),
+            owner_tenant: config.host.owner_tenant.clone(),
+            runtimes,
+            reap_every: std::time::Duration::from_secs(5),
+            default_idle,
+        },
+    );
+    let recovering = agents.clone();
+    tokio::spawn(async move { recovering.recover().await });
+    agents.run_background();
+    Ok(
+        basera_server::routes_with_agents(store, principal, Some(agents))?
+            .route("/healthz", get(|| async { "ok" }))
+            .route("/doctor", get(doctor)),
+    )
 }
 
 #[cfg(unix)]

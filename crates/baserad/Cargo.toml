@@ -16,11 +16,13 @@ name = "baserad"
 path = "src/main.rs"
 
 [dependencies]
+basera-api.workspace = true
 basera-core.workspace = true
 basera-platform.workspace = true
 basera-server.workspace = true
 basera-store.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true
 figment.workspace = true

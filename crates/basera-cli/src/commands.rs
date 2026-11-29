@@ -24,6 +24,7 @@ pub async fn run(client: Client, cmd: Command) -> Result<()> {
             uid,
             follow,
         } => events(&client, &resource, &name, since, uid.as_deref(), follow).await,
+        other => bail!("{other:?} is not a resource command"),
     }
 }
 
@@ -222,18 +223,51 @@ async fn all_pages(
 
 fn print_header() {
     println!(
-        "{:>5}  {:<24}  {:<10} {:<16} DETAIL",
+        "{:>5}  {:<24}  {:<13} {:<12} DETAIL",
         "SEQ", "AT", "TYPE", "PRINCIPAL"
     );
 }
 
 fn print_event(e: &JournalEvent) {
-    let detail = match (&e.payload["status"]["phase"], &e.payload["spec"]) {
-        (Value::String(phase), _) => format!("phase={phase}"),
+    let p = &e.payload;
+    let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    let detail = match e.event_type.as_str() {
+        "applied" | "status" | "deleted" => match &p["status"]["phase"] {
+            Value::String(phase) => format!("phase={phase}"),
+            _ => String::new(),
+        },
+        "tool_call" => {
+            let input = &p["input"];
+            let what = [
+                &input["program"],
+                &input["path"],
+                &input["process_id"],
+                &input["source"],
+            ]
+            .into_iter()
+            .find_map(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+            format!("{} {what}", s(&p["tool"]))
+        }
+        "tool_result" if p["ok"] == true => match p["output"]["exit_code"].as_i64() {
+            Some(code) => format!("{} exit={code}", s(&p["tool"])),
+            None => format!("{} ok", s(&p["tool"])),
+        },
+        "tool_result" => format!("{} {}: {}", s(&p["tool"]), s(&p["error"]), s(&p["message"])),
+        "policy_denied" => {
+            let target = [&p["path"], &p["program"], &p["reason"]]
+                .into_iter()
+                .find_map(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            format!("{} {target}", s(&p["tool"]))
+        }
+        "fs_write" => format!("{} ({} bytes)", s(&p["path"]), p["bytes"]),
+        "process_start" | "process_exit" => format!("{} {}", s(&p["process_id"]), s(&p["state"])),
+        "lifecycle" => format!("{} ({})", s(&p["phase"]), s(&p["reason"])),
         _ => String::new(),
     };
     println!(
-        "{:>5}  {}  {:<10} {:<16} {detail}",
+        "{:>5}  {}  {:<13} {:<12} {detail}",
         e.object_seq,
         e.at.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
         e.event_type,

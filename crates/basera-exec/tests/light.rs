@@ -1,0 +1,438 @@
+#![cfg(target_os = "linux")]
+// Integration-test helpers live outside #[test] fns, where clippy does not apply its test allowances.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+//! Real Light-tier sandboxes. Each test skips with a reason when the host lacks Landlock or
+//! unprivileged user and network namespaces (for example a default Docker container).
+
+use basera_core::{
+    AgentName, FsAccess::*, FsRule, NetProto, NetRule, PolicyLayer, PolicyLayers, TenantId,
+};
+use basera_linux::light::{LightConfig, LightRuntime};
+use basera_platform::{
+    AgentRef, ExecLimits, ExecOutput, ExecSpec, Isolator, SandboxSpec, WorkerId,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn runtime() -> Option<Arc<LightRuntime>> {
+    let mut cfg = LightConfig::new(PathBuf::from(env!("CARGO_BIN_EXE_basera-exec")));
+    // These tests must not move the test process between cgroups; light_cgroup.rs covers limits.
+    cfg.cgroups = false;
+    cfg.allow_without_cgroup = true;
+    let rt = LightRuntime::new(cfg);
+    match rt.capabilities().unavailable {
+        Some(why) => {
+            eprintln!("SKIP: Light tier unavailable on this host: {why}");
+            None
+        }
+        None => Some(Arc::new(rt)),
+    }
+}
+
+fn rule(path: &str, access: &[basera_core::FsAccess]) -> FsRule {
+    FsRule {
+        path: path.into(),
+        access: access.to_vec(),
+    }
+}
+
+fn system_only() -> Vec<FsRule> {
+    vec![
+        rule("/usr", &[Read, Execute]),
+        rule("/bin", &[Read, Execute]),
+        rule("/lib", &[Read, Execute]),
+        rule("/lib64", &[Read, Execute]),
+        rule("/dev", &[Read, Write]),
+        rule("/proc", &[Read]),
+        rule("/tmp", &[Read, Write]),
+    ]
+}
+
+struct Agent {
+    rt: Arc<LightRuntime>,
+    id: WorkerId,
+    workspace: tempfile::TempDir,
+}
+
+impl Agent {
+    async fn start(
+        rt: &Arc<LightRuntime>,
+        name: &str,
+        tenant: Option<Vec<FsRule>>,
+        agent: Option<Vec<FsRule>>,
+        net: Option<Vec<NetRule>>,
+    ) -> Agent {
+        let workspace = tempfile::tempdir().unwrap();
+        let layers = basera_policy::validate(&PolicyLayers {
+            platform: basera_policy::platform_default(),
+            tenant: PolicyLayer {
+                fs: tenant,
+                net: net.clone(),
+            },
+            agent: PolicyLayer {
+                fs: agent,
+                net: None,
+            },
+        })
+        .unwrap();
+        let min_abi = if net.is_some() { 4 } else { 1 };
+        let agent_ref = AgentRef {
+            tenant: TenantId::new("me").unwrap(),
+            name: AgentName::new(name).unwrap(),
+            uid: format!("{name}-{}", std::process::id()),
+        };
+        let spec = SandboxSpec {
+            layers,
+            resources: Default::default(),
+            min_landlock_abi: min_abi,
+        };
+        let id = rt
+            .create(&agent_ref, workspace.path(), &spec)
+            .await
+            .expect("create");
+        Agent {
+            rt: rt.clone(),
+            id,
+            workspace,
+        }
+    }
+
+    async fn sh(&self, script: &str) -> ExecOutput {
+        self.run("sh", &["-c", script], ExecLimits::default()).await
+    }
+
+    async fn run(&self, program: &str, args: &[&str], limits: ExecLimits) -> ExecOutput {
+        let spec = ExecSpec {
+            program: program.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            env: vec![],
+            cwd: None,
+        };
+        self.rt
+            .exec(&self.id, &spec, limits, Default::default())
+            .await
+            .expect("exec")
+    }
+
+    async fn stop(self) {
+        self.rt.stop(&self.id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn runs_programs_with_output_and_exit_code() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "basic", None, None, None).await;
+    let out = a.sh("echo hi; echo err >&2; echo $HOME; pwd; exit 3").await;
+    assert_eq!(out.stdout, "hi\n/workspace\n/workspace\n");
+    assert_eq!(out.stderr, "err\n");
+    assert_eq!(out.exit_code, 3);
+    assert!(out.setup_failure.is_none());
+
+    std::fs::write(a.workspace.path().join("from-host"), "data").unwrap();
+    assert_eq!(
+        a.sh("cat /workspace/from-host && echo out > /workspace/from-agent")
+            .await
+            .stdout,
+        "data"
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.workspace.path().join("from-agent")).unwrap(),
+        "out\n"
+    );
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn host_paths_are_absent_inside() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "hidden", None, None, None).await;
+    // The workspace's host path, /home and the daemon's usual paths do not exist inside.
+    let host_ws = a.workspace.path().display().to_string();
+    let out = a.sh(&format!("for p in {host_ws} /home /run/basera /var/lib/basera /root; do test -e $p && echo VISIBLE:$p; done; true")).await;
+    assert_eq!(out.stdout, "", "{out:?}");
+    assert_eq!(a.sh("hostname").await.stdout.trim(), "hidden");
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn cannot_read_outside_granted_paths() {
+    let Some(rt) = runtime() else { return };
+    let mut tenant = system_only();
+    tenant.push(rule("/workspace", &[Read, Write]));
+    let a = Agent::start(&rt, "noread", Some(tenant), None, None).await;
+    let out = a.sh("cat /etc/passwd").await;
+    assert_ne!(out.exit_code, 0);
+    assert!(out.stderr.contains("Permission denied"), "{out:?}");
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn cannot_write_usr() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "nowrite", None, None, None).await;
+    let out = a.sh("touch /usr/evil; echo > /usr/bin/evil").await;
+    assert_ne!(out.exit_code, 0);
+    assert!(
+        a.sh("test -e /usr/evil || test -e /usr/bin/evil && echo FOUND")
+            .await
+            .stdout
+            .is_empty()
+    );
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn agent_layer_cannot_widen_tenant_layer() {
+    let Some(rt) = runtime() else { return };
+    let mut tenant = system_only();
+    tenant.push(rule("/workspace", &[Read]));
+    let mut agent = system_only();
+    agent.push(rule("/workspace", &[Read, Write]));
+    let a = Agent::start(&rt, "narrow", Some(tenant), Some(agent), None).await;
+    let out = a.sh("echo x > /workspace/f").await;
+    assert_ne!(out.exit_code, 0);
+    assert!(out.stderr.contains("Permission denied"), "{out:?}");
+    assert!(!a.workspace.path().join("f").exists());
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn cannot_connect_to_ungranted_port() {
+    let Some(rt) = runtime() else { return };
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("SKIP: python3 not installed");
+        return;
+    }
+    let net = vec![NetRule {
+        proto: NetProto::Tcp,
+        port: Some(8080),
+        host: None,
+    }];
+    let a = Agent::start(&rt, "ports", None, None, Some(net)).await;
+    let script = r#"
+import socket, threading
+for port in (8080, 8081):
+    srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", port)); srv.listen()
+    threading.Thread(target=srv.accept, daemon=True).start()
+for port in (8080, 8081):
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close(); print(port, "ok")
+    except OSError as e:
+        print(port, "denied", e.errno)
+"#;
+    let out = a
+        .run("python3", &["-c", script], ExecLimits::default())
+        .await;
+    assert!(out.stdout.contains("8080 ok"), "{out:?}");
+    assert!(
+        out.stdout.contains("8081 denied 13"),
+        "EACCES from Landlock: {out:?}"
+    );
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn ten_parallel_execs_on_one_agent() {
+    let Some(rt) = runtime() else { return };
+    let a = Arc::new(Agent::start(&rt, "parallel", None, None, None).await);
+    let t = Instant::now();
+    let runs: Vec<_> = (0..10)
+        .map(|i| {
+            let a = a.clone();
+            tokio::spawn(async move { (i, a.sh(&format!("sleep 0.3; echo {i}")).await) })
+        })
+        .collect();
+    for r in runs {
+        let (i, out) = r.await.unwrap();
+        assert_eq!(out.stdout, format!("{i}\n"));
+        assert_eq!(out.exit_code, 0);
+    }
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "ran concurrently, not one after another: {:?}",
+        t.elapsed()
+    );
+    Arc::into_inner(a).unwrap().stop().await;
+}
+
+#[tokio::test]
+async fn timeouts_kill_the_whole_process_group() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "timeout", None, None, None).await;
+    let t = Instant::now();
+    let limits = ExecLimits {
+        timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let out = a
+        .run("sh", &["-c", "sleep 30 & sleep 30; echo never"], limits)
+        .await;
+    assert!(out.timed_out, "{out:?}");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    // Killed processes are reaped by the agent's pid 1 a moment later; ignore zombies.
+    let mut left = String::new();
+    for _ in 0..40 {
+        left = a
+            .sh("ps -eo stat=,comm= | awk '$1 !~ /^Z/ && $2 == \"sleep\"' | wc -l")
+            .await
+            .stdout;
+        if left.trim() == "0" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        left.trim(),
+        "0",
+        "the background sleep was killed with its group"
+    );
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn setup_failures_are_reported_apart_from_exit_codes() {
+    let Some(rt) = runtime() else { return };
+    let mut tenant = system_only();
+    tenant.push(rule("/workspace", &[Read, Write]));
+    let a = Agent::start(&rt, "setup", Some(tenant), None, None).await;
+    let missing = a.run("no-such-program", &[], ExecLimits::default()).await;
+    let f = missing.setup_failure.expect("missing program");
+    assert_eq!((f.stage.as_str(), f.errno), ("execve", 2));
+    assert!(!f.is_denial());
+
+    std::fs::write(a.workspace.path().join("tool.sh"), "#!/bin/sh\necho ran\n").unwrap();
+    std::fs::set_permissions(
+        a.workspace.path().join("tool.sh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let denied = a
+        .run("/workspace/tool.sh", &[], ExecLimits::default())
+        .await;
+    let f = denied
+        .setup_failure
+        .clone()
+        .unwrap_or_else(|| panic!("execute was not granted on /workspace: {denied:?}"));
+    assert!(f.is_denial(), "{f:?}");
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn output_is_capped() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "cap", None, None, None).await;
+    let limits = ExecLimits {
+        max_output: 1000,
+        ..Default::default()
+    };
+    let out = a
+        .run("sh", &["-c", "head -c 5000 /dev/zero | tr '\\0' a"], limits)
+        .await;
+    assert_eq!(out.stdout.len(), 1000);
+    assert!(out.truncated);
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn interpreter_keeps_state() {
+    let Some(rt) = runtime() else { return };
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("SKIP: python3 not installed");
+        return;
+    }
+    let a = Agent::start(&rt, "kernel", None, None, None).await;
+    let d = Duration::from_secs(10);
+    assert_eq!(
+        rt.interpreter_run(&a.id, "default", "x = 41", d)
+            .await
+            .unwrap()
+            .stdout,
+        ""
+    );
+    assert_eq!(
+        rt.interpreter_run(&a.id, "default", "x + 1", d)
+            .await
+            .unwrap()
+            .stdout,
+        "42\n"
+    );
+    let err = rt
+        .interpreter_run(&a.id, "default", "1/0", d)
+        .await
+        .unwrap();
+    let e = err.error.expect("error");
+    assert_eq!(
+        (e.name.as_str(), e.value.as_str()),
+        ("ZeroDivisionError", "division by zero")
+    );
+    assert!(e.traceback.contains("ZeroDivisionError"));
+    let other = rt
+        .interpreter_run(&a.id, "other", "'x' in dir()", d)
+        .await
+        .unwrap();
+    assert_eq!(other.stdout, "False\n", "contexts are separate");
+    assert_eq!(
+        rt.interpreter_run(&a.id, "default", "print(x)", d)
+            .await
+            .unwrap()
+            .stdout,
+        "41\n",
+        "survives an exception"
+    );
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn stopped_agents_are_gone() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "stopme", None, None, None).await;
+    let id = a.id.clone();
+    a.stop().await;
+    let spec = ExecSpec {
+        program: "true".into(),
+        ..Default::default()
+    };
+    assert!(
+        rt.exec(&id, &spec, ExecLimits::default(), Default::default())
+            .await
+            .is_err()
+    );
+}
+
+/// Not an assertion: prints cold start (create + first exec of `true`) for the milestone report.
+#[tokio::test]
+async fn measure_cold_start() {
+    let Some(rt) = runtime() else { return };
+    let mut samples = vec![];
+    for i in 0..15 {
+        let t = Instant::now();
+        let a = Agent::start(&rt, &format!("cold{i}"), None, None, None).await;
+        let out = a.run("true", &[], ExecLimits::default()).await;
+        samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(out.exit_code, 0);
+        a.stop().await;
+    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let warm: Vec<f64> = {
+        let a = Agent::start(&rt, "warm", None, None, None).await;
+        let mut v = vec![];
+        for _ in 0..30 {
+            let t = Instant::now();
+            a.run("true", &[], ExecLimits::default()).await;
+            v.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        a.stop().await;
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v
+    };
+    eprintln!(
+        "MEASURE light cold_start_p50_ms={:.1} p95_ms={:.1} exec_on_running_p50_ms={:.1} p95_ms={:.1}",
+        samples[samples.len() / 2],
+        samples[samples.len() * 95 / 100],
+        warm[warm.len() / 2],
+        warm[warm.len() * 95 / 100]
+    );
+}

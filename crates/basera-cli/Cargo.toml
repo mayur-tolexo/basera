@@ -14,21 +14,23 @@ path = "src/main.rs"
 [dependencies]
 baserad = { path = "../baserad" }
 basera-api.workspace = true
+basera-core.workspace = true
 basera-platform.workspace = true
 anyhow.workspace = true
+base64 = "0.23"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util"] }
 yaml_serde.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+libc.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 
 [dev-dependencies]
-basera-core.workspace = true
 tempfile.workspace = true
 
 [lints]

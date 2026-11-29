@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# End-to-end check of a real daemon with the real CLI. Run on a Linux host (or in
+# `docker run --privileged`) as an unprivileged user: scripts/e2e.sh [path/to/bin]
+set -euo pipefail
+
+bin="${1:-target/debug}"
+basera="$bin/basera"
+export HOME="${E2E_HOME:-$(mktemp -d)}"
+export BASERA_SOCKET="$HOME/.basera/run/basera.sock"
+pass=0
+fail=0
+
+check() { # check NAME EXPECTED-SUBSTRING COMMAND...
+  local name="$1" want="$2"; shift 2
+  local got
+  if got=$("$@" 2>&1) && [[ "$got" == *"$want"* ]]; then
+    echo "  ok    $name"; pass=$((pass + 1))
+  else
+    echo "  FAIL  $name"; echo "        wanted: $want"; echo "        got:    ${got//$'\n'/ | }"; fail=$((fail + 1))
+  fi
+}
+
+refuses() { # refuses NAME COMMAND...: succeeds when the command fails
+  local name="$1"; shift
+  if "$@" >/dev/null 2>&1; then echo "  FAIL  $name (was allowed)"; fail=$((fail + 1)); else echo "  ok    $name"; pass=$((pass + 1)); fi
+}
+
+"$basera" up --allow-without-cgroup >"$HOME/up.log" 2>&1 &
+daemon=$!
+trap 'kill $daemon 2>/dev/null || true' EXIT
+for _ in $(seq 100); do [[ -S "$BASERA_SOCKET" ]] && break; sleep 0.1; done
+[[ -S "$BASERA_SOCKET" ]] || { cat "$HOME/up.log"; exit 1; }
+
+echo "== any language"
+check "shell"           "hello from demo"   "$basera" exec demo -- sh -c 'echo hello from $(hostname)'
+check "python"          "3.14"              "$basera" exec demo -- python3 -c 'print(3.14)'
+check "perl"            "perl ok"           "$basera" exec demo -- perl -e 'print "perl ok\n"'
+printf '#include <stdio.h>\nint main(void){puts("compiled in the sandbox");return 0;}\n' >"$HOME/hello.c"
+check "copy in"         "bytes -> demo:hello.c" "$basera" cp "$HOME/hello.c" demo:hello.c
+check "compile C"       ""                  "$basera" exec demo -- cc -o hello hello.c
+check "run C"           "compiled in the sandbox" "$basera" exec demo -- ./hello
+check "exit codes"      ""                  bash -c "! $basera exec demo -- sh -c 'exit 7'"
+check "copy out"        "bytes)"            "$basera" cp demo:hello.c "$HOME/back.c"
+cmp -s "$HOME/hello.c" "$HOME/back.c" && echo "  ok    round trip identical" && pass=$((pass + 1))
+
+echo "== persistent interpreter"
+"$basera" python demo -c 'import math; total = sum(range(10))' >/dev/null
+check "state kept"      "45"                "$basera" python demo -c 'total'
+
+echo "== background processes"
+pid=$("$basera" start demo -- python3 -m http.server 8000 --bind 127.0.0.1)
+sleep 1
+check "list"            "running"           "$basera" ps demo
+check "reach it"        "Directory listing" "$basera" exec demo -- python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8000").read().decode())'
+check "logs"            "GET /"             "$basera" logs demo "$pid"
+check "kill"            "signalled"         "$basera" kill demo "$pid"
+
+echo "== isolation"
+refuses "read /etc/shadow"  "$basera" exec demo -- cat /etc/shadow
+check   "host home hidden"  "absent"        "$basera" exec demo -- sh -c "test -e $HOME && echo present || echo absent"
+check   "socket hidden"     "absent"        "$basera" exec demo -- sh -c "test -e $BASERA_SOCKET && echo present || echo absent"
+refuses "write /usr"        "$basera" exec demo -- touch /usr/evil
+check   "no network out"    "unreachable"   "$basera" exec demo -- python3 -c 'import socket
+try: socket.create_connection(("1.1.1.1", 80), timeout=2); print("reached")
+except OSError: print("unreachable")'
+refuses "fs tool escape"    "$basera" tool demo fs_read '{"path":"../../etc/passwd"}'
+
+echo "== MCP"
+mcp_out=$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"exec","arguments":{"program":"echo","args":["via mcp"]}}}' \
+  | "$basera" mcp --agent demo)
+check "initialize"      '"serverInfo"'      echo "$mcp_out"
+check "tools/list"      '"process_start"'   echo "$mcp_out"
+check "tools/call"      'via mcp'           echo "$mcp_out"
+
+echo "== journal"
+check "events"          "tool_result"       "$basera" events demo
+check "policy denial"   "policy_denied"     bash -c "$basera tool demo fs_read '{\"path\":\"/etc/passwd\"}' >/dev/null 2>&1; $basera events demo"
+
+echo
+echo "e2e: $pass passed, $fail failed"
+[[ $fail -eq 0 ]]

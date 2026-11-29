@@ -1,7 +1,13 @@
 #[cfg(unix)]
+mod agent;
+#[cfg(unix)]
 mod client;
 #[cfg(unix)]
 mod commands;
+#[cfg(unix)]
+mod mcp;
+#[cfg(unix)]
+mod up;
 
 use basera_platform::{HostReport, ProbeStatus};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -12,17 +18,14 @@ use std::path::PathBuf;
 #[command(
     name = "basera",
     version,
-    about = "Run AI agents in isolated, suspendable sandboxes"
+    about = "Run AI agents in isolated, suspendable sandboxes",
+    after_help = "Start here:\n  basera up                          start a local daemon\n  basera exec demo -- uname -a       run a command in agent \"demo\" (created on first use)\n  claude mcp add basera -- basera mcp    give Claude Code a sandbox"
 )]
 struct Cli {
-    /// The daemon's control socket.
-    #[arg(
-        long,
-        global = true,
-        env = "BASERA_SOCKET",
-        default_value = "/run/basera/basera.sock"
-    )]
-    socket: PathBuf,
+    /// The daemon's control socket. Defaults to /run/basera/basera.sock when it exists,
+    /// otherwise ~/.basera/run/basera.sock (where `basera up` listens).
+    #[arg(long, global = true, env = "BASERA_SOCKET")]
+    socket: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -36,11 +39,91 @@ pub enum Output {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Start a local daemon in the foreground with per-user defaults (state in ~/.basera).
+    Up {
+        /// Tenant that owns this machine's agents; defaults to your user name.
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Run Light agents even when the host delegates no cgroup for resource limits.
+        #[arg(long)]
+        allow_without_cgroup: bool,
+    },
     /// Report what this host supports: kernel, Landlock ABI, seccomp, cgroups, namespaces, runsc, KVM.
     Doctor {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Run a program in an agent and stream its output; exits with the program's exit code.
+    /// The agent is created from the `default` class if it does not exist.
+    Exec {
+        agent: String,
+        /// Extra environment, KEY=VALUE (repeatable).
+        #[arg(short, long = "env")]
+        env: Vec<String>,
+        /// Working directory, relative to /workspace or absolute inside it.
+        #[arg(short = 'w', long)]
+        cwd: Option<String>,
+        /// Kill the program after this many seconds.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// The program and its arguments.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Run Python in an agent's persistent interpreter: `-c CODE`, a file, or stdin.
+    Python {
+        agent: String,
+        #[arg(short = 'c')]
+        code: Option<String>,
+        file: Option<PathBuf>,
+        /// Interpreter context; each keeps its own variables.
+        #[arg(long, default_value = "default")]
+        context: String,
+    },
+    /// Copy files between this machine and an agent: `basera cp app.py demo:app.py` or
+    /// `basera cp demo:out/report.csv .`
+    Cp { source: String, destination: String },
+    /// List an agent's background processes.
+    Ps { agent: String },
+    /// Start a background process in an agent.
+    Start {
+        agent: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Show a background process's output.
+    Logs {
+        agent: String,
+        process: String,
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Signal a background process (TERM by default).
+    Kill {
+        agent: String,
+        process: String,
+        #[arg(short, long, default_value_t = 15)]
+        signal: i32,
+    },
+    /// Call any agent tool with JSON input, e.g. `basera tool demo fs_list '{"recursive":true}'`.
+    Tool {
+        agent: String,
+        tool: String,
+        #[arg(default_value = "{}")]
+        input: String,
+    },
+    /// Create an agent.
+    New {
+        agent: String,
+        #[arg(long, default_value = "default")]
+        class: String,
+    },
+    /// Serve the agent tools over MCP on stdin/stdout, for Claude Code, Cursor and other clients.
+    Mcp {
+        /// Agent the tools act on; created from the `default` class if missing.
+        #[arg(long, default_value = "agent")]
+        agent: String,
     },
     /// List the kinds the daemon serves.
     ApiResources,
@@ -76,17 +159,107 @@ pub enum Command {
     },
 }
 
+/// `/run/basera/basera.sock` for a system daemon, else the per-user one `basera up` uses.
+pub fn default_socket() -> PathBuf {
+    let system = PathBuf::from("/run/basera/basera.sock");
+    if system.exists() {
+        return system;
+    }
+    user_dir().join("run/basera.sock")
+}
+
+pub fn user_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".basera")
+}
+
 fn main() -> anyhow::Result<()> {
+    // Rust ignores SIGPIPE, which turns `basera events | head` into a panic; a CLI should just
+    // stop when its reader goes away.
+    #[cfg(unix)]
+    // SAFETY: restoring the default disposition before any threads exist.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
+    let socket = cli.socket.unwrap_or_else(default_socket);
     match cli.command {
         Command::Doctor { json } => doctor(json),
         #[cfg(unix)]
-        other => tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(commands::run(client::Client::new(cli.socket), other)),
+        other => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let code = rt.block_on(dispatch(socket, other))?;
+            // Shut down before exiting so the exit code is the program's, not a panic's.
+            drop(rt);
+            std::process::exit(code)
+        }
         #[cfg(not(unix))]
-        _ => anyhow::bail!("only `basera doctor` is available on this platform"),
+        _ => {
+            let _ = socket;
+            anyhow::bail!(
+                "only `basera doctor` is available on this platform; run Basera in WSL2 or Docker"
+            )
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn dispatch(socket: PathBuf, cmd: Command) -> anyhow::Result<i32> {
+    let client = client::Client::new(socket.clone());
+    match cmd {
+        Command::Up {
+            tenant,
+            allow_without_cgroup,
+        } => up::run(socket, tenant, allow_without_cgroup)
+            .await
+            .map(|_| 0),
+        Command::Exec {
+            agent,
+            env,
+            cwd,
+            timeout,
+            command,
+        } => agent::exec(&client, &agent, env, cwd, timeout, command).await,
+        Command::Python {
+            agent,
+            code,
+            file,
+            context,
+        } => agent::python(&client, &agent, code, file, &context).await,
+        Command::Cp {
+            source,
+            destination,
+        } => agent::cp(&client, &source, &destination).await.map(|_| 0),
+        Command::Ps { agent } => agent::ps(&client, &agent).await.map(|_| 0),
+        Command::Start { agent, command } => {
+            agent::start(&client, &agent, command).await.map(|_| 0)
+        }
+        Command::Logs {
+            agent,
+            process,
+            follow,
+        } => agent::logs(&client, &agent, &process, follow)
+            .await
+            .map(|_| 0),
+        Command::Kill {
+            agent,
+            process,
+            signal,
+        } => agent::kill(&client, &agent, &process, signal)
+            .await
+            .map(|_| 0),
+        Command::Tool { agent, tool, input } => {
+            agent::tool(&client, &agent, &tool, &input).await.map(|_| 0)
+        }
+        Command::New { agent, class } => agent::create(&client, &agent, &class, true)
+            .await
+            .map(|_| 0),
+        Command::Mcp { agent } => mcp::serve(client, agent).await.map(|_| 0),
+        other => commands::run(client, other).await.map(|_| 0),
     }
 }
 
@@ -139,5 +312,28 @@ mod tests {
             s.lines()
                 .any(|l| l.starts_with("landlock") && l.contains("ok") && l.ends_with("ABI 7"))
         );
+    }
+
+    #[test]
+    fn cli_parses() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        let c = Cli::try_parse_from([
+            "basera", "exec", "demo", "-e", "A=1", "--", "python3", "-c", "print(1)",
+        ])
+        .unwrap();
+        match c.command {
+            Command::Exec {
+                agent,
+                env,
+                command,
+                ..
+            } => {
+                assert_eq!(agent, "demo");
+                assert_eq!(env, ["A=1"]);
+                assert_eq!(command, ["python3", "-c", "print(1)"]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

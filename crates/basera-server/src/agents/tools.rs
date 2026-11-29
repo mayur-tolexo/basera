@@ -1,0 +1,697 @@
+//! `POST .../agents/{name}/tools/{tool}`: each tool takes and returns the JSON in
+//! `basera_api::tools`. Every call is journalled as `tool_call`, then `tool_result`; denials
+//! Basera observes itself are journalled as `policy_denied`.
+
+use super::files::{self, FsError};
+use super::procs::{self, State};
+use super::{AgentManager, Live};
+use crate::error::ApiErr;
+use axum::http::StatusCode;
+use basera_api::tools::{self as catalog, Needs};
+use basera_platform::{
+    Chunk, ExecIo, ExecLimits, ExecSpec, PlatformError, RuntimeCapabilities, Signal,
+};
+use basera_policy::Access;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+pub const MAX_LIFETIME: Duration = Duration::from_secs(24 * 3600);
+
+pub fn supported(caps: &RuntimeCapabilities, needs: Needs) -> bool {
+    match needs {
+        Needs::Workspace => true,
+        Needs::Exec => caps.exec,
+        Needs::Processes => caps.exec,
+        Needs::Interpreter => caps.interpreter,
+    }
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(tool: &str, input: Value) -> Result<T, ApiErr> {
+    serde_json::from_value(input)
+        .map_err(|e| ApiErr::invalid(format!("invalid {tool} input"), vec![e.to_string()]))
+}
+
+fn platform_err(e: PlatformError) -> ApiErr {
+    match e {
+        PlatformError::PolicyDenied { action, target } => ApiErr::forbidden(
+            "policy_denied",
+            format!("policy denies {action} on {target}"),
+        ),
+        PlatformError::NotFound(m) => ApiErr::not_found(m),
+        PlatformError::Timeout(m) => {
+            ApiErr::new(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", m)
+        }
+        PlatformError::Unsupported { .. } => {
+            ApiErr::new(StatusCode::NOT_IMPLEMENTED, "unsupported", e.to_string())
+        }
+        other => ApiErr::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "sandbox_error",
+            other.to_string(),
+        ),
+    }
+}
+
+fn fs_err(e: FsError) -> ApiErr {
+    match e {
+        FsError::Outside(m) => ApiErr::forbidden("outside_workspace", m),
+        FsError::NotFound(m) => ApiErr::not_found(m),
+        FsError::Invalid(m) => ApiErr::invalid(m, vec![]),
+        FsError::Io(e) => ApiErr::new(StatusCode::BAD_REQUEST, "io_error", e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecIn {
+    program: String,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProcIn {
+    program: String,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    max_lifetime_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PathIn {
+    path: String,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    length: Option<u64>,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    recursive: Option<bool>,
+}
+
+fn is_base64(enc: &Option<String>) -> Result<bool, ApiErr> {
+    match enc.as_deref() {
+        None | Some("utf-8") | Some("utf8") => Ok(false),
+        Some("base64") => Ok(true),
+        Some(o) => Err(ApiErr::invalid(
+            format!("unknown encoding {o:?}; use utf-8 or base64"),
+            vec![],
+        )),
+    }
+}
+
+fn exec_spec(
+    program: String,
+    args: Option<Vec<String>>,
+    env: Option<Vec<String>>,
+    cwd: Option<String>,
+    class_env: &[String],
+) -> ExecSpec {
+    let mut all_env = class_env.to_vec();
+    all_env.extend(env.unwrap_or_default());
+    ExecSpec {
+        program,
+        args: args.unwrap_or_default(),
+        env: all_env,
+        cwd: cwd.map(Into::into),
+    }
+}
+
+/// Journals the call, runs it, journals the result.
+pub async fn call(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    principal: &str,
+    tool: &str,
+    input: Value,
+) -> Result<Value, ApiErr> {
+    let def = catalog::find(tool).ok_or_else(|| ApiErr::not_found(format!("no tool {tool:?}")))?;
+    let live = mgr.live(tenant, name).await?;
+    if !supported(&live.runtime.capabilities(), def.needs) {
+        return Err(ApiErr::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported",
+            format!("{tool} is not available on this agent's runtime"),
+        ));
+    }
+    let _busy = live.busy();
+    mgr.journal(
+        &live,
+        "tool_call",
+        principal,
+        json!({"tool": tool, "input": redact(tool, &input)}),
+    )
+    .await;
+    let result = dispatch(mgr, &live, principal, tool, input.clone(), None).await;
+    // A path outside the workspace is refused before any policy layer sees it; it is still a
+    // denial Basera observed.
+    if let Err(e) = &result
+        && e.1.code == "outside_workspace"
+    {
+        mgr.journal(
+            &live,
+            "policy_denied",
+            principal,
+            json!({"tool": tool, "input": redact(tool, &input), "reason": e.1.message}),
+        )
+        .await;
+    }
+    let summary = match &result {
+        Ok(v) => json!({"tool": tool, "ok": true, "output": summarize(tool, v)}),
+        Err(e) => json!({"tool": tool, "ok": false, "error": e.1.code, "message": e.1.message}),
+    };
+    mgr.journal(&live, "tool_result", principal, summary).await;
+    result
+}
+
+/// `exec` with output streamed to `sink` as it arrives.
+pub async fn exec_stream(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    principal: &str,
+    input: Value,
+    sink: mpsc::Sender<Chunk>,
+) -> Result<Value, ApiErr> {
+    let live = mgr.live(tenant, name).await?;
+    if !live.runtime.capabilities().exec {
+        return Err(ApiErr::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported",
+            "exec is not available on this agent's runtime",
+        ));
+    }
+    let _busy = live.busy();
+    mgr.journal(
+        &live,
+        "tool_call",
+        principal,
+        json!({"tool": "exec", "input": input}),
+    )
+    .await;
+    let result = dispatch(mgr, &live, principal, "exec", input, Some(sink)).await;
+    let summary = match &result {
+        Ok(v) => json!({"tool": "exec", "ok": true, "output": summarize("exec", v)}),
+        Err(e) => json!({"tool": "exec", "ok": false, "error": e.1.code, "message": e.1.message}),
+    };
+    mgr.journal(&live, "tool_result", principal, summary).await;
+    result
+}
+
+/// File contents are not copied into the journal; their size is.
+fn redact(tool: &str, input: &Value) -> Value {
+    let mut v = input.clone();
+    if tool == "fs_write"
+        && let Some(c) = v.get("content").and_then(Value::as_str)
+    {
+        let n = c.len();
+        v["content"] = json!(format!("<{n} bytes>"));
+    }
+    v
+}
+
+const SUMMARY_TEXT: usize = 4096;
+
+fn clip(s: &str) -> String {
+    if s.len() <= SUMMARY_TEXT {
+        return s.to_owned();
+    }
+    let mut end = SUMMARY_TEXT;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes)", &s[..end], s.len())
+}
+
+fn summarize(tool: &str, out: &Value) -> Value {
+    match tool {
+        "fs_read" => json!({"size": out["size"], "eof": out["eof"]}),
+        "exec" | "interpreter_run" => {
+            let mut v = out.clone();
+            for k in ["stdout", "stderr"] {
+                if let Some(s) = out[k].as_str() {
+                    v[k] = json!(clip(s));
+                }
+            }
+            v
+        }
+        _ => out.clone(),
+    }
+}
+
+async fn check_fs(
+    mgr: &AgentManager,
+    live: &Live,
+    principal: &str,
+    tool: &str,
+    rel: &Path,
+    want: Access,
+) -> Result<(), ApiErr> {
+    let p = files::in_sandbox(rel);
+    if basera_policy::allowed(&live.effective.fs, &p).contains(want) {
+        return Ok(());
+    }
+    let layer = basera_policy::denied_by(&live.layers, &p, want).unwrap_or("policy");
+    let action = if want.contains(Access::WRITE) {
+        "write"
+    } else {
+        "read"
+    };
+    mgr.journal(
+        live,
+        "policy_denied",
+        principal,
+        json!({"tool": tool, "path": p, "action": action, "layer": layer}),
+    )
+    .await;
+    Err(ApiErr::forbidden(
+        "policy_denied",
+        format!(
+            "the {layer} policy layer denies {action} on {}",
+            p.display()
+        ),
+    ))
+}
+
+async fn fs_blocking<T: Send + 'static>(
+    live: &Live,
+    f: impl FnOnce(&cap_std::fs::Dir) -> files::Result<T> + Send + 'static,
+) -> Result<T, ApiErr> {
+    let ws = live.workspace.clone();
+    tokio::task::spawn_blocking(move || {
+        let dir = files::open(&ws)?;
+        f(&dir)
+    })
+    .await
+    .map_err(ApiErr::internal)?
+    .map_err(fs_err)
+}
+
+async fn dispatch(
+    mgr: &Arc<AgentManager>,
+    live: &Arc<Live>,
+    principal: &str,
+    tool: &str,
+    input: Value,
+    sink: Option<mpsc::Sender<Chunk>>,
+) -> Result<Value, ApiErr> {
+    match tool {
+        "exec" => {
+            let i: ExecIn = parse(tool, input)?;
+            let program = i.program.clone();
+            let limits = ExecLimits {
+                timeout: i
+                    .timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(DEFAULT_TIMEOUT),
+                ..Default::default()
+            };
+            let spec = exec_spec(i.program, i.args, i.env, i.cwd, &live.env);
+            let out = live
+                .runtime
+                .exec(
+                    &live.worker,
+                    &spec,
+                    limits,
+                    ExecIo {
+                        sink,
+                        signals: None,
+                    },
+                )
+                .await
+                .map_err(platform_err)?;
+            if out.timed_out {
+                return Err(ApiErr::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "deadline_exceeded",
+                    format!(
+                        "{program} ran past its {}ms limit and was killed with its process group",
+                        limits.timeout.as_millis()
+                    ),
+                ));
+            }
+            if let Some(f) = &out.setup_failure {
+                if f.is_denial() {
+                    mgr.journal(live, "policy_denied", principal, json!({"tool": tool, "program": program, "stage": f.stage, "errno": f.errno})).await;
+                    return Err(ApiErr::forbidden(
+                        "policy_denied",
+                        format!("the sandbox refused to run {program}: {}", f.message),
+                    ));
+                }
+                let code = if f.errno == 2 {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return Err(ApiErr::new(
+                    code,
+                    "exec_failed",
+                    format!("{program} did not start: {}", f.message),
+                ));
+            }
+            Ok(
+                json!({"stdout": out.stdout, "stderr": out.stderr, "exit_code": out.exit_code, "truncated": out.truncated}),
+            )
+        }
+        "interpreter_run" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                code: String,
+                #[serde(default)]
+                context_id: Option<String>,
+            }
+            let i: In = parse(tool, input)?;
+            let ctx = i.context_id.unwrap_or_else(|| "default".into());
+            match live
+                .runtime
+                .interpreter_run(&live.worker, &ctx, &i.code, DEFAULT_TIMEOUT)
+                .await
+            {
+                Ok(out) => {
+                    let end = if out.error.is_some() {
+                        "error"
+                    } else {
+                        "completed"
+                    };
+                    let error = out.error.map(|e| json!({"name": e.name, "value": e.value, "traceback": e.traceback.lines().collect::<Vec<_>>()}));
+                    Ok(
+                        json!({"stdout": out.stdout, "stderr": out.stderr, "results": [], "error": error, "end_reason": end, "generation": live.generation(&ctx, false).to_string(), "truncated": false}),
+                    )
+                }
+                Err(PlatformError::Timeout(m)) => {
+                    let g = live.generation(&ctx, true);
+                    Ok(
+                        json!({"stdout": "", "stderr": m, "results": [], "error": null, "end_reason": "timeout", "generation": g.to_string(), "truncated": false}),
+                    )
+                }
+                Err(e) => {
+                    live.generation(&ctx, true);
+                    Err(platform_err(e))
+                }
+            }
+        }
+        "fs_read" => {
+            let i: PathIn = parse(tool, input)?;
+            let rel = files::resolve(&i.path, i.cwd.as_deref()).map_err(fs_err)?;
+            check_fs(mgr, live, principal, tool, &rel, Access::READ).await?;
+            let b64 = is_base64(&i.encoding)?;
+            let (offset, length) = (i.offset.unwrap_or(0), i.length);
+            let r = fs_blocking(live, move |d| files::read(d, &rel, offset, length, b64)).await?;
+            Ok(json!({"content": r.content, "size": r.size, "eof": r.eof}))
+        }
+        "fs_write" => {
+            let i: PathIn = parse(tool, input)?;
+            let rel = files::resolve(&i.path, i.cwd.as_deref()).map_err(fs_err)?;
+            check_fs(mgr, live, principal, tool, &rel, Access::WRITE).await?;
+            let b64 = is_base64(&i.encoding)?;
+            let content = i
+                .content
+                .ok_or_else(|| ApiErr::invalid("content is required", vec![]))?;
+            let offset = i.offset;
+            let rel2 = rel.clone();
+            let n =
+                fs_blocking(live, move |d| files::write(d, &rel2, &content, offset, b64)).await?;
+            mgr.journal(
+                live,
+                "fs_write",
+                principal,
+                json!({"path": files::in_sandbox(&rel), "bytes": n, "offset": offset}),
+            )
+            .await;
+            Ok(json!({"bytes_written": n}))
+        }
+        "fs_list" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                #[serde(default)]
+                path: Option<String>,
+                #[serde(default)]
+                cwd: Option<String>,
+                #[serde(default)]
+                recursive: bool,
+                #[serde(default)]
+                max_count: Option<usize>,
+            }
+            let i: In = parse(tool, input)?;
+            let rel = files::resolve(i.path.as_deref().unwrap_or("."), i.cwd.as_deref())
+                .map_err(fs_err)?;
+            check_fs(mgr, live, principal, tool, &rel, Access::READ).await?;
+            let (rec, max) = (i.recursive, i.max_count.unwrap_or(1000).clamp(1, 100_000));
+            let entries = fs_blocking(live, move |d| files::list(d, &rel, rec, max)).await?;
+            Ok(json!({"entries": entries}))
+        }
+        "fs_stat" | "fs_exists" => {
+            let i: PathIn = parse(tool, input)?;
+            let rel = files::resolve(&i.path, i.cwd.as_deref()).map_err(fs_err)?;
+            check_fs(mgr, live, principal, tool, &rel, Access::READ).await?;
+            let r = fs_blocking(live, move |d| match files::entry(d, &rel) {
+                Ok(e) => Ok(Some(e)),
+                Err(FsError::NotFound(_)) => Ok(None),
+                Err(e) => Err(e),
+            })
+            .await?;
+            match (tool, r) {
+                ("fs_exists", r) => Ok(json!({"exists": r.is_some(), "entry": r})),
+                (_, Some(e)) => Ok(json!({"entry": e})),
+                (_, None) => Err(ApiErr::not_found(format!("{} does not exist", i.path))),
+            }
+        }
+        "fs_remove" => {
+            let i: PathIn = parse(tool, input)?;
+            let rel = files::resolve(&i.path, i.cwd.as_deref()).map_err(fs_err)?;
+            check_fs(mgr, live, principal, tool, &rel, Access::WRITE).await?;
+            let rec = i.recursive.unwrap_or(false);
+            let rel2 = rel.clone();
+            let removed = fs_blocking(live, move |d| files::remove(d, &rel2, rec)).await?;
+            if removed {
+                mgr.journal(
+                    live,
+                    "fs_remove",
+                    principal,
+                    json!({"path": files::in_sandbox(&rel)}),
+                )
+                .await;
+            }
+            Ok(json!({"removed": removed}))
+        }
+        "fs_move" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                source: String,
+                destination: String,
+                #[serde(default)]
+                cwd: Option<String>,
+            }
+            let i: In = parse(tool, input)?;
+            let from = files::resolve(&i.source, i.cwd.as_deref()).map_err(fs_err)?;
+            let to = files::resolve(&i.destination, i.cwd.as_deref()).map_err(fs_err)?;
+            check_fs(mgr, live, principal, tool, &from, Access::WRITE).await?;
+            check_fs(mgr, live, principal, tool, &to, Access::WRITE).await?;
+            let (f2, t2) = (from.clone(), to.clone());
+            let e = fs_blocking(live, move |d| files::rename(d, &f2, &t2)).await?;
+            mgr.journal(
+                live,
+                "fs_move",
+                principal,
+                json!({"from": files::in_sandbox(&from), "to": files::in_sandbox(&to)}),
+            )
+            .await;
+            Ok(json!({"entry": e}))
+        }
+        "process_start" => start_process(mgr, live, principal, parse(tool, input)?).await,
+        "process_get" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                process_id: String,
+                #[serde(default)]
+                wait: bool,
+            }
+            let i: In = parse(tool, input)?;
+            let p = live
+                .procs
+                .get(&i.process_id)
+                .ok_or_else(|| ApiErr::not_found(format!("no process {}", i.process_id)))?;
+            let (state, code) = if i.wait {
+                match tokio::time::timeout(DEFAULT_TIMEOUT, p.wait()).await {
+                    Ok(s) => s,
+                    Err(_) => p.state(),
+                }
+            } else {
+                p.state()
+            };
+            Ok(
+                json!({"process_id": p.id, "state": state, "exit_code": code, "started_at": p.started_at}),
+            )
+        }
+        "process_list" => {
+            let list: Vec<Value> = live
+                .procs
+                .all()
+                .iter()
+                .map(|p| {
+                    let (state, code) = p.state();
+                    json!({"process_id": p.id, "name": p.name, "args": p.args, "cwd": p.cwd, "state": state, "exit_code": code, "started_at": p.started_at})
+                })
+                .collect();
+            Ok(json!({"processes": list}))
+        }
+        "process_logs" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                process_id: String,
+                #[serde(default)]
+                cursor: u64,
+            }
+            let i: In = parse(tool, input)?;
+            let p = live
+                .procs
+                .get(&i.process_id)
+                .ok_or_else(|| ApiErr::not_found(format!("no process {}", i.process_id)))?;
+            let (entries, cursor, dropped) = p.read(i.cursor);
+            Ok(
+                json!({"entries": entries, "cursor": cursor, "dropped": dropped, "state": p.state().0}),
+            )
+        }
+        "process_kill" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                process_id: String,
+                #[serde(default)]
+                signal: Option<i32>,
+            }
+            let i: In = parse(tool, input)?;
+            let p = live
+                .procs
+                .get(&i.process_id)
+                .ok_or_else(|| ApiErr::not_found(format!("no process {}", i.process_id)))?;
+            let sig = match i.signal.unwrap_or(0) {
+                0 | 1 | 15 => Signal::Term,
+                2 => Signal::Int,
+                3 | 9 => Signal::Kill,
+                other => {
+                    return Err(ApiErr::invalid(
+                        format!("unsupported signal {other}; use 1, 2, 3, 9 or 15"),
+                        vec![],
+                    ));
+                }
+            };
+            let running = p.state().0 == State::Running;
+            if running {
+                p.kill_requested
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = p.signals.send(sig).await;
+            }
+            Ok(json!({"process_id": p.id, "signalled": running}))
+        }
+        _ => Err(ApiErr::not_found(format!("no tool {tool:?}"))),
+    }
+}
+
+async fn start_process(
+    mgr: &Arc<AgentManager>,
+    live: &Arc<Live>,
+    principal: &str,
+    i: ProcIn,
+) -> Result<Value, ApiErr> {
+    let (sig_tx, sig_rx) = mpsc::channel(4);
+    let cwd = i.cwd.clone().unwrap_or_else(|| "/workspace".into());
+    let proc_ = live.procs.insert(
+        i.program.clone(),
+        i.args.clone().unwrap_or_default(),
+        cwd,
+        sig_tx,
+    );
+    let limits = ExecLimits {
+        timeout: i
+            .max_lifetime_ms
+            .map(Duration::from_millis)
+            .unwrap_or(MAX_LIFETIME),
+        ..Default::default()
+    };
+    let spec = exec_spec(i.program, i.args, i.env, i.cwd, &live.env);
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Chunk>(256);
+    let logger = proc_.clone();
+    tokio::spawn(async move {
+        while let Some(c) = chunk_rx.recv().await {
+            logger.push(c);
+        }
+    });
+    let (mgr2, live2, p2, principal2) = (
+        mgr.clone(),
+        live.clone(),
+        proc_.clone(),
+        principal.to_owned(),
+    );
+    tokio::spawn(async move {
+        let out = live2
+            .runtime
+            .exec(
+                &live2.worker,
+                &spec,
+                limits,
+                ExecIo {
+                    sink: Some(chunk_tx),
+                    signals: Some(sig_rx),
+                },
+            )
+            .await;
+        let (state, code, detail) = match out {
+            Ok(o) if o.setup_failure.is_some() => {
+                (State::Failed, None, o.setup_failure.map(|f| f.message))
+            }
+            Ok(o) if o.timed_out || p2.kill_requested.load(std::sync::atomic::Ordering::SeqCst) => {
+                (State::Killed, Some(o.exit_code), None)
+            }
+            Ok(o) => (State::Exited, Some(o.exit_code), None),
+            Err(e) => (State::Failed, None, Some(e.to_string())),
+        };
+        p2.finish(state, code);
+        mgr2.journal(
+            &live2,
+            "process_exit",
+            &principal2,
+            json!({"process_id": p2.id, "state": state, "exit_code": code, "detail": detail}),
+        )
+        .await;
+    });
+    mgr.journal(
+        live,
+        "process_start",
+        principal,
+        json!({"process_id": proc_.id, "program": proc_.name, "args": proc_.args}),
+    )
+    .await;
+    Ok(
+        json!({"process_id": proc_.id, "state": procs::State::Running, "started_at": proc_.started_at}),
+    )
+}

@@ -347,6 +347,18 @@ impl Store {
         Ok((objs, head(&conn)?, more))
     }
 
+    /// Every object of one kind in every tenant: controllers use it to recover after a restart.
+    pub fn list_kind(&self, group: &str, kind: &str) -> Result<Vec<Object>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM resources WHERE api_group=?1 AND kind=?2 ORDER BY tenant, name"
+        ))?;
+        stmt.query_map(params![group, kind], row_to_object)?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect()
+    }
+
     /// Objects of one kind across every tenant; used to refuse deleting a definition in use.
     pub fn count_kind(&self, group: &str, kind: &str) -> Result<i64> {
         let conn = self.lock()?;
