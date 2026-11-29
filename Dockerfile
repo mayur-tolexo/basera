@@ -1,0 +1,41 @@
+# Basera in a container: the way to run it on macOS and Windows, or on a Linux host you'd rather
+# not install on. What is installed here is what agents can run, since sandboxes see this
+# image's /usr read-only.
+#
+#   docker run -d --name basera --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+#     --security-opt systempaths=unconfined -v basera:/home/basera/.basera ghcr.io/mayur-tolexo/basera
+#   docker exec basera basera exec demo -- python3 -c 'print("hi")'
+
+# Binaries come from a source build by default; the release workflow passes BIN_STAGE=prebuilt
+# to package the static binaries it already built and tested.
+ARG BIN_STAGE=build
+
+FROM rust:1.100-trixie AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p basera-cli -p baserad -p basera-exec \
+ && mkdir /out && cp target/release/basera target/release/baserad target/release/basera-exec /out/
+
+FROM scratch AS prebuilt
+ARG TARGETARCH
+COPY dist/bin/${TARGETARCH}/ /out/
+
+FROM ${BIN_STAGE} AS bins
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl git jq less procps tini \
+      python3 python3-pip python3-venv \
+      nodejs npm \
+      gcc g++ make libc6-dev \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --create-home --uid 1000 basera
+COPY --from=bins /out/ /usr/local/bin/
+USER basera
+WORKDIR /home/basera
+# Must exist, owned by basera, before VOLUME, or a fresh volume is created owned by root.
+RUN mkdir -p /home/basera/.basera
+ENV BASERA_SOCKET=/home/basera/.basera/run/basera.sock
+VOLUME /home/basera/.basera
+ENTRYPOINT ["tini", "--"]
+CMD ["basera", "up", "--allow-without-cgroup"]

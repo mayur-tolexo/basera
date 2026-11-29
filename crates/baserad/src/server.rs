@@ -186,6 +186,25 @@ pub async fn serve_unix(
     result
 }
 
+/// Resolves on SIGTERM (how systemd stops services) or Ctrl-C.
+#[cfg(unix)]
+pub async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let term = signal(SignalKind::terminate());
+    let ctrl_c = tokio::signal::ctrl_c();
+    match term {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = ctrl_c => {}
+            }
+        }
+        Err(_) => {
+            let _ = ctrl_c.await;
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {

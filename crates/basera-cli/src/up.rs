@@ -60,10 +60,7 @@ pub async fn run(
     eprintln!("  Try:  basera exec demo -- sh -c 'uname -a; id; ls /'");
     eprintln!("        claude mcp add basera -- basera mcp");
     eprintln!();
-    baserad::server::serve_unix(&socket, app, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await?;
+    baserad::server::serve_unix(&socket, app, baserad::server::shutdown_signal()).await?;
     Ok(())
 }
 

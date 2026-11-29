@@ -25,16 +25,23 @@ jobs:
       # rustup reads rust-toolchain.toml, so CI uses the same compiler as developers.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      # Ubuntu 24.04's AppArmor strips capabilities from unprivileged user namespaces; real
-      # Light-tier sandboxes need them. Production hosts install Basera's AppArmor profile.
+      # Ubuntu 24.04's AppArmor strips capabilities from unprivileged user namespaces. The test
+      # binaries run from target/, which the profile does not cover, so lift it for the tests.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - name: basera doctor (records what the runner supports)
         run: cargo run -q -p basera-cli -- doctor
-      - name: end to end (real daemon, real sandboxes, unprivileged)
-        run: cargo build -q -p basera-cli -p basera-exec && scripts/e2e.sh target/debug
+      # Back to Ubuntu's default restriction: from here Basera's AppArmor profile, installed by
+      # install.sh, is what lets it create user namespaces, as on a user's machine.
+      - name: install with the AppArmor profile
+        run: |
+          cargo build -q -p basera-cli -p baserad -p basera-exec
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          scripts/install.sh --from target/debug --prefix "$HOME/.local/bin" --no-service
+      - name: end to end (installed binaries, real sandboxes, unprivileged)
+        run: scripts/e2e.sh "$HOME/.local/bin"
 
   other-os:
     name: ${{ matrix.os }} (clippy, test)

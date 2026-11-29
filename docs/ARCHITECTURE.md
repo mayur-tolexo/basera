@@ -442,4 +442,4 @@ reports what happened (ADR-011).
 | Agent → host | The sandbox (section 7). The Light tier shares the host kernel, so it serves only `host.owner_tenant` (ADR-012). |
 | Agent → other agents | Separate namespaces, roots and workspaces. Each workspace is visible only in its own agent. |
 | Agent → network | The egress gateway (section 9) |
-| Caller → tenant | Tenant comes from the principal, never from the request body. Until M6 adds authentication, whoever can open the socket is the host owner (ADR-013). |
+| Caller → tenant | Tenant comes from the principal, never from the request body. Until M7 adds authentication, whoever can open the socket is the host owner (ADR-013). |

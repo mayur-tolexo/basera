@@ -1,0 +1,121 @@
+# Installing Basera
+
+| Platform | Recommended | Sandboxes run in |
+|---|---|---|
+| Linux, kernel 5.13+ | `scripts/install.sh`: static binaries and a systemd user service | Your kernel, under your user |
+| macOS, Windows | The container image | The container runtime's Linux VM |
+| Linux server, many users | Not yet: multi-tenant serving arrives with gVisor and authentication (M7) | |
+
+```mermaid
+flowchart LR
+    I["install.sh"]:::cp --> D["download<br/>basera-ARCH-unknown-linux-musl.tar.gz"]:::star
+    D --> V{"sha256<br/>matches"}:::cp
+    V -->|"no"| X["stop · nothing installed"]:::store
+    V -->|"yes"| B["~/.local/bin<br/>basera · baserad · basera-exec"]:::dp
+    B --> AA{"AppArmor restricts<br/>user namespaces"}:::cp
+    AA -->|"yes"| P["/etc/apparmor.d/basera<br/>via sudo"]:::dp
+    AA -->|"no"| S
+    P --> S["systemd user service<br/>Delegate=yes"]:::dp
+    S --> R["basera up<br/>running · limits enforced"]:::dp
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+## Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh
+```
+
+| Option | Effect |
+|---|---|
+| `--version v0.2.0` | A specific release instead of the latest |
+| `--prefix DIR` | Install somewhere other than `~/.local/bin` |
+| `--from PATH` | Install from a downloaded tarball or a directory of binaries (offline installs, CI) |
+| `--no-service` | Don't install the systemd user service; run `basera up` yourself |
+| `--no-apparmor` | Don't install the AppArmor profile |
+| `BASERA_DOWNLOAD_BASE=URL` | Download release assets from a mirror |
+
+**What it needs.**
+- Unprivileged user and network namespaces, Landlock and seccomp. `basera doctor` checks each one
+  by making the real call.
+- Debian 12+, Ubuntu 22.04+, Fedora 38+, Arch and Alpine all qualify. RHEL 9 needs
+  `user.max_user_namespaces` raised above 0.
+
+**Resource limits.** The service has `Delegate=yes`, so systemd gives it its own cgroup subtree.
+Basera then gives each agent a leaf cgroup with `cpu.max`, `memory.max` and `pids.max`.
+- Without delegation (for example, `basera up` from a plain shell), agents that request limits are
+  refused rather than run unlimited.
+- `basera up --allow-without-cgroup` runs agents that ask for no limits.
+
+**Ubuntu 23.10 and later.** AppArmor lets unprivileged programs create user namespaces but strips
+their capabilities. The installer adds a profile (`dist/apparmor/basera`) for the three binaries
+at their installed paths, granting `userns` and nothing else. If you move the binaries, run the
+installer again. The alternative is the system-wide
+`sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
+
+**Uninstall.**
+
+```sh
+systemctl --user disable --now basera
+rm ~/.config/systemd/user/basera.service ~/.local/bin/basera ~/.local/bin/baserad ~/.local/bin/basera-exec
+sudo rm -f /etc/apparmor.d/basera && sudo apparmor_parser -R basera 2>/dev/null
+rm -rf ~/.basera            # agents, workspaces and journals
+```
+
+## Container image
+
+```sh
+docker run -d --name basera --restart unless-stopped \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
+  -v basera:/home/basera/.basera ghcr.io/mayur-tolexo/basera
+docker exec basera basera exec demo -- python3 -c 'print("hello")'
+```
+
+Why each flag is needed, measured by removing them one at a time:
+
+| Flag | Without it |
+|---|---|
+| `seccomp=unconfined` | Docker's default seccomp profile blocks creating user namespaces |
+| `apparmor=unconfined` | Docker's default AppArmor profile blocks the mounts that build the sandbox root |
+| `systempaths=unconfined` | Docker masks parts of `/proc`, and the kernel refuses a fresh `/proc` mount inside a user namespace while they're masked |
+
+`--privileged` isn't needed and isn't recommended. The daemon in the container runs as uid 1000
+with no added capabilities, and Basera's own sandbox applies inside it.
+
+**Using it from the host.**
+- **The CLI:** `docker exec -i basera basera …` (an alias works well).
+- **MCP clients:** `docker exec -i basera basera mcp --agent NAME`.
+- **Copying files:** `basera cp` reads paths inside the container, so mount a host directory if
+  you want to copy from it (`-v "$PWD":/work`).
+
+**What agents can run.** Agents see the image's `/usr` read-only: Python 3 with pip and venv,
+Node.js with npm, git, curl, jq and gcc/g++/make. To add tools, build on the image:
+
+```dockerfile
+FROM ghcr.io/mayur-tolexo/basera
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends golang && rm -rf /var/lib/apt/lists/*
+USER basera
+```
+
+**Limits in a container.** Give the container its own cgroup namespace (Docker does this by
+default with cgroup v2). Limits then work when the container's cgroup is writable by the daemon
+user. Otherwise agents run without limits (`--allow-without-cgroup` is the image default).
+
+## Release artifacts
+
+Each release (`.github/workflows/release.yml`, triggered by a `v*` tag) publishes:
+
+| Artifact | Contents |
+|---|---|
+| `basera-x86_64-unknown-linux-musl.tar.gz`, `basera-aarch64-unknown-linux-musl.tar.gz` | Static binaries, `LICENSE`, `README.md`, the systemd unit and the AppArmor profile |
+| `*.tar.gz.sha256` | Checksums, verified by `install.sh` |
+| `install.sh` | The installer, pinned to the release |
+| `ghcr.io/mayur-tolexo/basera:VERSION` and `:latest` | The multi-arch image (amd64, arm64) |
+
+Before publishing, each architecture's tarball is installed on a stock Ubuntu 24.04 runner with
+AppArmor's restriction on, and `scripts/e2e.sh` runs against it.

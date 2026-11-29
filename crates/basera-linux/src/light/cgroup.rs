@@ -33,6 +33,17 @@ impl Cgroups {
         std::fs::create_dir_all(&daemon).map_err(|e| format!("{}: {e}", daemon.display()))?;
         std::fs::write(daemon.join("cgroup.procs"), "0")
             .map_err(|e| format!("move into {}: {e}", daemon.display()))?;
+        // Controllers can't be enabled for children while the cgroup itself holds processes,
+        // and `basera up` from a shell shares its cgroup with that shell. Move the rest aside.
+        let rest = std::fs::read_to_string(own.join("cgroup.procs")).unwrap_or_default();
+        if !rest.trim().is_empty() {
+            let others = own.join("others");
+            std::fs::create_dir_all(&others).map_err(|e| format!("{}: {e}", others.display()))?;
+            for pid in rest.split_whitespace() {
+                // A process that exited meanwhile is fine; any other failure shows up below.
+                let _ = std::fs::write(others.join("cgroup.procs"), pid);
+            }
+        }
         let available = std::fs::read_to_string(own.join("cgroup.controllers")).unwrap_or_default();
         let wanted: Vec<String> = ["cpu", "memory", "pids"]
             .iter()
