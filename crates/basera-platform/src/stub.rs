@@ -40,6 +40,7 @@ impl Isolator for StubIsolator {
             exec: false,
             processes: false,
             interpreter: false,
+            egress: false,
             checkpoint: Checkpoint::None,
             unavailable: Some(planned("sandboxes").into()),
         }

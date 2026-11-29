@@ -145,6 +145,9 @@ pub struct SandboxSpec {
     pub layers: Layers,
     pub resources: ResourceLimits,
     pub min_landlock_abi: u32,
+    /// Host path of this agent's egress gateway socket, mounted into the sandbox.
+    #[serde(default)]
+    pub egress_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +174,9 @@ pub struct RuntimeCapabilities {
     pub processes: bool,
     /// A persistent Python interpreter (`interpreter_run`).
     pub interpreter: bool,
+    /// Can route the agent's traffic through the daemon's egress gateway.
+    #[serde(default)]
+    pub egress: bool,
     pub checkpoint: Checkpoint,
     /// Why the runtime cannot run on this host, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]

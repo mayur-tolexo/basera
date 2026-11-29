@@ -235,6 +235,7 @@ fn build_root(spec: &InitSpec) -> Result<()> {
         }
     }
     let workspace = open_path(&spec.workspace)?;
+    let egress = spec.egress_socket.as_deref().map(open_path).transpose()?;
     let fd_path = |f: &File| {
         use std::os::fd::AsRawFd;
         PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()))
@@ -311,6 +312,15 @@ fn build_root(spec: &InitSpec) -> Result<()> {
     mk(&ws)?;
     bind_from(&fd_path(&workspace), &ws, true)?;
     drop(workspace);
+    if let Some(sock) = &egress {
+        let dst = root.join(wire::EGRESS_SOCKET.trim_start_matches('/'));
+        if let Some(parent) = dst.parent() {
+            mk(parent)?;
+        }
+        File::create(&dst).map_err(|e| fail("create", e))?;
+        mount(Some(&fd_path(sock)), &dst, None, libc::MS_BIND, None)?;
+    }
+    drop(egress);
     drop(sources);
 
     let old = root.join(".old-root");
@@ -402,6 +412,10 @@ fn init(spec: InitSpec) -> Result<()> {
         let mut w = unsafe { File::from_raw_fd(ready[1]) };
         match build_root(&spec) {
             Ok(()) => {
+                if spec.egress_socket.is_some() {
+                    use std::os::fd::AsRawFd;
+                    start_relay(w.as_raw_fd());
+                }
                 let _ = w.write_all(b"K");
                 drop(w);
                 reap_forever()
@@ -430,6 +444,51 @@ fn init(spec: InitSpec) -> Result<()> {
     // SAFETY: waits for our own child.
     unsafe { libc::waitpid(child, &mut st, 0) };
     std::process::exit(0)
+}
+
+/// The agent's way out: 127.0.0.1:3128 inside its network namespace, forwarded to the
+/// daemon's egress gateway, which decides what may be reached. Runs as a child of pid 1, so it
+/// dies with the agent.
+fn start_relay(ready_fd: RawFd) {
+    // SAFETY: still single-threaded here; the child becomes the relay.
+    let pid = unsafe { libc::fork() };
+    if pid != 0 {
+        return;
+    }
+    // The init waits for EOF on the ready pipe; a copy held here would make it wait forever.
+    unsafe {
+        libc::close(ready_fd);
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+    }
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", wire::EGRESS_PROXY_PORT)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("basera-exec: egress relay: {e}");
+            std::process::exit(SETUP_FAILED)
+        }
+    };
+    for conn in listener.incoming().flatten() {
+        std::thread::spawn(move || relay(conn));
+    }
+    std::process::exit(0)
+}
+
+fn relay(client: std::net::TcpStream) {
+    let Ok(upstream) = std::os::unix::net::UnixStream::connect(wire::EGRESS_SOCKET) else {
+        return;
+    };
+    let (Ok(mut c_read), Ok(mut u_write)) = (client.try_clone(), upstream.try_clone()) else {
+        return;
+    };
+    let mut c_write = client;
+    let mut u_read = upstream;
+    let up = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut c_read, &mut u_write);
+        let _ = u_write.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut u_read, &mut c_write);
+    let _ = c_write.shutdown(std::net::Shutdown::Write);
+    let _ = up.join();
 }
 
 fn reap_forever() -> ! {

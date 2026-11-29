@@ -34,6 +34,7 @@ impl Isolator for Fake {
             exec: !self.no_exec,
             processes: !self.no_exec,
             interpreter: true,
+            egress: false,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: None,
         }

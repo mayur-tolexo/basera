@@ -264,3 +264,66 @@ fn wire_round_trip() {
     let back: wire::Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
     assert_eq!(back, req);
 }
+
+#[test]
+fn hosts_and_wildcards() {
+    for (p, h, ok) in [
+        ("pypi.org", "pypi.org", true),
+        ("pypi.org", "PyPI.org.", true),
+        ("pypi.org", "files.pypi.org", false),
+        ("*.github.com", "api.github.com", true),
+        ("*.github.com", "a.b.github.com", true),
+        ("*.github.com", "github.com", false),
+        ("*.github.com", "evilgithub.com", false),
+    ] {
+        assert_eq!(host_matches(p, h), ok, "{p} vs {h}");
+    }
+    let g = |port, host: Option<&str>| PortGrant {
+        proto: NetProto::Tcp,
+        port,
+        host: host.map(Into::into),
+    };
+    let net = Some(vec![
+        g(443, Some("pypi.org")),
+        g(443, Some("*.pythonhosted.org")),
+        g(80, None),
+    ]);
+    assert!(egress_allowed(&net, "pypi.org", 443));
+    assert!(egress_allowed(&net, "files.pythonhosted.org", 443));
+    assert!(!egress_allowed(&net, "pypi.org", 22));
+    assert!(!egress_allowed(&net, "example.com", 443));
+    assert!(egress_allowed(&net, "example.com", 80), "port-only rule");
+    assert!(
+        !egress_allowed(&None, "pypi.org", 443),
+        "no grants, no egress"
+    );
+}
+
+#[test]
+fn wildcard_hosts_narrow_across_layers() {
+    let g = |host: &str| PortGrant {
+        proto: NetProto::Tcp,
+        port: 443,
+        host: Some(host.into()),
+    };
+    let tenant = vec![g("*.pythonhosted.org"), g("pypi.org"), g("*.github.com")];
+    let agent = vec![
+        g("files.pythonhosted.org"),
+        g("pypi.org"),
+        g("*.api.github.com"),
+    ];
+    let mut got: Vec<_> = intersect_ports(&tenant, &agent)
+        .into_iter()
+        .filter_map(|p| p.host)
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        ["*.api.github.com", "files.pythonhosted.org", "pypi.org"]
+    );
+    assert!(
+        intersect_ports(&[g("*.github.com")], &[g("github.com")]).is_empty(),
+        "a wildcard does not cover its apex"
+    );
+    assert!(intersect_ports(&[g("pypi.org")], &[g("*.pypi.org")]).is_empty());
+}

@@ -214,7 +214,11 @@ fn intersect_ports(a: &[PortGrant], b: &[PortGrant]) -> Vec<PortGrant> {
             }
             let host = match (&x.host, &y.host) {
                 (None, h) | (h, None) => h.clone(),
-                (Some(p), Some(q)) if p == q => Some(p.clone()),
+                // Wildcards narrow too: *.example.com and api.example.com meet at api.example.com.
+                (Some(p), Some(q)) if host_matches(p, q) || p.eq_ignore_ascii_case(q) => {
+                    Some(q.clone())
+                }
+                (Some(p), Some(q)) if host_matches(q, p) => Some(p.clone()),
                 _ => continue,
             };
             let g = PortGrant {
@@ -302,4 +306,30 @@ pub fn platform_default() -> PolicyLayer {
         ]),
         net: None,
     }
+}
+
+/// Whether `pattern` covers `host`: an exact name, or `*.example.com` for any subdomain (not
+/// `example.com` itself). Case-insensitive; a trailing dot is ignored.
+pub fn host_matches(pattern: &str, host: &str) -> bool {
+    let p = pattern.trim_end_matches('.').to_ascii_lowercase();
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    match p.strip_prefix("*.") {
+        Some(suffix) => {
+            h.len() > suffix.len()
+                && h.ends_with(suffix)
+                && h.as_bytes()[h.len() - suffix.len() - 1] == b'.'
+        }
+        None => p == h,
+    }
+}
+
+/// Whether the effective policy lets an agent reach `host:port` over TCP. Egress is denied
+/// unless some grant covers it; a grant without a host allows any host on its port.
+pub fn egress_allowed(net: &Option<Vec<PortGrant>>, host: &str, port: u16) -> bool {
+    let Some(grants) = net else { return false };
+    grants.iter().any(|g| {
+        g.proto == NetProto::Tcp
+            && g.port == port
+            && g.host.as_deref().is_none_or(|p| host_matches(p, host))
+    })
 }

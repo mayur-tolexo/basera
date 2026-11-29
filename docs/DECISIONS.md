@@ -140,3 +140,23 @@ granted explicitly. Rights are requested through ABI 9 on a best-effort basis; A
   onto it: USR1 → TERM, USR2 → INT, and TERM → KILL, which is what timeouts send.
 - **Measured** in Docker Desktop's Linux VM, as root and as uid 1000: cold start (create, then
   first `true`) 7.5 ms p50 / 25 ms p95; exec on a running agent 3.1 ms p50.
+
+## ADR-023 Egress through a per-agent gateway (2026-11-29)
+A Light agent's network namespace has no route out, and the daemon is unprivileged, so there is no
+veth or NAT. Each running agent instead gets an HTTP proxy in the daemon, on a Unix socket
+bind-mounted into its root at `/run/basera/egress.sock`. A relay forked from the agent's pid 1
+listens on `127.0.0.1:3128` inside the namespace, and the agent's environment sets
+`HTTP(S)_PROXY`, `ALL_PROXY`, `NO_PROXY` and `NODE_USE_ENV_PROXY`, so curl, pip, npm, git,
+Python, Go and Node use it without configuration.
+- **Allowlist.** It is the effective policy's network grants: `{proto: tcp, port, host}`, where
+  `host` may be `*.example.com`. With no grant there is no egress, and a grant without a host
+  allows any host on its port.
+- **Internal addresses.** Destinations resolving to loopback, link-local (cloud metadata),
+  private, CGNAT or ULA addresses are refused even when allowlisted. The gateway connects to the
+  address it checked.
+- **One request per plain-HTTP connection,** so keep-alive cannot reach a second host unchecked.
+- **Journal.** Every decision is recorded as `net_allowed` or `net_denied`.
+- **Landlock.** Layers that restrict ports also get the relay port, because the gateway, not
+  Landlock, decides what lies beyond it.
+- **Limit.** Only proxy-aware TCP clients get out. Raw sockets, UDP and DNS stay inside the
+  namespace, which is the point.

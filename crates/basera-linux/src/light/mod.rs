@@ -244,6 +244,7 @@ impl Isolator for LightRuntime {
             exec: true,
             processes: false,
             interpreter: true,
+            egress: true,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: self.unavailable.clone(),
         }
@@ -282,6 +283,7 @@ impl Isolator for LightRuntime {
                 ro_binds: self.cfg.ro_binds.clone(),
                 cgroup: cgroup.clone(),
                 hostname: agent.name.to_string(),
+                egress_socket: spec.egress_socket.clone(),
             }),
         };
         let spawned = helper::spawn(
@@ -314,11 +316,29 @@ impl Isolator for LightRuntime {
                 )));
             }
         };
+        // Layers that restrict ports must still let programs reach the in-sandbox relay; the
+        // gateway, not Landlock, decides which hosts and ports are reachable beyond it.
+        let mut spec = spec.clone();
+        if spec.egress_socket.is_some() {
+            for layer in [
+                &mut spec.layers.platform,
+                &mut spec.layers.tenant,
+                &mut spec.layers.agent,
+            ] {
+                if let Some(net) = layer.net.as_mut() {
+                    net.push(basera_policy::PortGrant {
+                        proto: basera_core::NetProto::Tcp,
+                        port: wire::EGRESS_PROXY_PORT,
+                        host: None,
+                    });
+                }
+            }
+        }
         let w = Arc::new(Worker {
             init_pid,
             init: tokio::sync::Mutex::new(Some(child)),
             cgroup,
-            spec: spec.clone(),
+            spec,
             kernels: tokio::sync::Mutex::new(HashMap::new()),
         });
         self.workers

@@ -33,6 +33,7 @@ impl Isolator for Unavailable {
             exec: true,
             processes: true,
             interpreter: true,
+            egress: true,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: Some(self.0.clone()),
         }

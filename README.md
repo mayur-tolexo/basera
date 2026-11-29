@@ -81,6 +81,35 @@ The agent gets the 14 tools: `exec`, `fs_read`, `fs_write`, `fs_list`, `fs_stat`
 `fs_remove`, `fs_move`, `process_start`, `process_get`, `process_list`, `process_logs`,
 `process_kill` and `interpreter_run`. Every call runs inside the sandbox and is journalled.
 
+### Let an agent reach the internet, safely
+
+Agents start with no network. Grant hosts in the agent's (or its class's) policy:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata:
+  name: researcher
+spec:
+  class: default
+  policy:
+    net:
+      - {proto: tcp, port: 443, host: pypi.org}
+      - {proto: tcp, port: 443, host: "*.pythonhosted.org"}
+      - {proto: tcp, port: 443, host: "*.github.com"}
+```
+
+```sh
+basera apply -f researcher.yaml
+basera exec researcher -- pip download requests     # allowed
+basera exec researcher -- curl https://example.com  # 403 from the gateway
+basera events researcher | grep net_                # every decision, recorded
+```
+
+Tools such as curl, pip, npm, git, Python, Go and Node pick up the gateway on their own through
+the standard proxy variables. Loopback, private and link-local addresses (including cloud
+metadata) are refused even if listed.
+
 ### Call it from any language
 
 Each tool is one HTTP endpoint on the daemon's socket:
@@ -98,7 +127,7 @@ curl --unix-socket ~/.basera/run/basera.sock \
 |---|---|
 | Files | Only `/workspace` is writable. System directories are read-only, and the rest of the host (your home, the daemon's socket and state) does not exist inside. |
 | Policy | Three stacked Landlock rulesets (platform, tenant, agent). A later layer can only narrow an earlier one. |
-| Network | A private network namespace with loopback only. Allowlisted egress arrives in M3. |
+| Network | A private network namespace. The only way out is the egress gateway, which allows the hosts the policy lists and refuses internal addresses such as cloud metadata. |
 | Syscalls | `no_new_privs`, plus a seccomp filter that blocks mount, namespace, ptrace, BPF and kernel-admin calls. |
 | Resources | cgroup v2 CPU, memory and pid limits when the host delegates a cgroup. |
 | Audit | Every tool call, file write, process and denial goes in the journal (`basera events`). |

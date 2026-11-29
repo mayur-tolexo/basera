@@ -86,6 +86,7 @@ impl Agent {
             layers,
             resources: Default::default(),
             min_landlock_abi: min_abi,
+            egress_socket: None,
         };
         let id = rt
             .create(&agent_ref, workspace.path(), &spec)
