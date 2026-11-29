@@ -3,6 +3,7 @@
 pub mod error;
 pub mod kinds;
 pub mod object;
+pub mod tools;
 pub mod watch;
 
 pub use error::ApiError;

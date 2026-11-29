@@ -519,3 +519,84 @@ pub async fn events(
     }
     Ok(Json(body).into_response())
 }
+
+#[derive(Debug, Deserialize)]
+pub struct ToolPath {
+    group: String,
+    version: String,
+    plural: String,
+    name: String,
+    tool: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ToolQuery {
+    #[serde(default)]
+    stream: bool,
+}
+
+fn agents_of(
+    s: &AppState,
+    group: &str,
+    version: &str,
+    plural: &str,
+) -> Result<Arc<crate::agents::AgentManager>, ApiErr> {
+    let info = kind(s, group, version, plural)?;
+    if info.builtin != Some(Builtin::Agent) {
+        return Err(ApiErr::not_found(format!("{plural} have no tools")));
+    }
+    s.agents.clone().ok_or_else(|| {
+        ApiErr::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "runtime_unavailable",
+            "this daemon runs no sandboxes",
+        )
+    })
+}
+
+/// The tools this agent's runtime supports, with their input schemas.
+pub async fn list_tools(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ObjectPath>,
+) -> Result<Json<Value>, ApiErr> {
+    let mgr = agents_of(&s, &o.group, &o.version, &o.plural)?;
+    let info = kind(&s, &o.group, &o.version, &o.plural)?;
+    let tenant = tenant_for(&p, &info)?;
+    let store = s.store.clone();
+    let (t2, n2) = (tenant.clone(), o.name.clone());
+    let agent = blocking(move || Ok(store.get(store_key(&info, &t2, &n2))?))
+        .await?
+        .ok_or_else(|| ApiErr::not_found(format!("agent {} not found", o.name)))?;
+    let (runtime, _, _) = mgr.runtime_for(&tenant, &agent).await?;
+    let caps = runtime.capabilities();
+    let tools: Vec<_> = basera_api::tools::catalog()
+        .into_iter()
+        .filter(|t| crate::agents::tools::supported(&caps, t.needs))
+        .collect();
+    Ok(Json(json!({"tools": tools, "runtime": caps})))
+}
+
+pub async fn call_tool(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(t): Path<ToolPath>,
+    Query(q): Query<ToolQuery>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    let mgr = agents_of(&s, &t.group, &t.version, &t.plural)?;
+    let info = kind(&s, &t.group, &t.version, &t.plural)?;
+    let tenant = tenant_for(&p, &info)?;
+    let input: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiErr::bad_request(format!("body: {e}")))?
+    };
+    if q.stream && t.tool == "exec" {
+        return Ok(crate::watch::exec_stream(
+            mgr, tenant, t.name, p.name, input,
+        ));
+    }
+    let out = crate::agents::tools::call(&mgr, &tenant, &t.name, &p.name, &t.tool, input).await?;
+    Ok(Json(out).into_response())
+}

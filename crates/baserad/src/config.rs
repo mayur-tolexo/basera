@@ -13,6 +13,47 @@ pub struct Config {
     pub daemon: DaemonConfig,
     #[serde(default)]
     pub host: HostConfig,
+    #[serde(default)]
+    pub light: LightSection,
+    #[serde(default)]
+    pub agents: AgentsSection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LightSection {
+    /// The `basera-exec` helper; defaults to the one installed next to `baserad`.
+    #[serde(default)]
+    pub exec_path: Option<PathBuf>,
+    /// Use the daemon's cgroup v2 subtree for per-agent limits when the host delegates one.
+    pub cgroups: bool,
+    /// Run Light agents without resource limits when no cgroup is delegated (M2 design D4).
+    pub allow_without_cgroup: bool,
+}
+
+impl Default for LightSection {
+    fn default() -> Self {
+        Self {
+            exec_path: None,
+            cgroups: true,
+            allow_without_cgroup: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsSection {
+    /// Park an agent after this long without calls, unless its class says otherwise.
+    pub idle_timeout: String,
+}
+
+impl Default for AgentsSection {
+    fn default() -> Self {
+        Self {
+            idle_timeout: "10m".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

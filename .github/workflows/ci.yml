@@ -30,6 +30,8 @@ jobs:
       - run: cargo test --workspace
       - name: basera doctor (records what the runner supports)
         run: cargo run -q -p basera-cli -- doctor
+      - name: end to end (real daemon, real sandboxes, unprivileged)
+        run: cargo build -q -p basera-cli -p basera-exec && scripts/e2e.sh target/debug
 
   other-os:
     name: ${{ matrix.os }} (clippy, test)
