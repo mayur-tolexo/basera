@@ -861,3 +861,140 @@ async fn a_bad_stored_definition_does_not_stop_startup() {
     );
     assert_eq!(call(&app, "GET", AGENTS, None).await.0, StatusCode::OK);
 }
+
+mod remote_auth {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn send(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        let req = b
+            .body(
+                body.map(|v| Body::from(v.to_string()))
+                    .unwrap_or_else(Body::empty),
+            )
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn tokens_gate_the_remote_api_and_scope_tenants() {
+        let store = std::sync::Arc::new(basera_store::Store::open_in_memory().unwrap());
+        let local = crate::routes(
+            store.clone(),
+            Principal {
+                name: "local".into(),
+                tenant: Some(basera_core::TenantId::new("acme").unwrap()),
+                platform_admin: true,
+            },
+        )
+        .unwrap();
+        let remote = crate::routes_remote(store.clone(), None).unwrap();
+
+        // The owner, on the socket, issues a token for tenant "beta".
+        let (code, made) = send(
+            &local,
+            "POST",
+            "/tokens",
+            None,
+            Some(serde_json::json!({"name": "ci", "tenant": "beta"})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{made}");
+        let token = made["token"].as_str().unwrap().to_string();
+        assert!(token.starts_with("bsr_"));
+        assert!(
+            made.get("secretSha256").is_none(),
+            "the hash is never returned"
+        );
+
+        assert_eq!(
+            send(&remote, "GET", "/apis", None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(&remote, "GET", "/apis", Some("bsr_x_y"), None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(&remote, "GET", "/apis", Some(&token), None).await.0,
+            StatusCode::OK
+        );
+
+        // acme's agent is invisible to beta's token, and beta's lands in beta.
+        let agent = |n: &str| serde_json::json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": n}, "spec": {"class": "c"}});
+        assert!(
+            send(
+                &local,
+                "PUT",
+                "/apis/basera.dev/v1alpha1/agents/a1",
+                None,
+                Some(agent("a1"))
+            )
+            .await
+            .0
+            .is_success()
+        );
+        assert_eq!(
+            send(
+                &remote,
+                "GET",
+                "/apis/basera.dev/v1alpha1/agents/a1",
+                Some(&token),
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let (code, b1) = send(
+            &remote,
+            "PUT",
+            "/apis/basera.dev/v1alpha1/agents/b1",
+            Some(&token),
+            Some(agent("b1")),
+        )
+        .await;
+        assert!(code.is_success(), "{b1}");
+        assert_eq!(b1["metadata"]["tenant"], "beta");
+        // A tenant token can't manage tokens.
+        assert_eq!(
+            send(&remote, "GET", "/tokens", Some(&token), None).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        let id = made["id"].as_str().unwrap();
+        assert_eq!(
+            send(&local, "DELETE", &format!("/tokens/{id}"), None, None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&remote, "GET", "/apis", Some(&token), None).await.0,
+            StatusCode::UNAUTHORIZED,
+            "revoked"
+        );
+    }
+}

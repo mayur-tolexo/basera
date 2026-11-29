@@ -350,6 +350,8 @@ basera get notebooks stats -o yaml                     # status: {phase: Ready, 
 | `basera apply -f FILE`, `get KIND [NAME] [-o yaml\|json]`, `delete KIND NAME` | Manage any resource, including your own kinds |
 | `basera events NAME [--resource KIND] [-f]` | An object's journal |
 | `basera metrics [FILTER]` | The daemon's Prometheus metrics |
+| `basera token create NAME --tenant T` | Issue an API token (`list`, `revoke`) |
+| `basera --url URL --token T ...` | Any command against a remote daemon |
 | `basera api-resources` | The kinds the daemon serves |
 
 ## Configuration
@@ -371,6 +373,11 @@ owner_tenant = "me"           # the only tenant allowed on the Light tier
 cgroups = true                # use a delegated cgroup v2 subtree for per-agent limits
 allow_without_cgroup = false  # run agents without limits when no cgroup is delegated
 # exec_path = "/usr/libexec/basera-exec"   # defaults to the one next to baserad
+
+[api]
+# listen = "0.0.0.0:7878"     # network API, bearer tokens required
+# tls_cert = "/etc/basera/tls.crt"
+# tls_key = "/etc/basera/tls.key"
 
 [metrics]
 # listen = "0.0.0.0:9464"     # also serve /metrics over TCP for Prometheus

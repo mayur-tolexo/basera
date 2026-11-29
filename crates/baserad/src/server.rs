@@ -48,6 +48,10 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             })?,
         },
     );
+    if let Some(addr) = &config.api.listen {
+        let router = basera_server::routes_remote(store.clone(), Some(agents.clone()))?;
+        spawn_remote_api(addr, &config.api, router)?;
+    }
     if let Some(addr) = &config.metrics.listen {
         let router = basera_server::metrics_router(store.clone(), Some(agents.clone()))?;
         let listener = std::net::TcpListener::bind(addr)
@@ -225,6 +229,88 @@ pub async fn shutdown_signal() {
             let _ = ctrl_c.await;
         }
     }
+}
+
+/// The network API. With a certificate it speaks TLS; without one it refuses non-loopback
+/// addresses unless `allow_plaintext` says the network is protected some other way.
+fn spawn_remote_api(
+    addr: &str,
+    api: &crate::config::ApiSection,
+    router: Router,
+) -> anyhow::Result<()> {
+    let sock: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| anyhow::anyhow!("api.listen {addr:?}: {e}"))?;
+    let tls = match (&api.tls_cert, &api.tls_key) {
+        (Some(cert), Some(key)) => Some(tls_acceptor(cert, key)?),
+        (None, None) => None,
+        _ => anyhow::bail!("api.tls_cert and api.tls_key go together"),
+    };
+    if tls.is_none() && !sock.ip().is_loopback() && !api.allow_plaintext {
+        anyhow::bail!(
+            "api.listen {addr} is not a loopback address: set api.tls_cert and api.tls_key, or api.allow_plaintext = true if the network is protected otherwise"
+        );
+    }
+    let listener = std::net::TcpListener::bind(sock)
+        .map_err(|e| anyhow::anyhow!("api listener on {addr}: {e}"))?;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    tracing::info!(addr = %addr, tls = tls.is_some(), "serving the API over TCP (bearer tokens required)");
+    match tls {
+        None => {
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, router).await {
+                    tracing::warn!(error = %e, "api listener stopped");
+                }
+            });
+        }
+        Some(acceptor) => {
+            tokio::spawn(async move {
+                loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let (acceptor, router) = (acceptor.clone(), router.clone());
+                    tokio::spawn(async move {
+                        let Ok(stream) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let svc = hyper_util::service::TowerToHyperService::new(router);
+                        let _ = hyper_util::server::conn::auto::Builder::new(
+                            hyper_util::rt::TokioExecutor::new(),
+                        )
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                    });
+                }
+            });
+        }
+    }
+    Ok(())
+}
+
+fn tls_acceptor(
+    cert: &std::path::Path,
+    key: &std::path::Path,
+) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+    use anyhow::Context;
+    let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(
+        std::fs::File::open(cert).with_context(|| format!("{}", cert.display()))?,
+    ))
+    .collect::<Result<Vec<_>, _>>()
+    .with_context(|| format!("certificates in {}", cert.display()))?;
+    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
+        std::fs::File::open(key).with_context(|| format!("{}", key.display()))?,
+    ))
+    .with_context(|| format!("key in {}", key.display()))?
+    .ok_or_else(|| anyhow::anyhow!("no private key in {}", key.display()))?;
+    let cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
+    Ok(tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(cfg)))
 }
 
 #[cfg(test)]

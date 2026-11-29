@@ -297,3 +297,21 @@ variable.
   `dist/grafana/basera-dashboard.json`) and Jaeger with one `docker compose up`. All four were
   verified: the target is up, tool counts are visible, the dashboard is provisioned, and Jaeger
   shows `tool_call` spans with tool and outcome.
+
+## ADR-029 Remote access: bearer tokens, a TCP API with TLS, quotas (2026-11-29)
+- **Tokens** are `bsr_<id>_<secret>`. Only a SHA-256 of the secret is stored, compared in constant
+  time. Each token carries a tenant, an optional platform-admin flag and an optional expiry.
+  Platform admins create, list and revoke them (`POST/GET/DELETE /tokens`, `basera token`); the
+  token is shown once.
+- **The TCP API** (`[api] listen`) serves the same routes as the socket, behind a bearer-token
+  layer that sets the principal. With `tls_cert` and `tls_key` it speaks TLS: rustls with the
+  pure-Rust ring provider, so static musl builds keep working. Without TLS, it refuses
+  non-loopback addresses unless `allow_plaintext = true` says the network is protected otherwise
+  (a service mesh, for example).
+- **The CLI** takes `--url`, `--token` and `--ca` (or `BASERA_URL`, `BASERA_TOKEN`, `BASERA_CA`)
+  and speaks to a remote daemon. Every command works remotely, `basera mcp` included.
+- **Quotas.** A tenant's `Quota` named `default` caps `maxAgents` (checked at creation; updates
+  always pass) and `maxRunning` (checked when a sandbox starts). Only platform admins write
+  quotas. Two concurrent creates can briefly exceed `maxAgents` by one; the count isn't locked.
+- **Tenancy** comes from the token. Access-control runtimes (Light) still serve only
+  `host.owner_tenant`, so other tenants' tokens are for the gvisor runtime.

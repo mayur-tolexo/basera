@@ -25,7 +25,15 @@ refuses() { # refuses NAME COMMAND...: succeeds when the command fails
   if "$@" >/dev/null 2>&1; then echo "  FAIL  $name (was allowed)"; fail=$((fail + 1)); else echo "  ok    $name"; pass=$((pass + 1)); fi
 }
 
-"$basera" up --allow-without-cgroup >"$HOME/up.log" 2>&1 &
+# The network API, with TLS when openssl can make a self-signed certificate.
+api_url=http://127.0.0.1:17878
+if command -v openssl >/dev/null 2>&1 \
+  && openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE \
+       -keyout "$HOME/tls.key" -out "$HOME/tls.crt" >/dev/null 2>&1; then
+  export BASERA_API__TLS_CERT="$HOME/tls.crt" BASERA_API__TLS_KEY="$HOME/tls.key"
+  api_url=https://localhost:17878
+fi
+BASERA_API__LISTEN=127.0.0.1:17878 "$basera" up --allow-without-cgroup >"$HOME/up.log" 2>&1 &
 daemon=$!
 trap 'kill $daemon 2>/dev/null || true' EXIT
 for _ in $(seq 100); do [[ -S "$BASERA_SOCKET" ]] && break; sleep 0.1; done
@@ -146,6 +154,21 @@ YAML
   check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
 fi
+
+echo "== remote API with tokens ($api_url)"
+remote=(--url "$api_url")
+[[ -n "${BASERA_API__TLS_CERT:-}" ]] && remote+=(--ca "$BASERA_API__TLS_CERT")
+owner=$("$basera" get agentclasses default -o json | python3 -c "import json,sys; print(json.load(sys.stdin)['metadata']['tenant'])")
+refuses "no token, no access"    "$basera" "${remote[@]}" get agents
+token=$("$basera" token create e2e --tenant "$owner" 2>/dev/null)
+check   "token works remotely"   "remote-ok"   env BASERA_TOKEN="$token" "$basera" "${remote[@]}" exec demo -- echo remote-ok
+mcp_remote=$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exec","arguments":{"program":"echo","args":["via remote mcp"]}}}' \
+  | BASERA_TOKEN="$token" "$basera" "${remote[@]}" mcp --agent demo)
+check   "remote MCP"             "via remote mcp" echo "$mcp_remote"
+"$basera" token revoke "$("$basera" token list | awk '$2 == "e2e" {print $1}')" >/dev/null
+refuses "revoked token refused"  env BASERA_TOKEN="$token" "$basera" "${remote[@]}" get agents
 
 echo "== observability"
 check "metrics: tool calls"     'basera_tool_calls_total{tool="exec",outcome="ok"}' "$basera" metrics tool_calls

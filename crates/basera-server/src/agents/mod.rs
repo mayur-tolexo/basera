@@ -664,6 +664,25 @@ impl AgentManager {
                 ),
             ));
         }
+        if let Some(max) = crate::handlers::quota(&self.store, tenant)
+            .await?
+            .and_then(|q| q.max_running)
+        {
+            let running = self
+                .live
+                .lock()
+                .map(|l| l.values().filter(|a| a.tenant == tenant).count())
+                .unwrap_or(0);
+            if running >= max as usize {
+                return Err(ApiErr::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "quota_exceeded",
+                    format!(
+                        "tenant {tenant} already has {running} agents running; its quota allows {max}"
+                    ),
+                ));
+            }
+        }
         let tenant_layer: PolicyLayer = match self.get(tenant, "Policy", "default").await? {
             Some(p) => serde_json::from_value::<PolicySpec>(p.spec)
                 .map_err(ApiErr::internal)?

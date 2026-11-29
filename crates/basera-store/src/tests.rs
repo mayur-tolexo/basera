@@ -317,3 +317,33 @@ fn file_store_reads_its_own_writes_and_batches_appends() {
         201
     );
 }
+
+#[test]
+fn tokens_round_trip_and_revoke() {
+    let s = Store::open_in_memory().unwrap();
+    let t = TokenRecord {
+        id: "abc".into(),
+        name: "ci".into(),
+        tenant: "acme".into(),
+        platform_admin: false,
+        secret_sha256: "deadbeef".into(),
+        created_at: Utc::now(),
+        expires_at: None,
+        revoked_at: None,
+    };
+    s.create_token(&t).unwrap();
+    let got = s.token("abc").unwrap().unwrap();
+    assert_eq!(
+        (
+            got.tenant.as_str(),
+            got.secret_sha256.as_str(),
+            got.revoked_at
+        ),
+        ("acme", "deadbeef", None)
+    );
+    assert_eq!(s.tokens().unwrap().len(), 1);
+    assert!(s.revoke_token("abc").unwrap());
+    assert!(!s.revoke_token("abc").unwrap(), "already revoked");
+    assert!(s.token("abc").unwrap().unwrap().revoked_at.is_some());
+    assert!(s.token("nope").unwrap().is_none());
+}
