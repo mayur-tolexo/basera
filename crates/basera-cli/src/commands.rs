@@ -323,3 +323,68 @@ async fn events(
     })
     .await
 }
+
+pub async fn token(client: &Client, action: crate::TokenAction) -> Result<()> {
+    use crate::TokenAction;
+    match action {
+        TokenAction::Create {
+            name,
+            tenant,
+            admin,
+            ttl,
+        } => {
+            let ttl_seconds = ttl
+                .as_deref()
+                .map(|t| {
+                    let (n, unit) = t.split_at(t.len().saturating_sub(1));
+                    let mult = match unit {
+                        "d" => 86_400,
+                        "h" => 3_600,
+                        "m" => 60,
+                        "s" => 1,
+                        _ => anyhow::bail!("--ttl takes a number and d, h, m or s, e.g. 30d"),
+                    };
+                    Ok(n.parse::<i64>()? * mult)
+                })
+                .transpose()?;
+            let body = serde_json::json!({"name": name, "tenant": tenant, "platformAdmin": admin, "ttlSeconds": ttl_seconds});
+            let (_, v) = client.json(Method::POST, "/tokens", Some(&body)).await?;
+            eprintln!(
+                "token {} for tenant {} (shown once; store it now):",
+                v["name"].as_str().unwrap_or(""),
+                v["tenant"].as_str().unwrap_or("")
+            );
+            println!("{}", v["token"].as_str().unwrap_or(""));
+        }
+        TokenAction::List => {
+            let (_, v) = client.json(Method::GET, "/tokens", None).await?;
+            println!(
+                "{:<14} {:<20} {:<16} {:<6} {:<8} CREATED",
+                "ID", "NAME", "TENANT", "ADMIN", "STATE"
+            );
+            for t in v["items"].as_array().cloned().unwrap_or_default() {
+                let state = if !t["revokedAt"].is_null() {
+                    "revoked"
+                } else {
+                    "active"
+                };
+                println!(
+                    "{:<14} {:<20} {:<16} {:<6} {:<8} {}",
+                    t["id"].as_str().unwrap_or(""),
+                    t["name"].as_str().unwrap_or(""),
+                    t["tenant"].as_str().unwrap_or(""),
+                    t["platformAdmin"].as_bool().unwrap_or(false),
+                    state,
+                    t["createdAt"].as_str().unwrap_or("")
+                );
+            }
+        }
+        TokenAction::Revoke { id } => {
+            client
+                .json(Method::DELETE, &format!("/tokens/{id}"), None)
+                .await?;
+            println!("revoked {id}");
+        }
+    }
+    Ok(())
+}

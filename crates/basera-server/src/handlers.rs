@@ -250,6 +250,16 @@ pub async fn put_one(
         ));
     }
 
+    if info.builtin == Some(Builtin::Quota) && !p.platform_admin {
+        return Err(ApiErr::forbidden(
+            "forbidden",
+            "quotas are set by a platform admin",
+        ));
+    }
+    if info.builtin == Some(Builtin::Agent) {
+        check_agent_quota(&s.store, &tenant, &o.name).await?;
+    }
+
     let mut new_kind = None;
     let initial_status = match info.builtin {
         Some(Builtin::Agent) => json!({"phase": Phase::Created}),
@@ -599,4 +609,52 @@ pub async fn call_tool(
     }
     let out = crate::agents::tools::call(&mgr, &tenant, &t.name, &p.name, &t.tool, input).await?;
     Ok(Json(out).into_response())
+}
+
+/// A tenant's `default` Quota, if it has one.
+pub async fn quota(
+    store: &Arc<Store>,
+    tenant: &str,
+) -> Result<Option<basera_api::QuotaSpec>, ApiErr> {
+    let (store, t) = (store.clone(), tenant.to_owned());
+    let q = blocking(move || {
+        Ok(store.get(basera_store::Key {
+            tenant: &t,
+            group: basera_api::GROUP,
+            kind: "Quota",
+            name: "default",
+        })?)
+    })
+    .await?;
+    q.map(|o| serde_json::from_value(o.spec).map_err(ApiErr::internal))
+        .transpose()
+}
+
+/// Refuses a new agent past the tenant's `maxAgents`. Updates to existing agents always pass.
+async fn check_agent_quota(store: &Arc<Store>, tenant: &str, name: &str) -> Result<(), ApiErr> {
+    let Some(max) = quota(store, tenant).await?.and_then(|q| q.max_agents) else {
+        return Ok(());
+    };
+    let (st, t, n) = (store.clone(), tenant.to_owned(), name.to_owned());
+    let (exists, count) = blocking(move || {
+        let exists = st
+            .get(basera_store::Key {
+                tenant: &t,
+                group: basera_api::GROUP,
+                kind: "Agent",
+                name: &n,
+            })?
+            .is_some();
+        let (all, _) = st.list_all(&t, basera_api::GROUP, "Agent")?;
+        Ok((exists, all.len()))
+    })
+    .await?;
+    if !exists && count >= max as usize {
+        return Err(ApiErr::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota_exceeded",
+            format!("tenant {tenant} already has {count} agents; its quota allows {max}"),
+        ));
+    }
+    Ok(())
 }

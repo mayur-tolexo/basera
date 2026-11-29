@@ -90,6 +90,41 @@ runsc = "/usr/local/bin/runsc"
 `basera get runtimeclasses gvisor -o yaml` shows the tier's capabilities on this host, or why it
 is unavailable.
 
+## Remote access
+
+The daemon listens on its private socket. To let other machines, CI or a Kubernetes service reach
+it, add a TCP listener and give each caller a token:
+
+```toml
+[api]
+listen = "0.0.0.0:7878"
+tls_cert = "/etc/basera/tls.crt"     # PEM chain; without TLS only loopback is accepted
+tls_key  = "/etc/basera/tls.key"     # (or allow_plaintext = true behind a mesh that encrypts)
+```
+
+```sh
+basera token create ci --tenant acme --ttl 30d      # on the host, as the owner; printed once
+export BASERA_URL=https://basera.example.com:7878 BASERA_TOKEN=bsr_...
+basera exec demo -- uname -a                        # from anywhere
+claude mcp add basera -- basera mcp --agent ci-sandbox
+```
+
+| | |
+|---|---|
+| `basera token create NAME --tenant T [--admin] [--ttl 30d]` | Issue a token |
+| `basera token list` | All tokens, without secrets |
+| `basera token revoke ID` | Takes effect on the next request |
+| `--ca FILE` / `BASERA_CA` | Trust a private CA or a self-signed certificate. It must be an end-entity certificate (`basicConstraints=CA:FALSE`), not a CA. |
+
+Per-tenant limits, set by a platform admin:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: Quota
+metadata: {name: default}
+spec: {maxAgents: 100, maxRunning: 20}
+```
+
 ## Container image
 
 ```sh
@@ -129,6 +164,67 @@ USER basera
 **Limits in a container.** Give the container its own cgroup namespace (Docker does this by
 default with cgroup v2). Limits then work when the container's cgroup is writable by the daemon
 user. Otherwise agents run without limits (`--allow-without-cgroup` is the image default).
+
+## Kubernetes
+
+The Helm chart in `deploy/helm/basera` runs one Basera node: a StatefulSet with one pod, a
+persistent volume for agents, workspaces and the journal, and a Service for the API and metrics.
+
+```sh
+helm install basera deploy/helm/basera                       # Light, single tenant
+helm install basera deploy/helm/basera --set runtime=gvisor  # gVisor, multi-tenant
+kubectl exec basera-0 -- basera exec demo -- uname -a
+```
+
+Measured on kind (Kubernetes 1.35, arm64, image already on the node): **5.3 s** from
+`helm install` to the first command's output with Light, and **4.2 s** with gVisor. Inside the pod,
+`basera bench` gives the same numbers as on a host (see [PERFORMANCE.md](PERFORMANCE.md#on-kubernetes)).
+
+**From your machine.** The chart creates an admin token in a Secret (`basera-admin`). It keeps
+that token across upgrades, and the daemon registers it at start.
+
+```sh
+kubectl port-forward svc/basera 7878 &
+export BASERA_URL=http://localhost:7878
+export BASERA_TOKEN=$(kubectl get secret basera-admin -o jsonpath='{.data.token}' | base64 -d)
+basera exec demo -- uname -a
+basera token create ci --tenant default --ttl 30d       # a narrower token for CI or an app
+```
+
+Inside the cluster, apps call `http://basera.<namespace>:7878` with a token. Set
+`api.tlsSecretName` to a `kubernetes.io/tls` Secret to serve TLS. Without it the API is plaintext,
+so keep it behind a mesh that encrypts, or a NetworkPolicy.
+
+**Observability.**
+- **Prometheus:** pods carry `prometheus.io/scrape` annotations. With the Prometheus Operator,
+  set `metrics.serviceMonitor.enabled=true`.
+- **Grafana:** import `dist/grafana/basera-dashboard.json`.
+- **Traces:** set `tracing.otlpEndpoint` to your collector.
+
+**Values worth knowing.**
+
+| Value | Default | |
+|---|---|---|
+| `runtime` | `light` | `light` (single tenant, fastest) or `gvisor` (tenant boundary, suspend keeps memory) |
+| `security` | `privileged` | `unconfined`: Light without privileges, on Kubernetes 1.33+ with user namespaces (see below) |
+| `tenant` | `default` | The tenant that owns the installation |
+| `agents.idleTimeout`, `agents.suspendAfter` | `1m`, `1h` | When idle agents freeze, then suspend |
+| `persistence.size`, `persistence.storageClassName` | `10Gi`, cluster default | The volume for agents and journals |
+| `api.tlsSecretName`, `api.adminTokenSecretName` | | Bring your own TLS certificate or admin token |
+| `resources`, `nodeSelector`, `tolerations`, `affinity` | | Usual pod placement and sizing |
+
+**Why privileged.** Sandboxes create user namespaces, mount a root and mount a fresh `/proc`.
+Kubernetes' defaults block all three, exactly as Docker's do (see the container image section).
+- **Light:** `security=unconfined` (experimental) grants this without privileges. It sets
+  seccomp and AppArmor to `Unconfined`, `procMount: Unmasked`, and `hostUsers: false`, so the pod
+  runs in its own user namespace. It needs Kubernetes 1.33 or newer and nodes that support user
+  namespaces. It is not verified yet: kind can't start pods with `hostUsers: false`.
+- **gVisor:** `runsc` runs as root and always uses a privileged pod.
+
+**What it is and isn't.** One pod is one Basera node, with the capacity and density in
+[PERFORMANCE.md](PERFORMANCE.md). Running more agents means more releases, one per node or per
+team. A router that spreads agents across many nodes, with shared storage for resources and
+checkpoints, is milestone M8b in the [plan](PLAN.md).
 
 ## Release artifacts
 

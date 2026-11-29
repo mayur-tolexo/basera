@@ -44,14 +44,18 @@ flowchart LR
 
 ## 1. Call the API from any language
 
-The daemon speaks plain HTTP and JSON on a Unix socket, so any language with an HTTP client
-works. There is no SDK to install.
+The daemon speaks plain HTTP and JSON, so any language with an HTTP client works. There is no
+SDK to install.
 
-| Where | Socket |
+| Where | Address |
 |---|---|
-| `basera up` | `~/.basera/run/basera.sock` |
-| A system daemon | `/run/basera/basera.sock` |
+| `basera up` | Unix socket `~/.basera/run/basera.sock` |
+| A system daemon | Unix socket `/run/basera/basera.sock` |
 | Override | `$BASERA_SOCKET` |
+| Remote: another host, or the Helm chart's Service | `$BASERA_URL` (TCP, TLS optional), with `Authorization: Bearer $BASERA_TOKEN` |
+
+The routes are the same either way. Remote calls carry a token from `basera token create`, and
+the token decides the tenant.
 
 ```sh
 S=~/.basera/run/basera.sock
@@ -72,9 +76,11 @@ Ready-made clients using only the standard library:
 | Python 3.8+ | [`examples/python/basera_client.py`](../examples/python/basera_client.py) |
 | Node 18+ | [`examples/node/basera-client.mjs`](../examples/node/basera-client.mjs) |
 
+Both read `BASERA_URL`, `BASERA_TOKEN` and `BASERA_CA` when set, and the socket otherwise.
+
 ```python
 from basera_client import Basera
-b = Basera()
+b = Basera()                      # or Basera(url="https://basera.example.com:7878", token="bsr_...")
 b.agent("demo")
 b.tool("demo", "fs_write", path="hello.rs", content='fn main() { println!("hi"); }')
 print(b.exec("demo", "sh", "-c", "rustc hello.rs && ./hello")["stdout"])

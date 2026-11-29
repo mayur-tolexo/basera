@@ -29,7 +29,12 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 scripts/linux-test.sh   # if you are not on Linux
+scripts/e2e.sh target/debug   # a real daemon: languages, isolation, egress, MCP, journal
 ```
+
+If you change the Helm chart, the Dockerfile or anything the daemon reads at start, also run
+`scripts/k8s-smoke.sh` (and `RUNTIME=gvisor scripts/k8s-smoke.sh`). It needs docker, kind, helm
+and kubectl, and CI runs it for both runtimes.
 
 ## Pull requests
 

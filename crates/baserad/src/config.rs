@@ -20,9 +20,34 @@ pub struct Config {
     #[serde(default)]
     pub gvisor: GvisorSection,
     #[serde(default)]
+    pub api: ApiSection,
+    #[serde(default)]
     pub metrics: MetricsSection,
     #[serde(default)]
     pub tracing: TracingSection,
+}
+
+/// The network API: every request needs a bearer token (`basera token create`). Off unless
+/// `listen` is set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiSection {
+    /// For example `0.0.0.0:7878`.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// PEM certificate chain and key; with both set, the API speaks TLS.
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    /// Serve plaintext on a non-loopback address (for example behind a service mesh that
+    /// encrypts). Without TLS and without this, only loopback addresses are accepted.
+    #[serde(default)]
+    pub allow_plaintext: bool,
+    /// A file holding a token (`bsr_<id>_<secret>`) to register as an admin token for the
+    /// owner tenant at startup: how a Kubernetes Secret bootstraps access to a fresh install.
+    #[serde(default)]
+    pub admin_token_file: Option<PathBuf>,
 }
 
 /// Prometheus metrics. They are always served on the control socket at `/metrics`; `listen`

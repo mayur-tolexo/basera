@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde.workspace = true
 basera-api.workspace = true
 chrono.workspace = true
 rusqlite.workspace = true

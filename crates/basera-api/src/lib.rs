@@ -8,8 +8,8 @@ pub mod watch;
 
 pub use error::ApiError;
 pub use kinds::{
-    AgentClassSpec, AgentSpec, AgentStatus, ApiResource, PolicySpec, ResourceDefinitionSpec,
-    ResourceDefinitionVersion, Resources, RuntimeClassSpec, Scope,
+    AgentClassSpec, AgentSpec, AgentStatus, ApiResource, PolicySpec, QuotaSpec,
+    ResourceDefinitionSpec, ResourceDefinitionVersion, Resources, RuntimeClassSpec, Scope,
 };
 pub use object::{Object, ObjectMeta};
 pub use watch::{JournalEvent, WatchEvent, WatchEventType};

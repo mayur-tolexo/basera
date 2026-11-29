@@ -28,6 +28,15 @@ struct Cli {
     /// otherwise ~/.basera/run/basera.sock (where `basera up` listens).
     #[arg(long, global = true, env = "BASERA_SOCKET")]
     socket: Option<PathBuf>,
+    /// A remote daemon's API, e.g. https://basera.example.com:7878, instead of the socket.
+    #[arg(long, global = true, env = "BASERA_URL")]
+    url: Option<String>,
+    /// Bearer token for --url (from `basera token create`).
+    #[arg(long, global = true, env = "BASERA_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+    /// Extra CA certificate (PEM) to trust for --url, e.g. a self-signed daemon certificate.
+    #[arg(long, global = true, env = "BASERA_CA")]
+    ca: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -148,6 +157,11 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Manage API tokens for remote callers (platform admins).
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
     /// Print the daemon's Prometheus metrics (the same text `GET /metrics` serves).
     Metrics {
         /// Only lines whose metric name contains this text.
@@ -187,6 +201,27 @@ pub enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum TokenAction {
+    /// Create a token; it is printed once and never shown again.
+    Create {
+        name: String,
+        /// Tenant the token acts as.
+        #[arg(long)]
+        tenant: String,
+        /// Also allow platform-admin actions (RuntimeClasses, quotas, tokens).
+        #[arg(long)]
+        admin: bool,
+        /// Lifetime, e.g. 30d, 12h; never expires when unset.
+        #[arg(long)]
+        ttl: Option<String>,
+    },
+    List,
+    Revoke {
+        id: String,
+    },
+}
+
 /// `/run/basera/basera.sock` for a system daemon, else the per-user one `basera up` uses.
 pub fn default_socket() -> PathBuf {
     let system = PathBuf::from("/run/basera/basera.sock");
@@ -220,14 +255,15 @@ fn main() -> anyhow::Result<()> {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            let code = rt.block_on(dispatch(socket, other))?;
+            let remote = cli.url.map(|u| (u, cli.token, cli.ca));
+            let code = rt.block_on(dispatch(socket, remote, other))?;
             // Shut down before exiting so the exit code is the program's, not a panic's.
             drop(rt);
             std::process::exit(code)
         }
         #[cfg(not(unix))]
         _ => {
-            let _ = socket;
+            let _ = (socket, cli.url, cli.token, cli.ca);
             anyhow::bail!(
                 "only `basera doctor` is available on this platform; run Basera in WSL2 or Docker"
             )
@@ -236,8 +272,15 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-async fn dispatch(socket: PathBuf, cmd: Command) -> anyhow::Result<i32> {
-    let client = client::Client::new(socket.clone());
+async fn dispatch(
+    socket: PathBuf,
+    remote: Option<(String, Option<String>, Option<PathBuf>)>,
+    cmd: Command,
+) -> anyhow::Result<i32> {
+    let client = match &remote {
+        Some((url, token, ca)) => client::Client::remote(url, token.clone(), ca.as_deref())?,
+        None => client::Client::new(socket.clone()),
+    };
     match cmd {
         Command::Up {
             tenant,
@@ -287,6 +330,7 @@ async fn dispatch(socket: PathBuf, cmd: Command) -> anyhow::Result<i32> {
             .await
             .map(|_| 0),
         Command::Mcp { agent } => mcp::serve(client, agent).await.map(|_| 0),
+        Command::Token { action } => commands::token(&client, action).await.map(|_| 0),
         Command::Metrics { filter } => {
             use http_body_util::BodyExt;
             let resp = client.send(hyper::Method::GET, "/metrics", None).await?;
