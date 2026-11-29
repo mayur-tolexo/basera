@@ -141,7 +141,40 @@ fn exec_spec(
 }
 
 /// Journals the call, runs it, journals the result.
+/// Calls a tool, recording its latency and outcome in the metrics.
+#[tracing::instrument(name = "tool_call", skip(mgr, input), fields(outcome))]
 pub async fn call(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    principal: &str,
+    tool: &str,
+    input: Value,
+) -> Result<Value, ApiErr> {
+    let started = std::time::Instant::now();
+    let result = call_inner(mgr, tenant, name, principal, tool, input).await;
+    tracing::Span::current().record("outcome", outcome(&result));
+    crate::metrics::get().tool(tool, outcome(&result), started.elapsed());
+    result
+}
+
+fn outcome(r: &Result<Value, ApiErr>) -> &str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => &e.1.code,
+    }
+}
+
+fn denied(layer: &str) {
+    crate::metrics::get()
+        .policy_denials
+        .get_or_create(&crate::metrics::LayerLabels {
+            layer: layer.into(),
+        })
+        .inc();
+}
+
+async fn call_inner(
     mgr: &Arc<AgentManager>,
     tenant: &str,
     name: &str,
@@ -172,6 +205,7 @@ pub async fn call(
     if let Err(e) = &result
         && e.1.code == "outside_workspace"
     {
+        denied("workspace");
         mgr.journal(
             &live,
             "policy_denied",
@@ -190,6 +224,20 @@ pub async fn call(
 
 /// `exec` with output streamed to `sink` as it arrives.
 pub async fn exec_stream(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    principal: &str,
+    input: Value,
+    sink: mpsc::Sender<Chunk>,
+) -> Result<Value, ApiErr> {
+    let started = std::time::Instant::now();
+    let result = exec_stream_inner(mgr, tenant, name, principal, input, sink).await;
+    crate::metrics::get().tool("exec", outcome(&result), started.elapsed());
+    result
+}
+
+async fn exec_stream_inner(
     mgr: &Arc<AgentManager>,
     tenant: &str,
     name: &str,
@@ -276,6 +324,7 @@ async fn check_fs(
         return Ok(());
     }
     let layer = basera_policy::denied_by(&live.layers, &p, want).unwrap_or("policy");
+    denied(layer);
     let action = if want.contains(Access::WRITE) {
         "write"
     } else {
@@ -356,6 +405,7 @@ async fn dispatch(
             }
             if let Some(f) = &out.setup_failure {
                 if f.is_denial() {
+                    denied("sandbox");
                     mgr.journal(live, "policy_denied", principal, json!({"tool": tool, "program": program, "stage": f.stage, "errno": f.errno})).await;
                     return Err(ApiErr::forbidden(
                         "policy_denied",

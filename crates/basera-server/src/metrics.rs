@@ -1,0 +1,275 @@
+//! Prometheus metrics. One registry for the daemon; `GET /metrics` serves it in the OpenMetrics
+//! text format. Labels are low-cardinality by design: tools, outcomes, runtimes and phases,
+//! never agent names or tenants (those belong in the journal and in traces).
+
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prometheus_client::registry::Registry;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ToolLabels {
+    pub tool: String,
+    /// `ok`, or the error code (`policy_denied`, `exec_failed`, ...).
+    pub outcome: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ToolName {
+    pub tool: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct StartLabels {
+    pub runtime: String,
+    /// `create`, `restore` or `thaw`.
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct RuntimeLabel {
+    pub runtime: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct PhaseLabels {
+    pub phase: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct TransitionLabels {
+    pub to: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct EgressLabels {
+    pub allowed: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct LayerLabels {
+    pub layer: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct HttpLabels {
+    pub method: String,
+    /// The matched route template, e.g. `/apis/{group}/{version}/{plural}/{name}/tools/{tool}`.
+    pub route: String,
+    pub status: u16,
+}
+
+type Hist<L> = Family<L, Histogram, fn() -> Histogram>;
+
+fn latency() -> Histogram {
+    // 0.1 ms to ~52 s.
+    Histogram::new(exponential_buckets(0.0001, 2.0, 20))
+}
+
+fn batch() -> Histogram {
+    Histogram::new(exponential_buckets(1.0, 2.0, 10))
+}
+
+#[derive(Debug)]
+pub struct Metrics {
+    registry: Registry,
+    pub tool_calls: Family<ToolLabels, Counter>,
+    pub tool_duration: Hist<ToolName>,
+    pub sandbox_start: Hist<StartLabels>,
+    pub sandbox_start_failures: Family<RuntimeLabel, Counter>,
+    pub checkpoint_duration: Hist<RuntimeLabel>,
+    pub transitions: Family<TransitionLabels, Counter>,
+    pub agents: Family<PhaseLabels, Gauge>,
+    pub live_agents: Family<RuntimeLabel, Gauge>,
+    pub egress: Family<EgressLabels, Counter>,
+    pub policy_denials: Family<LayerLabels, Counter>,
+    pub journal_batch: Histogram,
+    pub journal_commit: Histogram,
+    pub http_requests: Family<HttpLabels, Counter>,
+    pub http_duration: Hist<RuntimeLabel>,
+    pub process_rss: Gauge,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        let mut registry = Registry::with_prefix("basera");
+        let m = Self {
+            tool_calls: Family::default(),
+            tool_duration: Family::new_with_constructor(latency),
+            sandbox_start: Family::new_with_constructor(latency),
+            sandbox_start_failures: Family::default(),
+            checkpoint_duration: Family::new_with_constructor(latency),
+            transitions: Family::default(),
+            agents: Family::default(),
+            live_agents: Family::default(),
+            egress: Family::default(),
+            policy_denials: Family::default(),
+            journal_batch: batch(),
+            journal_commit: latency(),
+            http_requests: Family::default(),
+            http_duration: Family::new_with_constructor(latency),
+            process_rss: Gauge::default(),
+            registry: Registry::default(),
+        };
+        let r = &mut registry;
+        r.register(
+            "tool_calls",
+            "Tool calls by tool and outcome",
+            m.tool_calls.clone(),
+        );
+        r.register(
+            "tool_call_duration_seconds",
+            "Tool call latency, as the caller sees it",
+            m.tool_duration.clone(),
+        );
+        r.register(
+            "sandbox_start_duration_seconds",
+            "Time to create, restore or thaw a sandbox",
+            m.sandbox_start.clone(),
+        );
+        r.register(
+            "sandbox_start_failures",
+            "Sandboxes that failed to start",
+            m.sandbox_start_failures.clone(),
+        );
+        r.register(
+            "checkpoint_duration_seconds",
+            "Time to checkpoint a sandbox on suspend",
+            m.checkpoint_duration.clone(),
+        );
+        r.register(
+            "agent_transitions",
+            "Agent phase changes by target phase and reason",
+            m.transitions.clone(),
+        );
+        r.register("agents", "Agents by phase", m.agents.clone());
+        r.register(
+            "live_agents",
+            "Agents with a sandbox (running or frozen) by runtime",
+            m.live_agents.clone(),
+        );
+        r.register(
+            "egress_decisions",
+            "Egress gateway decisions",
+            m.egress.clone(),
+        );
+        r.register(
+            "policy_denials",
+            "Denials Basera observed, by the layer that refused",
+            m.policy_denials.clone(),
+        );
+        r.register(
+            "journal_batch_size",
+            "Writes per journal group commit",
+            m.journal_batch.clone(),
+        );
+        r.register(
+            "journal_commit_duration_seconds",
+            "Time to commit one journal batch (fsync included)",
+            m.journal_commit.clone(),
+        );
+        r.register(
+            "http_requests",
+            "API requests by method, route and status",
+            m.http_requests.clone(),
+        );
+        r.register(
+            "http_request_duration_seconds",
+            "API request latency by route",
+            m.http_duration.clone(),
+        );
+        r.register(
+            "process_resident_memory_bytes",
+            "Daemon resident memory",
+            m.process_rss.clone(),
+        );
+        Self { registry, ..m }
+    }
+
+    pub fn encode(&self) -> String {
+        self.process_rss.set(rss_bytes());
+        let mut out = String::new();
+        let _ = prometheus_client::encoding::text::encode(&mut out, &self.registry);
+        out
+    }
+
+    pub fn tool(&self, tool: &str, outcome: &str, took: Duration) {
+        self.tool_calls
+            .get_or_create(&ToolLabels {
+                tool: tool.into(),
+                outcome: outcome.into(),
+            })
+            .inc();
+        self.tool_duration
+            .get_or_create(&ToolName { tool: tool.into() })
+            .observe(took.as_secs_f64());
+    }
+
+    pub fn start(&self, runtime: &str, kind: &str, took: Duration) {
+        self.sandbox_start
+            .get_or_create(&StartLabels {
+                runtime: runtime.into(),
+                kind: kind.into(),
+            })
+            .observe(took.as_secs_f64());
+    }
+
+    pub fn transition(&self, to: &str, reason: &str) {
+        self.transitions
+            .get_or_create(&TransitionLabels {
+                to: to.into(),
+                reason: reason.into(),
+            })
+            .inc();
+    }
+}
+
+fn rss_bytes() -> i64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .map(str::to_owned)
+        })
+        .and_then(|l| {
+            l.split_whitespace()
+                .nth(1)
+                .and_then(|k| k.parse::<i64>().ok())
+        })
+        .map(|kib| kib * 1024)
+        .unwrap_or(0)
+}
+
+/// The daemon's metrics.
+pub fn get() -> &'static Metrics {
+    static M: OnceLock<Metrics> = OnceLock::new();
+    M.get_or_init(Metrics::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_with_prefix_and_labels() {
+        let m = get();
+        m.tool("exec", "ok", Duration::from_millis(2));
+        m.start("light", "create", Duration::from_millis(5));
+        let text = m.encode();
+        assert!(
+            text.contains("basera_tool_calls_total{tool=\"exec\",outcome=\"ok\"}"),
+            "{text}"
+        );
+        assert!(text.contains("basera_tool_call_duration_seconds_bucket"));
+        assert!(text.contains(
+            "basera_sandbox_start_duration_seconds_count{runtime=\"light\",kind=\"create\"}"
+        ));
+        assert!(text.ends_with("# EOF\n"));
+    }
+}

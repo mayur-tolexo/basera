@@ -14,7 +14,11 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let config = Config::load(args.config.as_deref())?;
-    baserad::logging::init(&config.daemon.log_level, config.daemon.log_format)?;
+    baserad::logging::init_with_traces(
+        &config.daemon.log_level,
+        config.daemon.log_format,
+        config.tracing.otlp_endpoint.as_deref(),
+    )?;
 
     let report = tokio::task::spawn_blocking(baserad::host::report).await?;
     tracing::info!(os = %report.os, kernel = %report.kernel, arch = %report.arch, "starting baserad");

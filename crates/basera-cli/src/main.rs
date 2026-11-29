@@ -148,6 +148,11 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the daemon's Prometheus metrics (the same text `GET /metrics` serves).
+    Metrics {
+        /// Only lines whose metric name contains this text.
+        filter: Option<String>,
+    },
     /// List the kinds the daemon serves.
     ApiResources,
     /// Create or update objects from a YAML file (`-` for stdin); documents are separated by `---`.
@@ -282,6 +287,17 @@ async fn dispatch(socket: PathBuf, cmd: Command) -> anyhow::Result<i32> {
             .await
             .map(|_| 0),
         Command::Mcp { agent } => mcp::serve(client, agent).await.map(|_| 0),
+        Command::Metrics { filter } => {
+            use http_body_util::BodyExt;
+            let resp = client.send(hyper::Method::GET, "/metrics", None).await?;
+            let body = resp.into_body().collect().await?.to_bytes();
+            for line in String::from_utf8_lossy(&body).lines() {
+                if filter.as_deref().is_none_or(|f| line.contains(f)) {
+                    println!("{line}");
+                }
+            }
+            Ok(0)
+        }
         Command::Bench {
             runtime,
             samples,

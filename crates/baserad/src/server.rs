@@ -48,6 +48,19 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             })?,
         },
     );
+    if let Some(addr) = &config.metrics.listen {
+        let router = basera_server::metrics_router(store.clone(), Some(agents.clone()))?;
+        let listener = std::net::TcpListener::bind(addr)
+            .map_err(|e| anyhow::anyhow!("metrics listener on {addr}: {e}"))?;
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        tracing::info!(addr = %addr, "serving /metrics over TCP");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, router).await {
+                tracing::warn!(error = %e, "metrics listener stopped");
+            }
+        });
+    }
     let recovering = agents.clone();
     tokio::spawn(async move { recovering.recover().await });
     agents.run_background();

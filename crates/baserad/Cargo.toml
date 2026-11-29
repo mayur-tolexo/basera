@@ -22,6 +22,10 @@ basera-platform.workspace = true
 basera-server.workspace = true
 basera-store.workspace = true
 anyhow.workspace = true
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
+tracing-opentelemetry = "0.34"
 async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true

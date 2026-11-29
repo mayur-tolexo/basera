@@ -280,3 +280,20 @@ Measured end to end with `basera bench --runtime gvisor` (arm64 VM, root):
 
 At the runtime level, checkpoint takes 33 ms and restore 37.6 ms with a 25.6 MB interpreter
 variable.
+
+## ADR-028 Observability: Prometheus metrics, optional OTLP traces (2026-11-29)
+- **Metrics** use `prometheus-client` (OpenMetrics text, no global macros). They're served at
+  `/metrics` on the socket, and with `[metrics] listen` on a TCP listener that serves nothing
+  else, so scrapers need no credentials.
+- **Labels are bounded by design**: tools, outcomes, runtimes, phases, layers, and HTTP route
+  templates (`MatchedPath`). Free-text reasons map to a fixed set. Agent names and tenants go to
+  traces and the journal, never to labels, so a million agents can't blow up a Prometheus.
+- **Agent gauges** are computed at scrape time from the store and the live table, so they can't
+  drift from the truth.
+- **Traces** use OpenTelemetry over OTLP/HTTP with a batch exporter. They're on only when an
+  endpoint is configured (`[tracing] otlp_endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT`), with spans
+  for tool calls, agent start and agent suspend.
+- **`examples/observability`** runs Basera, Prometheus, Grafana (dashboard provisioned from
+  `dist/grafana/basera-dashboard.json`) and Jaeger with one `docker compose up`. All four were
+  verified: the target is up, tool counts are visible, the dashboard is provisioned, and Jaeger
+  shows `tool_call` spans with tool and outcome.

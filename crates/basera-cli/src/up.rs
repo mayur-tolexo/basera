@@ -33,7 +33,11 @@ pub async fn run(
     let mut config = config.with_env()?;
     // The socket and owner are this command's; env overrides elsewhere still apply.
     config.daemon.socket = socket.clone();
-    baserad::logging::init(&config.daemon.log_level, config.daemon.log_format)?;
+    baserad::logging::init_with_traces(
+        &config.daemon.log_level,
+        config.daemon.log_format,
+        config.tracing.otlp_endpoint.as_deref(),
+    )?;
 
     let report = tokio::task::spawn_blocking(baserad::host::report).await?;
     let app = baserad::server::app(&config)?;

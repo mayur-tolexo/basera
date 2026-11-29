@@ -1,0 +1,33 @@
+# Basera with Prometheus, Grafana and Jaeger in one command:
+#
+#   docker compose up -d --build
+#   docker compose exec basera basera exec demo -- python3 -c 'print("hi")'
+#
+# Then open Grafana at http://localhost:3000 (dashboard "Basera") and Jaeger at
+# http://localhost:16686 (service "baserad").
+services:
+  basera:
+    build: ../..
+    security_opt: [seccomp=unconfined, apparmor=unconfined, systempaths=unconfined]
+    environment:
+      BASERA_METRICS__LISTEN: "0.0.0.0:9464"
+      BASERA_TRACING__OTLP_ENDPOINT: "http://jaeger:4318"
+    volumes: [basera:/home/basera/.basera]
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    volumes: ["./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9091:9090"]   # host 9091, so it does not clash with a local Prometheus
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../../dist/grafana:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+  jaeger:
+    image: jaegertracing/jaeger:2.9.0
+    ports: ["16686:16686"]
+volumes:
+  basera: {}
