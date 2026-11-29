@@ -1,0 +1,593 @@
+//! Resources and the journal in one SQLite database (RFC-0001, "Journal").
+//!
+//! Every write to a resource and its journal event commit in one transaction, and the
+//! journal's triggers refuse UPDATE and DELETE. The API is synchronous; async callers run it
+//! on a blocking thread.
+
+mod migrate;
+
+use basera_api::{Object, ObjectMeta};
+use chrono::{DateTime, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+use tokio::sync::broadcast;
+
+pub use migrate::LATEST_SCHEMA;
+
+pub const EVENT_APPLIED: &str = "applied";
+pub const EVENT_STATUS: &str = "status";
+pub const EVENT_DELETED: &str = "deleted";
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("rejected: {0}")]
+    Rejected(String),
+    #[error("database schema version {found} is newer than this build supports ({supported})")]
+    SchemaTooNew { found: i64, supported: i64 },
+    #[error("store lock poisoned by a panic in another thread")]
+    Poisoned,
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("corrupt timestamp {0:?}")]
+    Timestamp(String),
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Identifies one object. Platform-scoped kinds use an empty tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key<'a> {
+    pub tenant: &'a str,
+    pub group: &'a str,
+    pub kind: &'a str,
+    pub name: &'a str,
+}
+
+impl std::fmt::Display for Key<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{} {:?}", self.kind, self.group, self.name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Created,
+    Updated,
+    Unchanged,
+}
+
+#[derive(Debug)]
+pub struct Apply<'a> {
+    pub key: Key<'a>,
+    pub api_version: &'a str,
+    pub spec: &'a Value,
+    pub labels: &'a BTreeMap<String, String>,
+    /// Status for a new object; existing objects keep theirs.
+    pub initial_status: Value,
+    /// When set, the write succeeds only if the object exists at exactly this version.
+    pub expected_rv: Option<i64>,
+    pub principal: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEvent {
+    pub seq: i64,
+    pub object_seq: i64,
+    pub tenant: String,
+    pub group: String,
+    pub kind: String,
+    pub name: String,
+    pub uid: String,
+    pub event_type: String,
+    pub principal: String,
+    pub at: DateTime<Utc>,
+    pub payload: Value,
+}
+
+/// A journal entry that is not a resource write: tool calls, file writes, denials.
+#[derive(Debug)]
+pub struct NewEvent<'a> {
+    pub key: Key<'a>,
+    pub uid: &'a str,
+    pub event_type: &'a str,
+    pub principal: &'a str,
+    pub payload: &'a Value,
+}
+
+#[derive(Debug)]
+pub struct Store {
+    conn: Mutex<Connection>,
+    events: broadcast::Sender<StoredEvent>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Self> {
+        // FULL: an acknowledged write must survive power loss (RFC-0001 N7).
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        // macOS fsync() leaves data in the drive cache; only F_FULLFSYNC reaches the media.
+        #[cfg(target_os = "macos")]
+        {
+            conn.pragma_update(None, "fullfsync", "ON")?;
+            conn.pragma_update(None, "checkpoint_fullfsync", "ON")?;
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        migrate::run(&mut conn)?;
+        let (events, _) = broadcast::channel(1024);
+        Ok(Self {
+            conn: Mutex::new(conn),
+            events,
+        })
+    }
+
+    /// Live journal events committed after this call. A lagging receiver gets
+    /// `RecvError::Lagged` and should re-read from the database.
+    pub fn subscribe(&self) -> broadcast::Receiver<StoredEvent> {
+        self.events.subscribe()
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(|_| StoreError::Poisoned)
+    }
+
+    pub fn apply(&self, a: Apply<'_>) -> Result<(Object, Outcome)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let current = select(&tx, a.key)?;
+        let now = Utc::now();
+        let (mut obj, outcome) = match current {
+            None => {
+                if a.expected_rv.is_some() {
+                    return Err(StoreError::Conflict(format!(
+                        "{} does not exist; omit resourceVersion to create it",
+                        a.key
+                    )));
+                }
+                let obj = Object {
+                    api_version: a.api_version.to_owned(),
+                    kind: a.key.kind.to_owned(),
+                    metadata: ObjectMeta {
+                        name: a.key.name.to_owned(),
+                        tenant: tenant_opt(a.key.tenant),
+                        uid: Some(uuid::Uuid::now_v7().to_string()),
+                        generation: Some(1),
+                        resource_version: None,
+                        labels: a.labels.clone(),
+                        created_at: Some(now),
+                        updated_at: Some(now),
+                    },
+                    spec: a.spec.clone(),
+                    status: a.initial_status,
+                };
+                (obj, Outcome::Created)
+            }
+            Some(cur) => {
+                check_rv(a.key, &cur, a.expected_rv)?;
+                let spec_changed = &cur.spec != a.spec;
+                if !spec_changed
+                    && &cur.metadata.labels == a.labels
+                    && cur.api_version == a.api_version
+                {
+                    return Ok((cur, Outcome::Unchanged));
+                }
+                let mut obj = cur;
+                obj.api_version = a.api_version.to_owned();
+                obj.spec = a.spec.clone();
+                obj.metadata.labels = a.labels.clone();
+                obj.metadata.generation = obj.metadata.generation.map(|g| g + spec_changed as i64);
+                obj.metadata.updated_at = Some(now);
+                (obj, Outcome::Updated)
+            }
+        };
+        let uid = obj.metadata.uid.clone().unwrap_or_default();
+        let ev = insert_event(
+            &tx,
+            a.key,
+            &uid,
+            EVENT_APPLIED,
+            a.principal,
+            &object_payload(&obj)?,
+            now,
+        )?;
+        obj.metadata.resource_version = Some(ev.seq.to_string());
+        upsert(&tx, a.key, &obj, ev.seq)?;
+        tx.commit()?;
+        let _ = self.events.send(ev);
+        Ok((obj, outcome))
+    }
+
+    /// Replaces `status`. `check` sees the old and new status and may refuse the change, which
+    /// is how kind-specific rules such as the agent state machine are enforced atomically.
+    pub fn update_status(
+        &self,
+        key: Key<'_>,
+        status: Value,
+        expected_rv: Option<i64>,
+        principal: &str,
+        check: impl FnOnce(&Value, &Value) -> std::result::Result<(), String>,
+    ) -> Result<(Object, Outcome)> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut obj = select(&tx, key)?.ok_or_else(|| StoreError::NotFound(key.to_string()))?;
+        check_rv(key, &obj, expected_rv)?;
+        check(&obj.status, &status).map_err(StoreError::Rejected)?;
+        if obj.status == status {
+            return Ok((obj, Outcome::Unchanged));
+        }
+        let now = Utc::now();
+        obj.status = status;
+        obj.metadata.updated_at = Some(now);
+        let uid = obj.metadata.uid.clone().unwrap_or_default();
+        let ev = insert_event(
+            &tx,
+            key,
+            &uid,
+            EVENT_STATUS,
+            principal,
+            &object_payload(&obj)?,
+            now,
+        )?;
+        obj.metadata.resource_version = Some(ev.seq.to_string());
+        upsert(&tx, key, &obj, ev.seq)?;
+        tx.commit()?;
+        let _ = self.events.send(ev);
+        Ok((obj, Outcome::Updated))
+    }
+
+    /// Removes the object. Its journal stays, ending with a `deleted` event carrying the last state.
+    pub fn delete(
+        &self,
+        key: Key<'_>,
+        expected_rv: Option<i64>,
+        principal: &str,
+    ) -> Result<Object> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut obj = select(&tx, key)?.ok_or_else(|| StoreError::NotFound(key.to_string()))?;
+        check_rv(key, &obj, expected_rv)?;
+        let uid = obj.metadata.uid.clone().unwrap_or_default();
+        let ev = insert_event(
+            &tx,
+            key,
+            &uid,
+            EVENT_DELETED,
+            principal,
+            &object_payload(&obj)?,
+            Utc::now(),
+        )?;
+        tx.execute(
+            "DELETE FROM resources WHERE tenant=?1 AND api_group=?2 AND kind=?3 AND name=?4",
+            params![key.tenant, key.group, key.kind, key.name],
+        )?;
+        tx.commit()?;
+        obj.metadata.resource_version = Some(ev.seq.to_string());
+        let _ = self.events.send(ev);
+        Ok(obj)
+    }
+
+    /// `e.uid` must come from an object the server resolved for the caller's tenant, never from
+    /// a request or a sandbox, or a caller could write into another tenant's journal.
+    pub fn append(&self, e: NewEvent<'_>) -> Result<StoredEvent> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let ev = insert_event(
+            &tx,
+            e.key,
+            e.uid,
+            e.event_type,
+            e.principal,
+            e.payload,
+            Utc::now(),
+        )?;
+        tx.commit()?;
+        let _ = self.events.send(ev.clone());
+        Ok(ev)
+    }
+
+    pub fn get(&self, key: Key<'_>) -> Result<Option<Object>> {
+        let conn = self.lock()?;
+        select(&conn, key)
+    }
+
+    /// Every object of one kind in one tenant, by name, plus the journal head to start a watch from.
+    pub fn list_all(&self, tenant: &str, group: &str, kind: &str) -> Result<(Vec<Object>, i64)> {
+        let (objs, head, _) = self.list_page(tenant, group, kind, None, i64::MAX)?;
+        Ok((objs, head))
+    }
+
+    /// One page of objects with names after `after`, plus the journal head and whether more remain.
+    pub fn list_page(
+        &self,
+        tenant: &str,
+        group: &str,
+        kind: &str,
+        after: Option<&str>,
+        limit: i64,
+    ) -> Result<(Vec<Object>, i64, bool)> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM resources WHERE tenant=?1 AND api_group=?2 AND kind=?3 AND name>?4 \
+             ORDER BY name LIMIT ?5"
+        ))?;
+        // Fetch one extra row to learn whether another page exists without a second query.
+        let mut objs = stmt
+            .query_map(
+                params![
+                    tenant,
+                    group,
+                    kind,
+                    after.unwrap_or(""),
+                    limit.saturating_add(1)
+                ],
+                row_to_object,
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let more = objs.len() as i64 > limit;
+        objs.truncate(limit.max(0) as usize);
+        Ok((objs, head(&conn)?, more))
+    }
+
+    /// Objects of one kind across every tenant; used to refuse deleting a definition in use.
+    pub fn count_kind(&self, group: &str, kind: &str) -> Result<i64> {
+        let conn = self.lock()?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM resources WHERE api_group=?1 AND kind=?2",
+            params![group, kind],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn head_seq(&self) -> Result<i64> {
+        head(&*self.lock()?)
+    }
+
+    /// Journal of one object (by uid, so it works after deletion), oldest first.
+    pub fn events_for_uid(
+        &self,
+        uid: &str,
+        after_object_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS} FROM events WHERE uid=?1 AND object_seq>?2 ORDER BY object_seq LIMIT ?3"
+        ))?;
+        collect_events(stmt.query_map(params![uid, after_object_seq, limit], row_to_event)?)
+    }
+
+    /// One tenant's events of one kind after a global sequence, oldest first; a watch's catch-up
+    /// read. Filtering by tenant in SQL keeps a watcher from loading other tenants' payloads.
+    pub fn events_after(
+        &self,
+        tenant: &str,
+        group: &str,
+        kind: &str,
+        after_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS} FROM events WHERE tenant=?1 AND api_group=?2 AND kind=?3 AND seq>?4 \
+             ORDER BY seq LIMIT ?5"
+        ))?;
+        collect_events(
+            stmt.query_map(params![tenant, group, kind, after_seq, limit], row_to_event)?,
+        )
+    }
+}
+
+const COLUMNS: &str = "tenant, api_group, kind, name, uid, api_version, generation, resource_version, \
+                       spec, status, labels, created_at, updated_at";
+const EVENT_COLUMNS: &str =
+    "seq, object_seq, tenant, api_group, kind, name, uid, type, principal, payload, at";
+
+fn tenant_opt(t: &str) -> Option<String> {
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
+fn ts(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn parse_ts(s: String) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(&s)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|_| StoreError::Timestamp(s))
+}
+
+fn head(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
+}
+
+fn check_rv(key: Key<'_>, cur: &Object, expected: Option<i64>) -> Result<()> {
+    match expected {
+        Some(rv) if Some(rv) != cur.resource_version() => Err(StoreError::Conflict(format!(
+            "{key} is at resourceVersion {}, not {rv}",
+            cur.metadata.resource_version.as_deref().unwrap_or("?")
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Snapshots omit resourceVersion: it is the event's own seq, filled in on read.
+fn object_payload(obj: &Object) -> Result<Value> {
+    let mut v = serde_json::to_value(obj)?;
+    if let Some(m) = v.get_mut("metadata").and_then(Value::as_object_mut) {
+        m.remove("resourceVersion");
+    }
+    Ok(v)
+}
+
+fn select(conn: &Connection, key: Key<'_>) -> Result<Option<Object>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM resources WHERE tenant=?1 AND api_group=?2 AND kind=?3 AND name=?4"
+    ))?;
+    stmt.query_row(
+        params![key.tenant, key.group, key.kind, key.name],
+        row_to_object,
+    )
+    .optional()?
+    .transpose()
+}
+
+fn row_to_object(r: &Row<'_>) -> rusqlite::Result<Result<Object>> {
+    let tenant: String = r.get(0)?;
+    let spec: String = r.get(8)?;
+    let status: String = r.get(9)?;
+    let labels: String = r.get(10)?;
+    let created: String = r.get(11)?;
+    let updated: String = r.get(12)?;
+    let rv: i64 = r.get(7)?;
+    let meta = (|| -> Result<ObjectMeta> {
+        Ok(ObjectMeta {
+            name: r.get(3)?,
+            tenant: tenant_opt(&tenant),
+            uid: Some(r.get(4)?),
+            generation: Some(r.get(6)?),
+            resource_version: Some(rv.to_string()),
+            labels: serde_json::from_str(&labels)?,
+            created_at: Some(parse_ts(created)?),
+            updated_at: Some(parse_ts(updated)?),
+        })
+    })();
+    Ok((|| {
+        Ok(Object {
+            api_version: r.get(5)?,
+            kind: r.get(2)?,
+            metadata: meta?,
+            spec: serde_json::from_str(&spec)?,
+            status: serde_json::from_str(&status)?,
+        })
+    })())
+}
+
+fn upsert(tx: &Transaction<'_>, key: Key<'_>, obj: &Object, rv: i64) -> Result<()> {
+    let m = &obj.metadata;
+    tx.execute(
+        "INSERT INTO resources (tenant, api_group, kind, name, uid, api_version, generation, \
+         resource_version, spec, status, labels, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+         ON CONFLICT (tenant, api_group, kind, name) DO UPDATE SET \
+         api_version=excluded.api_version, generation=excluded.generation, \
+         resource_version=excluded.resource_version, spec=excluded.spec, status=excluded.status, \
+         labels=excluded.labels, updated_at=excluded.updated_at",
+        params![
+            key.tenant,
+            key.group,
+            key.kind,
+            key.name,
+            m.uid.as_deref().unwrap_or_default(),
+            obj.api_version,
+            m.generation.unwrap_or(1),
+            rv,
+            serde_json::to_string(&obj.spec)?,
+            serde_json::to_string(&obj.status)?,
+            serde_json::to_string(&m.labels)?,
+            ts(m.created_at.unwrap_or_else(Utc::now)),
+            ts(m.updated_at.unwrap_or_else(Utc::now)),
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_event(
+    tx: &Transaction<'_>,
+    key: Key<'_>,
+    uid: &str,
+    event_type: &str,
+    principal: &str,
+    payload: &Value,
+    at: DateTime<Utc>,
+) -> Result<StoredEvent> {
+    // Gapless because the store has a single writer and this runs inside its transaction.
+    let object_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(object_seq), 0) + 1 FROM events WHERE uid=?1",
+        params![uid],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO events (tenant, api_group, kind, name, uid, object_seq, type, principal, payload, at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            key.tenant,
+            key.group,
+            key.kind,
+            key.name,
+            uid,
+            object_seq,
+            event_type,
+            principal,
+            serde_json::to_string(payload)?,
+            ts(at),
+        ],
+    )?;
+    Ok(StoredEvent {
+        seq: tx.last_insert_rowid(),
+        object_seq,
+        tenant: key.tenant.to_owned(),
+        group: key.group.to_owned(),
+        kind: key.kind.to_owned(),
+        name: key.name.to_owned(),
+        uid: uid.to_owned(),
+        event_type: event_type.to_owned(),
+        principal: principal.to_owned(),
+        at,
+        payload: payload.clone(),
+    })
+}
+
+fn row_to_event(r: &Row<'_>) -> rusqlite::Result<Result<StoredEvent>> {
+    let payload: String = r.get(9)?;
+    let at: String = r.get(10)?;
+    let ev = StoredEvent {
+        seq: r.get(0)?,
+        object_seq: r.get(1)?,
+        tenant: r.get(2)?,
+        group: r.get(3)?,
+        kind: r.get(4)?,
+        name: r.get(5)?,
+        uid: r.get(6)?,
+        event_type: r.get(7)?,
+        principal: r.get(8)?,
+        at: Utc::now(),
+        payload: Value::Null,
+    };
+    Ok((|| {
+        Ok(StoredEvent {
+            at: parse_ts(at)?,
+            payload: serde_json::from_str(&payload)?,
+            ..ev
+        })
+    })())
+}
+
+fn collect_events(
+    rows: impl Iterator<Item = rusqlite::Result<Result<StoredEvent>>>,
+) -> Result<Vec<StoredEvent>> {
+    rows.collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

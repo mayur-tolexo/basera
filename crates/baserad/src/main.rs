@@ -33,7 +33,8 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(unix)]
 async fn serve(config: &Config) -> anyhow::Result<()> {
     use anyhow::Context;
-    baserad::server::serve_unix(&config.daemon.socket, shutdown_signal())
+    let app = baserad::server::app(config)?;
+    baserad::server::serve_unix(&config.daemon.socket, app, shutdown_signal())
         .await
         .with_context(|| format!("serve on {}", config.daemon.socket.display()))?;
     tracing::info!("stopped");

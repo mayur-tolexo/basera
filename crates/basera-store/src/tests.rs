@@ -1,0 +1,251 @@
+use super::*;
+use serde_json::json;
+use std::sync::Arc;
+
+const G: &str = "basera.dev";
+const AV: &str = "basera.dev/v1alpha1";
+
+fn key<'a>(tenant: &'a str, name: &'a str) -> Key<'a> {
+    Key {
+        tenant,
+        group: G,
+        kind: "Agent",
+        name,
+    }
+}
+
+fn apply(s: &Store, k: Key<'_>, spec: Value, rv: Option<i64>) -> Result<(Object, Outcome)> {
+    s.apply(Apply {
+        key: k,
+        api_version: AV,
+        spec: &spec,
+        labels: &BTreeMap::new(),
+        initial_status: json!({"phase": "Created"}),
+        expected_rv: rv,
+        principal: "test",
+    })
+}
+
+#[test]
+fn create_update_unchanged() {
+    let s = Store::open_in_memory().unwrap();
+    let (a, o) = apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    assert_eq!(o, Outcome::Created);
+    assert_eq!(a.metadata.generation, Some(1));
+    assert_eq!(a.metadata.tenant.as_deref(), Some("acme"));
+    assert_eq!(a.status, json!({"phase": "Created"}));
+    let rv1 = a.resource_version().unwrap();
+
+    let (b, o) = apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    assert_eq!(o, Outcome::Unchanged);
+    assert_eq!(b.resource_version(), Some(rv1));
+
+    let (c, o) = apply(&s, key("acme", "r"), json!({"class": "go"}), Some(rv1)).unwrap();
+    assert_eq!(o, Outcome::Updated);
+    assert_eq!(c.metadata.generation, Some(2));
+    assert_eq!(c.metadata.uid, a.metadata.uid);
+    assert!(c.resource_version().unwrap() > rv1);
+    assert_eq!(
+        c.status,
+        json!({"phase": "Created"}),
+        "apply never touches status"
+    );
+}
+
+#[test]
+fn stale_resource_version_conflicts() {
+    let s = Store::open_in_memory().unwrap();
+    let (a, _) = apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    let rv = a.resource_version().unwrap();
+    apply(&s, key("acme", "r"), json!({"class": "go"}), Some(rv)).unwrap();
+    let err = apply(&s, key("acme", "r"), json!({"class": "rs"}), Some(rv)).unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+    let err = apply(&s, key("acme", "new"), json!({"class": "rs"}), Some(1)).unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+}
+
+#[test]
+fn tenants_never_see_each_other() {
+    let s = Store::open_in_memory().unwrap();
+    apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    apply(&s, key("globex", "r"), json!({"class": "go"}), None).unwrap();
+    assert_eq!(
+        s.get(key("acme", "r")).unwrap().unwrap().spec,
+        json!({"class": "py"})
+    );
+    assert_eq!(
+        s.get(key("globex", "r")).unwrap().unwrap().spec,
+        json!({"class": "go"})
+    );
+    assert!(s.get(key("initech", "r")).unwrap().is_none());
+    let (acme, _) = s.list_all("acme", G, "Agent").unwrap();
+    assert_eq!(acme.len(), 1);
+    assert_eq!(acme[0].metadata.tenant.as_deref(), Some("acme"));
+    assert!(s.delete(key("initech", "r"), None, "t").is_err());
+}
+
+#[test]
+fn delete_keeps_journal_and_recreate_gets_new_uid() {
+    let s = Store::open_in_memory().unwrap();
+    let (a, _) = apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    let old_uid = a.metadata.uid.clone().unwrap();
+    s.delete(key("acme", "r"), None, "t").unwrap();
+    assert!(s.get(key("acme", "r")).unwrap().is_none());
+    let (b, o) = apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    assert_eq!(o, Outcome::Created);
+    assert_ne!(b.metadata.uid.as_deref(), Some(old_uid.as_str()));
+    let old = s.events_for_uid(&old_uid, 0, 100).unwrap();
+    let types: Vec<_> = old.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(types, [EVENT_APPLIED, EVENT_DELETED]);
+    assert_eq!(
+        old[1].payload["spec"],
+        json!({"class": "py"}),
+        "deleted event carries last state"
+    );
+}
+
+#[test]
+fn status_check_can_refuse() {
+    let s = Store::open_in_memory().unwrap();
+    apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    let err = s
+        .update_status(
+            key("acme", "r"),
+            json!({"phase": "Suspended"}),
+            None,
+            "c",
+            |_, _| Err("Created -> Suspended is not a legal transition".into()),
+        )
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Rejected(_)));
+    let (o, out) = s
+        .update_status(
+            key("acme", "r"),
+            json!({"phase": "Running"}),
+            None,
+            "c",
+            |old, new| {
+                assert_eq!(old["phase"], "Created");
+                assert_eq!(new["phase"], "Running");
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(out, Outcome::Updated);
+    assert_eq!(o.status["phase"], "Running");
+    assert_eq!(
+        o.metadata.generation,
+        Some(1),
+        "status writes do not bump generation"
+    );
+}
+
+#[test]
+fn journal_is_append_only() {
+    let s = Store::open_in_memory().unwrap();
+    apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    let conn = s.lock().unwrap();
+    let up = conn
+        .execute("UPDATE events SET principal='mallory'", [])
+        .unwrap_err();
+    assert!(up.to_string().contains("append-only"), "{up}");
+    let del = conn.execute("DELETE FROM events", []).unwrap_err();
+    assert!(del.to_string().contains("append-only"), "{del}");
+}
+
+#[test]
+fn concurrent_appends_are_gapless_per_object() {
+    let s = Arc::new(Store::open_in_memory().unwrap());
+    let (a, _) = apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    let uid = a.metadata.uid.unwrap();
+    let threads = 8;
+    let per = 50;
+    let hs: Vec<_> = (0..threads)
+        .map(|t| {
+            let s = s.clone();
+            let uid = uid.clone();
+            std::thread::spawn(move || {
+                for i in 0..per {
+                    s.append(NewEvent {
+                        key: key("acme", "r"),
+                        uid: &uid,
+                        event_type: "tool_call",
+                        principal: "t",
+                        payload: &json!({"thread": t, "i": i}),
+                    })
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    let evs = s.events_for_uid(&uid, 0, 10_000).unwrap();
+    let total = threads * per + 1;
+    assert_eq!(evs.len(), total);
+    for (i, e) in evs.iter().enumerate() {
+        assert_eq!(e.object_seq, i as i64 + 1, "object_seq is gapless");
+    }
+    assert!(
+        evs.windows(2).all(|w| w[0].seq < w[1].seq),
+        "global seq follows object_seq"
+    );
+}
+
+#[test]
+fn subscribers_see_commits() {
+    let s = Store::open_in_memory().unwrap();
+    let mut rx = s.subscribe();
+    let (a, _) = apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    let ev = rx.try_recv().unwrap();
+    assert_eq!(Some(ev.seq), a.resource_version());
+    assert_eq!(ev.event_type, EVENT_APPLIED);
+    apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    assert!(rx.try_recv().is_err(), "unchanged applies write nothing");
+}
+
+#[test]
+fn reopen_and_refuse_newer_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("b.db");
+    {
+        let s = Store::open(&path).unwrap();
+        apply(&s, key("acme", "r"), json!({"class": "py"}), None).unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert!(
+        s.get(key("acme", "r")).unwrap().is_some(),
+        "data survives reopen"
+    );
+    s.lock()
+        .unwrap()
+        .pragma_update(None, "user_version", LATEST_SCHEMA + 1)
+        .unwrap();
+    drop(s);
+    let err = Store::open(&path).unwrap_err();
+    assert!(matches!(err, StoreError::SchemaTooNew { .. }), "{err}");
+}
+
+#[test]
+fn pages_and_tenant_scoped_catch_up() {
+    let s = Store::open_in_memory().unwrap();
+    for n in ["a", "b", "c", "d", "e"] {
+        apply(&s, key("acme", n), json!({"class": "py"}), None).unwrap();
+    }
+    apply(&s, key("globex", "z"), json!({"class": "py"}), None).unwrap();
+    let (p1, _, more) = s.list_page("acme", G, "Agent", None, 2).unwrap();
+    assert_eq!(
+        p1.iter()
+            .map(|o| o.metadata.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert!(more);
+    let (p3, _, more) = s.list_page("acme", G, "Agent", Some("d"), 2).unwrap();
+    assert_eq!(p3.len(), 1);
+    assert!(!more);
+    let acme = s.events_after("acme", G, "Agent", 0, 100).unwrap();
+    assert_eq!(acme.len(), 5);
+    assert!(acme.iter().all(|e| e.tenant == "acme"));
+}

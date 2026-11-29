@@ -1,0 +1,288 @@
+use crate::client::{Client, for_each_sse};
+use crate::{Command, Output};
+use anyhow::{Context, Result, anyhow, bail};
+use basera_api::{ApiResource, JournalEvent};
+use hyper::{Method, StatusCode};
+use serde_json::Value;
+use std::io::{Read, Write};
+
+pub async fn run(client: Client, cmd: Command) -> Result<()> {
+    match cmd {
+        Command::Doctor { .. } => bail!("doctor runs locally, not through the daemon"),
+        Command::ApiResources => api_resources(&client).await,
+        Command::Apply { filename } => apply(&client, &filename).await,
+        Command::Get {
+            resource,
+            name,
+            output,
+        } => get(&client, &resource, name.as_deref(), output).await,
+        Command::Delete { resource, name } => delete(&client, &resource, &name).await,
+        Command::Events {
+            name,
+            resource,
+            since,
+            uid,
+            follow,
+        } => events(&client, &resource, &name, since, uid.as_deref(), follow).await,
+    }
+}
+
+async fn discovery(client: &Client) -> Result<Vec<ApiResource>> {
+    let (_, v) = client.json(Method::GET, "/apis", None).await?;
+    Ok(serde_json::from_value(v)?)
+}
+
+/// Accepts `agents`, `agent`, `Agent` or `notebooks.example.com`.
+fn resolve<'a>(resources: &'a [ApiResource], name: &str) -> Result<&'a ApiResource> {
+    let lower = name.to_ascii_lowercase();
+    let matches: Vec<_> = resources
+        .iter()
+        .filter(|r| {
+            r.plural == lower
+                || r.kind.to_ascii_lowercase() == lower
+                || format!("{}.{}", r.plural, r.group) == lower
+        })
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(one),
+        [] => bail!("no resource {name:?}; see `basera api-resources`"),
+        many => bail!(
+            "{name:?} is ambiguous: {}",
+            many.iter()
+                .map(|r| format!("{}.{}", r.plural, r.group))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn path(r: &ApiResource) -> String {
+    format!("/apis/{}/{}/{}", r.group, r.version, r.plural)
+}
+
+async fn api_resources(client: &Client) -> Result<()> {
+    let resources = discovery(client).await?;
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "{:<28} {:<20} {:<20} {:<10} SCOPE",
+        "NAME", "GROUP", "KIND", "VERSION"
+    )?;
+    for r in resources {
+        writeln!(
+            out,
+            "{:<28} {:<20} {:<20} {:<10} {:?}",
+            r.plural, r.group, r.kind, r.version, r.scope
+        )?;
+    }
+    Ok(())
+}
+
+fn read_docs(filename: &std::path::Path) -> Result<Vec<Value>> {
+    let mut text = String::new();
+    if filename.as_os_str() == "-" {
+        std::io::stdin().read_to_string(&mut text)?;
+    } else {
+        text = std::fs::read_to_string(filename)
+            .with_context(|| format!("read {}", filename.display()))?;
+    }
+    let mut docs = vec![];
+    for doc in yaml_serde::Deserializer::from_str(&text) {
+        let v: Value = serde::Deserialize::deserialize(doc).context("parse YAML")?;
+        if !v.is_null() {
+            docs.push(v);
+        }
+    }
+    Ok(docs)
+}
+
+async fn apply(client: &Client, filename: &std::path::Path) -> Result<()> {
+    let docs = read_docs(filename)?;
+    let mut resources = discovery(client).await?;
+    for doc in docs {
+        let av = doc["apiVersion"]
+            .as_str()
+            .ok_or_else(|| anyhow!("document without apiVersion"))?;
+        let kind = doc["kind"]
+            .as_str()
+            .ok_or_else(|| anyhow!("document without kind"))?;
+        let name = doc["metadata"]["name"]
+            .as_str()
+            .ok_or_else(|| anyhow!("{kind} without metadata.name"))?;
+        let (group, version) = av
+            .split_once('/')
+            .ok_or_else(|| anyhow!("apiVersion {av:?} must be group/version"))?;
+        let find = |rs: &[ApiResource]| {
+            rs.iter()
+                .find(|r| r.group == group && r.version == version && r.kind == kind)
+                .cloned()
+        };
+        // A file may define a kind and then use it, so refresh discovery once before giving up.
+        let r = match find(&resources) {
+            Some(r) => r,
+            None => {
+                resources = discovery(client).await?;
+                find(&resources)
+                    .ok_or_else(|| anyhow!("the daemon does not serve {kind} in {av}"))?
+            }
+        };
+        let (status, _) = client
+            .json(Method::PUT, &format!("{}/{name}", path(&r)), Some(&doc))
+            .await?;
+        let verb = if status == StatusCode::CREATED {
+            "created"
+        } else {
+            "applied"
+        };
+        println!("{}/{name} {verb}", r.kind.to_ascii_lowercase());
+    }
+    Ok(())
+}
+
+async fn get(client: &Client, resource: &str, name: Option<&str>, output: Output) -> Result<()> {
+    let resources = discovery(client).await?;
+    let r = resolve(&resources, resource)?;
+    let uri = match name {
+        Some(n) => format!("{}/{n}", path(r)),
+        None => path(r),
+    };
+    let (v, items) = match name {
+        Some(_) => {
+            let (_, v) = client.json(Method::GET, &uri, None).await?;
+            (v.clone(), vec![v])
+        }
+        None => {
+            let items = all_pages(client, |t| match t {
+                Some(t) => format!("{uri}?continue={t}"),
+                None => uri.clone(),
+            })
+            .await?;
+            (Value::Null, items)
+        }
+    };
+    // One object prints as itself, a list as an array.
+    let doc = if name.is_some() {
+        v
+    } else {
+        Value::Array(items.clone())
+    };
+    match output {
+        Output::Table => {
+            let mut out = std::io::stdout().lock();
+            writeln!(
+                out,
+                "{:<32} {:<12} {:<10} RESOURCE-VERSION",
+                "NAME", "PHASE", "GENERATION"
+            )?;
+            for o in &items {
+                writeln!(
+                    out,
+                    "{:<32} {:<12} {:<10} {}",
+                    o["metadata"]["name"].as_str().unwrap_or("?"),
+                    o["status"]["phase"].as_str().unwrap_or("-"),
+                    o["metadata"]["generation"].to_string(),
+                    o["metadata"]["resourceVersion"].as_str().unwrap_or("-"),
+                )?;
+            }
+        }
+        Output::Json => println!("{}", serde_json::to_string_pretty(&doc)?),
+        Output::Yaml => print!("{}", yaml_serde::to_string(&doc)?),
+    }
+    Ok(())
+}
+
+async fn delete(client: &Client, resource: &str, name: &str) -> Result<()> {
+    let resources = discovery(client).await?;
+    let r = resolve(&resources, resource)?;
+    client
+        .json(Method::DELETE, &format!("{}/{name}", path(r)), None)
+        .await?;
+    println!("{}/{name} deleted", r.kind.to_ascii_lowercase());
+    Ok(())
+}
+
+/// Fetches every page; `page_uri` builds the URI for a page from the previous `continue` token.
+async fn all_pages(
+    client: &Client,
+    page_uri: impl Fn(Option<&str>) -> String,
+) -> Result<Vec<Value>> {
+    let mut items = vec![];
+    let mut token: Option<String> = None;
+    loop {
+        let (_, v) = client
+            .json(Method::GET, &page_uri(token.as_deref()), None)
+            .await?;
+        items.extend(v["items"].as_array().cloned().unwrap_or_default());
+        match v["continue"].as_str() {
+            Some(t) => token = Some(t.to_owned()),
+            None => return Ok(items),
+        }
+    }
+}
+
+fn print_header() {
+    println!(
+        "{:>5}  {:<24}  {:<10} {:<16} DETAIL",
+        "SEQ", "AT", "TYPE", "PRINCIPAL"
+    );
+}
+
+fn print_event(e: &JournalEvent) {
+    let detail = match (&e.payload["status"]["phase"], &e.payload["spec"]) {
+        (Value::String(phase), _) => format!("phase={phase}"),
+        _ => String::new(),
+    };
+    println!(
+        "{:>5}  {}  {:<10} {:<16} {detail}",
+        e.object_seq,
+        e.at.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+        e.event_type,
+        e.principal
+    );
+}
+
+async fn events(
+    client: &Client,
+    resource: &str,
+    name: &str,
+    since: i64,
+    uid: Option<&str>,
+    follow: bool,
+) -> Result<()> {
+    let resources = discovery(client).await?;
+    let r = resolve(&resources, resource)?;
+    let mut uri = format!("{}/{name}/events?since={since}", path(r));
+    if let Some(u) = uid {
+        uri.push_str(&format!("&uid={u}"));
+    }
+    if !follow {
+        let base = format!("{}/{name}/events", path(r));
+        let uid_q = uid.map(|u| format!("&uid={u}")).unwrap_or_default();
+        let items = all_pages(client, |t| {
+            let from = t.map(str::to_owned).unwrap_or_else(|| since.to_string());
+            format!("{base}?since={from}{uid_q}")
+        })
+        .await?;
+        print_header();
+        for e in items {
+            print_event(&serde_json::from_value(e)?);
+        }
+        return Ok(());
+    }
+    uri.push_str("&watch=true");
+    let resp = client.send(Method::GET, &uri, None).await?;
+    if !resp.status().is_success() {
+        // Re-issue without watch so the error body is read and reported the usual way.
+        client
+            .json(Method::GET, &uri.replace("&watch=true", ""), None)
+            .await?;
+        bail!("daemon refused the watch ({})", resp.status());
+    }
+    print_header();
+    for_each_sse(resp, |v| {
+        print_event(&serde_json::from_value(v)?);
+        std::io::stdout().flush()?;
+        Ok(())
+    })
+    .await
+}

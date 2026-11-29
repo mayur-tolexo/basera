@@ -7,7 +7,12 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# JSON Schemas for API validation; off for basera-exec, which must stay small.
+schema = ["dep:schemars"]
+
 [dependencies]
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 
