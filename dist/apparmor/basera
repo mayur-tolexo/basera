@@ -1,0 +1,21 @@
+# Lets Basera create user namespaces on Ubuntu 23.10 and later, where AppArmor restricts them
+# for unconfined programs (kernel.apparmor_restrict_unprivileged_userns=1). The profiles grant
+# exactly that and otherwise leave the binaries unconfined, like the profiles Ubuntu ships for
+# browsers. scripts/install.sh fills in @BINDIR@ and loads it with apparmor_parser.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile basera @BINDIR@/basera flags=(unconfined) {
+  userns,
+  include if exists <local/basera>
+}
+
+profile baserad @BINDIR@/baserad flags=(unconfined) {
+  userns,
+  include if exists <local/baserad>
+}
+
+profile basera-exec @BINDIR@/basera-exec flags=(unconfined) {
+  userns,
+  include if exists <local/basera-exec>
+}

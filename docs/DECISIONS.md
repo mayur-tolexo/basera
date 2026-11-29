@@ -160,3 +160,24 @@ Python, Go and Node use it without configuration.
   Landlock, decides what lies beyond it.
 - **Limit.** Only proxy-aware TCP clients get out. Raw sockets, UDP and DNS stay inside the
   namespace, which is the point.
+
+## ADR-024 Packaging: static binaries, a user service, a narrow container (2026-11-29)
+- **Static binaries.** Releases are static musl builds for x86_64 and aarch64, so one tarball runs
+  on every distribution, Alpine included. The tarball also carries the systemd unit and the
+  AppArmor profile.
+- **A systemd user service, not a system one.** `basera up` runs under the user's systemd
+  manager with `Delegate=yes`. That gives per-agent cgroup limits without root, and keeps the
+  socket's single-owner model (ADR-013). A system-wide service waits for multi-tenant
+  authentication (M7).
+- **Cgroup take-over.** It now moves every process in the delegated cgroup into leaves before
+  enabling controllers. With only the daemon moved, enabling failed with `EBUSY` whenever
+  `basera up` shared its cgroup with the shell that started it. Limits were verified in a
+  delegated cgroup: 64 MiB OOM-kills a 200 MiB allocation, 500m gives 1.02 CPU-seconds in 2 s of
+  wall time, and pids are capped.
+- **AppArmor.** A profile grants `userns` to the three binaries at their installed paths and
+  otherwise leaves them unconfined, the same approach Ubuntu takes for browsers. CI runs e2e with
+  AppArmor's restriction on and the profile installed.
+- **Container.** The image needs `seccomp`, `apparmor` and `systempaths` unconfined, each shown
+  necessary by removing it. It doesn't need `--privileged`, and the daemon runs as uid 1000.
+- **The egress gateway tries every resolved address, IPv4 first.** In Docker, the first answer was
+  often an unreachable IPv6 address, and the connect hung until the timeout.

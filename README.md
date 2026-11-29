@@ -72,29 +72,49 @@ Every tier runs any Linux program, so agents can use whatever language or tool t
 | Tier | Mechanism | Boundary | Status |
 |---|---|---|---|
 | Light | Landlock + seccomp + cgroups v2 + namespaces, no root | Access control on the host kernel. **Single tenant only.** | Available |
-| gVisor | `runsc` user-space kernel | Tenant boundary for untrusted, multi-tenant use | Planned (M6) |
+| gVisor | `runsc` user-space kernel | Tenant boundary for untrusted, multi-tenant use | Planned (M7) |
 | microVM | Firecracker / Cloud Hypervisor | Strongest isolation, full OS, GPU | Interface only |
+
+## Install
+
+> The install script and the image are published by the release workflow. Until the first
+> release is tagged, build from source, or build the image with `docker build -t basera .`.
+
+**Linux** (kernel 5.13 or newer; no root needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh
+```
+
+The script:
+- installs static binaries for x86_64 or aarch64 to `~/.local/bin`, after checking their SHA-256;
+- starts `basera up` as a systemd user service with a delegated cgroup, so per-agent CPU, memory
+  and pid limits work;
+- on Ubuntu 23.10 and later, installs Basera's AppArmor profile (with sudo) so it can create user
+  namespaces.
+
+Run it with `--help` for options. Details are in [docs/INSTALL.md](docs/INSTALL.md).
+
+<a id="on-macos-or-windows"></a>**macOS or Windows** (Docker Desktop, Podman, OrbStack and the like):
+
+```sh
+docker run -d --name basera --restart unless-stopped \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
+  -v basera:/home/basera/.basera ghcr.io/mayur-tolexo/basera
+alias basera='docker exec -i basera basera'
+claude mcp add basera -- docker exec -i basera basera mcp --agent my-project
+```
+
+The container doesn't need `--privileged`. The daemon inside runs as an ordinary user, and agents
+can use the image's Python, Node, git, curl and C toolchain.
+
+**From source:** `cargo build --release`, then put `target/release` on your `PATH`.
 
 ## Try it
 
-Basera runs on Linux 5.13 or newer with unprivileged user namespaces, and needs no root.
-`basera doctor` reports what your host supports. On macOS or Windows, run it in a Linux VM or
-container (packaged images arrive in M4).
-
 ```sh
-git clone https://github.com/mayur-tolexo/basera && cd basera
-cargo build --release          # basera, baserad and basera-exec in target/release
-export PATH="$PWD/target/release:$PATH"
-basera doctor                  # what this host supports
-basera up                      # keep this running; state lives in ~/.basera
+basera up        # skip this if the service or the container is already running
 ```
-
-On Ubuntu 24.04 and later, AppArmor restricts unprivileged user namespaces. `basera doctor` says
-so. Until Basera ships its AppArmor profile, allow them with
-`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
-
-For a portable build, `cargo build --release --target x86_64-unknown-linux-musl` (or
-`aarch64-…`) produces static binaries that run on any distribution, Alpine included.
 
 In another terminal:
 
