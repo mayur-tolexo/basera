@@ -345,7 +345,7 @@ as Light. The differences:
 | | Light | gVisor |
 |---|---|---|
 | Boundary | Host kernel with namespaces, seccomp, Landlock | gVisor's Sentry, a user-space kernel: a tenant boundary |
-| Runs as | Any user (root only with `light.allow_root`) | root |
+| Runs as | Any user (root only with `light.allow_root`) | The daemon as root; inside the sandbox pid 1 is root with only `CAP_SETUID`/`CAP_SETGID`, and agent commands run as uid 1000, which owns the workspace |
 | File policy | Three Landlock rulesets | The effective policy as mounts: ungranted paths absent, `ro` and `noexec` where not granted |
 | Commands | pid 1 forks them, stdio passed as descriptors | pid 1 forks them, stdio framed over a host socket |
 | Freeze | cgroup freezer, 0.05 ms | `runsc pause`, a few ms |

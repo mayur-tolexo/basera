@@ -140,6 +140,10 @@ YAML
   "$basera" apply -f "$HOME/gv.yaml" >/dev/null
   check   "runs behind gVisor"      "gvisor-ok"   "$basera" exec gva -- sh -c 'echo gvisor-ok'
   refuses "host home absent"        "$basera" exec gva -- ls /home/
+  check   "runs unprivileged"       "1000"        "$basera" exec gva -- id -u
+  refuses "read /etc/shadow"        "$basera" exec gva -- cat /etc/shadow
+  "$basera" cp "$HOME/gv.yaml" gva:sub/dir/f.yaml >/dev/null
+  check   "edits files the API wrote" "edited"    "$basera" exec gva -- sh -c 'echo edited >> sub/dir/f.yaml && tail -1 sub/dir/f.yaml'
   "$basera" python gva -c 'secret = "survives checkpoints"' >/dev/null
   for _ in $(seq 100); do "$basera" get agents gva -o json | grep -q '"snapshot"' && break; sleep 0.2; done
   check   "suspended to a checkpoint" '"snapshot"' "$basera" get agents gva -o json

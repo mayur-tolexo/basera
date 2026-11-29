@@ -217,7 +217,34 @@ pub fn write(
             f.write_all(&bytes)?;
         }
     }
+    own(dir, rel)?;
     Ok(bytes.len() as u64)
+}
+
+/// Gives `rel` and its parents the workspace's owner. A root daemon (the gVisor tier) would
+/// otherwise leave them root's, and the agent's unprivileged user couldn't change them.
+#[cfg(unix)]
+fn own(dir: &Dir, rel: &Path) -> Result<()> {
+    use cap_std::fs::MetadataExt;
+    use std::os::unix::fs::fchown;
+    let root = dir.dir_metadata()?;
+    let (uid, gid) = (root.uid(), root.gid());
+    let mut path = PathBuf::new();
+    for c in rel.components() {
+        path.push(c);
+        let m = dir.symlink_metadata(&path)?;
+        if m.is_symlink() || (m.uid() == uid && m.gid() == gid) {
+            continue;
+        }
+        // A read-only open, not open_dir: its O_PATH descriptor can't be chowned.
+        fchown(dir.open(&path)?, Some(uid), Some(gid))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn own(_: &Dir, _: &Path) -> Result<()> {
+    Ok(())
 }
 
 pub fn list(dir: &Dir, rel: &Path, recursive: bool, max: usize) -> Result<Vec<Entry>> {
@@ -274,6 +301,11 @@ pub fn rename(dir: &Dir, from: &Path, to: &Path) -> Result<Entry> {
         dir.create_dir_all(parent)?;
     }
     dir.rename(from, dir, to)?;
+    if let Some(parent) = to.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        own(dir, parent)?;
+    }
     entry(dir, to)
 }
 

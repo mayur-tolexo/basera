@@ -297,3 +297,25 @@ variable.
   `dist/grafana/basera-dashboard.json`) and Jaeger with one `docker compose up`. All four were
   verified: the target is up, tool counts are visible, the dashboard is provisioned, and Jaeger
   shows `tool_call` spans with tool and outcome.
+
+## ADR-031 gVisor agents run unprivileged inside the sandbox (2026-11-29)
+- **Found while testing the Helm chart.** gVisor agents ran as uid 0 inside the sandbox, and the
+  host's `/etc` is bind-mounted read-only. Mode bits still let root-owned files through, so an
+  agent could read the host's `/etc/shadow`, SSH host keys, and anything else only root can read.
+  That breaks the tenant boundary. The e2e suite had skipped its `/etc/shadow` check on root
+  daemons, which is how this went unseen.
+- **Fix.**
+  - Pid 1 (`basera-exec --sandbox`) keeps root inside the sandbox, but the OCI spec now grants it
+    only `CAP_SETUID` and `CAP_SETGID`.
+  - Each command clears its supplementary groups, then `setgid`/`setuid` to `SANDBOX_UID` (1000)
+    before `no_new_privs`, seccomp and exec, so commands hold no capabilities.
+  - The workspace is handed to that uid on the host: recursively, once, for workspaces from
+    before. Files the API writes take the workspace owner's uid and gid.
+  - The sandbox's `/` is mode 0755 so the agent user can walk it.
+- **Compatibility.** `SandboxInit.uid`/`gid` are `serde(default)` 0. An older zygote reading a
+  newer request ignores them, and a newer zygote reading an older request keeps the old behaviour.
+  A checkpoint taken before the change restores with its processes still root. They become
+  unprivileged at the next fresh start.
+- **Tests.** The gVisor section of `scripts/e2e.sh` now checks `id -u` is 1000, that
+  `/etc/shadow` is refused, and that the agent can edit a file the API wrote. The whole suite
+  passes as root with the gVisor tier.
