@@ -36,11 +36,11 @@ jobs:
         run: |
           mkdir -p dist/bin/${{ matrix.docker }}
           cp target/dist/basera-${{ matrix.arch }}-unknown-linux-musl/basera* dist/bin/${{ matrix.docker }}/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.arch }}
           path: target/dist/*.tar.gz*
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: image-bin-${{ matrix.docker }}
           path: dist/bin/
