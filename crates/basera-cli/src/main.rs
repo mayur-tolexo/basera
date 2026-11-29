@@ -198,9 +198,12 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(code)
         }
         #[cfg(not(unix))]
-        _ => anyhow::bail!(
-            "only `basera doctor` is available on this platform; run Basera in WSL2 or Docker"
-        ),
+        _ => {
+            let _ = socket;
+            anyhow::bail!(
+                "only `basera doctor` is available on this platform; run Basera in WSL2 or Docker"
+            )
+        }
     }
 }
 
