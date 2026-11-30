@@ -59,6 +59,22 @@ cluster:
     # A Secret with key "secret" that signs every body (X-Basera-Signature: sha256=<hmac>).
     secretName: ""
 
+  # Plugins, as the router's plugins file (TOML): placement strategy, OIDC/JWT and verify-webhook
+  # authenticators, admission webhooks. Every hook names its timeout, fail_mode and cache_ttl.
+  #   plugins: |
+  #     [placement]
+  #     strategy = "pack"
+  #     [[auth.oidc]]
+  #     issuer = "https://issuer.example"
+  #     audience = "basera"
+  #     jwks_url = "https://issuer.example/.well-known/jwks.json"
+  #     [[admission.webhook]]
+  #     url = "https://billing.example/admit"
+  #     timeout = "200ms"
+  #     fail_mode = "closed"
+  #     cache_ttl = "30s"
+  plugins: ""
+
 # The chunks of a pool (mode: pool, or the quickstart pool of mode: cluster).
 chunk:
   replicas: 2

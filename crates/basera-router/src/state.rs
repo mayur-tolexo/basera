@@ -28,6 +28,8 @@ pub struct RouterConfig {
     pub event_sinks: Vec<Arc<dyn crate::events::EventSink>>,
     /// How long delivered events are kept for streams and the route feed.
     pub event_retention: Duration,
+    /// Admission hooks, authenticators and placement beyond the built-ins.
+    pub plugins: crate::plugins::Plugins,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -81,7 +83,9 @@ struct Inner {
     http: reqwest::Client,
     chunks: RwLock<HashMap<String, ChunkView>>,
     routes: RwLock<HashMap<(String, String), AgentRoute>>,
-    tokens: RwLock<HashMap<String, (Principal, Instant)>>,
+    /// Verified tokens by hash: the principal, until when it may be reused, and when it was
+    /// last verified (an outage serves it only for so long).
+    tokens: RwLock<HashMap<String, (Principal, Instant, Instant)>>,
     pools: RwLock<Vec<PoolRow>>,
     tiers: RwLock<HashMap<String, String>>,
     secrets: RwLock<HashMap<String, String>>,
@@ -102,6 +106,11 @@ impl std::fmt::Debug for Router {
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+/// Verified tokens kept at most; expired ones go first.
+const MAX_CACHED_TOKENS: usize = 50_000;
+/// How long an outage of the store or an authenticator keeps serving a token verified before.
+const OUTAGE_GRACE: Duration = Duration::from_secs(600);
 
 pub(crate) fn sha256_hex(s: &str) -> String {
     hex(&Sha256::digest(s.as_bytes()))
@@ -365,7 +374,8 @@ impl Router {
         }
     }
 
-    /// Verifies a `bsr_<id>_<secret>` token against the store, caching successes.
+    /// Verifies a token: Basera's own (`bsr_<id>_<secret>`) against the store, anything else
+    /// through the configured authenticators in order. Successes are cached by token hash.
     pub async fn authenticate(&self, token: &str) -> Result<Principal, AuthError> {
         let digest = sha256_hex(token);
         let cached = self
@@ -374,11 +384,50 @@ impl Router {
             .read()
             .ok()
             .and_then(|m| m.get(&digest).cloned());
-        if let Some((p, at)) = &cached
-            && at.elapsed() < self.0.cfg.token_cache_ttl
+        if let Some((p, until, _)) = &cached
+            && Instant::now() < *until
         {
             return Ok(p.clone());
         }
+        let verified = if token.starts_with("bsr_") {
+            self.verify_basera(token).await
+        } else {
+            self.verify_plugins(token).await
+        };
+        match verified {
+            Ok((p, valid_for)) => {
+                let ttl = valid_for.map_or(self.0.cfg.token_cache_ttl, |v| {
+                    v.min(self.0.cfg.token_cache_ttl)
+                });
+                if let Ok(mut m) = self.0.tokens.write() {
+                    let now = Instant::now();
+                    if m.len() >= MAX_CACHED_TOKENS {
+                        m.retain(|_, (_, until, _)| *until > now);
+                        if m.len() >= MAX_CACHED_TOKENS {
+                            m.clear();
+                        }
+                    }
+                    m.insert(digest, (p.clone(), now + ttl, now));
+                }
+                Ok(p)
+            }
+            // Can't check it now: a token verified recently keeps working; others wait.
+            Err(AuthError::Unavailable) => cached
+                .filter(|(_, _, at)| at.elapsed() < OUTAGE_GRACE)
+                .map(|(p, _, _)| p)
+                .ok_or(AuthError::Unavailable),
+            Err(e) => {
+                // Refused now: never served from cache again, outage or not.
+                if let Ok(mut m) = self.0.tokens.write() {
+                    m.remove(&digest);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// A Basera token, and how long its verification may be reused.
+    async fn verify_basera(&self, token: &str) -> Result<(Principal, Option<Duration>), AuthError> {
         let (id, secret) = token
             .strip_prefix("bsr_")
             .and_then(|t| t.split_once('_'))
@@ -386,8 +435,7 @@ impl Router {
         let rec = match self.0.store.token(id).await {
             Ok(Some(rec)) => rec,
             Ok(None) => return Err(AuthError::Invalid("unknown token")),
-            // Can't check it now: a token verified before keeps working; others wait for the store.
-            Err(_) => return cached.map(|(p, _)| p).ok_or(AuthError::Unavailable),
+            Err(_) => return Err(AuthError::Unavailable),
         };
         if !constant_time_eq(&rec.secret_sha256, &sha256_hex(secret)) {
             return Err(AuthError::Invalid("unknown token"));
@@ -398,15 +446,38 @@ impl Router {
         if rec.expires_at.is_some_and(|e| e < Utc::now()) {
             return Err(AuthError::Invalid("expired token"));
         }
-        let p = Principal {
-            name: format!("token:{}", rec.name),
-            tenant: rec.tenant,
-            platform_admin: rec.platform_admin,
-        };
-        if let Ok(mut m) = self.0.tokens.write() {
-            m.insert(digest, (p.clone(), Instant::now()));
+        let left = rec.expires_at.and_then(|e| (e - Utc::now()).to_std().ok());
+        Ok((
+            Principal {
+                name: format!("token:{}", rec.name),
+                tenant: rec.tenant,
+                platform_admin: rec.platform_admin,
+            },
+            left,
+        ))
+    }
+
+    /// Any other token, through the configured authenticators: the first that knows it decides.
+    async fn verify_plugins(
+        &self,
+        token: &str,
+    ) -> Result<(Principal, Option<Duration>), AuthError> {
+        use crate::plugins::AuthFailure;
+        for a in &self.0.cfg.plugins.auth {
+            match a.authenticate(token).await {
+                Ok(Some(ok)) => return Ok((ok.principal, ok.valid_for)),
+                Ok(None) => continue,
+                Err(AuthFailure::Invalid(why)) => {
+                    tracing::debug!(reason = %why, "token refused");
+                    return Err(AuthError::Invalid("invalid token"));
+                }
+                Err(AuthFailure::Unavailable(why)) => {
+                    tracing::warn!(reason = %why, "an authenticator is unavailable");
+                    return Err(AuthError::Unavailable);
+                }
+            }
         }
-        Ok(p)
+        Err(AuthError::Invalid("unknown token"))
     }
 
     /// Drops cached verifications, so a revoked token stops working at once on this router.

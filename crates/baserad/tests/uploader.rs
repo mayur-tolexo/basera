@@ -80,6 +80,7 @@ async fn router_with(
             stale_start_after: Duration::from_secs(600),
             event_sinks: vec![],
             event_retention: Duration::from_secs(86400),
+            plugins: basera_router::plugins::Plugins::default(),
         },
     )
     .await

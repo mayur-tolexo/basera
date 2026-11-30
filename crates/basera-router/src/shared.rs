@@ -141,6 +141,14 @@ pub async fn delete_object(
     Path(o): Path<ObjectPath>,
 ) -> Response {
     let kind = kind_key(&o.group, &o.version, &o.plural);
+    // Chunks refuse quota writes from tenants; deletes never reach them, so check here.
+    if o.plural == "quotas" && !p.platform_admin {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "quotas are set by a platform admin",
+        );
+    }
     match r.store().delete_shared(&kind, &p.tenant, &o.name).await {
         Ok(true) => {}
         Ok(false) => {

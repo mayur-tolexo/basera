@@ -7,6 +7,7 @@ pub mod events;
 pub mod forward;
 pub mod gateway;
 pub mod place;
+pub mod plugins;
 pub mod pools;
 pub mod shared;
 pub mod state;

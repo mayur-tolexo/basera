@@ -5,7 +5,6 @@
 
 use crate::api::{error, store_error};
 use crate::forward;
-use crate::place::candidates;
 use crate::state::{AgentRoute, ChunkView, Principal, Router};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -57,10 +56,23 @@ pub(crate) async fn move_and_start(
     let name = row.name.clone();
     let need = row.need;
     let mut seed = crate::api::seed();
-    let pools = [row.pool.clone()];
-    let list = candidates(&r.chunks(), &pools, &need, chrono::Utc::now(), &mut |n| {
-        crate::api::next(&mut seed) % n
-    });
+    // A resume brings its own spec; a wake on call uses the stored one.
+    let spec = desired.map_or(&row.spec, |d| &d["spec"]).clone();
+    let class = crate::api::class_of(r, &p.tenant, &json!({ "spec": spec }))
+        .await
+        .map_err(store_error)?;
+    let placement = crate::place::PlacementRequest {
+        pools: vec![row.pool.clone()],
+        need,
+        selector: crate::place::selector_of(&spec, class.as_ref()),
+    };
+    let list = crate::place::place(
+        r.config().plugins.placement,
+        &placement,
+        &r.chunks(),
+        chrono::Utc::now(),
+        &mut |n| crate::api::next(&mut seed) % n,
+    );
     if list.is_empty() {
         return Err(error(
             StatusCode::INSUFFICIENT_STORAGE,

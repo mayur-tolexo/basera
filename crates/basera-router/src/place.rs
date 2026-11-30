@@ -1,4 +1,6 @@
-//! Which chunk a new agent goes to: power of two choices over the chunks that fit.
+//! Which chunk an agent goes to: the tenant's pools first (never optional), then the agent's
+//! label selector, then a strategy: `spread` (power of two choices, the default) or `pack`
+//! (fullest chunk that fits first, so others stay empty and can be scaled away).
 
 use basera_cluster::Need;
 use chrono::{DateTime, Utc};
@@ -54,6 +56,78 @@ pub fn candidates(
     out
 }
 
+/// How chunks that fit are ordered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Strategy {
+    #[default]
+    Spread,
+    Pack,
+}
+
+/// What an agent needs from a chunk.
+#[derive(Debug, Clone, Default)]
+pub struct PlacementRequest {
+    pub pools: Vec<String>,
+    pub need: Need,
+    /// Labels a chunk must carry.
+    pub selector: std::collections::BTreeMap<String, String>,
+}
+
+fn matches(c: &ChunkView, selector: &std::collections::BTreeMap<String, String>) -> bool {
+    selector
+        .iter()
+        .all(|(k, v)| c.labels[k.as_str()].as_str() == Some(v.as_str()))
+}
+
+/// Chunk ids to try, best first.
+pub fn place(
+    strategy: Strategy,
+    req: &PlacementRequest,
+    chunks: &[ChunkView],
+    now: DateTime<Utc>,
+    pick: &mut impl FnMut(usize) -> usize,
+) -> Vec<String> {
+    let eligible: Vec<ChunkView> = chunks
+        .iter()
+        .filter(|c| req.pools.contains(&c.pool) && matches(c, &req.selector))
+        .cloned()
+        .collect();
+    match strategy {
+        Strategy::Spread => candidates(&eligible, &req.pools, &req.need, now, pick),
+        Strategy::Pack => {
+            let mut fit: Vec<&ChunkView> = eligible
+                .iter()
+                .filter(|c| c.lease_until > now)
+                .filter(|c| {
+                    let (cpu, mem) = free(c);
+                    cpu >= req.need.cpu_millis && mem >= req.need.memory_bytes
+                })
+                .collect();
+            fit.sort_by(|x, y| load(y).total_cmp(&load(x)).then_with(|| x.id.cmp(&y.id)));
+            fit.into_iter().map(|c| c.id.clone()).collect()
+        }
+    }
+}
+
+/// An agent's label selector: its own, else its class's.
+pub fn selector_of(
+    spec: &serde_json::Value,
+    class: Option<&serde_json::Value>,
+) -> std::collections::BTreeMap<String, String> {
+    let from = |v: &serde_json::Value| -> Option<std::collections::BTreeMap<String, String>> {
+        let m = v["placement"]["selector"].as_object()?;
+        Some(
+            m.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect(),
+        )
+    };
+    from(spec)
+        .or_else(|| class.and_then(|c| from(&c["spec"])))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -87,6 +161,50 @@ mod tests {
 
     fn p() -> Vec<String> {
         vec!["p".into()]
+    }
+
+    fn req(mem_gib: i64, selector: &[(&str, &str)]) -> PlacementRequest {
+        PlacementRequest {
+            pools: p(),
+            need: Need {
+                cpu_millis: 100,
+                memory_bytes: mem_gib << 30,
+            },
+            selector: selector
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn pack_fills_the_fullest_chunk_that_fits() {
+        let cs = vec![
+            chunk("empty", 16, 0, true),
+            chunk("half", 16, 8, true),
+            chunk("nearly", 16, 15, true),
+        ];
+        let got = place(Strategy::Pack, &req(1, &[]), &cs, Utc::now(), &mut |_| 0);
+        assert_eq!(got, vec!["nearly", "half", "empty"]);
+        let got = place(Strategy::Pack, &req(4, &[]), &cs, Utc::now(), &mut |_| 0);
+        assert_eq!(got, vec!["half", "empty"]);
+    }
+
+    #[test]
+    fn selectors_filter_by_label_and_never_leave_the_pools() {
+        let mut gpu = chunk("gpu", 16, 0, true);
+        gpu.labels = serde_json::json!({"accel": "gpu"});
+        let mut other_pool = chunk("gpu-elsewhere", 64, 0, true);
+        other_pool.labels = serde_json::json!({"accel": "gpu"});
+        other_pool.pool = "q".into();
+        let cs = vec![chunk("cpu", 16, 0, true), gpu, other_pool];
+        for s in [Strategy::Spread, Strategy::Pack] {
+            assert_eq!(
+                place(s, &req(1, &[("accel", "gpu")]), &cs, Utc::now(), &mut |_| 0),
+                vec!["gpu"]
+            );
+            assert!(place(s, &req(1, &[("accel", "tpu")]), &cs, Utc::now(), &mut |_| 0).is_empty());
+        }
     }
 
     #[test]

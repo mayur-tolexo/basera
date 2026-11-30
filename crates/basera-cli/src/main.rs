@@ -254,6 +254,10 @@ pub struct RouterArgs {
     /// A secret that signs every webhook body (`X-Basera-Signature: sha256=<hmac>`).
     #[arg(long, env = "BASERA_ROUTER_EVENT_WEBHOOK_SECRET_FILE")]
     pub event_webhook_secret_file: Option<PathBuf>,
+    /// A TOML file of plugins: `[placement] strategy`, `[[auth.oidc]]`, `[[auth.webhook]]`,
+    /// `[[admission.webhook]]`.
+    #[arg(long, env = "BASERA_ROUTER_PLUGINS")]
+    pub plugins: Option<PathBuf>,
     /// Serve the gateway tool protocol here, like a daemon's `[gateway]`. It checks no
     /// credentials: let only the gateway reach it.
     #[arg(long, env = "BASERA_ROUTER_GATEWAY_LISTEN")]

@@ -352,6 +352,45 @@ impl ClusterStore for PgStore {
             .collect()
     }
 
+    async fn tenant_counts(&self, tenant: &str) -> Result<(i64, i64), StoreError> {
+        let c = self.client().await?;
+        let sql = format!(
+            "select count(*), count(*) filter (where phase in {HOLDING}) from agents where tenant = $1"
+        );
+        let st = c.prepare_cached(&sql).await.map_err(db)?;
+        let r = c.query_one(&st, &[&tenant]).await.map_err(db)?;
+        Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?))
+    }
+
+    async fn shared_object(
+        &self,
+        kind: &str,
+        tenant: &str,
+        name: &str,
+    ) -> Result<Option<SharedObject>, StoreError> {
+        let c = self.client().await?;
+        let st = c
+            .prepare_cached(
+                "select * from shared_objects
+                 where kind = $1 and tenant = $2 and name = $3 and deleted_at is null",
+            )
+            .await
+            .map_err(db)?;
+        c.query_opt(&st, &[&kind, &tenant, &name])
+            .await
+            .map_err(db)?
+            .map(|r| {
+                Ok(SharedObject {
+                    kind: r.try_get("kind").map_err(db)?,
+                    tenant: r.try_get("tenant").map_err(db)?,
+                    name: r.try_get("name").map_err(db)?,
+                    body: r.try_get("body").map_err(db)?,
+                    version: r.try_get("version").map_err(db)?,
+                })
+            })
+            .transpose()
+    }
+
     async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError> {
         let c = self.client().await?;
         c.query(

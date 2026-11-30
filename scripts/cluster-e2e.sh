@@ -155,6 +155,10 @@ out=$(curl -sS -X POST -H 'x-sandbox-id: g1' -H 'content-type: application/json'
       -d '{"tool":"exec","args":{"program":"echo","args":["via-gateway"]}}')
 echo "$out" | jq -e '.result.stdout == "via-gateway\n"' >/dev/null || fail "gateway call: $out"
 
+echo "== an admission webhook refuses a create"
+code=$(api PUT "$agents/deny-me" -d "$(agent deny-me Running)")
+[ "$code" = 403 ] && body | jq -e '.code == "admission_denied"' >/dev/null || fail "admission: $code $(body)"
+
 echo "== measure: router against the chunk directly"
 c=$(chunk_of a2)
 "${compose[@]}" exec -T router python3 /scripts/cluster-bench.py a2 "$c:7878" | tee /tmp/cluster-bench.txt

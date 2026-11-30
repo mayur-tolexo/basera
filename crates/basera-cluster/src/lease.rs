@@ -70,8 +70,9 @@ impl ChunkLease {
         on_assigned: Option<OnAssigned>,
     ) -> Self {
         let f = fenced.clone();
-        // Fence one renewal early: the store's clock started the lease before we saw the answer.
-        let margin = ttl.saturating_sub(every);
+        // Fence two renewals early: one because the store's clock started the lease before we
+        // saw the answer, one because a failing renewal takes up to `every` to time out.
+        let margin = ttl.saturating_sub(every * 2);
         tokio::spawn(async move {
             let mut last_ok = Instant::now();
             let mut tick = tokio::time::interval(every);

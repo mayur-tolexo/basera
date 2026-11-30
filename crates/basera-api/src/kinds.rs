@@ -66,6 +66,18 @@ pub struct AgentSpec {
     /// overriding the class. Runtimes that can't run images refuse it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Where a cluster may place the agent, overriding the class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
+}
+
+/// Where a cluster places agents, within the tenant's pools.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Placement {
+    /// Labels a chunk must carry, all of them, e.g. `{"accel": "gpu"}`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub selector: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -140,6 +152,13 @@ pub struct AgentClassSpec {
     /// Environment for every command, as `KEY=VALUE`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
+    /// In a cluster, whether a call to a suspended agent wakes it (the default) or is refused
+    /// until the agent is resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_on_call: Option<bool>,
+    /// Where a cluster may place this class's agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
 }
 
 /// See [`AgentClassSpec::restart_policy`].

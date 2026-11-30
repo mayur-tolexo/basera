@@ -14,6 +14,9 @@ spec:
     metadata:
       labels: {{- include "basera.selector" . | nindent 8 }}
         app.kubernetes.io/component: router
+      annotations:
+        # Routers read plugins at start: a change rolls them.
+        checksum/plugins: {{ .Values.cluster.plugins | sha256sum }}
     spec:
       containers:
         - name: router
@@ -31,6 +34,9 @@ spec:
             - --default-memory={{ .Values.cluster.defaultMemory }}
             {{- range .Values.cluster.pools }}
             - --pool={{ . }}
+            {{- end }}
+            {{- if .Values.cluster.plugins }}
+            - --plugins=/etc/basera/plugins/plugins.toml
             {{- end }}
             {{- range .Values.cluster.events.webhooks }}
             - --event-webhook={{ .name }}={{ .url }}
@@ -87,6 +93,9 @@ spec:
             {{- if .Values.cluster.events.secretName }}
             - {name: events, mountPath: /etc/basera/events, readOnly: true}
             {{- end }}
+            {{- if .Values.cluster.plugins }}
+            - {name: plugins, mountPath: /etc/basera/plugins, readOnly: true}
+            {{- end }}
             {{- if eq .Values.cluster.snapshots.kind "s3" }}
             - {name: snapshot-credentials, mountPath: /etc/basera/snapshots, readOnly: true}
             {{- else if eq .Values.cluster.snapshots.kind "local" }}
@@ -103,6 +112,10 @@ spec:
         - name: events
           secret: {secretName: {{ .Values.cluster.events.secretName }}}
         {{- end }}
+        {{- if .Values.cluster.plugins }}
+        - name: plugins
+          configMap: {name: {{ include "basera.fullname" . }}-plugins}
+        {{- end }}
         {{- if eq .Values.cluster.snapshots.kind "s3" }}
         - name: snapshot-credentials
           secret: {secretName: {{ required "cluster.snapshots.s3.credentialsSecretName" .Values.cluster.snapshots.s3.credentialsSecretName }}}
@@ -110,4 +123,14 @@ spec:
         - name: snapshots
           persistentVolumeClaim: {claimName: {{ required "cluster.snapshots.local.claimName" .Values.cluster.snapshots.local.claimName }}}
         {{- end }}
+{{- if .Values.cluster.plugins }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "basera.fullname" . }}-plugins
+  labels: {{- include "basera.labels" . | nindent 4 }}
+data:
+  plugins.toml: {{ .Values.cluster.plugins | quote }}
+{{- end }}
 {{- end }}
