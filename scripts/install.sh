@@ -54,7 +54,7 @@ as_root() {
   fi
 }
 
-[ "$(uname -s)" = "Linux" ] || die "Basera's sandboxes need Linux. On macOS or Windows, run the container image: see https://github.com/${repo}#on-macos-or-windows"
+[ "$(uname -s)" = "Linux" ] || die "Basera's sandboxes need Linux. On macOS or Windows, run the container image: see https://github.com/${repo}/blob/main/docs/INSTALL.md#container-image"
 case "$(uname -m)" in
   x86_64|amd64) arch="x86_64" ;;
   aarch64|arm64) arch="aarch64" ;;
@@ -115,7 +115,7 @@ if [ "$apparmor" -eq 1 ] && [ "$restricted" = "1" ]; then
     if as_root install -m 0644 "$work/basera.apparmor" /etc/apparmor.d/basera && as_root apparmor_parser -r /etc/apparmor.d/basera; then
       say "AppArmor profile installed for $bindir (lets Basera create user namespaces)"
     else
-      say "could not install the AppArmor profile (needs sudo); see the README's install notes"
+      say "could not install the AppArmor profile (needs sudo); see https://github.com/${repo}/blob/main/docs/INSTALL.md#linux"
     fi
   else
     say "AppArmor restricts user namespaces here and the profile could not be installed"

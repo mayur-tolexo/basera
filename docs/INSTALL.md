@@ -62,7 +62,7 @@ installer again. The alternative is the system-wide
 ```sh
 systemctl --user disable --now basera
 rm ~/.config/systemd/user/basera.service ~/.local/bin/basera ~/.local/bin/baserad ~/.local/bin/basera-exec
-sudo rm -f /etc/apparmor.d/basera && sudo apparmor_parser -R basera 2>/dev/null
+sudo apparmor_parser -R /etc/apparmor.d/basera 2>/dev/null; sudo rm -f /etc/apparmor.d/basera
 rm -rf ~/.basera            # agents, workspaces and journals
 ```
 
@@ -77,7 +77,7 @@ sudo basera exec demo -- uname -a        # 4.19.0-gvisor
 ```
 
 It installs the binaries to `/usr/local/bin`, then a checksum-verified `runsc`. It runs Basera as
-the system service `basera-gvisor` (state in `/var/lib/basera`, socket `/run/basera/basera.sock`),
+the system service `basera-gvisor` (state in `/var/lib/basera/.basera`, socket `/run/basera/basera.sock`),
 with:
 - **per-sandbox cgroups** (`Delegate=yes`, `gvisor.cgroups = true`), so each agent's
   `resources` are enforced by the kernel;
@@ -93,8 +93,12 @@ To do it by hand:
 On a root daemon:
 - **The Light tier is off** unless `light.allow_root = true`, because Light agents would run as the
   host's root. The default class uses gvisor.
-- **The control socket** is root's (`/run/basera/basera.sock`), so the CLI runs as root until
-  multi-tenant authentication arrives.
+- **The control socket** is root's (`/run/basera/basera.sock`), so the CLI runs as root, or
+  another user calls the TCP API (`[api] listen`) with a token.
+
+The installed service runs `basera up`, which takes its settings from `BASERA_<SECTION>__<KEY>`
+variables in the unit (for example `Environment=BASERA_GVISOR__PLATFORM=kvm`), not from a file.
+The TOML below is for a `baserad` you run by hand:
 
 ```toml
 [gvisor]
@@ -168,7 +172,7 @@ claude mcp add basera -- basera mcp --agent ci-sandbox
 | `basera token create NAME --tenant T [--admin] [--ttl 30d]` | Issue a token |
 | `basera token list` | All tokens, without secrets |
 | `basera token revoke ID` | Takes effect on the next request |
-| `--ca FILE` / `BASERA_CA` | Trust a private CA or a self-signed certificate. It must be an end-entity certificate (`basicConstraints=CA:FALSE`), not a CA. |
+| `--ca FILE` / `BASERA_CA` | Trust a private CA's root, or a self-signed server certificate. A self-signed certificate must be an end-entity one (`basicConstraints=CA:FALSE`). |
 
 Per-tenant limits, set by a platform admin:
 
@@ -331,7 +335,8 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
 - **Resources the scheduler sees.** A chunk is a pod whose requests equal its limits
   (`chunk.resources`, 4 CPU and 16 GiB by default). It offers exactly that to agents and refuses
   a start that doesn't fit (507 `insufficient_capacity`). More capacity is
-  `kubectl scale deploy/<release>-chunk -n <pool namespace> --replicas=N`; the cluster autoscaler
+  `kubectl scale deploy/<release>-basera-chunk -n <pool namespace> --replicas=N` (`<release>-chunk`
+  when the release name contains `basera`); the cluster autoscaler
   adds nodes for pending chunks. `pool.quota` caps what a tenant's namespace may hold.
 - **Per-agent limits.** Every agent counts against its chunk: its `resources`, or
   `cluster.defaultCpu`/`defaultMemory`. Limits are also enforced inside the chunk on the gVisor
@@ -391,7 +396,7 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   from your identity provider (`issuer`, `audience`, `jwks_url`, `tenant_claim`, and
   `admin_claim`/`admin_value` for platform admins); `[[auth.webhook]]` asks your service to
   verify other tokens. `[[admission.webhook]]` lets billing or policy refuse creates and starts.
-  Each webhook needs `fail_mode` (`open` or `closed`) and takes `timeout` and `cache_ttl`.
+  Each webhook needs `url`, `timeout`, `fail_mode` (`open` or `closed`) and `cache_ttl`.
   Tenant Quotas (`maxAgents`, `maxRunning`) hold across the whole cluster.
 
 - **Pool sizing.** `cluster.quickstartPool.scaling` (or `pool.scaling` on a pool install plus an
@@ -411,9 +416,9 @@ Each release (`.github/workflows/release.yml`, triggered by a `v*` tag) publishe
 
 | Artifact | Contents |
 |---|---|
-| `basera-x86_64-unknown-linux-musl.tar.gz`, `basera-aarch64-unknown-linux-musl.tar.gz` | Static binaries, `LICENSE`, `README.md`, the systemd unit and the AppArmor profile |
+| `basera-x86_64-unknown-linux-musl.tar.gz`, `basera-aarch64-unknown-linux-musl.tar.gz` | Static binaries, `LICENSE`, `README.md`, the systemd units (user and gVisor) and the AppArmor profile |
 | `*.tar.gz.sha256` | Checksums, verified by `install.sh` |
-| `install.sh` | The installer, pinned to the release |
+| `install.sh` | The installer: installs the latest release, or `--version` to pin one |
 | `ghcr.io/mayur-tolexo/basera:VERSION` and `:latest` | The multi-arch image (amd64, arm64), Light tier |
 | `ghcr.io/mayur-tolexo/basera:VERSION-gvisor` and `:gvisor` | The same with `runsc`, for the gVisor tier |
 | `ghcr.io/mayur-tolexo/basera:dev-SHA` and `:dev` (`-gvisor` too) | A branch, from a manual `release` run with `push_dev` (`gh workflow run release.yml --ref <branch> -f push_dev=true`) |

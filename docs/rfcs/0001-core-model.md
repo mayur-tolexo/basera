@@ -1,6 +1,23 @@
 # RFC-0001: Basera core model
 
-Status: accepted for Phase 1 (2026-11-29). API group `basera.dev/v1alpha1` (domain is a placeholder, see Q1).
+Status: accepted for Phase 1 (2026-11-29); partly implemented. Where the code differs, the ADRs in
+[DECISIONS.md](../DECISIONS.md) record what was built. API group `basera.dev/v1alpha1` (domain is a
+placeholder, see Q1).
+
+**As built, in short.**
+- **Kinds:** Agent, AgentClass, RuntimeClass, Policy, Quota and ResourceDefinition. `Tenant`, `Pool`,
+  `Snapshot` and `ToolSet` were not built (pools are a cluster-mode concept, ADR-039).
+- **Fields:** AgentClass uses `image` (ADR-034), plus `suspendAfter`, `restartPolicy`, `env`,
+  `wakeOnCall` and `placement`.
+- **Lifecycle:** the phase table also has `Frozen` (ADR-026).
+- **Tools:** served as `POST …/agents/{name}/tools/{tool}` and `GET …/tools`, not separate `/exec`,
+  `/fs` or `/processes` routes. The 14-tool catalogue is compiled in.
+- **Drivers:** `Isolator` has `interpreter_run`, `freeze`/`thaw` and `checkpoint`/`restore`. There
+  are no `Authorizer` or `KeyProvider` traits, and `Authenticator` exists only as a router plugin
+  (ADR-041).
+- **Journal:** no blob spill or retention; exec output is clipped to 4 KiB in the entry.
+- **Milestones:** M-numbers below are this RFC's original plan; [PLAN.md](../PLAN.md) has the
+  current ones.
 
 ## Summary
 
@@ -64,7 +81,7 @@ Non-goals for Phase 1. The seams below are kept, but none of these is built:
 | F6 | Every write to a resource and its journal event commit in one transaction. Every tool call and result, file write, process start and exit, network decision, policy denial, authorization decision and lifecycle change is a journal event. |
 | F7 | Effective access = platform ∩ tenant ∩ agent policy, applied in that order, and no layer can widen an earlier one. A test proves the agent layer can't re-grant what the tenant or platform layer removed. |
 | F8 | A `ResourceDefinition` registers a new kind with a JSON Schema per version. Its objects are validated, stored, journalled and watchable with no core change. |
-| F9 | The MCP server serves a hosted sandbox tool catalogue (protocol v3, 14 tools: `exec`, `fs_*`, `process_*`, `interpreter_run`), read from a JSON file named in configuration, with identical names and schemas. `tools/list` omits tools the agent's runtime reports as unsupported. |
+| F9 | The MCP server serves a hosted sandbox tool catalogue (protocol v3, 14 tools: `exec`, `fs_*`, `process_*`, `interpreter_run`), with identical names and schemas (as built: compiled in, ADR-003). `tools/list` omits tools the agent's runtime reports as unsupported. |
 | F10 | A runtime whose isolation is `access-control` (the Light tier) is refused for any agent whose tenant differs from `host.ownerTenant`, and for any pool shared between tenants. |
 
 ### Non-functional
@@ -254,7 +271,7 @@ The ceiling: one SQLite writer on one node. The first change past it is batching
 | Tier | How the intersection is enforced |
 |---|---|
 | Light | The kernel does it. `basera-exec` applies three stacked Landlock rulesets (platform, tenant, agent) before `execve`. Landlock only narrows, so stacking *is* intersection. |
-| gVisor | `basera-policy` computes the intersection, which becomes OCI mounts (read-only where needed) and the netns rules. The runsc launcher itself runs under its own Landlock ruleset. |
+| gVisor | `basera-policy` computes the intersection, which becomes OCI mounts (read-only where needed). Sandboxes have no network (`--network=none`); egress goes through the daemon's gateway. runsc is not separately Landlock-confined: the Sentry is the boundary. |
 | Wasm (later) | The computed intersection becomes preopens and a `socket_addr_check` [measured in PoC: all 14 escape attempts denied, per-address allowlist works]. |
 
 The computed intersection is tested with a property test: the effective policy is a subset of each
@@ -320,11 +337,9 @@ it. It does not ship the shim, because nothing in Phase 1 needs a third-party dr
 
 There are no existing callers. The constraints are about the future:
 
-- **MCP surface.** It must stay identical to the hosted catalogue at protocol v3. The catalogue is
-  not vendored in this repository. Basera loads it from a configured path, and the M6 contract test
-  takes the path from `BASERA_MCP_CATALOG` and skips with a message when it is unset. When the
-  hosted service bumps the protocol, Basera follows by pointing at the new file. Older surfaces are
-  served from archived versions, as the hosted service does.
+- **MCP surface.** It must stay identical to the hosted catalogue at protocol v3. As built, the
+  14 tools are compiled in (`basera_api::tools::catalog()`) and kept identical by hand; no external
+  file is read (ADR-003).
 - **API versioning.** `v1alpha1` carries no compatibility promise. Objects are stored with their
   `apiVersion`, so a `v1beta1` can add conversion without rewriting rows.
 - **Storage.** Embedded, numbered SQL migrations, forward only, applied at startup inside a
@@ -342,10 +357,11 @@ There are no existing callers. The constraints are about the future:
   platform allowlist.
 - **Journal growth (see the arithmetic above).** Retention is mandatory, and blobs need a
   reference-counted sweep.
-- **Tier 1 needs root** (netns, veth, runsc checkpoint). The daemon runs as root on Tier 1 hosts, and
-  each helper (gateway, runsc launcher, snapshot uploader) runs under its own Landlock ruleset.
-  Light-only hosts run unprivileged.
-- **Landlock gaps.** Before ABI 6, Landlock can't stop `connect()` to Unix sockets. The control-plane
+- **Tier 1 needs root** (runsc checkpoint and restore, cgroups). The daemon runs as root on Tier 1
+  hosts. runsc is not separately Landlock-confined, and the egress gateway runs inside the daemon
+  (ADR-006, ADR-023). Light-only hosts run unprivileged.
+- **Landlock gaps.** Before ABI 9 (`ResolveUnix`), Landlock can't stop `connect()` to pathname
+  Unix sockets. The control-plane
   socket is kept out of reach by the mount namespace (it doesn't exist inside), not by Landlock.
 
 ## Open questions

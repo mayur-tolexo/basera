@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| Status | Proposed |
+| Status | Proposed; not built. F6 is superseded by ADR-029 (tokens, `[api] listen`, `admin_token_file`) |
 | Builds on | RFC-0001 (core model), ADR-023 (egress gateway) |
-| Milestone | M5 |
+| Milestone | M7 |
 
 ## Summary
 
@@ -50,8 +50,8 @@ Teams already write such rules in Cedar (AWS Verified Permissions, the cedar-for
 tooling) or as CEL in their gateway (agentgateway's `mcpAuthorization`).
 
 Separately, organisations that run agentgateway want every agent's MCP and LLM traffic to cross
-it. Basera can't serve MCP to a remote gateway today: MCP is stdio-only, and the API is a local
-socket. Basera's egress also can't chain to a corporate proxy, and its internal-address rule
+it. Basera can't serve MCP to a remote gateway today: MCP is stdio-only. (When this was written
+the API was a local socket too; the TCP API with tokens has since landed, ADR-029.) Basera's egress also can't chain to a corporate proxy, and its internal-address rule
 blocks a private LLM gateway.
 
 ## Goals and non-goals
@@ -67,7 +67,8 @@ blocks a private LLM gateway.
   still enforces files and ports.
 - Running agentgateway for the user. Basera documents and tests the configuration, and doesn't
   bundle it.
-- Multi-tenant authentication of remote callers beyond a bearer token. That's M7.
+- Multi-tenant authentication of remote callers beyond a bearer token (bearer tokens landed in
+  M7, ADR-029).
 
 ## Requirements
 
@@ -78,7 +79,7 @@ blocks a private LLM gateway.
 | F3 | Cedar sees: principal `Basera::Caller` (name, tenant, platform admin); action, the tool name; resource `Basera::Agent` (name, tenant, class, labels); `context.input` (the tool's input, typed); `context.session` (time, transport: `socket`, `http` or `mcp`). |
 | F4 | `basera policy schema` prints the generated Cedar schema; `basera policy check FILE` validates a policy file offline. |
 | F5 | The daemon serves MCP over streamable HTTP at `/mcp/agents/{name}`, on its socket and on an optional TCP listener. |
-| F6 | The TCP listener requires `Authorization: Bearer` with a token from a file (constant-time compare), and is off by default. |
+| F6 | The TCP listener requires `Authorization: Bearer` with a token from a file (constant-time compare), and is off by default. *Superseded by ADR-029: tokens come from the token store (`basera token create`), with `[api] admin_token_file` for bootstrap.* |
 | F7 | `[egress] upstream = "http://…"` forwards every allowed agent connection through an upstream proxy with CONNECT, adding `X-Basera-Tenant`, `X-Basera-Agent` and `X-Basera-Agent-Uid` headers, plus Proxy-Authorization from the URL's credentials. |
 | F8 | `[egress] trusted = ["host:port", …]` names endpoints every agent may reach, exempt from the allowlist and the internal-address rule. It's set in daemon configuration only. |
 
@@ -175,7 +176,7 @@ mcp:
 # basera.toml
 [api]
 listen = "0.0.0.0:7878"
-token_file = "/etc/basera/token"
+admin_token_file = "/etc/basera/token"   # as built (ADR-029); or issue one with basera token create
 ```
 
 ```yaml

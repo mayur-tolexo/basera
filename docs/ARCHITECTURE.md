@@ -66,7 +66,8 @@ flowchart LR
     S --> ST["basera-store<br/>SQLite · journal"]:::store
     S --> PL["basera-platform<br/>driver traits"]:::cp
     S --> PO["basera-policy<br/>layers · wire format"]:::cp
-    D --> LX["basera-linux<br/>probes · Light runtime"]:::dp
+    D --> LX["basera-linux<br/>probes · Light and gVisor runtimes"]:::dp
+    S --> IM["basera-image<br/>OCI pull · unpack"]:::dp
     LX --> PL
     LX --> PO
     LX -.->|"spawns"| EX["basera-exec<br/>helper binary"]:::star
@@ -90,11 +91,13 @@ flowchart LR
 | `basera-store` | SQLite: the `resources` table, the append-only `events` journal, migrations, and a live event broadcast. |
 | `basera-policy` | Validates policy layers, intersects them, answers "is this allowed", and defines the request format `basera-exec` reads. |
 | `basera-platform` | The driver traits (`Isolator`, `Snapshotter`, `NetPolicy`, `FsPolicy`), capability types, the Python interpreter protocol, and `HostReport`. |
-| `basera-linux` | Host probes and the Light runtime, which drives `basera-exec`. |
+| `basera-linux` | Host probes, the Light runtime (which drives `basera-exec`) and the gVisor runtime (which drives `runsc`). |
+| `basera-image` | Pulls OCI images from registries and unpacks them into root filesystems (ADR-034). |
 | `basera-exec` | The policy helper. Small, synchronous, single-threaded. It applies namespaces, seccomp and Landlock, then `execve`s. |
-| `basera-server` | The generic resource API, the agent manager, the tool endpoints, file tools, background processes and the egress gateway. |
+| `basera-server` | The generic resource API, the agent manager, the tool endpoints, file tools, background processes, the egress gateway, the gateway listener and the chunk side of cluster mode. |
 | `baserad` | The daemon: configuration, logging, bootstrap defaults, and the private socket. |
-| `basera-cli` | The `basera` binary, including `up` (a per-user daemon) and `mcp`. |
+| `basera-cli` | The `basera` binary, including `up` (a per-user daemon), `mcp`, `bench` and `router`. |
+| `basera-cluster`, `basera-router`, `basera-snapshot` | Cluster mode: the Postgres store, the router and its controller, and snapshot stores. See §15. |
 
 Dependencies point one way, from the binaries down to the core. Only `basera-linux` and
 `basera-exec` contain Linux-specific code; everything else builds and tests on macOS and Windows.
@@ -558,11 +561,12 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
-The Helm chart (`deploy/helm/basera`, ADR-030) runs one Basera node per release. All state lives
+In `mode: single` (the default) the Helm chart (`deploy/helm/basera`, ADR-030) runs one Basera
+node per release. All state lives
 on the pod's volume, so a restarted pod comes back with its agents, workspaces and journal. The
 chart creates the admin token, and the daemon registers it at start. `runtime` picks the image
-variant: Light runs as uid 1000, gVisor as root with `runsc`. Scaling across nodes needs a router
-and shared storage (M8b in the plan), not more replicas.
+variant: Light runs as uid 1000, gVisor as root with `runsc`. `mode: cluster` and `mode: pool`
+install cluster mode (§15).
 
 
 ## 15. Cluster mode
@@ -570,7 +574,7 @@ and shared storage (M8b in the plan), not more replicas.
 Routers place agents on chunks and forward their calls; chunks are Basera daemons of a fixed
 size, grouped into pools (the tenant boundary); Postgres holds what the cluster knows; object
 storage holds suspended agents' snapshots, so they can wake on any chunk of their pool
-([RFC-0004](rfcs/0004-cluster-mode.md), ADR-037, ADR-038, ADR-039). Only routers hold
+([RFC-0004](rfcs/0004-cluster-mode.md), ADR-037 to ADR-042). Only routers hold
 credentials; a chunk holds its pool's secret.
 
 ```mermaid
@@ -583,10 +587,10 @@ flowchart LR
     O[("object storage<br/>tenants/tenant/agent/…")]:::star
 
     C -->|"Basera API"| R
-    R -->|"org-a only<br/>signed with A"| A
-    R -->|"shared-tier tenants<br/>signed with S"| S
+    R -->|"org-a only<br/>presents secret A"| A
+    R -->|"shared-tier tenants<br/>presents secret S"| S
     R -->|"1 txn per lifecycle op"| P
-    P -->|"NOTIFY route changes"| R
+    P -->|"NOTIFY evicts cached routes"| R
     A -->|"lease · snapshot records<br/>as its pool"| R
     A -->|"presigned upload"| O
 
@@ -600,5 +604,5 @@ flowchart LR
 |---|---|
 | `basera-cluster` | `ClusterStore` and its Postgres implementation (with the lifecycle outbox); `ChunkLease` over `Renew`; `RouterClient`, a chunk's client for the router; leadership |
 | `basera-snapshot` | `SnapshotStore` (local, S3-compatible) with presigned URLs; no-follow pack, safe unpack |
-| `basera-router` | Pools and their secrets, chunk view, route cache, placement by pool, forwarding, shared kinds, tokens, the chunk-facing API, waking agents on any chunk, the controller, lifecycle events and their delivery, the route feed, the gateway protocol |
+| `basera-router` | Pools and their secrets, chunk view, route cache, placement by pool, forwarding, shared kinds, tokens, the chunk-facing API, waking agents on any chunk, the controller, lifecycle events and their delivery, the route feed, the gateway protocol, plugins (OIDC, verify and admission webhooks, `spread`/`pack` placement), pool scaling and its capacity metrics |
 | `basera-server` | `ClusterTrust`: the router-named principal on chunks, a dedicated pool's tenant pin, 421 for agents a chunk doesn't hold, fencing; restoring from a presigned URL |

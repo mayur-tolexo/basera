@@ -49,9 +49,9 @@ claude mcp add basera -- docker exec -i basera basera mcp --agent my-project   #
 claude mcp add basera -- basera mcp --agent my-project                          # Linux install
 ```
 
-Leave `demo` alone for a minute and it freezes; call it again and it is back in 0.05 ms, processes
-and memory exactly as they were. After an hour it suspends and frees its memory; the next call
-starts it again on the same files.
+Leave `demo` alone for a minute and it freezes; call it again and it thaws in 0.05 ms (the runtime
+step; the call costs what any call does), processes and memory exactly as they were. After an
+hour it suspends and frees its memory; the next call starts it again on the same files.
 
 <p align="center">
   <img src="docs/assets/bas-awake.svg" width="150" alt="Bas, the Basera bird, awake and waving from its sandbox">
@@ -68,14 +68,15 @@ starts it again on the same files.
 
 - **Many agents per pod.** Kubernetes schedules a few *chunks* (Basera daemons of a fixed size).
   Basera packs agents inside them, so creating or waking an agent never waits for a pod.
-- **Routers in front.** Stateless, any number of them, about 0.1 ms added per call. They place new
+- **Routers in front.** Stateless, any number of them, under 0.1 ms added per call at p50. They place new
   agents, wake sleeping ones and forward calls. Tool calls never touch the database.
 - **Pools keep tenants apart.** A pool can be shared or dedicated to one tenant, in its own
   namespace. Chunks hold only their pool's secret: no database or storage credentials.
-- **Nothing is lost with a chunk.** Suspended agents are snapshotted to object storage; if a chunk
-  dies, its agents wake on another one at the next call.
-- **Warm headroom.** Each pool keeps spare empty chunks, so new agents land on a warm one, and
-  idle chunks are given back.
+- **Nothing is lost with a chunk.** With snapshots configured (`cluster.snapshots`), suspended
+  agents are kept in object storage; if a chunk dies, its agents wake on another one at the next
+  call, in under 100 ms.
+- **Warm headroom.** With pool scaling on (`scaling.enabled`), each pool keeps spare empty
+  chunks, so new agents land on a warm one, and empty chunks are given back.
 
 Try the whole thing:
 
@@ -120,7 +121,7 @@ Each tool is one HTTP call. No SDK needed:
 curl -H "Authorization: Bearer $BASERA_TOKEN" \
   -X POST $BASERA_URL/apis/basera.dev/v1alpha1/agents/demo/tools/exec \
   -d '{"program": "node", "args": ["-e", "console.log(6 * 7)"]}'
-# {"stdout":"42\n","stderr":"","exit_code":0,"truncated":false}
+# {"exit_code":0,"stderr":"","stdout":"42\n","truncated":false}
 ```
 
 Every agent has 14 tools: `exec`, `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`,
@@ -166,12 +167,15 @@ basera exec researcher -- curl https://example.com  # 403 from the gateway, and 
 |---|---|---|
 | New agent, first command | 4.4 ms | 36 ms |
 | Command on a running agent | 1.5 ms | 3.9 ms |
-| Wake | 0.05 ms (frozen) · 4.9 ms (suspended, files kept) | 36 ms (suspended, **memory kept**) |
+| Wake | 0.05 ms (frozen, runtime thaw) · 4.9 ms (suspended, files kept) | 36 ms (suspended, **memory kept**) |
 | Idle agent | ~275 KiB | 11–21 MiB |
 
+<sub>p50. Light: an x86_64 4-vCPU CI runner. gVisor: an arm64 VM; idle memory spans the hosts in
+PERFORMANCE.md.</sub>
+
 On one 4-vCPU node: **3,353** commands/s, **11,063** file reads/s, **554** sandboxes started/s.
-In a cluster, routers add about 0.1 ms per call, and an agent from a lost chunk wakes on another
-in about 60–85 ms. Measure your own machine with `basera bench`;
+In a cluster, routers add under 0.1 ms per call at p50, and an agent from a lost chunk wakes on
+another in under 100 ms (77 ms measured). Measure your own machine with `basera bench`;
 [PERFORMANCE.md](docs/PERFORMANCE.md) has the method, arm64 and server numbers, and a comparison
 with Agent Substrate.
 

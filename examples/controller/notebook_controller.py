@@ -5,6 +5,8 @@ writes the outcome to the notebook's status. That is the whole extension pattern
 ResourceDefinition for the data, a watch for the events, the tools for the work, /status for the
 result. Basera needs no change.
 
+It talks to the daemon's local socket, which is a platform admin: writing /status needs one.
+
     basera apply -f notebook.yaml
     python3 notebook_controller.py         # Ctrl-C to stop
     basera get notebooks stats -o yaml     # status.phase: Ready, status.output: 1,234,567

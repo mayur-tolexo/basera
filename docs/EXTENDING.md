@@ -2,7 +2,8 @@
 
 Basera is built to be extended the way Kubernetes is: data as typed resources, behaviour in
 controllers that watch them, and a small set of driver traits underneath. This guide covers every
-extension point, from the one that needs no code to the ones that need a pull request.
+extension point, from the one that needs no code to the ones that need a pull request, and the
+HTTP hooks of cluster mode.
 [ARCHITECTURE.md](ARCHITECTURE.md) explains how the pieces fit, and every snippet below comes from
 a runnable file in [`examples/`](../examples).
 
@@ -19,6 +20,9 @@ flowchart LR
         C2["6 · a new sandbox driver<br/>Isolator"]:::dp
         C3["7 · a host probe"]:::dp
     end
+    subgraph cluster["Cluster mode, over HTTP"]
+        W["8 · plugins and webhooks<br/>auth · admission · events · scaling"]:::star
+    end
     U1 --> API["baserad API"]:::cp
     U2 --> API
     U3 --> API
@@ -26,6 +30,7 @@ flowchart LR
     C1 --> API
     C2 --> API
     C3 --> API
+    W --> R["basera router"]:::cp
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -168,7 +173,7 @@ metadata: {name: data}
 spec:
   runtimeClass: light
   idleTimeout: 30m
-  env: ["PYTHONUNBUFFERED=1"]
+  env: ["PIP_DISABLE_PIP_VERSION_CHECK=1", "PYTHONUNBUFFERED=1"]
   policy:                       # the agent layer for agents that don't set their own
     net:
       - {proto: tcp, port: 443, host: pypi.org}
@@ -177,11 +182,16 @@ spec:
 
 | Field | Effect |
 |---|---|
-| `runtimeClass` | Which driver runs the agents (`light` today) |
+| `runtimeClass` | Which driver runs the agents (`light` or `gvisor`) |
 | `policy.fs` | File rules, `{path, access: [read, write, execute]}`. Unset means "no restriction from this layer". |
 | `policy.net` | Egress grants, `{proto: tcp, port, host}`. `host` may be `*.example.com`. No grant anywhere means no egress. |
 | `env` | `KEY=VALUE` for every command |
 | `idleTimeout` | How long the agent stays running without calls (`30s`, `10m`, `1h`) |
+| `suspendAfter` | How long a frozen agent keeps its memory before it is suspended (default `1h`) |
+| `image` | An OCI image as the agents' root filesystem, pulled from a registry |
+| `restartPolicy` | When a sandbox dies: `OnDemand` (default, on the next call), `Always` (at once, with backoff) or `Never` |
+| `wakeOnCall` | In a cluster, whether a call wakes a suspended agent (default `true`) |
+| `placement.selector` | In a cluster, labels a chunk must carry, e.g. `{accel: gpu}` |
 | `resources` | `cpu` (`500m`, `2`) and `memory` (`512Mi`, `2Gi`). These need a delegated cgroup; an agent that asks for limits on a host without one is refused rather than run unlimited. |
 
 An agent's own `spec.policy` replaces the class policy as the agent layer. Neither can widen the
@@ -258,6 +268,7 @@ The rules a controller must follow:
 |---|---|
 | Treat watch events as hints and reconcile to the object's current spec | You may see one change or several merged into one, and a restart replays every current object as `ADDED` |
 | Write results to `/status` with the `resourceVersion` you read | A `409` means the object changed while you worked. Its new version is already on the stream. |
+| Write `/status` as a platform admin: the local socket, or an admin token | Tenants get `403`, so they can't forge the results controllers act on |
 | Record `observedGeneration` in status | `generation` changes only with the spec, so you can skip work you have already done |
 | Name the agents you create after your object, and delete them on `DELETED` | Agents are workspaces. Deleting one scrubs its files. |
 | Keep secrets out of `spec` | Specs are journalled verbatim |
@@ -380,6 +391,28 @@ Probes make the real call and report what happened. They never infer from versio
 `Probe::new(name, ProbeStatus::{Ok, Disabled, Missing, Unknown, Unsupported}, detail)`, and add
 it to the report. A probe that can disturb the host (namespaces, mounts) must run in a forked
 child, and the detail should tell the operator how to fix a `Disabled` result.
+
+## 8. Cluster plugins and webhooks
+
+In cluster mode the routers call out over HTTP at a few points, so identity, billing and
+orchestration stay in your systems. Hooks run on lifecycle changes, never on a tool call
+(authentication answers from a cache). Configure them in the router's `--plugins` file (Helm:
+`cluster.plugins`); [INSTALL.md](INSTALL.md#kubernetes) has the flags. Plugin protocols carry
+`apiVersion: basera.dev/v1`, and every authenticator and admission hook must set `url`,
+`timeout`, `fail_mode` (`open` or `closed`) and `cache_ttl`.
+
+| Point | Request | Answer |
+|---|---|---|
+| Authenticator: OIDC/JWT (`[[auth.oidc]]`) | Verified locally against `jwks_url`, with `issuer`, `audience` and a tenant claim | — |
+| Authenticator: verify webhook (`[[auth.webhook]]`) | `{kind: "TokenReview", request: {token}}` | `{response: {authenticated, tenant, name, platformAdmin}}` |
+| Admission (`[[admission.webhook]]`, `actions = ["create", "start"]`) | `{kind: "AdmissionReview", request: {action, tenant, name, class, need, spec}}` | `{response: {allowed, reason}}` |
+| Placement (`[placement] strategy`) | — | `spread` (default) or `pack`; agents and classes narrow chunks with `placement.selector` |
+| Lifecycle events (`--event-webhook name=url`) | `{events: [{id, at, tenant, name, uid, epoch, kind, phase, chunk, pool, reason}]}`, in order, at least once | Any 2xx. Drop duplicates by `id`. |
+| Pool scaling (`--pool-scale pool=webhook:url,…`) | `{kind: "ScaleRequest", pool, replicas, add, remove}` | Any 2xx; start `add` chunks, delete the ones in `remove` |
+
+Event and scale webhooks are signed when a secret is set: `X-Basera-Signature: sha256=<hex>`, the
+HMAC-SHA256 of the body. Verify it before acting, above all on a `ScaleRequest`, which names
+chunks to delete.
 
 ## Building and testing
 
