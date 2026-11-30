@@ -4,6 +4,7 @@ use basera_platform::{ResourceLimits, SandboxStats};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub struct Cgroups {
@@ -28,6 +29,24 @@ fn own_cgroup_dir() -> Option<(PathBuf, PathBuf)> {
     Some((mount, dir))
 }
 
+/// Runs `f` up to `attempts` times while it fails with EBUSY.
+fn retry_busy(
+    attempts: u32,
+    delay: Duration,
+    mut f: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut left = attempts;
+    loop {
+        match f() {
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) && left > 1 => {
+                left -= 1;
+                std::thread::sleep(delay);
+            }
+            r => return r,
+        }
+    }
+}
+
 impl Cgroups {
     /// Takes over the daemon's own cgroup: the daemon moves into a `daemon` leaf (cgroup v2
     /// forbids processes in a cgroup that delegates controllers), then cpu, memory and pids are
@@ -40,15 +59,18 @@ impl Cgroups {
             .map_err(|e| format!("move into {}: {e}", daemon.display()))?;
         // Controllers can't be enabled for children while the cgroup itself holds processes,
         // and `basera up` from a shell shares its cgroup with that shell. Move the rest aside.
-        let rest = std::fs::read_to_string(own.join("cgroup.procs")).unwrap_or_default();
-        if !rest.trim().is_empty() {
-            let others = own.join("others");
-            std::fs::create_dir_all(&others).map_err(|e| format!("{}: {e}", others.display()))?;
-            for pid in rest.split_whitespace() {
-                // A process that exited meanwhile is fine; any other failure shows up below.
-                let _ = std::fs::write(others.join("cgroup.procs"), pid);
+        let others = own.join("others");
+        let move_aside = || -> io::Result<()> {
+            let rest = std::fs::read_to_string(own.join("cgroup.procs")).unwrap_or_default();
+            if !rest.trim().is_empty() {
+                std::fs::create_dir_all(&others)?;
+                for pid in rest.split_whitespace() {
+                    // A process that exited meanwhile is fine; any other failure shows up below.
+                    let _ = std::fs::write(others.join("cgroup.procs"), pid);
+                }
             }
-        }
+            Ok(())
+        };
         let available = std::fs::read_to_string(own.join("cgroup.controllers")).unwrap_or_default();
         let wanted: Vec<String> = ["cpu", "memory", "pids"]
             .iter()
@@ -60,10 +82,15 @@ impl Cgroups {
             .map(|c| format!("+{c}"))
             .collect::<Vec<_>>()
             .join(" ");
-        if !enable.is_empty() {
+        // In a pod, an exec probe can join our cgroup between the move and the write (EBUSY).
+        retry_busy(20, Duration::from_millis(50), || {
+            move_aside()?;
+            if enable.is_empty() {
+                return Ok(());
+            }
             std::fs::write(own.join("cgroup.subtree_control"), &enable)
-                .map_err(|e| format!("enable {enable}: {e}"))?;
-        }
+        })
+        .map_err(|e| format!("enable {enable}: {e}"))?;
         Ok(Self {
             mount,
             root: own,
@@ -163,5 +190,43 @@ pub async fn set_frozen(dir: &Path, frozen: bool) -> io::Result<()> {
             ));
         }
         tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_is_retried_until_it_clears() {
+        let mut calls = 0;
+        let r = retry_busy(5, Duration::ZERO, || {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::from_raw_os_error(16))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r.is_ok());
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn other_errors_and_lasting_busy_are_returned() {
+        let mut calls = 0;
+        let r = retry_busy(5, Duration::ZERO, || {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+        let mut calls = 0;
+        let r = retry_busy(4, Duration::ZERO, || {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(16))
+        });
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(16));
+        assert_eq!(calls, 4);
     }
 }
