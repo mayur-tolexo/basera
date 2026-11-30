@@ -740,3 +740,29 @@ pub async fn call_tool(
     held_here(&s, &p, &t.group, &t.version, &t.plural, &t.name).await?;
     call_tool_inner(State(s), Extension(p), Path(t), q, body).await
 }
+
+/// `POST /snapshots/restore`: recreate agents a lost database forgot, from their snapshots'
+/// records (platform admins).
+pub async fn restore_snapshots(
+    State(s): State<AppState>,
+    axum::Extension(p): axum::Extension<Principal>,
+    Json(req): Json<crate::agents::RestoreRequest>,
+) -> Result<Json<crate::agents::RestoreReport>, ApiErr> {
+    if !p.platform_admin {
+        return Err(ApiErr::forbidden(
+            "forbidden",
+            "restoring agents needs a platform admin",
+        ));
+    }
+    let mgr = s.agents.clone().ok_or_else(|| {
+        ApiErr::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "runtime_unavailable",
+            "this daemon runs no sandboxes",
+        )
+    })?;
+    let caller = p.tenant.as_ref().map(|t| t.as_str().to_owned());
+    mgr.restore_from_snapshots(req, caller.as_deref(), &p.name)
+        .await
+        .map(Json)
+}

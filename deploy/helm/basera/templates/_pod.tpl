@@ -53,6 +53,11 @@ containers:
       {{- with .Values.tracing.otlpEndpoint }}
       - {name: BASERA_TRACING__OTLP_ENDPOINT, value: {{ . | quote }}}
       {{- end }}
+      - {name: BASERA_JANITOR__INTERVAL, value: {{ .Values.janitor.interval | quote }}}
+      - {name: BASERA_JANITOR__IMAGE_CACHE_MAX, value: {{ .Values.janitor.imageCacheMax | quote }}}
+      - {name: BASERA_JANITOR__GRACE, value: {{ .Values.janitor.grace | quote }}}
+      - {name: BASERA_JANITOR__PRUNE_SNAPSHOTS, value: {{ .Values.janitor.pruneSnapshots | quote }}}
+      - {name: BASERA_JANITOR__DRY_RUN, value: {{ .Values.janitor.dryRun | quote }}}
       {{- if eq .Values.runtime "gvisor" }}
       - {name: BASERA_GVISOR__IGNORE_CGROUPS, value: {{ .Values.gvisor.ignoreCgroups | quote }}}
       - {name: BASERA_GVISOR__CGROUPS, value: {{ .Values.gvisor.cgroups | quote }}}

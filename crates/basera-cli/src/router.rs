@@ -56,7 +56,7 @@ fn snapshots(
                 .context("--snapshots-kind s3 needs --s3-credentials-file")?;
             let text = std::fs::read_to_string(file)
                 .with_context(|| format!("read {}", file.display()))?;
-            let (access_key, secret_key) = s3_credentials(&text)?;
+            let (access_key, secret_key) = basera_snapshot::parse_credentials(&text)?;
             let store = basera_snapshot::S3Store::new(basera_snapshot::S3Config {
                 endpoint: a
                     .s3_endpoint
@@ -77,18 +77,6 @@ fn snapshots(
         }
         other => anyhow::bail!("--snapshots-kind {other:?}: use local or s3"),
     }
-}
-
-/// `access_key = ...` and `secret_key = ...` lines.
-fn s3_credentials(text: &str) -> anyhow::Result<(String, String)> {
-    let field = |k: &str| {
-        text.lines()
-            .filter_map(|l| l.split_once('='))
-            .find(|(name, _)| name.trim() == k)
-            .map(|(_, v)| v.trim().trim_matches('"').to_owned())
-            .with_context(|| format!("the S3 credentials file has no {k}"))
-    };
-    Ok((field("access_key")?, field("secret_key")?))
 }
 
 pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
@@ -253,13 +241,6 @@ where
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    #[test]
-    fn s3_credentials_parse() {
-        let (a, s) = s3_credentials("access_key = AK\nsecret_key = \"SK\"\n").unwrap();
-        assert_eq!((a.as_str(), s.as_str()), ("AK", "SK"));
-        assert!(s3_credentials("access_key = AK\n").is_err());
-    }
 
     #[tokio::test]
     async fn retries_until_the_store_answers() {

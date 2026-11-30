@@ -347,3 +347,32 @@ fn tokens_round_trip_and_revoke() {
     assert!(s.token("abc").unwrap().unwrap().revoked_at.is_some());
     assert!(s.token("nope").unwrap().is_none());
 }
+
+#[test]
+fn restore_keeps_the_uid_and_never_overwrites() {
+    let s = Store::open_in_memory().unwrap();
+    let mut obj = Object {
+        api_version: AV.into(),
+        kind: "Agent".into(),
+        metadata: ObjectMeta {
+            name: "a".into(),
+            tenant: Some("t".into()),
+            uid: Some("uid-1".into()),
+            ..Default::default()
+        },
+        spec: json!({"class": "default"}),
+        status: json!({"phase": "Suspended"}),
+    };
+    assert!(s.restore(key("t", "a"), &obj, "restore").unwrap());
+    let got = s.get(key("t", "a")).unwrap().unwrap();
+    assert_eq!(got.metadata.uid.as_deref(), Some("uid-1"));
+    assert_eq!(got.status["phase"], "Suspended");
+    assert_eq!(got.spec["class"], "default");
+    assert!(got.metadata.resource_version.is_some());
+    obj.spec = json!({"class": "other"});
+    obj.metadata.uid = Some("uid-2".into());
+    assert!(!s.restore(key("t", "a"), &obj, "restore").unwrap());
+    let kept = s.get(key("t", "a")).unwrap().unwrap();
+    assert_eq!(kept.metadata.uid.as_deref(), Some("uid-1"));
+    assert_eq!(kept.spec["class"], "default");
+}

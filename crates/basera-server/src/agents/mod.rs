@@ -7,6 +7,7 @@
 
 pub mod egress;
 pub mod files;
+mod housekeeping;
 pub mod procs;
 pub mod tools;
 
@@ -52,9 +53,15 @@ pub struct AgentsConfig {
     /// The router this chunk talks to: relative snapshot URLs are its own. `None` outside a
     /// cluster.
     pub router: Option<String>,
+    /// Where a single daemon keeps each suspended agent's snapshot. `None` keeps none; a
+    /// cluster chunk leaves it `None` and uses `snapshot_sink`.
+    pub snapshots: Option<Arc<dyn basera_snapshot::SnapshotStore>>,
 }
 
 pub use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
+pub use housekeeping::{
+    JanitorConfig, JanitorReport, Record, RestoreReport, RestoreRequest, Skipped, snapshot_key,
+};
 
 /// A suspended agent's state on this node, for whoever keeps snapshots.
 #[derive(Debug, Clone)]
@@ -144,6 +151,7 @@ impl std::fmt::Debug for AgentsConfig {
         f.debug_struct("AgentsConfig")
             .field("state_dir", &self.state_dir)
             .field("runtimes", &self.runtimes.keys().collect::<Vec<_>>())
+            .field("snapshots", &self.snapshots)
             .finish()
     }
 }
@@ -500,6 +508,7 @@ pub struct AgentManager {
     restart_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<(String, String)>>>,
     /// (cpu millis, memory bytes) held by each running agent, against `cfg.capacity`.
     reserved: Reservations,
+    snaps: housekeeping::Snapshots,
 }
 
 /// Runs a task the daemon can't work without. If it ever panics the process exits, so the
@@ -690,6 +699,7 @@ impl AgentManager {
             live: Mutex::default(),
             by_name: Mutex::default(),
             starting: Mutex::default(),
+            snaps: housekeeping::Snapshots::default(),
         })
     }
 
@@ -969,6 +979,7 @@ impl AgentManager {
     ) -> Result<Arc<Live>, ApiErr> {
         let name = agent.metadata.name.clone();
         let uid = agent.metadata.uid.clone().unwrap_or_default();
+        self.note_start(&uid);
         let (runtime, class, rc) = self.runtime_for(tenant, &agent).await?;
         let caps = runtime.capabilities();
         if let Some(why) = caps.unavailable {
@@ -1047,6 +1058,20 @@ impl AgentManager {
             .and_then(parse_duration)
             .unwrap_or(self.cfg.default_suspend_after);
         let restart = class.restart_policy.unwrap_or_default();
+        let from: Phase =
+            serde_json::from_value(agent.status["phase"].clone()).unwrap_or(Phase::Created);
+        // A suspended agent whose files are gone (a lost disk, a new host) comes back from its
+        // snapshot; it never starts empty over one that exists but can't be read.
+        let mut restored_checkpoint = None;
+        if from == Phase::Suspended
+            && self.cfg.snapshots.is_some()
+            && !self.workspace_dir(tenant, &uid).exists()
+            && let housekeeping::Fetched::Restored =
+                self.fetch_snapshot(tenant, &name, &uid).await?
+        {
+            let ckpt = self.checkpoint_dir(tenant, &uid);
+            restored_checkpoint = ckpt.exists().then_some(ckpt);
+        }
 
         let image_ref = spec.image.as_deref().or(class.image.as_deref());
         let image = match image_ref {
@@ -1150,8 +1175,6 @@ impl AgentManager {
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
         b.create(&workspace).map_err(ApiErr::internal)?;
 
-        let from: Phase =
-            serde_json::from_value(agent.status["phase"].clone()).unwrap_or(Phase::Created);
         if matches!(from, Phase::Suspended | Phase::Failed) {
             self.set_phase(tenant, &name, Phase::Resuming, None, None)
                 .await;
@@ -1180,7 +1203,8 @@ impl AgentManager {
         };
         // A suspended agent with a checkpoint comes back with its processes and memory; if that
         // fails it starts fresh over the same files.
-        let snapshot = agent.status["snapshot"].as_str().map(PathBuf::from);
+        let snapshot =
+            restored_checkpoint.or_else(|| agent.status["snapshot"].as_str().map(PathBuf::from));
         if let Some(dir) =
             snapshot.filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory)
         {
@@ -1525,6 +1549,7 @@ impl AgentManager {
                 uid: live.uid.clone(),
             });
         }
+        self.save_snapshot(&live.tenant, &live.name, &live.uid);
     }
 
     /// The epoch and cluster uid a router labelled the agent with.
@@ -1691,6 +1716,18 @@ impl AgentManager {
                     e.to_string(),
                 )
             })?;
+        self.install(tenant, uid, tar, unpacked).await
+    }
+
+    /// Unpacks a snapshot tar and moves its workspace and checkpoint into place.
+    async fn install(
+        &self,
+        tenant: &str,
+        uid: &str,
+        tar: &std::path::Path,
+        unpacked: &std::path::Path,
+    ) -> Result<(), ApiErr> {
+        let _ = std::fs::remove_dir_all(unpacked);
         let (tar2, out) = (tar.to_path_buf(), unpacked.to_path_buf());
         blocking(move || {
             basera_snapshot::unpack(&tar2, &out).map_err(|e| {
@@ -1772,6 +1809,7 @@ impl AgentManager {
         if let Ok(mut s) = self.starting.lock() {
             s.remove(uid);
         }
+        self.forget_snapshot(tenant, uid);
     }
 
     /// Agents that were running when the daemon stopped have lost their sandboxes.

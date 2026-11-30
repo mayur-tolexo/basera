@@ -47,6 +47,9 @@ journal.
 | `http_requests_total` | counter | `method`, `route`, `status` | API requests; `route` is the route template |
 | `http_request_duration_seconds` | histogram | `runtime` (the route) | API latency by route |
 | `process_resident_memory_bytes` | gauge | | Daemon RSS |
+| `snapshot_uploads_total` | counter | `outcome` | A single daemon's snapshot uploads after a suspend: `saved`, `failed`, or `skipped` (a newer suspend, a deleted agent, or one that started while being packed) |
+| `janitor_removed_total` | counter | `kind` | What the janitor removed: `orphan`, `checkpoint`, `image` or `snapshot` |
+| `janitor_reclaimed_bytes_total` | counter | `kind` | Bytes those removals freed (not counted for store snapshots) |
 
 ### Cluster routers
 
@@ -116,6 +119,9 @@ groups:
       - alert: BaseraSlowJournal
         expr: histogram_quantile(0.95, sum by (le) (rate(basera_journal_commit_duration_seconds_bucket[5m]))) > 0.05
         for: 10m
+      - alert: BaseraSnapshotsFailing
+        expr: sum(rate(basera_snapshot_uploads_total{outcome="failed"}[15m])) > 0
+        for: 15m
 ```
 
 A high rate of `policy_denials_total` isn't an error, but a sudden change is worth a look: an agent

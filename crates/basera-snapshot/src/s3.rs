@@ -2,7 +2,7 @@ use crate::{SnapshotError, SnapshotKey, SnapshotRef, SnapshotStore};
 use futures_util::StreamExt;
 use rusty_s3::actions::{
     AbortMultipartUpload, CompleteMultipartUpload, CreateMultipartUpload, DeleteObject, GetObject,
-    PutObject, UploadPart,
+    ListObjectsV2, PutObject, UploadPart,
 };
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use std::path::Path;
@@ -45,6 +45,7 @@ pub struct S3Store {
     creds: Credentials,
     prefix: String,
     http: reqwest::Client,
+    page: usize,
 }
 
 fn remote(e: impl std::fmt::Display) -> SnapshotError {
@@ -86,7 +87,14 @@ impl S3Store {
             creds: Credentials::new(c.access_key, c.secret_key),
             prefix: c.prefix,
             http,
+            page: 1000,
         })
+    }
+
+    /// Keys per list request (S3 caps it at 1000); small pages exercise paging in tests.
+    pub fn with_page_size(mut self, keys: usize) -> Self {
+        self.page = keys.clamp(1, 1000);
+        self
     }
 
     fn object(&self, r: &SnapshotRef) -> Result<String, SnapshotError> {
@@ -243,6 +251,35 @@ impl SnapshotStore for S3Store {
         out.sync_all().await?;
         tokio::fs::rename(&tmp, into).await?;
         Ok(())
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Option<Vec<SnapshotRef>>, SnapshotError> {
+        let full = format!("{}{prefix}", self.prefix);
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut action = ListObjectsV2::new(&self.bucket, Some(&self.creds));
+            action.with_prefix(full.as_str());
+            action.with_max_keys(self.page);
+            if let Some(t) = &token {
+                action.with_continuation_token(t.as_str());
+            }
+            let url = action.sign(SIGNED_FOR);
+            let resp = ok(self.http.get(url).send().await.map_err(remote)?, &full).await?;
+            let page = ListObjectsV2::parse_response(&resp.text().await.map_err(remote)?)
+                .map_err(remote)?;
+            out.extend(
+                page.contents
+                    .into_iter()
+                    .filter(|c| c.key.ends_with(".tar"))
+                    .map(|c| SnapshotRef(format!("s3://{}/{}", self.bucket.name(), c.key))),
+            );
+            match page.next_continuation_token {
+                Some(t) if !t.is_empty() => token = Some(t),
+                _ => break,
+            }
+        }
+        Ok(Some(out))
     }
 
     async fn delete(&self, r: &SnapshotRef) -> Result<(), SnapshotError> {
