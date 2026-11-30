@@ -29,18 +29,29 @@ docker run -d --name basera \
 alias basera='docker exec -i basera basera'
 ```
 
-**Linux, no Docker** (kernel 5.13 or newer, no root):
-`curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh`
+**Linux without Docker** (kernel 5.13 or newer, no root needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh
+basera up &    # only if the installer couldn't start its systemd user service
+```
 
 Then feel it:
 
 ```sh
 basera exec demo -- python3 -c 'print("hello from a sandbox")'   # creates agent "demo" on first use
+basera exec demo -- node -e 'console.log(6 * 7)'                 # any program the sandbox has
 basera python demo -c 'x = 41'
 basera python demo -c 'x + 1'                                    # 42: the interpreter keeps state
 basera start demo -- python3 -m http.server 8000                 # a background process
+basera ls                                                        # your agents and their phases
+basera suspend demo && basera resume demo                        # files kept, back in milliseconds
 basera events demo                                               # everything it did, recorded
 ```
+
+`basera run demo script.py` copies a local script in and runs it (`.py`, `.js`, `.sh`, `.c`, ...;
+with the Docker alias the file must be inside the container). `basera --help` lists every command
+by group, and `basera <command> --help` shows examples.
 
 Give Claude Code (or any MCP client) a sandbox of its own:
 
