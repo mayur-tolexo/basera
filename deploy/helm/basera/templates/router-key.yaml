@@ -1,7 +1,8 @@
 {{- if eq .Values.mode "cluster" }}
-{{- $name := include "basera.clusterSecret" . }}
+{{- $name := include "basera.routerKeySecret" . }}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace $name }}
-# The secret chunks trust routers by; kept across upgrades.
+# The router key: every pool's secret is derived from it. Only routers mount it; kept across
+# upgrades, since changing it changes every pool's secret.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -10,8 +11,8 @@ metadata:
 type: Opaque
 data:
   {{- if $existing }}
-  secret: {{ index $existing.data "secret" }}
+  key: {{ index $existing.data "key" }}
   {{- else }}
-  secret: {{ randAlphaNum 48 | b64enc }}
+  key: {{ randAlphaNum 48 | b64enc }}
   {{- end }}
 {{- end }}

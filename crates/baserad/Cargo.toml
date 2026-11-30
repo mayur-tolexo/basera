@@ -21,6 +21,8 @@ basera-core.workspace = true
 basera-platform.workspace = true
 basera-server.workspace = true
 basera-cluster.workspace = true
+basera-snapshot.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 basera-store.workspace = true
 anyhow.workspace = true
 opentelemetry = "0.33"
@@ -51,6 +53,11 @@ libc.workspace = true
 basera-linux.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+axum.workspace = true
+basera-cluster = { workspace = true, features = ["test-util"] }
+basera-router.workspace = true
+serde_json.workspace = true
 figment = { version = "0.10", features = ["toml", "env", "test"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util"] }

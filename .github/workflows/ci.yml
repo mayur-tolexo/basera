@@ -27,8 +27,15 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 20
+      s3:
+        image: rustfs/rustfs:latest
+        env: {RUSTFS_ACCESS_KEY: basera, RUSTFS_SECRET_KEY: basera-secret-key}
+        ports: ["9000:9000"]
     env:
       BASERA_TEST_PG: postgres://postgres:basera@127.0.0.1:5432/basera
+      BASERA_TEST_S3: http://127.0.0.1:9000
+      BASERA_TEST_S3_KEY: basera
+      BASERA_TEST_S3_SECRET: basera-secret-key
     steps:
       - uses: actions/checkout@v7
       # rustup reads rust-toolchain.toml, so CI uses the same compiler as developers.
@@ -37,6 +44,10 @@ jobs:
       # Ubuntu 24.04's AppArmor strips capabilities from unprivileged user namespaces. The test
       # binaries run from target/, which the profile does not cover, so lift it for the tests.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: create the test bucket
+        run: |
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:9000/ && break; sleep 1; done
+          curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user basera:basera-secret-key -X PUT http://127.0.0.1:9000/basera-test
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features

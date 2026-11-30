@@ -1,8 +1,14 @@
-Basera is starting ({{ .Values.runtime }} runtime).
+{{- if eq .Values.mode "pool" }}
+Pool {{ .Values.pool.name }} is starting in {{ .Release.Namespace }}{{ with .Values.pool.tenant }}, dedicated to tenant {{ . }}{{ end }}.
+Its chunks join through {{ .Values.pool.routerUrl }}; check with GET /capacity on the routers.
+{{- else }}
+Basera is starting ({{ .Values.runtime }} runtime{{ if eq .Values.mode "cluster" }}, cluster mode{{ end }}).
+{{- if eq .Values.mode "single" }}
 
 Run a command in an agent, from inside the pod:
 
   kubectl exec -n {{ .Release.Namespace }} {{ include "basera.fullname" . }}-0 -- basera exec demo -- uname -a
+{{- end }}
 
 {{- if .Values.api.enabled }}
 
@@ -17,4 +23,18 @@ Or from your machine, through the API:
 {{- if .Values.metrics.enabled }}
 
 Metrics: svc/{{ include "basera.fullname" . }} port {{ .Values.metrics.port }}, path /metrics (pods carry prometheus.io annotations).
+{{- end }}
+{{- if eq .Values.mode "cluster" }}
+
+Add a pool for a tenant (its chunks get only that pool's secret):
+
+  kubectl exec -n {{ .Release.Namespace }} deploy/{{ include "basera.fullname" . }}-router -- \
+    basera pool-secret --cluster-secret-file /etc/basera/router-key/key org-a > org-a.secret
+  kubectl create namespace org-a
+  kubectl create secret generic basera-pool -n org-a --from-file=secret=org-a.secret
+  # create the pool on the routers (cluster.pools, or PUT /cluster/v1/pools/org-a), then:
+  helm install org-a <chart> -n org-a --set mode=pool --set pool.name=org-a --set pool.tenant=org-a \
+    --set pool.secretName=basera-pool --set pool.routerNamespace={{ .Release.Namespace }} \
+    --set pool.routerUrl=http://{{ include "basera.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.api.port }}
+{{- end }}
 {{- end }}

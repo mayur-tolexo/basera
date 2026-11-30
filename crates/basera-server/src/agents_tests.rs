@@ -195,6 +195,18 @@ async fn env_full(
     sync: JournalSync,
     capacity: Option<crate::agents::Capacity>,
 ) -> Env {
+    env_build(fake, principal, idle, sync, capacity, None, None).await
+}
+
+async fn env_build(
+    fake: Fake,
+    principal: Principal,
+    idle: Duration,
+    sync: JournalSync,
+    capacity: Option<crate::agents::Capacity>,
+    snapshot_sink: Option<Arc<dyn crate::agents::SnapshotSink>>,
+    router: Option<String>,
+) -> Env {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = tempfile::tempdir().unwrap();
     let fake = Arc::new(fake);
@@ -212,6 +224,8 @@ async fn env_full(
             journal_sync: sync,
             images: Default::default(),
             capacity,
+            snapshot_sink,
+            router,
         },
     );
     mgr.run_background();
@@ -227,6 +241,23 @@ async fn env_full(
     put(&e, "/apis/basera.dev/v1alpha1/runtimeclasses/fake", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "RuntimeClass", "metadata": {"name": "fake"}, "spec": {"driver": "fake"}})).await;
     put(&e, "/apis/basera.dev/v1alpha1/agentclasses/default", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": "default"}, "spec": {"runtimeClass": "fake"}})).await;
     e
+}
+
+/// A chunk in a cluster: with a snapshot sink and router as `baserad` would wire them.
+async fn env_cluster(
+    sink: Option<Arc<dyn crate::agents::SnapshotSink>>,
+    router: Option<String>,
+) -> Env {
+    env_build(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        sink,
+        router,
+    )
+    .await
 }
 
 async fn env() -> Env {
@@ -960,6 +991,8 @@ async fn restart_marks_running_agents_suspended() {
             journal_sync: JournalSync::Always,
             images: Default::default(),
             capacity: None,
+            snapshot_sink: None,
+            router: None,
         },
     );
     fresh.recover().await;
@@ -1060,6 +1093,8 @@ async fn restart_marks_frozen_agents_suspended() {
             journal_sync: JournalSync::Always,
             images: Default::default(),
             capacity: None,
+            snapshot_sink: None,
+            router: None,
         },
     );
     fresh.recover().await;
@@ -1200,4 +1235,242 @@ async fn cluster_principal_gets_404_for_a_missing_tool_on_an_agent_it_holds() {
         StatusCode::NOT_FOUND,
         "a missing tool is not a missing agent"
     );
+}
+
+#[derive(Debug, Default)]
+struct TestSink(std::sync::Mutex<Vec<crate::agents::SuspendedAgent>>);
+
+impl crate::agents::SnapshotSink for TestSink {
+    fn suspended(&self, s: crate::agents::SuspendedAgent) {
+        self.0.lock().unwrap().push(s);
+    }
+}
+
+#[tokio::test]
+async fn suspend_reports_the_snapshot_to_the_sink() {
+    let sink = Arc::new(TestSink::default());
+    let e = env_cluster(Some(sink.clone()), None).await;
+    let body = |state: &str| {
+        json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent",
+        "metadata": {"name": "a", "labels": {"basera.dev/epoch": "3", "basera.dev/uid": "u-1"}},
+        "spec": {"class": "default", "state": state}})
+    };
+    put(&e, &format!("{A}/a"), body("Running")).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    put(&e, &format!("{A}/a"), body("Suspended")).await;
+    wait_phase(&e, "a", "Suspended").await;
+    let got = sink.0.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        (got[0].tenant.as_str(), got[0].name.as_str(), got[0].epoch),
+        ("me", "a", Some(3))
+    );
+    assert_eq!(got[0].cluster_uid.as_deref(), Some("u-1"));
+    assert!(got[0].workspace.is_dir());
+}
+
+/// Serves `bytes` at `/snap.tar` over HTTP, as a presigned URL would; the URL.
+async fn serve_snapshot(bytes: Vec<u8>) -> String {
+    let app = axum::Router::new().route(
+        "/snap.tar",
+        axum::routing::get(move || {
+            let b = bytes.clone();
+            async move { b }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/snap.tar", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    url
+}
+
+fn cluster_app(e: &Env, secret: &str, tenant: Option<&str>) -> axum::Router {
+    let mut trust = crate::cluster_auth::ClusterTrust::new(secret.to_owned()).unwrap();
+    if let Some(t) = tenant {
+        trust = trust.with_tenant(TenantId::new(t).unwrap());
+    }
+    crate::routes_remote(e.store.clone(), Some(e.mgr.clone()), Some(trust)).unwrap()
+}
+
+fn restore_req(secret: Option<&str>, tenant: &str, body: Value) -> Request<Body> {
+    let mut b = Request::builder()
+        .method("POST")
+        .uri("/cluster/v1/agents/b/restore")
+        .header("content-type", "application/json");
+    if let Some(s) = secret {
+        b = b
+            .header("x-basera-cluster-secret", s)
+            .header("x-basera-tenant", tenant);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+#[tokio::test]
+async fn restore_creates_a_suspended_agent_with_its_files() {
+    let e = env_cluster(None, None).await;
+    // A snapshot made elsewhere: a workspace with one file, behind a presigned URL.
+    let src = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(src.path().join("ws/sub")).unwrap();
+    std::fs::write(src.path().join("ws/sub/notes.txt"), "kept").unwrap();
+    let tar = src.path().join("snap.tar");
+    basera_snapshot::pack(&[("workspace", &src.path().join("ws"))], &tar).unwrap();
+    let url = serve_snapshot(std::fs::read(&tar).unwrap()).await;
+
+    agent(&e, "b", json!({"class": "default", "state": "Suspended"})).await;
+    let secret = "k".repeat(40);
+    let app = cluster_app(&e, &secret, None);
+    let body = json!({"snapshot": "s3://b/tenants/me/b/2-1.tar", "url": url});
+    let resp = tower::ServiceExt::oneshot(app.clone(), restore_req(None, "me", body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "no token, no cluster secret"
+    );
+    let resp = tower::ServiceExt::oneshot(app, restore_req(Some(&secret), "me", body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(phase(&e, "b").await, "Suspended");
+    let (_, obj) = call(&e, "GET", &format!("{A}/b"), None).await;
+    let uid = obj["metadata"]["uid"].as_str().unwrap();
+    let file = e
+        .state
+        .path()
+        .join("workspaces/me")
+        .join(uid)
+        .join("sub/notes.txt");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "kept");
+    assert!(
+        std::fs::read_dir(e.state.path().join("imports"))
+            .map(|d| d.count() == 0)
+            .unwrap_or(true),
+        "nothing left in imports"
+    );
+}
+
+#[tokio::test]
+async fn restore_refuses_a_workspace_that_is_a_symlink() {
+    let e = env_cluster(None, None).await;
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Symlink);
+    h.set_size(0);
+    b.append_link(&mut h, "workspace", "/etc").unwrap();
+    let url = serve_snapshot(b.into_inner().unwrap()).await;
+    agent(&e, "b", json!({"class": "default", "state": "Suspended"})).await;
+    let secret = "k".repeat(40);
+    let resp = tower::ServiceExt::oneshot(
+        cluster_app(&e, &secret, None),
+        restore_req(Some(&secret), "me", json!({"snapshot": "x", "url": url})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, obj) = call(&e, "GET", &format!("{A}/b"), None).await;
+    let uid = obj["metadata"]["uid"].as_str().unwrap();
+    let ws = e.state.path().join("workspaces/me").join(uid);
+    assert!(
+        !std::fs::symlink_metadata(&ws).is_ok_and(|m| m.file_type().is_symlink()),
+        "the workspace never becomes a link"
+    );
+}
+
+#[tokio::test]
+async fn a_dedicated_chunk_refuses_other_tenants() {
+    let e = env_cluster(None, None).await;
+    let secret = "k".repeat(40);
+    let app = cluster_app(&e, &secret, Some("me"));
+    let req = |tenant: &str| {
+        Request::builder()
+            .method("GET")
+            .uri("/apis/basera.dev/v1alpha1/agents")
+            .header("x-basera-cluster-secret", &secret)
+            .header("x-basera-tenant", tenant)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let resp = tower::ServiceExt::oneshot(app.clone(), req("other"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = tower::ServiceExt::oneshot(app, req("me")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn restore_requires_the_cluster_principal() {
+    let e = env_cluster(None, None).await;
+    agent(&e, "b", json!({"class": "default", "state": "Suspended"})).await;
+    // The local socket's owner is not a cluster router.
+    let (code, _) = call(
+        &e,
+        "POST",
+        "/cluster/v1/agents/b/restore",
+        Some(json!({"snapshot": "local:x", "url": "http://127.0.0.1:1/x"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_returning_chunk_drops_agents_it_no_longer_holds() {
+    let e = env_cluster(None, None).await;
+    let placed = |name: &str| {
+        json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent",
+        "metadata": {"name": name, "labels": {"basera.dev/epoch": "1", "basera.dev/uid": format!("u-{name}")}},
+        "spec": {"class": "default"}})
+    };
+    put(&e, &format!("{A}/kept"), placed("kept")).await;
+    put(&e, &format!("{A}/moved"), placed("moved")).await;
+    agent(&e, "local", json!({"class": "default"})).await; // not placed by a router
+    let dropped = e
+        .mgr
+        .reconcile_cluster(
+            &[("me".to_string(), "kept".to_string(), "u-kept".to_string())],
+            Duration::ZERO,
+        )
+        .await;
+    assert_eq!(dropped, 1);
+    let mut gone = false;
+    for _ in 0..40 {
+        if call(&e, "GET", &format!("{A}/moved"), None).await.0 == StatusCode::NOT_FOUND {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(gone, "the moved agent is gone from this chunk");
+    assert_eq!(
+        call(&e, "GET", &format!("{A}/kept"), None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&e, "GET", &format!("{A}/local"), None).await.0,
+        StatusCode::OK
+    );
+    // Same name, another agent (deleted and recreated while this chunk was cut off): dropped.
+    let dropped = e
+        .mgr
+        .reconcile_cluster(
+            &[(
+                "me".to_string(),
+                "kept".to_string(),
+                "u-recreated".to_string(),
+            )],
+            Duration::ZERO,
+        )
+        .await;
+    assert_eq!(dropped, 1);
+    // Within the grace period nothing is dropped: a create's row precedes the chunk's copy.
+    put(&e, &format!("{A}/fresh"), placed("fresh")).await;
+    let dropped = e
+        .mgr
+        .reconcile_cluster(
+            &[("me".to_string(), "kept".to_string(), "u-kept".to_string())],
+            Duration::from_secs(10),
+        )
+        .await;
+    assert_eq!(dropped, 0);
 }

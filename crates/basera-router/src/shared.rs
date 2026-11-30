@@ -27,15 +27,20 @@ fn object_path(kind: &str, name: &str) -> String {
     format!("/apis/{kind}/{name}")
 }
 
-/// Writes `o` to every live chunk; returns the chunks that refused or failed.
+/// Writes `o` to every live chunk whose pool holds its tenant; returns the chunks that refused
+/// or failed.
 async fn push(r: &Router, p: &Principal, method: Method, path: &str, body: &Bytes) -> Vec<String> {
     let now = chrono::Utc::now();
-    let chunks: Vec<_> = r.chunks().into_iter().filter(|c| c.live(now)).collect();
+    let chunks: Vec<_> = r
+        .chunks()
+        .into_iter()
+        .filter(|c| c.live(now) && r.pool_holds(&c.pool, &p.tenant))
+        .collect();
     let sends = chunks.iter().map(|c| {
         let body = reqwest::Body::from(body.clone());
         let method = method.clone();
         async move {
-            let ok = match forward::send(r, &c.endpoint, p, method, path, &HeaderMap::new(), body)
+            let ok = match forward::send(r, c.into(), p, method, path, &HeaderMap::new(), body)
                 .await
             {
                 Ok(resp) => resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND,
@@ -85,7 +90,11 @@ pub async fn put_object(
     // A chunk validates the object; the first chunk's answer decides before anything is stored.
     let path = object_path(&kind, &o.name);
     let now = chrono::Utc::now();
-    let Some(first) = r.chunks().into_iter().find(|c| c.live(now)) else {
+    let Some(first) = r
+        .chunks()
+        .into_iter()
+        .find(|c| c.live(now) && r.pool_holds(&c.pool, &p.tenant))
+    else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "no_chunks",
@@ -94,7 +103,7 @@ pub async fn put_object(
     };
     let resp = match forward::send(
         &r,
-        &first.endpoint,
+        (&first).into(),
         &p,
         Method::PUT,
         &path,

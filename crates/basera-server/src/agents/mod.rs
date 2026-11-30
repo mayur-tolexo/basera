@@ -47,6 +47,32 @@ pub struct AgentsConfig {
     pub images: basera_image::ImagePolicy,
     /// What this node may hand out to running agents; `None` admits everything.
     pub capacity: Option<Capacity>,
+    /// Told about every suspend, so a cluster can keep a durable copy (wired by `baserad`).
+    pub snapshot_sink: Option<Arc<dyn SnapshotSink>>,
+    /// The router this chunk talks to: relative snapshot URLs are its own. `None` outside a
+    /// cluster.
+    pub router: Option<String>,
+}
+
+pub use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
+
+/// A suspended agent's state on this node, for whoever keeps snapshots.
+#[derive(Debug, Clone)]
+pub struct SuspendedAgent {
+    pub tenant: String,
+    pub name: String,
+    pub uid: String,
+    /// From `EPOCH_LABEL`; `None` for an agent no router placed.
+    pub epoch: Option<i64>,
+    /// From `UID_LABEL`: the agent's uid in the cluster, which fences its snapshots.
+    pub cluster_uid: Option<String>,
+    pub workspace: PathBuf,
+    pub checkpoint: Option<PathBuf>,
+}
+
+/// Receives suspends. Must not block: the suspend has already happened and won't wait.
+pub trait SnapshotSink: Send + Sync + std::fmt::Debug {
+    fn suspended(&self, agent: SuspendedAgent);
 }
 
 /// A node's share of the machine for agents, and how its agents count against it.
@@ -596,9 +622,10 @@ fn all_managers() -> Vec<Arc<AgentManager>> {
         .unwrap_or_default()
 }
 
-/// A clean stop: running agents whose runtime keeps memory across a checkpoint are suspended
-/// (in parallel, within `grace`), so they come back after the restart with their processes and
-/// memory; then the journal is flushed. Agents on other runtimes keep their files as always.
+/// A clean stop: running agents whose runtime keeps memory across a checkpoint (and, on a
+/// cluster chunk, every running agent) are suspended in parallel within `grace`, so they come
+/// back with their processes and memory, or wake elsewhere from the snapshot; then the journal
+/// is flushed. Other agents keep their files as always.
 pub async fn shutdown_all(grace: Duration) {
     for m in all_managers() {
         let keep: Vec<String> = m
@@ -606,8 +633,12 @@ pub async fn shutdown_all(grace: Duration) {
             .lock()
             .map(|l| {
                 l.values()
+                    // In a cluster every agent is suspended, so its snapshot outlives this
+                    // chunk; alone, only runtimes that keep memory gain from it.
                     .filter(|a| {
-                        a.runtime.capabilities().checkpoint == basera_core::Checkpoint::Memory
+                        m.cfg.snapshot_sink.is_some()
+                            || a.runtime.capabilities().checkpoint
+                                == basera_core::Checkpoint::Memory
                     })
                     .map(|a| a.uid.clone())
                     .collect()
@@ -1481,6 +1512,229 @@ impl AgentManager {
             json!({"phase": "Suspended", "reason": reason, "kept": kept}),
         )
         .await;
+        if let Some(sink) = &self.cfg.snapshot_sink {
+            let checkpoint = self.checkpoint_dir(&live.tenant, &live.uid);
+            let (epoch, cluster_uid) = self.placement_of(&live.tenant, &live.name).await;
+            sink.suspended(SuspendedAgent {
+                epoch,
+                cluster_uid,
+                workspace: self.workspace_dir(&live.tenant, &live.uid),
+                checkpoint: checkpoint.exists().then_some(checkpoint),
+                tenant: live.tenant.clone(),
+                name: live.name.clone(),
+                uid: live.uid.clone(),
+            });
+        }
+    }
+
+    /// The epoch and cluster uid a router labelled the agent with.
+    async fn placement_of(&self, tenant: &str, name: &str) -> (Option<i64>, Option<String>) {
+        let store = self.store.clone();
+        let (t, n) = (tenant.to_owned(), name.to_owned());
+        let obj = tokio::task::spawn_blocking(move || {
+            store.get(Key {
+                tenant: &t,
+                group: GROUP,
+                kind: AGENT,
+                name: &n,
+            })
+        })
+        .await;
+        let Ok(Ok(Some(obj))) = obj else {
+            return (None, None);
+        };
+        let l = &obj.metadata.labels;
+        (
+            l.get(EPOCH_LABEL).and_then(|e| e.parse().ok()),
+            l.get(UID_LABEL).cloned(),
+        )
+    }
+
+    /// Deletes local agents a cluster router placed here that the cluster no longer assigns to
+    /// this node (moved away, or deleted and maybe recreated, while it was cut off), given as
+    /// (tenant, name, cluster uid). Agents younger than `grace` stay: a create's cluster row
+    /// exists before its copy here. Returns how many were dropped.
+    pub async fn reconcile_cluster(
+        &self,
+        assigned: &[(String, String, String)],
+        grace: Duration,
+    ) -> usize {
+        let store = self.store.clone();
+        let Ok(Ok(agents)) =
+            tokio::task::spawn_blocking(move || store.list_kind(GROUP, AGENT)).await
+        else {
+            return 0;
+        };
+        let now = chrono::Utc::now();
+        let mut dropped = 0;
+        for a in agents {
+            if !a.metadata.labels.contains_key(EPOCH_LABEL) {
+                continue;
+            }
+            let tenant = a.metadata.tenant.clone().unwrap_or_default();
+            let name = a.metadata.name.clone();
+            let local_uid = a.metadata.labels.get(UID_LABEL).cloned();
+            let held = assigned.iter().any(|(t, n, u)| {
+                *t == tenant && *n == name && local_uid.as_ref().is_none_or(|l| l == u)
+            });
+            if held {
+                continue;
+            }
+            let young = a
+                .metadata
+                .created_at
+                .is_some_and(|c| (now - c).to_std().unwrap_or_default() < grace);
+            if young {
+                continue;
+            }
+            tracing::info!(agent = %name, tenant = %tenant, "dropping an agent the cluster moved away");
+            let store = self.store.clone();
+            let deleted = tokio::task::spawn_blocking(move || {
+                store.delete(
+                    Key {
+                        tenant: &tenant,
+                        group: GROUP,
+                        kind: AGENT,
+                        name: &name,
+                    },
+                    None,
+                    CONTROLLER,
+                )
+            })
+            .await;
+            if matches!(deleted, Ok(Ok(_))) {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    fn workspace_dir(&self, tenant: &str, uid: &str) -> PathBuf {
+        self.cfg.state_dir.join("workspaces").join(tenant).join(uid)
+    }
+
+    /// Replaces a not-running agent's workspace and checkpoint with the snapshot at `url` (a
+    /// presigned download, or a path on this chunk's router), leaving it Suspended so the next
+    /// start resumes from them.
+    pub async fn restore(&self, tenant: &str, name: &str, url: &str) -> Result<(), ApiErr> {
+        let url = match &self.cfg.router {
+            Some(base) => basera_snapshot::presigned::resolve(base, url),
+            None if url.starts_with('/') => {
+                return Err(ApiErr::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no_router",
+                    "this node has no router to fetch the snapshot from",
+                ));
+            }
+            None => url.to_owned(),
+        };
+        let store = self.store.clone();
+        let (t, n) = (tenant.to_owned(), name.to_owned());
+        let obj = blocking(move || {
+            Ok(store.get(Key {
+                tenant: &t,
+                group: GROUP,
+                kind: AGENT,
+                name: &n,
+            })?)
+        })
+        .await?
+        .ok_or_else(|| ApiErr::not_found(format!("agent {name} not found")))?;
+        let uid = obj.metadata.uid.clone().unwrap_or_default();
+        if self
+            .live
+            .lock()
+            .map(|l| l.contains_key(&uid))
+            .unwrap_or(true)
+        {
+            return Err(ApiErr::new(
+                StatusCode::CONFLICT,
+                "agent_running",
+                "stop the agent before restoring it",
+            ));
+        }
+        let imports = self.cfg.state_dir.join("imports");
+        std::fs::create_dir_all(&imports).map_err(ApiErr::internal)?;
+        let tar = imports.join(format!("{uid}.tar"));
+        let unpacked = imports.join(&uid);
+        let result = self.import(tenant, &uid, &url, &tar, &unpacked).await;
+        // Nothing of a failed import stays behind.
+        let _ = std::fs::remove_file(&tar);
+        let _ = std::fs::remove_dir_all(&unpacked);
+        result?;
+        let ckpt = self.checkpoint_dir(tenant, &uid);
+        let status = AgentStatus {
+            phase: Phase::Suspended,
+            worker: None,
+            snapshot: ckpt.exists().then(|| ckpt.to_string_lossy().into_owned()),
+            message: Some("restored from a snapshot".into()),
+        };
+        self.journal.status(tenant, name, status, true).await;
+        Ok(())
+    }
+
+    async fn import(
+        &self,
+        tenant: &str,
+        uid: &str,
+        url: &str,
+        tar: &std::path::Path,
+        unpacked: &std::path::Path,
+    ) -> Result<(), ApiErr> {
+        let _ = std::fs::remove_dir_all(unpacked);
+        basera_snapshot::presigned::get_file(&basera_snapshot::presigned::client(), url, tar)
+            .await
+            .map_err(|e| {
+                ApiErr::new(
+                    StatusCode::BAD_GATEWAY,
+                    "snapshot_unavailable",
+                    e.to_string(),
+                )
+            })?;
+        let (tar2, out) = (tar.to_path_buf(), unpacked.to_path_buf());
+        blocking(move || {
+            basera_snapshot::unpack(&tar2, &out).map_err(|e| {
+                ApiErr::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "bad_snapshot",
+                    e.to_string(),
+                )
+            })
+        })
+        .await?;
+        let parts = [
+            (unpacked.join("workspace"), self.workspace_dir(tenant, uid)),
+            (
+                unpacked.join("checkpoint"),
+                self.checkpoint_dir(tenant, uid),
+            ),
+        ];
+        // The tar is tenant data: each part must be a real directory, never a link.
+        for (from, _) in &parts {
+            match std::fs::symlink_metadata(from) {
+                Ok(m) if !m.is_dir() => {
+                    return Err(ApiErr::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "bad_snapshot",
+                        format!(
+                            "{} in the snapshot is not a directory",
+                            from.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for (from, to) in &parts {
+            let _ = std::fs::remove_dir_all(to);
+            if from.exists() {
+                if let Some(parent) = to.parent() {
+                    std::fs::create_dir_all(parent).map_err(ApiErr::internal)?;
+                }
+                std::fs::rename(from, to).map_err(ApiErr::internal)?;
+            }
+        }
+        Ok(())
     }
 
     fn checkpoint_dir(&self, tenant: &str, uid: &str) -> PathBuf {

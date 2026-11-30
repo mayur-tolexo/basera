@@ -185,6 +185,7 @@ flowchart LR
     FZ -->|"suspendAfter<br/>release memory"| SG(["Suspending"]):::cp
     RU -->|"spec.state Suspended<br/>or no freezer"| SG
     SG --> SD(["Suspended<br/>files kept"]):::store
+    CR -->|"restored from<br/>a snapshot"| SD
     SD -->|"next call"| RS(["Resuming"]):::cp
     RS --> RU
     RU -->|"sandbox failed"| FA(["Failed"]):::store
@@ -566,24 +567,28 @@ and shared storage (M8b in the plan), not more replicas.
 
 ## 15. Cluster mode
 
-Chunks are Basera daemons of a fixed size; routers place agents on them and forward their calls;
-Postgres holds what the cluster knows ([RFC-0004](rfcs/0004-cluster-mode.md), ADR-037).
+Routers place agents on chunks and forward their calls; chunks are Basera daemons of a fixed
+size, grouped into pools (the tenant boundary); Postgres holds what the cluster knows; object
+storage holds suspended agents' snapshots, so they can wake on any chunk of their pool
+([RFC-0004](rfcs/0004-cluster-mode.md), ADR-037, ADR-038, ADR-039). Only routers hold
+credentials; a chunk holds its pool's secret.
 
 ```mermaid
 flowchart LR
     C["client<br/>SDK · MCP · CLI"]:::store
-    R["basera router<br/>auth · place · forward<br/>stateless, N replicas"]:::cp
-    K1["chunk<br/>Basera daemon<br/>4 CPU · 16 GiB"]:::dp
-    K2["chunk<br/>Basera daemon"]:::dp
-    P[("Postgres<br/>chunks · agents · shared kinds · tokens")]:::store
+    R["basera router<br/>auth · place by pool · forward<br/>chunk-facing API · presigning"]:::cp
+    A["pool org-a · dedicated<br/>chunks hold secret A"]:::dp
+    S["pool shared<br/>chunks hold secret S"]:::dp
+    P[("Postgres<br/>pools · chunks · agents · tokens")]:::store
+    O[("object storage<br/>tenants/tenant/agent/…")]:::star
 
     C -->|"Basera API"| R
-    R -->|"tool calls<br/>no store access"| K1
-    R --> K2
+    R -->|"org-a only<br/>signed with A"| A
+    R -->|"shared-tier tenants<br/>signed with S"| S
     R -->|"1 txn per lifecycle op"| P
     P -->|"NOTIFY route changes"| R
-    K1 -->|"lease every 2 s"| P
-    K2 -->|"lease"| P
+    A -->|"lease · snapshot records<br/>as its pool"| R
+    A -->|"presigned upload"| O
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -593,6 +598,7 @@ flowchart LR
 
 | Crate | Role |
 |---|---|
-| `basera-cluster` | `ClusterStore` and its Postgres implementation; `ChunkLease` |
-| `basera-router` | Chunk view, route cache, placement, forwarding, shared kinds, tokens |
-| `basera-server` | `ClusterTrust`: the router-named principal on chunks, 421 for agents a chunk doesn't hold, fencing |
+| `basera-cluster` | `ClusterStore` and its Postgres implementation; `ChunkLease` over `Renew`; `RouterClient`, a chunk's client for the router; leadership |
+| `basera-snapshot` | `SnapshotStore` (local, S3-compatible) with presigned URLs; no-follow pack, safe unpack |
+| `basera-router` | Pools and their secrets, chunk view, route cache, placement by pool, forwarding, shared kinds, tokens, the chunk-facing API, waking agents on any chunk, the controller |
+| `basera-server` | `ClusterTrust`: the router-named principal on chunks, a dedicated pool's tenant pin, 421 for agents a chunk doesn't hold, fencing; restoring from a presigned URL |

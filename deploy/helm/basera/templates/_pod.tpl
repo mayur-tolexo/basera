@@ -1,13 +1,15 @@
-{{/* One Basera daemon: the single-node StatefulSet's pod, or a cluster chunk. */}}
+{{/* One Basera daemon: the single-node StatefulSet's pod, or a chunk of a pool. A chunk holds
+its pool's secret and nothing else of the cluster's. */}}
 {{- define "basera.podSpec" -}}
+{{- $chunk := ne .Values.mode "single" }}
 containers:
   - name: basera
     image: {{ include "basera.image" . }}
     imagePullPolicy: {{ .Values.image.pullPolicy }}
-    command: ["basera", "up", "--tenant", {{ .Values.tenant | quote }}, "--allow-without-cgroup"]
+    command: ["basera", "up", "--tenant", {{ include "basera.ownerTenant" . | quote }}, "--allow-without-cgroup"]
     env:
       - {name: HOME, value: /home/basera}
-      {{- if eq .Values.mode "cluster" }}
+      {{- if $chunk }}
       - name: POD_IP
         valueFrom: {fieldRef: {fieldPath: status.podIP}}
       - name: BASERA_CLUSTER__CHUNK_ID
@@ -17,8 +19,12 @@ containers:
       - {name: BASERA_CLUSTER__CPU_OVERCOMMIT, value: {{ .Values.cluster.cpuOvercommit | quote }}}
       - {name: BASERA_CLUSTER__DEFAULT_CPU, value: {{ .Values.cluster.defaultCpu | quote }}}
       - {name: BASERA_CLUSTER__DEFAULT_MEMORY, value: {{ .Values.cluster.defaultMemory | quote }}}
-      - {name: BASERA_CLUSTER__STORE_DSN_FILE, value: /etc/basera/store/dsn}
-      - {name: BASERA_CLUSTER__SECRET_FILE, value: /etc/basera/cluster/secret}
+      - {name: BASERA_CLUSTER__ROUTER, value: {{ include "basera.routerUrl" . | quote }}}
+      - {name: BASERA_CLUSTER__POOL, value: {{ include "basera.poolName" . | quote }}}
+      - {name: BASERA_CLUSTER__SECRET_FILE, value: /etc/basera/pool/secret}
+      {{- if and (eq .Values.mode "pool") .Values.pool.tenant }}
+      - {name: BASERA_CLUSTER__TENANT, value: {{ .Values.pool.tenant | quote }}}
+      {{- end }}
       {{- end }}
       - {name: BASERA_AGENTS__IDLE_TIMEOUT, value: {{ .Values.agents.idleTimeout | quote }}}
       - {name: BASERA_AGENTS__SUSPEND_AFTER, value: {{ .Values.agents.suspendAfter | quote }}}
@@ -26,7 +32,9 @@ containers:
       - {name: BASERA_AGENTS__JOURNAL_INTERVAL, value: {{ .Values.agents.journalInterval | quote }}}
       {{- if .Values.api.enabled }}
       - {name: BASERA_API__LISTEN, value: "0.0.0.0:{{ .Values.api.port }}"}
+      {{- if not $chunk }}
       - {name: BASERA_API__ADMIN_TOKEN_FILE, value: /etc/basera/admin/token}
+      {{- end }}
       {{- if .Values.api.tlsSecretName }}
       - {name: BASERA_API__TLS_CERT, value: /etc/basera/tls/tls.crt}
       - {name: BASERA_API__TLS_KEY, value: /etc/basera/tls/tls.key}
@@ -85,19 +93,18 @@ containers:
       runAsUser: 1000
       runAsGroup: 1000
       {{- end }}
-    resources: {{- toYaml (ternary .Values.cluster.chunk.resources .Values.resources (eq .Values.mode "cluster")) | nindent 6 }}
+    resources: {{- toYaml (ternary .Values.chunk.resources .Values.resources $chunk) | nindent 6 }}
     volumeMounts:
       - name: data
         mountPath: /home/basera/.basera
-        {{- if and (eq .Values.mode "cluster") .Values.cluster.chunk.stateDir }}
+        {{- if and $chunk .Values.chunk.stateDir }}
         subPathExpr: $(BASERA_CLUSTER__CHUNK_ID)
         {{- end }}
-      {{- if eq .Values.mode "cluster" }}
+      {{- if $chunk }}
       - {name: capacity, mountPath: /run/basera/capacity, readOnly: true}
-      - {name: store, mountPath: /etc/basera/store, readOnly: true}
-      - {name: cluster, mountPath: /etc/basera/cluster, readOnly: true}
+      - {name: pool, mountPath: /etc/basera/pool, readOnly: true}
       {{- end }}
-      {{- if .Values.api.enabled }}
+      {{- if and .Values.api.enabled (not $chunk) }}
       - {name: admin-token, mountPath: /etc/basera/admin, readOnly: true}
       {{- end }}
       {{- if .Values.api.tlsSecretName }}
@@ -109,7 +116,7 @@ hostUsers: false
 securityContext:
   fsGroup: {{ if eq .Values.runtime "gvisor" }}0{{ else }}1000{{ end }}
 volumes:
-  {{- if .Values.api.enabled }}
+  {{- if and .Values.api.enabled (not $chunk) }}
   - name: admin-token
     secret: {secretName: {{ include "basera.adminSecret" . }}}
   {{- end }}
@@ -117,10 +124,10 @@ volumes:
   - name: tls
     secret: {secretName: {{ .Values.api.tlsSecretName }}}
   {{- end }}
-  {{- if eq .Values.mode "cluster" }}
+  {{- if $chunk }}
   - name: data
-    {{- if .Values.cluster.chunk.stateDir }}
-    hostPath: {path: {{ .Values.cluster.chunk.stateDir }}, type: DirectoryOrCreate}
+    {{- if .Values.chunk.stateDir }}
+    hostPath: {path: {{ .Values.chunk.stateDir }}, type: DirectoryOrCreate}
     {{- else }}
     emptyDir: {}
     {{- end }}
@@ -131,10 +138,8 @@ volumes:
           resourceFieldRef: {containerName: basera, resource: limits.cpu, divisor: 1m}
         - path: memory_bytes
           resourceFieldRef: {containerName: basera, resource: limits.memory, divisor: "1"}
-  - name: store
-    secret: {secretName: {{ include "basera.storeSecret" . }}}
-  - name: cluster
-    secret: {secretName: {{ include "basera.clusterSecret" . }}}
+  - name: pool
+    secret: {secretName: {{ include "basera.poolSecret" . }}}
   {{- else if not .Values.persistence.enabled }}
   - name: data
     emptyDir: {}

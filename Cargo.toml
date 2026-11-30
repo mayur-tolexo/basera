@@ -20,6 +20,7 @@ basera-server = { path = "crates/basera-server" }
 basera-policy = { path = "crates/basera-policy" }
 basera-cluster = { path = "crates/basera-cluster" }
 basera-router = { path = "crates/basera-router" }
+basera-snapshot = { path = "crates/basera-snapshot" }
 
 anyhow = "1"
 async-trait = "0.1"

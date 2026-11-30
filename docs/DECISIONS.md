@@ -463,3 +463,55 @@ variable.
 - **Not yet.** Snapshots in object storage, restoring agents after a lost chunk, the route feed
   for edges, plugins, and the `ChunkPool` controller are parts 2 and 3 of RFC-0004.
 
+## ADR-038 Cluster durability: snapshots, moves, lost chunks (2026-11-30)
+- **Decision.** Implements part 2 of [RFC-0004](rfcs/0004-cluster-mode.md).
+- **Snapshots.** A `SnapshotStore` (local directory or S3-compatible, via request signing only)
+  holds an uncompressed tar of an agent's workspace and checkpoint. Unpacking refuses `..`,
+  absolute paths, hard links, devices and writes through symlinks. A chunk uploads after every
+  suspend, in the background with retries, and records the reference only if the agent is still
+  at the epoch it was taken at; an older upload never replaces a newer one.
+- **Epochs.** Routers label every agent they send a chunk with its placement epoch
+  (`basera.dev/epoch`). Every move adds one.
+- **Moves.** Resuming an agent whose chunk is full or gone, or calling an agent the cluster
+  suspended, claims it for a chunk with room in one compare-and-set (epoch + 1, room reserved).
+  The chunk creates it suspended (a new lifecycle edge, Created → Suspended), restores the
+  snapshot into its own paths, and resumes it. A router that loses the race waits for the winner.
+- **Lost chunks.** One router at a time is the controller, elected by a session advisory lock in
+  Postgres. It declares chunks lost 10 s after their lease runs out: agents with a snapshot
+  become Suspended (to wake elsewhere), the rest Failed. A returning chunk is told its
+  assignments on every renewal and drops copies of agents that moved.
+- **Not yet.** Timed checkpoints of running agents (the runtimes can't checkpoint without
+  stopping), snapshot compression and garbage collection of superseded snapshots.
+
+## ADR-039 Pools, and chunks without cluster credentials (2026-11-30)
+- **Decision.** Implements the tenancy revision of [RFC-0004](rfcs/0004-cluster-mode.md).
+  Pools are the tenant boundary: `shared` (tiers allowed) or `dedicated` to one tenant. A
+  tenant's agents are placed, moved and restored only in its dedicated pool, else in a shared
+  pool its tier allows, else refused (403 `no_capacity_assigned`).
+- **Secrets.** A pool's secret is HMAC-SHA256 of the router key over the pool's name. Routers
+  derive it to sign calls to the pool's chunks and to check the chunks' calls; nothing stores
+  it, and `basera pool-secret` prints it for an operator. Rotating the router key rotates every
+  pool's secret.
+- **Credentials only in routers.** Chunks hold their pool's secret and nothing else: they renew
+  leases and record snapshots through a chunk-facing router API, and move snapshots through URLs
+  presigned for one key (`tenants/<tenant>/<agent>/<epoch>-<seq>.tar`; a local store is served
+  by the routers under `/cluster/v1/blobs/`). A dedicated pool's chunks refuse other tenants.
+- **Fencing.** A snapshot is recorded only for the agent's current uid, epoch and pool, and never
+  over a newer sequence. The router deletes an upload only when a newer sequence of the same
+  placement beat it, never on a fence miss, so no chunk can delete another's snapshot. A chunk
+  claims a snapshot before packing it: the agent is pending until that (or a newer) upload is
+  recorded, so a move never restores an older one. An upload the chunk gives up on (refused by
+  object storage, or after about half an hour of retries) is abandoned, so the agent can move
+  with its last recorded snapshot; a lost chunk falls back to it too.
+- **Stopping a chunk.** A chunk that stops cleanly suspends every running agent and waits for
+  their uploads, so a rollout or drain loses nothing; only a crash falls back to older snapshots.
+- **Stale starts.** The controller settles an agent left Starting by a router that died: Running
+  only if its chunk reports it running at the row's epoch, else abandoned.
+- **Flags win.** `--pool` flags are applied on every router start, overwriting edits made through
+  `/cluster/v1/pools` to the same pool: the deployment is the source of truth for the pools it
+  names.
+- **Breaking.** Chunks no longer take `store_dsn_file` or `[cluster.snapshots]`; routers take
+  the snapshot store (`--snapshots-kind`, `--s3-*`). Cluster mode had not been released.
+- **Not yet.** Per-pool secret rotation, presigned multipart uploads (one presigned PUT is 5 GiB
+  on S3), pool sizing and headroom (`ChunkPool`).
+

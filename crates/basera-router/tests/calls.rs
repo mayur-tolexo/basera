@@ -23,6 +23,7 @@ async fn stale_route_is_repaired_once() {
         "a",
         basera_router::AgentRoute {
             chunk_id: from.clone(),
+            pool: "default".into(),
             endpoint: old,
             phase: basera_cluster::Phase::Running,
             epoch: 1,
@@ -147,6 +148,7 @@ async fn a_large_call_after_a_move_is_retryable() {
         "a",
         basera_router::AgentRoute {
             chunk_id: from.clone(),
+            pool: "default".into(),
             endpoint: h.chunk(&from).endpoint.clone(),
             phase: basera_cluster::Phase::Running,
             epoch: 1,
@@ -197,6 +199,7 @@ async fn update_and_delete_follow_the_row_not_a_stale_route() {
         "a",
         basera_router::AgentRoute {
             chunk_id: other.into(),
+            pool: "default".into(),
             endpoint: h.chunk(other).endpoint.clone(),
             phase: basera_cluster::Phase::Running,
             epoch: 1,

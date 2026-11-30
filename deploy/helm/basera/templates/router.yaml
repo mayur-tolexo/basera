@@ -23,12 +23,34 @@ spec:
             - basera
             - router
             - --store-dsn-file=/etc/basera/store/dsn
-            - --cluster-secret-file=/etc/basera/cluster/secret
+            - --cluster-secret-file=/etc/basera/router-key/key
             - --admin-token-file=/etc/basera/admin/token
             - --admin-tenant={{ .Values.tenant }}
             - --listen=0.0.0.0:{{ .Values.api.port }}
             - --default-cpu={{ .Values.cluster.defaultCpu }}
             - --default-memory={{ .Values.cluster.defaultMemory }}
+            {{- range .Values.cluster.pools }}
+            - --pool={{ . }}
+            {{- end }}
+            {{- if .Values.cluster.quickstartPool.enabled }}
+            - --pool=shared:{{ .Values.cluster.quickstartPool.name }}
+            {{- end }}
+            {{- with .Values.cluster.snapshots }}
+            {{- if eq .kind "s3" }}
+            - --snapshots-kind=s3
+            - --s3-endpoint={{ required "cluster.snapshots.s3.endpoint" .s3.endpoint }}
+            - --s3-bucket={{ required "cluster.snapshots.s3.bucket" .s3.bucket }}
+            - --s3-region={{ .s3.region }}
+            - --s3-prefix={{ .s3.prefix }}
+            - --s3-credentials-file=/etc/basera/snapshots/credentials
+            {{- if .s3.pathStyle }}
+            - --s3-path-style
+            {{- end }}
+            {{- else if eq .kind "local" }}
+            - --snapshots-kind=local
+            - --snapshots-dir=/var/lib/basera-snapshots
+            {{- end }}
+            {{- end }}
           ports:
             - {name: api, containerPort: {{ .Values.api.port }}}
           readinessProbe:
@@ -46,36 +68,25 @@ spec:
           resources: {{- toYaml .Values.cluster.router.resources | nindent 12 }}
           volumeMounts:
             - {name: store, mountPath: /etc/basera/store, readOnly: true}
-            - {name: cluster, mountPath: /etc/basera/cluster, readOnly: true}
+            - {name: router-key, mountPath: /etc/basera/router-key, readOnly: true}
             - {name: admin-token, mountPath: /etc/basera/admin, readOnly: true}
+            {{- if eq .Values.cluster.snapshots.kind "s3" }}
+            - {name: snapshot-credentials, mountPath: /etc/basera/snapshots, readOnly: true}
+            {{- else if eq .Values.cluster.snapshots.kind "local" }}
+            - {name: snapshots, mountPath: /var/lib/basera-snapshots}
+            {{- end }}
       volumes:
         - name: store
           secret: {secretName: {{ include "basera.storeSecret" . }}}
-        - name: cluster
-          secret: {secretName: {{ include "basera.clusterSecret" . }}}
+        - name: router-key
+          secret: {secretName: {{ include "basera.routerKeySecret" . }}}
         - name: admin-token
           secret: {secretName: {{ include "basera.adminSecret" . }}}
----
-# Only routers may call a chunk's API; agents' traffic never reaches it.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ include "basera.fullname" . }}-chunk
-  labels: {{- include "basera.labels" . | nindent 4 }}
-spec:
-  podSelector:
-    matchLabels: {{- include "basera.selector" . | nindent 6 }}
-      app.kubernetes.io/component: chunk
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector:
-            matchLabels: {{- include "basera.selector" . | nindent 14 }}
-              app.kubernetes.io/component: router
-      ports:
-        - {port: {{ .Values.api.port }}}
-    {{- if .Values.metrics.enabled }}
-    - ports:
-        - {port: {{ .Values.metrics.port }}}
-    {{- end }}
+        {{- if eq .Values.cluster.snapshots.kind "s3" }}
+        - name: snapshot-credentials
+          secret: {secretName: {{ required "cluster.snapshots.s3.credentialsSecretName" .Values.cluster.snapshots.s3.credentialsSecretName }}}
+        {{- else if eq .Values.cluster.snapshots.kind "local" }}
+        - name: snapshots
+          persistentVolumeClaim: {claimName: {{ required "cluster.snapshots.local.claimName" .Values.cluster.snapshots.local.claimName }}}
+        {{- end }}
 {{- end }}

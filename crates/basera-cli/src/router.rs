@@ -12,13 +12,95 @@ fn read(path: &std::path::Path) -> anyhow::Result<String> {
         .to_owned())
 }
 
+fn router_key(file: &std::path::Path) -> anyhow::Result<String> {
+    let key = read(file)?;
+    anyhow::ensure!(
+        key.len() >= 32,
+        "the router key (cluster secret) must be at least 32 characters"
+    );
+    Ok(key)
+}
+
+pub fn pool_secret(file: &std::path::Path, pool: &str) -> anyhow::Result<()> {
+    println!(
+        "{}",
+        basera_router::pools::pool_secret(&router_key(file)?, pool)
+    );
+    Ok(())
+}
+
+/// The snapshot store the router flags describe: chunks reach it only through URLs the
+/// routers presign.
+fn snapshots(
+    a: &RouterArgs,
+    key: &str,
+) -> anyhow::Result<Option<Arc<dyn basera_snapshot::SnapshotStore>>> {
+    let Some(kind) = &a.snapshots_kind else {
+        return Ok(None);
+    };
+    match kind.as_str() {
+        "local" => {
+            let dir = a
+                .snapshots_dir
+                .clone()
+                .context("--snapshots-kind local needs --snapshots-dir")?;
+            Ok(Some(Arc::new(
+                basera_snapshot::LocalStore::new(dir)
+                    .with_signing(basera_router::pools::blob_key(key)),
+            )))
+        }
+        "s3" => {
+            let file = a
+                .s3_credentials_file
+                .as_ref()
+                .context("--snapshots-kind s3 needs --s3-credentials-file")?;
+            let text = std::fs::read_to_string(file)
+                .with_context(|| format!("read {}", file.display()))?;
+            let (access_key, secret_key) = s3_credentials(&text)?;
+            let store = basera_snapshot::S3Store::new(basera_snapshot::S3Config {
+                endpoint: a
+                    .s3_endpoint
+                    .clone()
+                    .context("--snapshots-kind s3 needs --s3-endpoint")?,
+                region: a.s3_region.clone(),
+                bucket: a
+                    .s3_bucket
+                    .clone()
+                    .context("--snapshots-kind s3 needs --s3-bucket")?,
+                prefix: a.s3_prefix.clone(),
+                access_key,
+                secret_key,
+                path_style: a.s3_path_style,
+            })
+            .map_err(|e| anyhow::anyhow!("snapshot store: {e}"))?;
+            Ok(Some(Arc::new(store)))
+        }
+        other => anyhow::bail!("--snapshots-kind {other:?}: use local or s3"),
+    }
+}
+
+/// `access_key = ...` and `secret_key = ...` lines.
+fn s3_credentials(text: &str) -> anyhow::Result<(String, String)> {
+    let field = |k: &str| {
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(name, _)| name.trim() == k)
+            .map(|(_, v)| v.trim().trim_matches('"').to_owned())
+            .with_context(|| format!("the S3 credentials file has no {k}"))
+    };
+    Ok((field("access_key")?, field("secret_key")?))
+}
+
 pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
     let dsn = read(&a.store_dsn_file)?;
-    let secret = read(&a.cluster_secret_file)?;
-    anyhow::ensure!(
-        secret.len() >= 32,
-        "the cluster secret must be at least 32 characters"
-    );
+    let secret = router_key(&a.cluster_secret_file)?;
+    let pools = a
+        .pools
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| basera_router::pools::parse_pool_flag(p).map_err(anyhow::Error::msg))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let snapshots = snapshots(&a, &secret)?;
     let need = Need {
         cpu_millis: basera_core::quantity::parse_cpu(&a.default_cpu).context("--default-cpu")?
             as i64,
@@ -27,6 +109,12 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
     };
     let store = Arc::new(PgStore::connect(&dsn).await.context("cluster store")?);
     store.migrate().await.context("cluster store migration")?;
+    for p in &pools {
+        store
+            .put_pool(p)
+            .await
+            .with_context(|| format!("create pool {}", p.id))?;
+    }
     if let Some(f) = &a.admin_token_file {
         let row = basera_router::tokens::admin_row(&read(f)?, &a.admin_tenant)
             .map_err(anyhow::Error::msg)?;
@@ -38,10 +126,14 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
     let router = Router::new(
         store,
         RouterConfig {
-            cluster_secret: secret,
+            router_key: secret,
+            snapshots,
             refresh: Duration::from_secs(a.refresh.max(1)),
             default_need: need,
             token_cache_ttl: Duration::from_secs(30),
+            lost_after: Duration::from_secs(a.lost_after),
+            controller_every: Duration::from_secs(2),
+            stale_start_after: Duration::from_secs(600),
         },
     )
     .await?;
@@ -55,4 +147,17 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
         .with_graceful_shutdown(baserad::server::shutdown_signal())
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn s3_credentials_parse() {
+        let (a, s) = s3_credentials("access_key = AK\nsecret_key = \"SK\"\n").unwrap();
+        assert_eq!((a.as_str(), s.as_str()), ("AK", "SK"));
+        assert!(s3_credentials("access_key = AK\n").is_err());
+    }
 }

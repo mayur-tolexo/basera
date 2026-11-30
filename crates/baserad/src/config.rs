@@ -167,9 +167,10 @@ impl Default for GatewaySection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterSection {
-    /// File holding the cluster store's Postgres DSN; makes this daemon a chunk of a cluster.
+    /// The router this chunk joins through, like `http://basera-router:7878`; makes this
+    /// daemon a chunk of a cluster. It holds no database or object-storage credentials.
     #[serde(default)]
-    pub store_dsn_file: Option<std::path::PathBuf>,
+    pub router: Option<String>,
     /// This chunk's id in the cluster; defaults to the host name (the pod name in Kubernetes).
     #[serde(default)]
     pub chunk_id: Option<String>,
@@ -182,7 +183,11 @@ pub struct ClusterSection {
     /// Labels placement can select on.
     #[serde(default)]
     pub labels: std::collections::BTreeMap<String, String>,
-    /// File holding the secret cluster routers present; enables the trusted cluster principal.
+    /// The tenant of a dedicated pool: calls for any other tenant are refused.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// File holding this chunk's pool secret (`basera pool-secret`): routers present it, and
+    /// the chunk presents it to them.
     #[serde(default)]
     pub secret_file: Option<std::path::PathBuf>,
     /// A directory with `cpu_millicores` and `memory_bytes` files (a Kubernetes downward API
@@ -252,11 +257,12 @@ fn default_agent_memory() -> String {
 impl Default for ClusterSection {
     fn default() -> Self {
         Self {
-            store_dsn_file: None,
+            router: None,
             chunk_id: None,
             pool: default_pool(),
             endpoint: None,
             labels: Default::default(),
+            tenant: None,
             secret_file: None,
             capacity_dir: None,
             cpu: None,
