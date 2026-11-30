@@ -202,14 +202,25 @@ impl PgStore {
     #[cfg(feature = "test-util")]
     pub async fn reset_for_tests(&self) -> Result<(), StoreError> {
         let c = self.client().await?;
-        c.batch_execute(
-            "truncate agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors, pool_scaling;
-             delete from pools where id <> 'default';
-             insert into pools (id, tenancy) values ('default', 'shared')
-               on conflict (id) do update set tenancy = 'shared', tenant = null, tiers = '{}'",
-        )
-        .await
-        .map_err(db)
+        // A previous test's background tasks may still be writing: a deadlock just means retry.
+        let mut tries = 0;
+        loop {
+            let r = c
+                .batch_execute(
+                    "truncate agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors, pool_scaling;
+                     delete from pools where id <> 'default';
+                     insert into pools (id, tenancy) values ('default', 'shared')
+                       on conflict (id) do update set tenancy = 'shared', tenant = null, tiers = '{}'",
+                )
+                .await;
+            match r {
+                Err(e) if e.code() == Some(&SqlState::T_R_DEADLOCK_DETECTED) && tries < 10 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                r => return r.map_err(db),
+            }
+        }
     }
 
     #[cfg(feature = "test-util")]

@@ -233,7 +233,7 @@ impl Store {
 
     pub fn apply(&self, a: Apply<'_>) -> Result<(Object, Outcome)> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = select(&tx, a.key)?;
         let now = Utc::now();
         let (mut obj, outcome) = match current {
@@ -308,7 +308,7 @@ impl Store {
         check: impl FnOnce(&Value, &Value) -> std::result::Result<(), String>,
     ) -> Result<(Object, Outcome)> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (obj, outcome, ev) = status_in(&tx, key, status, expected_rv, principal, check)?;
         tx.commit()?;
         if let Some(ev) = ev {
@@ -322,7 +322,7 @@ impl Store {
     /// reported in its slot; the rest still commit.
     pub fn commit_batch(&self, items: Vec<BatchItem<'_>>) -> Result<Vec<Result<()>>> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now();
         let mut sent = vec![];
         let mut results = Vec::with_capacity(items.len());
@@ -374,7 +374,7 @@ impl Store {
         principal: &str,
     ) -> Result<Object> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut obj = select(&tx, key)?.ok_or_else(|| StoreError::NotFound(key.to_string()))?;
         check_rv(key, &obj, expected_rv)?;
         let uid = obj.metadata.uid.clone().unwrap_or_default();
@@ -401,7 +401,7 @@ impl Store {
     /// a request or a sandbox, or a caller could write into another tenant's journal.
     pub fn append(&self, e: NewEvent<'_>) -> Result<StoredEvent> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ev = insert_event(
             &tx,
             e.key,
@@ -420,7 +420,7 @@ impl Store {
     /// callers that journal concurrently; the same rule about `uid` applies as for `append`.
     pub fn append_batch(&self, events: &[NewEvent<'_>]) -> Result<Vec<StoredEvent>> {
         let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now();
         let mut out = Vec::with_capacity(events.len());
         for e in events {
