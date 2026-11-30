@@ -29,8 +29,12 @@ docker run -d --name basera \
 alias basera='docker exec -i basera basera'
 ```
 
-**Linux, no Docker** (kernel 5.13 or newer, no root):
-`curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh`
+**Linux without Docker** (kernel 5.13 or newer, no root needed):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh
+basera up &    # only if the installer couldn't start its systemd user service
+```
 
 Then feel it:
 
