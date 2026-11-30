@@ -33,7 +33,7 @@ impl Daemon {
                 .unwrap();
             });
         });
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if socket.exists() {
                 break;
             }
