@@ -670,6 +670,16 @@ fn main() -> anyhow::Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    // clap's command tree is large; Windows gives the main thread 1 MiB, so parse on a roomier one.
+    std::thread::Builder::new()
+        .name("basera".into())
+        .stack_size(16 << 20)
+        .spawn(run)?
+        .join()
+        .map_err(|_| anyhow::anyhow!("basera panicked"))?
+}
+
+fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let socket = cli.socket.unwrap_or_else(default_socket);
     match cli.command {
