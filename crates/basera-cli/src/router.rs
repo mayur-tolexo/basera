@@ -101,6 +101,15 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
         .map(|p| basera_router::pools::parse_pool_flag(p).map_err(anyhow::Error::msg))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let snapshots = snapshots(&a, &secret)?;
+    let scales = a
+        .pool_scales
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| basera_router::scale::parse_scale_flag(p).map_err(anyhow::Error::msg))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let kube = basera_router::scale::KubeApi::in_cluster()
+        .map_err(|e| anyhow::anyhow!("kubernetes service account: {e}"))?
+        .map(Arc::new);
     let plugins = match &a.plugins {
         Some(f) => basera_router::plugins::Plugins::load(&read(f)?)
             .map_err(|e| anyhow::anyhow!("--plugins {}: {e}", f.display()))?,
@@ -135,6 +144,11 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("create pool {}", p.id))?;
     }
+    // The flags are the whole set they manage: a flag removed stops resizing its pool.
+    store
+        .sync_flag_scalings(&scales)
+        .await
+        .context("size pools (--pool-scale)")?;
     if let Some(f) = &a.admin_token_file {
         let row = basera_router::tokens::admin_row(&read(f)?, &a.admin_tenant)
             .map_err(anyhow::Error::msg)?;
@@ -157,6 +171,13 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             event_sinks: sinks,
             event_retention: Duration::from_secs(7 * 86400),
             plugins,
+            scale_every: Duration::from_secs(5),
+            kube,
+            scale_secret: a
+                .scale_webhook_secret_file
+                .as_deref()
+                .map(read)
+                .transpose()?,
         },
     )
     .await?;
@@ -180,6 +201,18 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
         tokio::spawn(async move {
             if let Err(e) = axum::serve(l, app).await {
                 eprintln!("basera router: gateway listener stopped: {e}");
+            }
+        });
+    }
+    if let Some(addr) = &a.metrics_listen {
+        let app = basera_router::scale::metrics(router.clone());
+        let l = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("metrics listener on {addr}"))?;
+        eprintln!("basera router: serving metrics on {addr}");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(l, app).await {
+                eprintln!("basera router: metrics listener stopped: {e}");
             }
         });
     }

@@ -200,7 +200,7 @@ impl PgStore {
     pub async fn reset_for_tests(&self) -> Result<(), StoreError> {
         let c = self.client().await?;
         c.batch_execute(
-            "truncate agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors;
+            "truncate agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors, pool_scaling;
              delete from pools where id <> 'default';
              insert into pools (id, tenancy) values ('default', 'shared')
                on conflict (id) do update set tenancy = 'shared', tenant = null, tiers = '{}'",
@@ -258,7 +258,7 @@ impl ClusterStore for PgStore {
                labels = excluded.labels, cap_cpu_millis = excluded.cap_cpu_millis,
                cap_memory_bytes = excluded.cap_memory_bytes, cpu_overcommit = excluded.cpu_overcommit,
                lease_until = excluded.lease_until,
-               state = case when chunks.state = 'lost' then 'lost' else 'active' end,
+               state = case when chunks.state in ('lost', 'draining') then chunks.state else 'active' end,
                res_cpu_millis = (select coalesce(sum(cpu_millis), 0)::bigint from agents
                                  where chunk_id = $1 and phase in {HOLDING}),
                res_memory_bytes = (select coalesce(sum(memory_bytes), 0)::bigint from agents
@@ -1217,6 +1217,157 @@ impl ClusterStore for PgStore {
                and id <= coalesce((select min(coalesce(c.last_id, 0)) from unnest($2::text[]) s(name)
                                    left join sink_cursors c on c.sink = s.name), 9223372036854775807)",
             &[&older_than.as_secs_f64(), &sinks],
+        )
+        .await
+        .map_err(db)
+    }
+
+    async fn scalings(&self) -> Result<Vec<PoolScaling>, StoreError> {
+        let c = self.client().await?;
+        c.query("select * from pool_scaling order by pool_id", &[])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| {
+                let scaler: serde_json::Value = r.try_get("scaler").map_err(db)?;
+                Ok(PoolScaling {
+                    pool: r.try_get("pool_id").map_err(db)?,
+                    min_chunks: r.try_get("min_chunks").map_err(db)?,
+                    max_chunks: r.try_get("max_chunks").map_err(db)?,
+                    headroom: r.try_get("headroom").map_err(db)?,
+                    scaler: serde_json::from_value(scaler)
+                        .map_err(|e| StoreError::Other(e.to_string()))?,
+                })
+            })
+            .collect()
+    }
+
+    async fn put_scaling(&self, p: &PoolScaling) -> Result<(), StoreError> {
+        p.validate().map_err(StoreError::Other)?;
+        let scaler =
+            serde_json::to_value(&p.scaler).map_err(|e| StoreError::Other(e.to_string()))?;
+        let c = self.client().await?;
+        c.execute(
+            "insert into pool_scaling (pool_id, min_chunks, max_chunks, headroom, scaler)
+             values ($1, $2, $3, $4, $5)
+             on conflict (pool_id) do update set min_chunks = excluded.min_chunks,
+               max_chunks = excluded.max_chunks, headroom = excluded.headroom,
+               scaler = excluded.scaler, source = 'api'",
+            &[&p.pool, &p.min_chunks, &p.max_chunks, &p.headroom, &scaler],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn sync_flag_scalings(&self, flags: &[PoolScaling]) -> Result<(), StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let pools: Vec<String> = flags.iter().map(|f| f.pool.clone()).collect();
+        tx.execute(
+            "delete from pool_scaling where source = 'flag' and not (pool_id = any($1))",
+            &[&pools],
+        )
+        .await
+        .map_err(db)?;
+        for p in flags {
+            p.validate().map_err(StoreError::Other)?;
+            let scaler =
+                serde_json::to_value(&p.scaler).map_err(|e| StoreError::Other(e.to_string()))?;
+            tx.execute(
+                "insert into pool_scaling (pool_id, min_chunks, max_chunks, headroom, scaler, source)
+                 values ($1, $2, $3, $4, $5, 'flag')
+                 on conflict (pool_id) do update set min_chunks = excluded.min_chunks,
+                   max_chunks = excluded.max_chunks, headroom = excluded.headroom,
+                   scaler = excluded.scaler, source = 'flag'",
+                &[&p.pool, &p.min_chunks, &p.max_chunks, &p.headroom, &scaler],
+            )
+            .await
+            .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)
+    }
+
+    async fn delete_scaling(&self, pool: &str) -> Result<bool, StoreError> {
+        let c = self.client().await?;
+        let n = c
+            .execute("delete from pool_scaling where pool_id = $1", &[&pool])
+            .await
+            .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn chunk_agent_counts(
+        &self,
+    ) -> Result<std::collections::HashMap<String, i64>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "select chunk_id, count(*) from agents where chunk_id is not null group by chunk_id",
+            &[],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?)))
+        .collect()
+    }
+
+    async fn drain_chunk(&self, id: &str) -> Result<bool, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        // Lock the chunk first, then look for agents in a statement of its own: it sees every
+        // placement that held the lock before us (one reserving room now waits, then finds the
+        // chunk draining).
+        let active = tx
+            .query_opt(
+                "select 1 from chunks where id = $1 and state = 'active' for update",
+                &[&id],
+            )
+            .await
+            .map_err(db)?;
+        if active.is_none() {
+            return Ok(false);
+        }
+        let busy: bool = tx
+            .query_one(
+                "select exists (select 1 from agents where chunk_id = $1)",
+                &[&id],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if busy {
+            return Ok(false);
+        }
+        tx.execute(
+            "update chunks set state = 'draining', draining_since = now() where id = $1",
+            &[&id],
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
+    async fn undrain(&self, id: &str) -> Result<(), StoreError> {
+        let c = self.client().await?;
+        c.execute(
+            "update chunks set state = 'active', draining_since = null
+             where id = $1 and state = 'draining'",
+            &[&id],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn undrain_stale(&self, older_than: Duration) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        c.execute(
+            "update chunks set state = 'active', draining_since = null
+             where state = 'draining' and lease_until > now()
+               and draining_since < now() - make_interval(secs => $1)",
+            &[&older_than.as_secs_f64()],
         )
         .await
         .map_err(db)

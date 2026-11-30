@@ -120,11 +120,15 @@ pub async fn list(State(r): State<Router>, Extension(p): Extension<Principal>) -
     if let Err(e) = admin(&p) {
         return e;
     }
-    match (r.store().pools().await, r.store().tenants().await) {
-        (Ok(pools), Ok(tenants)) => {
-            Json(json!({"items": pools, "tenants": tenants})).into_response()
+    match (
+        r.store().pools().await,
+        r.store().tenants().await,
+        r.store().scalings().await,
+    ) {
+        (Ok(pools), Ok(tenants), Ok(scaling)) => {
+            Json(json!({"items": pools, "tenants": tenants, "scaling": scaling})).into_response()
         }
-        (Err(e), _) | (_, Err(e)) => store_error(e),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => store_error(e),
     }
 }
 
@@ -215,6 +219,46 @@ pub async fn delete_tenant(
             StatusCode::NOT_FOUND,
             "not_found",
             format!("no tenant {id}"),
+        ),
+        Err(e) => store_error(e),
+    }
+}
+
+/// `PUT /cluster/v1/pools/{id}/scaling`: how big the pool may be and how it is scaled.
+pub async fn put_scaling(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(mut s): Json<basera_cluster::PoolScaling>,
+) -> Response {
+    if let Err(e) = admin(&p) {
+        return e;
+    }
+    s.pool = id;
+    if let Err(why) = s.validate() {
+        return error(StatusCode::BAD_REQUEST, "invalid_scaling", why);
+    }
+    match r.store().put_scaling(&s).await {
+        Ok(()) => Json(s).into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+/// `DELETE /cluster/v1/pools/{id}/scaling`: the controller stops resizing the pool.
+pub async fn delete_scaling(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = admin(&p) {
+        return e;
+    }
+    match r.store().delete_scaling(&id).await {
+        Ok(true) => Json(json!({"deleted": id})).into_response(),
+        Ok(false) => error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("pool {id} is not scaled"),
         ),
         Err(e) => store_error(e),
     }

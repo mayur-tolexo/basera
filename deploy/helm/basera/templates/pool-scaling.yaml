@@ -1,0 +1,33 @@
+{{- $scaled := or (and (eq .Values.mode "pool") .Values.pool.scaling.enabled) (and (eq .Values.mode "cluster") .Values.cluster.quickstartPool.enabled .Values.cluster.quickstartPool.scaling.enabled) }}
+{{- if $scaled }}
+{{- $name := printf "%s-scale" (include "basera.fullname" .) }}
+{{- $deployment := printf "%s-chunk" (include "basera.fullname" .) }}
+{{- $sa := ternary (printf "%s-router" (include "basera.fullname" .)) .Values.pool.scaling.routerServiceAccount (eq .Values.mode "cluster") }}
+{{- $saNamespace := ternary .Release.Namespace .Values.pool.routerNamespace (eq .Values.mode "cluster") }}
+# Lets the routers resize this pool: the chunk Deployment's scale, and marking which of its
+# pods (empty chunks) go first.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  labels: {{- include "basera.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments/scale]
+    resourceNames: [{{ $deployment }}]
+    verbs: [get, patch, update]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  labels: {{- include "basera.labels" . | nindent 4 }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ required "pool.scaling needs pool.routerNamespace" $saNamespace }}
+{{- end }}

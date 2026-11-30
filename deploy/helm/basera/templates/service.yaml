@@ -19,4 +19,19 @@ spec:
     {{- if .Values.gateway.enabled }}
     - {name: gateway, port: {{ .Values.gateway.port }}, targetPort: gateway}
     {{- end }}
+{{- if and (eq .Values.mode "cluster") .Values.metrics.enabled }}
+---
+# The routers' metrics, apart from the API Service: they name pools (a dedicated pool is named
+# after its tenant), so keep this port to your monitoring.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "basera.fullname" . }}-metrics
+  labels: {{- include "basera.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "basera.selector" . | nindent 4 }}
+    app.kubernetes.io/component: router
+  ports:
+    - {name: metrics, port: {{ .Values.metrics.port }}, targetPort: metrics}
+{{- end }}
 {{- end }}

@@ -84,6 +84,10 @@ pub fn api(r: Router) -> axum::Router {
             put(crate::pools::put).delete(crate::pools::delete),
         )
         .route(
+            "/cluster/v1/pools/{id}/scaling",
+            put(crate::pools::put_scaling).delete(crate::pools::delete_scaling),
+        )
+        .route(
             "/cluster/v1/tenants/{id}",
             put(crate::pools::put_tenant).delete(crate::pools::delete_tenant),
         )

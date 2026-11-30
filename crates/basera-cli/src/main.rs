@@ -254,6 +254,20 @@ pub struct RouterArgs {
     /// A secret that signs every webhook body (`X-Basera-Signature: sha256=<hmac>`).
     #[arg(long, env = "BASERA_ROUTER_EVENT_WEBHOOK_SECRET_FILE")]
     pub event_webhook_secret_file: Option<PathBuf>,
+    /// How a pool is sized, applied at start: `<pool>=kubernetes:<ns>/<deployment>,min=N,max=N,headroom=N`
+    /// or `<pool>=webhook:<url>,...`. Repeatable.
+    #[arg(
+        long = "pool-scale",
+        env = "BASERA_ROUTER_POOL_SCALES",
+        value_delimiter = ' '
+    )]
+    pub pool_scales: Vec<String>,
+    /// A secret that signs scale webhook requests (`X-Basera-Signature: sha256=<hmac>`).
+    #[arg(long, env = "BASERA_ROUTER_SCALE_WEBHOOK_SECRET_FILE")]
+    pub scale_webhook_secret_file: Option<PathBuf>,
+    /// Serve per-pool capacity metrics here (`/metrics`), for Prometheus, an HPA or KEDA.
+    #[arg(long, env = "BASERA_ROUTER_METRICS_LISTEN")]
+    pub metrics_listen: Option<String>,
     /// A TOML file of plugins: `[placement] strategy`, `[[auth.oidc]]`, `[[auth.webhook]]`,
     /// `[[admission.webhook]]`.
     #[arg(long, env = "BASERA_ROUTER_PLUGINS")]

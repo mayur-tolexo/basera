@@ -44,6 +44,9 @@ pub fn config() -> RouterConfig {
         event_sinks: vec![],
         event_retention: Duration::from_secs(7 * 86400),
         plugins: basera_router::plugins::Plugins::default(),
+        scale_every: Duration::from_millis(200),
+        kube: None,
+        scale_secret: None,
         refresh: Duration::from_secs(60),
         default_need: Need {
             cpu_millis: 250,
@@ -635,6 +638,30 @@ impl ClusterStore for ToggleStore {
         n: &str,
     ) -> Result<Option<SharedObject>, StoreError> {
         fwd!(self, self.inner.shared_object(k, t, n))
+    }
+    async fn scalings(&self) -> Result<Vec<PoolScaling>, StoreError> {
+        fwd!(self, self.inner.scalings())
+    }
+    async fn put_scaling(&self, p: &PoolScaling) -> Result<(), StoreError> {
+        fwd!(self, self.inner.put_scaling(p))
+    }
+    async fn sync_flag_scalings(&self, f: &[PoolScaling]) -> Result<(), StoreError> {
+        fwd!(self, self.inner.sync_flag_scalings(f))
+    }
+    async fn undrain(&self, id: &str) -> Result<(), StoreError> {
+        fwd!(self, self.inner.undrain(id))
+    }
+    async fn delete_scaling(&self, p: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.delete_scaling(p))
+    }
+    async fn chunk_agent_counts(&self) -> Result<HashMap<String, i64>, StoreError> {
+        fwd!(self, self.inner.chunk_agent_counts())
+    }
+    async fn drain_chunk(&self, id: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.drain_chunk(id))
+    }
+    async fn undrain_stale(&self, o: Duration) -> Result<u64, StoreError> {
+        fwd!(self, self.inner.undrain_stale(o))
     }
     async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError> {
         fwd!(self, self.inner.running_agents())

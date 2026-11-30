@@ -322,3 +322,51 @@ mod tests {
         );
     }
 }
+
+/// How a pool's chunks are added and removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Scaler {
+    /// A Deployment's scale subresource, in the pool's namespace; its pods are the chunks.
+    Kubernetes {
+        namespace: String,
+        deployment: String,
+    },
+    /// A `ScaleRequest` POSTed to any orchestrator.
+    Webhook { url: String },
+}
+
+/// How big a pool may be, and how many empty chunks it keeps warm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolScaling {
+    /// Named by the URL when set through the API.
+    #[serde(default)]
+    pub pool: String,
+    pub min_chunks: i32,
+    pub max_chunks: i32,
+    /// Empty chunks kept ready, so creates never wait for one to start.
+    pub headroom: i32,
+    pub scaler: Scaler,
+}
+
+impl PoolScaling {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.min_chunks < 0 || self.headroom < 0 {
+            return Err("min and headroom can't be negative".into());
+        }
+        if self.max_chunks < self.min_chunks {
+            return Err("max is below min".into());
+        }
+        if self.headroom > self.max_chunks {
+            return Err("headroom is above max".into());
+        }
+        // Headroom is what grows a pool: without it a full pool would never get a chunk.
+        if self.headroom == 0 && self.max_chunks > self.min_chunks {
+            return Err(
+                "headroom 0 never grows the pool past min; set headroom or max = min".into(),
+            );
+        }
+        Ok(())
+    }
+}

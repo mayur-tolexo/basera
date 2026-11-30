@@ -18,6 +18,7 @@ spec:
         # Routers read plugins at start: a change rolls them.
         checksum/plugins: {{ .Values.cluster.plugins | sha256sum }}
     spec:
+      serviceAccountName: {{ include "basera.fullname" . }}-router
       containers:
         - name: router
           image: {{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}
@@ -51,6 +52,17 @@ spec:
             {{- end }}
             {{- if .Values.cluster.quickstartPool.enabled }}
             - --pool=shared:{{ .Values.cluster.quickstartPool.name }}
+            {{- with .Values.cluster.quickstartPool.scaling }}
+            {{- if .enabled }}
+            - --pool-scale={{ $.Values.cluster.quickstartPool.name }}=kubernetes:{{ $.Release.Namespace }}/{{ include "basera.fullname" $ }}-chunk,min={{ .min }},max={{ .max }},headroom={{ .headroom }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- range .Values.cluster.poolScaling }}
+            - --pool-scale={{ . }}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - --metrics-listen=0.0.0.0:{{ .Values.metrics.port }}
             {{- end }}
             {{- with .Values.cluster.snapshots }}
             {{- if eq .kind "s3" }}
@@ -72,6 +84,9 @@ spec:
             - {name: api, containerPort: {{ .Values.api.port }}}
             {{- if .Values.gateway.enabled }}
             - {name: gateway, containerPort: {{ .Values.gateway.port }}}
+            {{- end }}
+            {{- if .Values.metrics.enabled }}
+            - {name: metrics, containerPort: {{ .Values.metrics.port }}}
             {{- end }}
           readinessProbe:
             httpGet: {path: /healthz, port: api}
@@ -133,4 +148,11 @@ metadata:
 data:
   plugins.toml: {{ .Values.cluster.plugins | quote }}
 {{- end }}
+---
+# The routers' identity: what pool Roles grant scaling to.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "basera.fullname" . }}-router
+  labels: {{- include "basera.labels" . | nindent 4 }}
 {{- end }}

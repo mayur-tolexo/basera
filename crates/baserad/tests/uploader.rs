@@ -81,6 +81,9 @@ async fn router_with(
             event_sinks: vec![],
             event_retention: Duration::from_secs(86400),
             plugins: basera_router::plugins::Plugins::default(),
+            scale_every: Duration::from_secs(60),
+            kube: None,
+            scale_secret: None,
         },
     )
     .await

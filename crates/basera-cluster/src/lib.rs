@@ -153,6 +153,24 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     /// Deletes events older than `older_than` that every one of `sinks` has passed.
     async fn prune_events(&self, older_than: Duration, sinks: &[String])
     -> Result<u64, StoreError>;
+    async fn scalings(&self) -> Result<Vec<PoolScaling>, StoreError>;
+    async fn put_scaling(&self, s: &PoolScaling) -> Result<(), StoreError>;
+    /// Makes the flag-managed scalings exactly `flags`: upserted, and any other flag row
+    /// removed. Rows set through the API are untouched.
+    async fn sync_flag_scalings(&self, flags: &[PoolScaling]) -> Result<(), StoreError>;
+    async fn delete_scaling(&self, pool: &str) -> Result<bool, StoreError>;
+    /// How many agent rows each chunk holds.
+    async fn chunk_agent_counts(
+        &self,
+    ) -> Result<std::collections::HashMap<String, i64>, StoreError>;
+    /// Stops placements on an active chunk with no agents, before it is removed; false when it
+    /// holds an agent (or isn't active).
+    async fn drain_chunk(&self, id: &str) -> Result<bool, StoreError>;
+    /// Puts a draining chunk back into service at once (its removal failed).
+    async fn undrain(&self, id: &str) -> Result<(), StoreError>;
+    /// Draining chunks still renewing after `older_than`: the scaler didn't remove them, so they
+    /// serve again.
+    async fn undrain_stale(&self, older_than: Duration) -> Result<u64, StoreError>;
     /// Streams "tenant/name" for every agent row change.
     async fn listen_agents(&self) -> Result<tokio::sync::mpsc::Receiver<String>, StoreError>;
 }
