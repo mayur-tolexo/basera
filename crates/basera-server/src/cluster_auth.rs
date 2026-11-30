@@ -12,6 +12,8 @@ pub use basera_core::cluster::{ADMIN, NAME, SECRET, TENANT};
 #[derive(Clone)]
 pub struct ClusterTrust {
     secret: String,
+    /// What edges following the route feed present for forwarded calls.
+    edge: String,
     /// Set while this chunk's lease may have lapsed: routed calls are refused.
     fence: Option<Arc<AtomicBool>>,
     /// A dedicated pool's tenant: calls for any other are refused.
@@ -31,6 +33,7 @@ impl ClusterTrust {
             return Err("the cluster secret must be at least 32 characters".into());
         }
         Ok(Self {
+            edge: basera_core::cluster::edge_secret(&secret),
             secret,
             fence: None,
             tenant: None,
@@ -64,7 +67,9 @@ impl ClusterTrust {
         let Some(given) = h.get(SECRET).and_then(|v| v.to_str().ok()) else {
             return Ok(None);
         };
-        if !crate::auth::constant_time_eq(given, &self.secret) {
+        if !crate::auth::constant_time_eq(given, &self.secret)
+            && !crate::auth::constant_time_eq(given, &self.edge)
+        {
             return Err("wrong cluster secret");
         }
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
@@ -120,6 +125,21 @@ mod tests {
             "no secret: fall through to tokens"
         );
         assert!(ClusterTrust::new("short".into()).is_err());
+    }
+
+    #[test]
+    fn trusts_an_edge_with_the_derived_secret() {
+        let secret = "s".repeat(40);
+        let t = ClusterTrust::new(secret.clone()).unwrap();
+        let edge = basera_core::cluster::edge_secret(&secret);
+        let p = t
+            .principal(&h(&[
+                ("x-basera-cluster-secret", &edge),
+                ("x-basera-tenant", "acme"),
+            ]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.tenant.unwrap().as_str(), "acme");
     }
 
     #[test]

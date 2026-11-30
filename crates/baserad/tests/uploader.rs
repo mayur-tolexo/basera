@@ -78,6 +78,8 @@ async fn router_with(
             lost_after: Duration::from_secs(60),
             controller_every: Duration::from_secs(60),
             stale_start_after: Duration::from_secs(600),
+            event_sinks: vec![],
+            event_retention: Duration::from_secs(86400),
         },
     )
     .await

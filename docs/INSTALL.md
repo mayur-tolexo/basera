@@ -365,6 +365,26 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   the chunks whose pool holds their tenant, including chunks that join later. Tokens live in
   Postgres, so every router accepts them; `basera token create` works through the router.
 
+- **Lifecycle events** (`cluster.events.webhooks`). Every lifecycle change (created, starting,
+  running, paused, suspended, failed, moved, deleted) is written in the same transaction as the
+  change, then POSTed as `{"events": [...]}` to each webhook in order, at least once; drop
+  duplicates by event `id`. With `cluster.events.secretName` each body carries
+  `X-Basera-Signature: sha256=<hmac>`. A webhook that is down delays only itself: its cursor
+  stays until it accepts. Tenants read their own as `GET /cluster/v1/events?after=<id>`
+  (`&watch=true` streams NDJSON); `410 resync` means events after that id are no longer kept
+  (7 days).
+- **Route feed.** `GET /cluster/v1/routes[?since=<version>]` (platform admin) streams where
+  running agents are: a `sync` line, then `upsert` and `delete` lines. Each route carries the
+  headers its chunk expects, so an edge (an Envoy filter, a custom proxy) can send calls for
+  running agents straight to their chunk and everything else to a router. The secret in those
+  headers is forwarding-only: chunks accept it, routers don't take it as a chunk's credential.
+  An edge that follows the feed can still act as any tenant toward those chunks: trust it as you
+  trust a router.
+- **Gateway protocol** (`gateway.enabled`). Routers serve the sandbox-daemon tool protocol on
+  `gateway.port` for agents of `gateway.tenant`, named in `gateway.agentHeader`, with the same
+  routing and waking as API calls; that tenant needs a pool and the AgentClasses its agents
+  use. Like a daemon's gateway listener it checks no credentials.
+
 Outside Kubernetes, run `basera router --store-dsn-file … --cluster-secret-file … --pool …` and,
 on each machine, `baserad` with `[cluster] router`, `pool` and `secret_file` (the output of
 `basera pool-secret`); `deploy/compose/cluster.yaml` is a working example on one machine.

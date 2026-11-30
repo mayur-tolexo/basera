@@ -515,3 +515,28 @@ variable.
 - **Not yet.** Per-pool secret rotation, presigned multipart uploads (one presigned PUT is 5 GiB
   on S3), pool sizing and headroom (`ChunkPool`).
 
+## ADR-040 Lifecycle events, the route feed, the gateway at routers (2026-11-30)
+- **Decision.** Implements RFC-0004 F1 and F10 and extension seams 2 and 8.
+- **Outbox by trigger.** A Postgres trigger on `agents` writes one outbox row per lifecycle
+  change (insert, phase change, move, delete) in the same transaction, so no code path can
+  forget an event. The row id is the cluster's change version and each event's idempotency key
+  (a kind can repeat at one epoch, so `agent/epoch/kind` from the RFC sketch would collide).
+- **Reading safely.** Ids are taken before commit, so readers stop at a settled frontier: the
+  highest id below which every id is present, or missing for longer than 10 s by the database's
+  clock (a rollback). Placement looks for room before inserting, so a refused create takes no
+  id. A router starting on an empty outbox waits for transactions then open to end.
+- **Delivery.** The controller sends each webhook its next batch past a stored cursor and moves
+  the cursor only on success: at least once, in order, one task per sink so a slow one delays
+  only itself, and a new leader resumes from the cursor. Events are kept 7 days, with or without
+  sinks, and never pruned before every sink has them.
+- **Route feed.** Platform admins only. Each route carries an edge secret derived from its
+  pool's secret: chunks accept it for forwarded calls, routers never accept it as a chunk's
+  credential, and the pool's secret can't be recovered from it. An edge can still act as any
+  tenant toward those chunks, as a router can. A version older than what is kept, or newer than
+  the cluster's, gets a full sync.
+- **Gateway.** The protocol mapping moved to `basera_core::gateway`; routers translate gateway
+  calls into their own agent tool calls, so waking and stale-route repair apply. Agent and tool
+  names must be plain names before they become path segments.
+- **Not yet.** gRPC sinks and admission, placement and authenticator plugins (part 3b); the
+  `ChunkPool` controller and headroom (part 3c).
+

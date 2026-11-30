@@ -3,7 +3,9 @@
 pub mod api;
 pub mod chunk_api;
 mod controller;
+pub mod events;
 pub mod forward;
+pub mod gateway;
 pub mod place;
 pub mod pools;
 pub mod shared;

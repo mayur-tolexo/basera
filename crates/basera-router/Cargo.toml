@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+basera-api.workspace = true
 basera-cluster.workspace = true
 basera-core.workspace = true
 basera-snapshot.workspace = true

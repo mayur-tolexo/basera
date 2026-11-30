@@ -78,6 +78,8 @@ pub fn api(r: Router) -> axum::Router {
         .route("/tokens/{id}", axum::routing::delete(crate::tokens::revoke))
         .route("/capacity", get(crate::tokens::capacity))
         .route("/cluster/v1/pools", get(crate::pools::list))
+        .route("/cluster/v1/events", get(crate::events::stream))
+        .route("/cluster/v1/routes", get(crate::events::routes))
         .route(
             "/cluster/v1/pools/{id}",
             put(crate::pools::put).delete(crate::pools::delete),
@@ -531,7 +533,15 @@ async fn live_route(r: &Router, p: &Principal, name: &str) -> Result<AgentRoute,
 }
 
 /// Agent calls that only need the agent's chunk: tools, reads, events, status.
-async fn agent_call(
+/// A lowercase name of letters, digits and hyphens, as agent names are: safe as a path segment.
+pub(crate) fn plain_name(n: &str) -> bool {
+    !n.is_empty()
+        && n.len() <= 63
+        && n.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub(crate) async fn agent_call(
     State(r): State<Router>,
     Extension(p): Extension<Principal>,
     Path(params): Path<Vec<(String, String)>>,
@@ -544,6 +554,18 @@ async fn agent_call(
     else {
         return error(StatusCode::NOT_FOUND, "not_found", "no agent");
     };
+    // The path is forwarded as is: a decoded `..` must never reach the chunk.
+    let tool = params
+        .iter()
+        .find(|(k, _)| k == "tool")
+        .map(|(_, v)| v.as_str());
+    if !plain_name(&name) || tool.is_some_and(|t| !basera_core::gateway::valid_tool(t)) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_name",
+            "bad agent or tool name",
+        );
+    }
     let route = match live_route(&r, &p, &name).await {
         Ok(route) => route,
         Err(resp) if resp.status() == StatusCode::NOT_FOUND => {

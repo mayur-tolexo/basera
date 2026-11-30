@@ -277,9 +277,11 @@ dependencies = [
 name = "basera-core"
 version = "0.1.0"
 dependencies = [
+ "hmac",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 
@@ -368,6 +370,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "basera-api",
  "basera-cluster",
  "basera-core",
  "basera-snapshot",

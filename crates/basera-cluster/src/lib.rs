@@ -34,6 +34,8 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn chunks(&self) -> Result<Vec<ChunkRow>, StoreError>;
     async fn agent(&self, tenant: &str, name: &str) -> Result<Option<AgentRow>, StoreError>;
     async fn agents(&self, tenant: &str) -> Result<Vec<AgentRow>, StoreError>;
+    /// Every Running agent with a chunk, in every tenant: the route feed's snapshot.
+    async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError>;
     /// Creates the agent on `chunk_id` and reserves its room there, in one transaction.
     async fn place(&self, a: &NewAgent, chunk_id: &str) -> Result<Placed, StoreError>;
     /// Moves the agent from one of `from` to `to`; `release` gives its room back.
@@ -124,6 +126,24 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn acquire_leadership(&self) -> Result<Option<Box<dyn Leadership>>, StoreError> {
         Ok(None)
     }
+    /// Events after `after`, oldest first, for one tenant or all.
+    async fn events_after(
+        &self,
+        after: i64,
+        tenant: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Event>, StoreError>;
+    /// Ids and insert times after `after`, and the store's clock now, for `settled_frontier`.
+    async fn event_ids_after(&self, after: i64, limit: i64) -> Result<EventIds, StoreError>;
+    /// The newest event id kept; with none kept, the last one handed out, once every
+    /// transaction that could still commit an earlier one has ended.
+    async fn max_event_id(&self) -> Result<i64, StoreError>;
+    async fn oldest_event_id(&self) -> Result<Option<i64>, StoreError>;
+    async fn sink_cursor(&self, sink: &str) -> Result<i64, StoreError>;
+    async fn set_sink_cursor(&self, sink: &str, id: i64) -> Result<(), StoreError>;
+    /// Deletes events older than `older_than` that every one of `sinks` has passed.
+    async fn prune_events(&self, older_than: Duration, sinks: &[String])
+    -> Result<u64, StoreError>;
     /// Streams "tenant/name" for every agent row change.
     async fn listen_agents(&self) -> Result<tokio::sync::mpsc::Receiver<String>, StoreError>;
 }

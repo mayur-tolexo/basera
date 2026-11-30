@@ -1,5 +1,5 @@
 use crate::SnapshotError;
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OsMetadataExt};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use std::fs::File;
 use std::io::Read;
@@ -46,6 +46,18 @@ fn open_part(dir: &Path) -> Result<Option<Dir>, SnapshotError> {
     Ok(Some(parent.open_dir_nofollow(leaf)?))
 }
 
+/// A file's permission bits; hosts without them get `fallback`.
+#[cfg(unix)]
+fn mode_of(m: &cap_std::fs::Metadata, _fallback: u32) -> u32 {
+    use cap_fs_ext::OsMetadataExt;
+    m.mode()
+}
+
+#[cfg(not(unix))]
+fn mode_of(_: &cap_std::fs::Metadata, fallback: u32) -> u32 {
+    fallback
+}
+
 fn header(kind: tar::EntryType, mode: u32, size: u64) -> tar::Header {
     let mut h = tar::Header::new_gnu();
     h.set_entry_type(kind);
@@ -56,7 +68,7 @@ fn header(kind: tar::EntryType, mode: u32, size: u64) -> tar::Header {
 }
 
 fn append_dir(b: &mut tar::Builder<File>, d: &Dir, at: &Path) -> Result<(), SnapshotError> {
-    let mode = d.dir_metadata()?.mode();
+    let mode = mode_of(&d.dir_metadata()?, 0o755);
     b.append_data(
         &mut header(tar::EntryType::Directory, mode, 0),
         at,
@@ -85,7 +97,7 @@ fn append_dir(b: &mut tar::Builder<File>, d: &Dir, at: &Path) -> Result<(), Snap
                 continue;
             }
             let size = m.len();
-            let mut h = header(tar::EntryType::Regular, m.mode(), size);
+            let mut h = header(tar::EntryType::Regular, mode_of(&m, 0o644), size);
             b.append_data(&mut h, &path, Exact::new(f.into_std(), size))?;
         } else if ft.is_symlink() {
             let Ok(target) = d.read_link_contents(&name) else {
