@@ -19,6 +19,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         name: format!("local:{}", whoami()),
         tenant: config.host.owner_tenant.clone(),
         platform_admin: true,
+        cluster: false,
     };
     let runtimes = crate::bootstrap::runtimes(config);
     crate::bootstrap::ensure_defaults(&store, &runtimes, config)?;
@@ -68,8 +69,19 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 registries: config.images.registries.clone(),
                 ..Default::default()
             },
+            capacity: capacity(&config.cluster)?,
         },
     );
+    let mut trust = cluster_trust(&config.cluster)?;
+    if let Some(reg) = registration(&config.cluster, capacity(&config.cluster)?)? {
+        let Some(t) = trust.take() else {
+            anyhow::bail!("a cluster chunk needs [cluster] secret_file");
+        };
+        // Fenced until the first renewal: routers can't reach an unregistered chunk anyway.
+        let fence = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        trust = Some(t.with_fence(fence.clone()));
+        start_chunk_lease(&config.cluster, reg, fence)?;
+    }
     if let Some(file) = &config.api.admin_token_file {
         let token = std::fs::read_to_string(file)
             .map_err(|e| anyhow::anyhow!("api.admin_token_file {}: {e}", file.display()))?;
@@ -84,7 +96,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         tracing::info!(tenant = %tenant, "registered the admin token from api.admin_token_file");
     }
     if let Some(addr) = &config.api.listen {
-        let router = basera_server::routes_remote(store.clone(), Some(agents.clone()))?;
+        let router = basera_server::routes_remote(store.clone(), Some(agents.clone()), trust)?;
         spawn_remote_api(addr, &config.api, router)?;
     }
     if let Some(addr) = &config.metrics.listen {
@@ -150,6 +162,131 @@ pub fn restrict_umask() {
     unsafe {
         libc::umask(0o077);
     }
+}
+
+/// Connects to the cluster store in the background (retrying) and keeps this chunk's lease.
+fn start_chunk_lease(
+    c: &crate::config::ClusterSection,
+    reg: basera_cluster::ChunkRegistration,
+    fence: Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<()> {
+    let Some(file) = &c.store_dsn_file else {
+        return Ok(());
+    };
+    let dsn = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("cluster.store_dsn_file {}: {e}", file.display()))?
+        .trim()
+        .to_owned();
+    tokio::spawn(async move {
+        use basera_cluster::ClusterStore;
+        let store = loop {
+            match basera_cluster::PgStore::connect(&dsn).await {
+                Ok(s) => match s.migrate().await {
+                    Ok(()) => break s,
+                    Err(e) => tracing::warn!(error = %e, "cluster store migration failed"),
+                },
+                Err(e) => tracing::warn!(error = %e, "cluster store unreachable"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        };
+        tracing::info!(chunk = %reg.id, endpoint = %reg.endpoint, "joined the cluster");
+        basera_cluster::ChunkLease::start_fenced(
+            Arc::new(store),
+            reg,
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(10),
+            fence,
+        );
+    });
+    Ok(())
+}
+
+/// This daemon's chunk registration when `[cluster] store_dsn_file` is set.
+fn registration(
+    c: &crate::config::ClusterSection,
+    capacity: Option<basera_server::agents::Capacity>,
+) -> anyhow::Result<Option<basera_cluster::ChunkRegistration>> {
+    if c.store_dsn_file.is_none() {
+        return Ok(None);
+    }
+    let cap = capacity
+        .ok_or_else(|| anyhow::anyhow!("a cluster chunk needs [cluster] cpu and memory"))?;
+    let endpoint = c
+        .endpoint
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("a cluster chunk needs [cluster] endpoint"))?;
+    let id = c
+        .chunk_id
+        .clone()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|h| h.trim().to_owned())
+        })
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("set [cluster] chunk_id"))?;
+    Ok(Some(basera_cluster::ChunkRegistration {
+        id,
+        pool: c.pool.clone(),
+        endpoint,
+        labels: serde_json::to_value(&c.labels)?,
+        capacity: basera_cluster::ChunkCapacity {
+            cpu_millis: cap.cpu_millis as i64,
+            memory_bytes: cap.memory_bytes as i64,
+            cpu_overcommit: cap.cpu_overcommit,
+        },
+    }))
+}
+
+fn cluster_trust(
+    c: &crate::config::ClusterSection,
+) -> anyhow::Result<Option<basera_server::cluster_auth::ClusterTrust>> {
+    let Some(file) = &c.secret_file else {
+        return Ok(None);
+    };
+    let secret = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("cluster.secret_file {}: {e}", file.display()))?;
+    basera_server::cluster_auth::ClusterTrust::new(secret)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("cluster.secret_file: {e}"))
+}
+
+fn capacity(
+    c: &crate::config::ClusterSection,
+) -> anyhow::Result<Option<basera_server::agents::Capacity>> {
+    use basera_server::agents::{parse_cpu, parse_memory};
+    let bad = |what: &str, v: &str| anyhow::anyhow!("cluster.{what} {v:?} is not a quantity");
+    let (cpu_millis, memory_bytes) = if let Some(dir) = &c.capacity_dir {
+        let read = |f: &str| -> anyhow::Result<u64> {
+            let p = dir.join(f);
+            let v =
+                std::fs::read_to_string(&p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+            v.trim().parse().map_err(|_| bad(f, v.trim()))
+        };
+        (read("cpu_millicores")?, read("memory_bytes")?)
+    } else {
+        let (Some(cpu), Some(mem)) = (&c.cpu, &c.memory) else {
+            return Ok(None);
+        };
+        (
+            parse_cpu(cpu).ok_or_else(|| bad("cpu", cpu))?,
+            parse_memory(mem).ok_or_else(|| bad("memory", mem))?,
+        )
+    };
+    Ok(Some(basera_server::agents::Capacity {
+        cpu_millis,
+        memory_bytes,
+        cpu_overcommit: c
+            .cpu_overcommit
+            .parse::<f64>()
+            .map_err(|_| bad("cpu_overcommit", &c.cpu_overcommit))?
+            .max(1.0),
+        default_cpu_millis: parse_cpu(&c.default_cpu)
+            .ok_or_else(|| bad("default_cpu", &c.default_cpu))?,
+        default_memory_bytes: parse_memory(&c.default_memory)
+            .ok_or_else(|| bad("default_memory", &c.default_memory))?,
+    }))
 }
 
 /// Creates `dir` as 0700, or checks an existing one: it must belong to us, and group or other
@@ -385,6 +522,66 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    #[test]
+    fn capacity_from_downward_api_files() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("cpu_millicores"), "3500\n").unwrap();
+        std::fs::write(d.path().join("memory_bytes"), "17179869184\n").unwrap();
+        let c = crate::config::ClusterSection {
+            capacity_dir: Some(d.path().into()),
+            cpu: Some("1".into()),
+            ..Default::default()
+        };
+        let cap = capacity(&c).unwrap().unwrap();
+        assert_eq!(
+            (cap.cpu_millis, cap.memory_bytes),
+            (3500, 16 << 30),
+            "files win"
+        );
+        std::fs::write(d.path().join("cpu_millicores"), "lots").unwrap();
+        assert!(capacity(&c).is_err());
+    }
+
+    #[test]
+    fn chunk_registration_needs_endpoint_and_capacity() {
+        use crate::config::ClusterSection;
+        let none = ClusterSection::default();
+        assert!(
+            registration(&none, None).unwrap().is_none(),
+            "no store: not a chunk"
+        );
+        let mut c = ClusterSection {
+            store_dsn_file: Some("/dev/null".into()),
+            chunk_id: Some("chunk-a".into()),
+            ..Default::default()
+        };
+        assert!(
+            registration(&c, None).is_err(),
+            "cluster mode needs capacity"
+        );
+        let cap = basera_server::agents::Capacity {
+            cpu_millis: 4000,
+            memory_bytes: 16 << 30,
+            cpu_overcommit: 1.5,
+            default_cpu_millis: 250,
+            default_memory_bytes: 256 << 20,
+        };
+        assert!(
+            registration(&c, Some(cap)).is_err(),
+            "cluster mode needs an endpoint"
+        );
+        c.endpoint = Some("10.0.0.5:7878".into());
+        c.labels.insert("disk".into(), "nvme".into());
+        let r = registration(&c, Some(cap)).unwrap().unwrap();
+        assert_eq!(
+            (r.id.as_str(), r.pool.as_str(), r.endpoint.as_str()),
+            ("chunk-a", "default", "10.0.0.5:7878")
+        );
+        assert_eq!(r.capacity.memory_bytes, 16 << 30);
+        assert_eq!(r.capacity.cpu_overcommit, 1.5);
+        assert_eq!(r.labels["disk"], "nvme");
     }
 
     fn config_db(dir: &tempfile::TempDir) -> std::path::PathBuf {

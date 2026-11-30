@@ -159,6 +159,18 @@ pub async fn list(
     Ok(Json(body).into_response())
 }
 
+/// A cluster router asked a chunk for an agent it doesn't hold: 421, so the router re-resolves.
+fn not_here(p: &Principal, agents: bool, e: ApiErr) -> ApiErr {
+    if p.cluster && agents && e.0 == StatusCode::NOT_FOUND {
+        return ApiErr::new(
+            StatusCode::MISDIRECTED_REQUEST,
+            "agent_not_here",
+            e.1.message,
+        );
+    }
+    e
+}
+
 pub async fn get_one(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -169,9 +181,18 @@ pub async fn get_one(
     let store = s.store.clone();
     let name = o.name.clone();
     let found = blocking(move || Ok(store.get(store_key(&info, &tenant, &name))?)).await?;
-    found
-        .map(Json)
-        .ok_or_else(|| ApiErr::not_found(format!("{} not found", o.name)))
+    let agents = info_is_agent(&s, &o);
+    found.map(Json).ok_or_else(|| {
+        not_here(
+            &p,
+            agents,
+            ApiErr::not_found(format!("{} not found", o.name)),
+        )
+    })
+}
+
+fn info_is_agent(s: &AppState, o: &ObjectPath) -> bool {
+    kind(s, &o.group, &o.version, &o.plural).is_ok_and(|i| i.builtin == Some(Builtin::Agent))
 }
 
 fn check_name(info: &KindInfo, name: &str) -> Result<(), ApiErr> {
@@ -477,7 +498,7 @@ pub async fn delete_one(
     Ok(Json(deleted))
 }
 
-pub async fn events(
+async fn events_inner(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(o): Path<ObjectPath>,
@@ -565,7 +586,7 @@ fn agents_of(
 }
 
 /// The tools this agent's runtime supports, with their input schemas.
-pub async fn list_tools(
+async fn list_tools_inner(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(o): Path<ObjectPath>,
@@ -587,7 +608,7 @@ pub async fn list_tools(
     Ok(Json(json!({"tools": tools, "runtime": caps})))
 }
 
-pub async fn call_tool(
+async fn call_tool_inner(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(t): Path<ToolPath>,
@@ -657,4 +678,65 @@ async fn check_agent_quota(store: &Arc<Store>, tenant: &str, name: &str) -> Resu
         ));
     }
     Ok(())
+}
+
+/// For a router-named caller: 421 when this chunk holds no such agent, so the router re-resolves.
+/// Every other error, a missing file or tool included, passes through unchanged.
+async fn held_here(
+    s: &AppState,
+    p: &Principal,
+    group: &str,
+    version: &str,
+    plural: &str,
+    name: &str,
+) -> Result<(), ApiErr> {
+    if !p.cluster {
+        return Ok(());
+    }
+    let info = kind(s, group, version, plural)?;
+    if info.builtin != Some(Builtin::Agent) {
+        return Ok(());
+    }
+    let tenant = tenant_for(p, &info)?;
+    let store = s.store.clone();
+    let name2 = name.to_owned();
+    let found = blocking(move || Ok(store.get(store_key(&info, &tenant, &name2))?)).await?;
+    match found {
+        Some(_) => Ok(()),
+        None => Err(not_here(
+            p,
+            true,
+            ApiErr::not_found(format!("agent {name} not found")),
+        )),
+    }
+}
+
+pub async fn events(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ObjectPath>,
+    q: Query<EventsQuery>,
+) -> Result<Response, ApiErr> {
+    held_here(&s, &p, &o.group, &o.version, &o.plural, &o.name).await?;
+    events_inner(State(s), Extension(p), Path(o), q).await
+}
+
+pub async fn list_tools(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ObjectPath>,
+) -> Result<Json<Value>, ApiErr> {
+    held_here(&s, &p, &o.group, &o.version, &o.plural, &o.name).await?;
+    list_tools_inner(State(s), Extension(p), Path(o)).await
+}
+
+pub async fn call_tool(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(t): Path<ToolPath>,
+    q: Query<ToolQuery>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    held_here(&s, &p, &t.group, &t.version, &t.plural, &t.name).await?;
+    call_tool_inner(State(s), Extension(p), Path(t), q, body).await
 }

@@ -5,11 +5,14 @@ metadata:
   labels: {{- include "basera.labels" . | nindent 4 }}
 spec:
   selector: {{- include "basera.selector" . | nindent 4 }}
+    {{- if eq .Values.mode "cluster" }}
+    app.kubernetes.io/component: router
+    {{- end }}
   ports:
     {{- if .Values.api.enabled }}
     - {name: api, port: {{ .Values.api.port }}, targetPort: api}
     {{- end }}
-    {{- if .Values.metrics.enabled }}
+    {{- if and .Values.metrics.enabled (ne .Values.mode "cluster") }}
     - {name: metrics, port: {{ .Values.metrics.port }}, targetPort: metrics}
     {{- end }}
     {{- if .Values.gateway.enabled }}

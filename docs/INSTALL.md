@@ -278,10 +278,46 @@ Kubernetes' defaults block all three, exactly as Docker's do (see the container 
   namespaces. It is not verified yet: kind can't start pods with `hostUsers: false`.
 - **gVisor:** `runsc` runs as root and always uses a privileged pod.
 
-**What it is and isn't.** One pod is one Basera node, with the capacity and density in
-[PERFORMANCE.md](PERFORMANCE.md). Running more agents means more releases, one per node or per
-team. A router that spreads agents across many nodes, with shared storage for resources and
-checkpoints, is milestone M8b in the [plan](PLAN.md).
+**One daemon or a cluster.** By default the chart runs one Basera daemon. With `mode=cluster`
+it runs **chunks** (Basera daemons of a fixed size) behind stateless **routers**, with Postgres as
+the cluster store ([RFC-0004](rfcs/0004-cluster-mode.md)). Clients use the same Service and API.
+
+```sh
+# Trying it out, with a bundled single-replica Postgres:
+helm install basera oci://ghcr.io/mayur-tolexo/charts/basera --set mode=cluster --set postgres.bundled=true
+# Production: your Postgres, in a Secret with key "dsn":
+kubectl create secret generic basera-store --from-literal=dsn='postgres://user:pass@db:5432/basera?sslmode=require'
+helm install basera oci://ghcr.io/mayur-tolexo/charts/basera --set mode=cluster --set postgres.external.dsnSecretName=basera-store
+```
+
+- **Resources the scheduler sees.** A chunk is a pod whose requests equal its limits
+  (`cluster.chunk.resources`, 4 CPU and 16 GiB by default). It offers exactly that to agents and
+  refuses a start that doesn't fit (507 `insufficient_capacity`). More capacity is
+  `kubectl scale deploy/basera-chunk --replicas=N`; the cluster autoscaler adds nodes for pending
+  chunks.
+- **Per-agent limits.** Every agent counts against its chunk: its `resources`, or
+  `cluster.defaultCpu`/`defaultMemory`. Limits are also enforced inside the chunk on the gVisor
+  runtime (`gvisor.cgroups`, on by default). A Light chunk enforces them only where its pod
+  delegates a cgroup to Basera; without one it refuses agents that set `resources`, so on Light
+  leave them unset and size agents with the defaults.
+- **Placement.** A router places a new agent on a chunk with room (power of two choices, the less
+  loaded wins), confirmed by one Postgres transaction, and the chunk's own admission is the final
+  check. Every later call goes straight to that chunk; tool calls never touch Postgres.
+- **Failure.** A chunk renews a lease every 2 s. One that misses it for 10 s gets no new agents,
+  and calls to its agents fail at once with 503 `chunk_unavailable`. A chunk that can't reach
+  Postgres stops serving routed calls itself, so it never serves an agent the cluster moved.
+- **State.** Workspaces live on the chunk's disk (`cluster.chunk.stateDir` for a node directory,
+  else an `emptyDir`). Moving agents between chunks and restoring them after a lost chunk come
+  with checkpoints in object storage, the next part of RFC-0004.
+- **Shared kinds and tokens.** AgentClasses, policies and quotas are stored once and pushed to
+  every chunk, including chunks that join later. Tokens live in Postgres, so every router accepts
+  them; `basera token create` works through the router.
+- **Security.** Routers authenticate callers and name them to chunks with a shared secret
+  (`<release>-cluster`). A NetworkPolicy lets only routers reach a chunk's API.
+
+Outside Kubernetes, run `baserad` with a `[cluster]` section on each machine and
+`basera router --store-dsn-file … --cluster-secret-file …` in front;
+`deploy/compose/cluster.yaml` is a working example on one machine.
 
 ## Release artifacts
 

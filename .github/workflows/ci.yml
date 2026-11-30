@@ -20,6 +20,15 @@ jobs:
   linux:
     name: linux (fmt, clippy, test, doctor)
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env: {POSTGRES_PASSWORD: basera, POSTGRES_DB: basera}
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 2s --health-retries 20
+    env:
+      BASERA_TEST_PG: postgres://postgres:basera@127.0.0.1:5432/basera
     steps:
       - uses: actions/checkout@v7
       # rustup reads rust-toolchain.toml, so CI uses the same compiler as developers.
@@ -29,8 +38,8 @@ jobs:
       # binaries run from target/, which the profile does not cover, so lift it for the tests.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-features
       - name: basera doctor (records what the runner supports)
         run: cargo run -q -p basera-cli -- doctor
       # Back to Ubuntu's default restriction: from here Basera's AppArmor profile, installed by
@@ -101,6 +110,16 @@ jobs:
       - run: cargo build -q -p basera-cli
       - name: install the chart and run agents
         run: RUNTIME=${{ matrix.runtime }} scripts/k8s-smoke.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
+  cluster:
+    name: cluster (Postgres, two chunks, router)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # Chunks run Light sandboxes in privileged containers, under the host's userns policy.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: end to end, and the router's overhead
+        run: scripts/cluster-e2e.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
   gvisor:
     name: gvisor (root, real sandboxes, checkpoint/restore)

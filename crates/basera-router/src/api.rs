@@ -1,0 +1,722 @@
+//! The router's HTTP API: the Basera API, spread over chunks.
+
+use crate::forward;
+use crate::place::candidates;
+use crate::state::{AgentRoute, Principal, Router};
+use axum::body::Bytes;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Extension, Json};
+use basera_cluster::{Need, NewAgent, Phase, Placed, StoreError};
+use serde_json::{Value, json};
+
+const AGENTS: &str = "/apis/basera.dev/v1alpha1/agents";
+/// Objects are buffered to place and store them; chunks refuse larger ones anyway.
+const MAX_OBJECT: usize = 1 << 20;
+
+pub fn error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({"code": code, "message": message.into(), "details": []})),
+    )
+        .into_response()
+}
+
+pub(crate) fn store_error(e: StoreError) -> Response {
+    match e {
+        StoreError::Unavailable(m) => {
+            error(StatusCode::SERVICE_UNAVAILABLE, "store_unavailable", m)
+        }
+        StoreError::Conflict(m) => error(StatusCode::CONFLICT, "conflict", m),
+        StoreError::Other(m) => error(StatusCode::INTERNAL_SERVER_ERROR, "store_error", m),
+    }
+}
+
+fn chunk_unavailable(endpoint: &str, e: impl std::fmt::Display) -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "chunk_unavailable",
+        format!("{endpoint}: {e}"),
+    )
+}
+
+pub fn api(r: Router) -> axum::Router {
+    let authed = axum::Router::new()
+        .route(AGENTS, get(list_agents))
+        .route(
+            &format!("{AGENTS}/{{name}}"),
+            put(put_agent)
+                .get(agent_call)
+                .delete(delete_agent)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_OBJECT)),
+        )
+        .route(&format!("{AGENTS}/{{name}}/status"), put(agent_call))
+        .route(&format!("{AGENTS}/{{name}}/events"), get(agent_call))
+        .route(&format!("{AGENTS}/{{name}}/tools"), get(agent_call))
+        .route(
+            &format!("{AGENTS}/{{name}}/tools/{{tool}}"),
+            post(agent_call),
+        )
+        .route("/apis", get(discovery))
+        .route(
+            "/apis/{group}/{version}/{plural}",
+            get(crate::shared::list_objects),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}",
+            put(crate::shared::put_object)
+                .get(crate::shared::get_object)
+                .delete(crate::shared::delete_object)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_OBJECT)),
+        )
+        .route(
+            "/tokens",
+            get(crate::tokens::list).post(crate::tokens::create),
+        )
+        .route("/tokens/{id}", axum::routing::delete(crate::tokens::revoke))
+        .route("/capacity", get(crate::tokens::capacity))
+        .layer(axum::middleware::from_fn_with_state(
+            r.clone(),
+            authenticate,
+        ));
+    axum::Router::new()
+        .merge(authed)
+        .route("/healthz", get(|| async { "ok" }))
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(r)
+}
+
+async fn authenticate(
+    State(r): State<Router>,
+    mut req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let h = req.headers();
+    let token = h
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .or_else(|| h.get("x-basera-token").and_then(|v| v.to_str().ok()))
+        .map(str::to_owned);
+    let Some(token) = token else {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "missing bearer token",
+        );
+    };
+    match r.authenticate(&token).await {
+        Ok(p) => {
+            req.extensions_mut().insert(p);
+            next.run(req).await
+        }
+        Err(crate::state::AuthError::Invalid(why)) => {
+            error(StatusCode::UNAUTHORIZED, "unauthenticated", why)
+        }
+        Err(crate::state::AuthError::Unavailable) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "store_unavailable",
+            "the token can't be checked right now",
+        ),
+    }
+}
+
+/// What an agent counts as, per field as a chunk counts it: its own resources, then its
+/// class's, then the default.
+fn need_of(r: &Router, v: &Value, class: Option<&Value>) -> Need {
+    let pick = |field: &str| {
+        v["spec"]["resources"][field]
+            .as_str()
+            .or_else(|| class.and_then(|c| c["spec"]["resources"][field].as_str()))
+            .map(str::to_owned)
+    };
+    let d = r.config().default_need;
+    Need {
+        cpu_millis: pick("cpu")
+            .as_deref()
+            .and_then(basera_core::quantity::parse_cpu)
+            .map_or(d.cpu_millis, |c| c as i64),
+        memory_bytes: pick("memory")
+            .as_deref()
+            .and_then(basera_core::quantity::parse_memory)
+            .map_or(d.memory_bytes, |m| m as i64),
+    }
+}
+
+/// The agent's AgentClass as stored by routers, preferring the caller's tenant's.
+async fn class_of(r: &Router, tenant: &str, v: &Value) -> Result<Option<Value>, StoreError> {
+    let name = v["spec"]["class"].as_str().unwrap_or("default");
+    let all = r.store().shared().await?;
+    let mut found = all
+        .into_iter()
+        .filter(|o| o.kind == "basera.dev/v1alpha1/agentclasses" && o.name == name)
+        .collect::<Vec<_>>();
+    found.sort_by_key(|o| o.tenant != tenant);
+    Ok(found.into_iter().next().map(|o| o.body))
+}
+
+/// The phase an agent is in once its chunk accepted `spec.state`.
+fn phase_after(v: &Value) -> Phase {
+    match v["spec"]["state"].as_str() {
+        Some("Paused") => Phase::Paused,
+        Some("Suspended") => Phase::Suspended,
+        _ => Phase::Running,
+    }
+}
+
+/// `None` when `name` is a valid agent name, else the response refusing it.
+fn invalid_name(name: &str) -> Option<Response> {
+    basera_core::AgentName::new(name).err().map(|e| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_name",
+            e.to_string(),
+        )
+    })
+}
+
+/// `PUT agents/{name}`: create (placing it), or update where it lives.
+async fn put_agent(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = invalid_name(&name) {
+        return resp;
+    }
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_body", e.to_string()),
+    };
+    let class = match class_of(&r, &p.tenant, &v).await {
+        Ok(c) => c,
+        Err(e) => return store_error(e),
+    };
+    let need = need_of(&r, &v, class.as_ref());
+    let path = format!("{AGENTS}/{name}");
+    match r.route(&p.tenant, &name).await {
+        Ok(Some(route)) => update(&r, &p, &name, &route, &v, need, &headers, body).await,
+        Ok(None) => create(&r, &p, &name, &v, need, &path, &headers, body).await,
+        Err(e) => store_error(e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create(
+    r: &Router,
+    p: &Principal,
+    name: &str,
+    v: &Value,
+    need: Need,
+    path: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let agent = NewAgent {
+        tenant: p.tenant.clone(),
+        name: name.to_owned(),
+        uid: uuid::Uuid::now_v7().to_string(),
+        spec: v["spec"].clone(),
+        need,
+    };
+    let mut rng = seed();
+    let list = candidates(&r.chunks(), &need, chrono::Utc::now(), &mut |n| {
+        next(&mut rng) % n
+    });
+    for chunk_id in list {
+        let Some(chunk) = r.chunk(&chunk_id) else {
+            continue;
+        };
+        match r.store().place(&agent, &chunk_id).await {
+            Err(e) => return store_error(e),
+            Ok(Placed::NoRoom) => continue,
+            Ok(Placed::Exists(row)) => {
+                // Another router created it first: this request is an update of that agent.
+                let Some(c) = row.chunk_id.as_deref().and_then(|id| r.chunk(id)) else {
+                    return error(
+                        StatusCode::CONFLICT,
+                        "conflict",
+                        "the agent is being placed",
+                    );
+                };
+                let route = AgentRoute {
+                    chunk_id: c.id,
+                    endpoint: c.endpoint,
+                    phase: row.phase,
+                    epoch: row.epoch,
+                };
+                return update(r, p, name, &route, v, need, headers, body).await;
+            }
+            Ok(Placed::Created(row)) => {
+                r.add_pending(&chunk_id, need);
+                let resp = match forward::send(
+                    r,
+                    &chunk.endpoint,
+                    p,
+                    Method::PUT,
+                    path,
+                    headers,
+                    reqwest::Body::from(body.clone()),
+                )
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) if e.is_connect() => {
+                        let _ = r.store().delete_agent(&p.tenant, name).await;
+                        tracing::warn!(chunk = %chunk_id, error = %e, "chunk unreachable on create");
+                        continue;
+                    }
+                    Err(e) => {
+                        // The chunk may have the agent: keep the row so a retry updates it there.
+                        tracing::warn!(chunk = %chunk_id, error = %e, "create outcome unknown");
+                        let mut resp = error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "outcome_unknown",
+                            format!("agent {name} may have been created; retry the request"),
+                        );
+                        resp.headers_mut()
+                            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                        return resp;
+                    }
+                };
+                let status = resp.status();
+                if status.is_success() {
+                    let to = phase_after(v);
+                    let release = to == Phase::Suspended;
+                    if let Err(e) = r
+                        .store()
+                        .set_phase(&p.tenant, name, &[Phase::Starting], to, release)
+                        .await
+                    {
+                        tracing::warn!(error = %e, "could not record the new agent's phase");
+                    }
+                    r.remember(
+                        &p.tenant,
+                        name,
+                        AgentRoute {
+                            chunk_id: chunk_id.clone(),
+                            endpoint: chunk.endpoint.clone(),
+                            phase: to,
+                            epoch: row.epoch,
+                        },
+                    );
+                    return with_status(resp, StatusCode::CREATED);
+                }
+                let _ = r.store().delete_agent(&p.tenant, name).await;
+                if status == StatusCode::INSUFFICIENT_STORAGE {
+                    continue;
+                }
+                return resp;
+            }
+        }
+    }
+    error(
+        StatusCode::INSUFFICIENT_STORAGE,
+        "insufficient_capacity",
+        format!(
+            "no chunk has room for {}m CPU and {} MiB",
+            need.cpu_millis,
+            need.memory_bytes >> 20
+        ),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update(
+    r: &Router,
+    p: &Principal,
+    name: &str,
+    _cached: &AgentRoute,
+    v: &Value,
+    need: Need,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    let row = match r.store().agent(&p.tenant, name).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("agent {name} not found"),
+            );
+        }
+        Err(e) => return store_error(e),
+    };
+    // The row, not a cached route, says where the agent lives.
+    let Some(chunk) = row
+        .chunk_id
+        .as_deref()
+        .and_then(|id| r.chunk(id))
+        .filter(|c| c.live(chrono::Utc::now()))
+    else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "chunk_unavailable",
+            format!("the chunk holding agent {name} is unavailable"),
+        );
+    };
+    let route = &AgentRoute {
+        chunk_id: chunk.id.clone(),
+        endpoint: chunk.endpoint.clone(),
+        phase: row.phase,
+        epoch: row.epoch,
+    };
+    let to = phase_after(v);
+    let resuming = row.phase == Phase::Suspended && to != Phase::Suspended;
+    if resuming {
+        match r.store().reserve_again(&p.tenant, name).await {
+            Ok(true) => r.add_pending(&route.chunk_id, row.need),
+            Ok(false) => {
+                return error(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "insufficient_capacity",
+                    format!("agent {name}'s chunk has no room to resume it"),
+                );
+            }
+            Err(e) => return store_error(e),
+        }
+    }
+    let path = format!("{AGENTS}/{name}");
+    let resp = match forward::send(
+        r,
+        &route.endpoint,
+        p,
+        Method::PUT,
+        &path,
+        headers,
+        reqwest::Body::from(body),
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            if resuming {
+                let _ = r
+                    .store()
+                    .set_phase(&p.tenant, name, &[Phase::Starting], Phase::Suspended, true)
+                    .await;
+                r.add_pending(
+                    &route.chunk_id,
+                    Need {
+                        cpu_millis: -row.need.cpu_millis,
+                        memory_bytes: -row.need.memory_bytes,
+                    },
+                );
+            }
+            return chunk_unavailable(&route.endpoint, e);
+        }
+    };
+    if !resp.status().is_success() {
+        if resuming {
+            let _ = r
+                .store()
+                .set_phase(&p.tenant, name, &[Phase::Starting], Phase::Suspended, true)
+                .await;
+            r.add_pending(
+                &route.chunk_id,
+                Need {
+                    cpu_millis: -row.need.cpu_millis,
+                    memory_bytes: -row.need.memory_bytes,
+                },
+            );
+        }
+        return resp;
+    }
+    let from: &[Phase] = if resuming {
+        &[Phase::Starting]
+    } else {
+        &[row.phase]
+    };
+    let release = to == Phase::Suspended && row.phase.holds_room();
+    if row.phase != to || resuming {
+        if let Err(e) = r
+            .store()
+            .set_phase(&p.tenant, name, from, to, release)
+            .await
+        {
+            tracing::warn!(error = %e, "could not record the agent's phase");
+        } else if release {
+            r.add_pending(
+                &route.chunk_id,
+                Need {
+                    cpu_millis: -row.need.cpu_millis,
+                    memory_bytes: -row.need.memory_bytes,
+                },
+            );
+        }
+    }
+    if let Err(e) = r
+        .store()
+        .update_spec(&p.tenant, name, &v["spec"], need)
+        .await
+    {
+        tracing::warn!(error = %e, "could not record the agent's spec");
+    }
+    r.forget(&p.tenant, name);
+    resp
+}
+
+fn with_status(resp: Response, status: StatusCode) -> Response {
+    let (mut parts, body) = resp.into_parts();
+    parts.status = status;
+    Response::from_parts(parts, body)
+}
+
+/// Where `name` lives, failing fast when its chunk's lease has lapsed.
+async fn live_route(r: &Router, p: &Principal, name: &str) -> Result<AgentRoute, Box<Response>> {
+    let route = match r.route(&p.tenant, name).await {
+        Ok(Some(route)) => route,
+        Ok(None) => {
+            return Err(Box::new(error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("agent {name} not found"),
+            )));
+        }
+        Err(e) => return Err(Box::new(store_error(e))),
+    };
+    match r.chunk(&route.chunk_id) {
+        Some(c) if c.live(chrono::Utc::now()) => Ok(route),
+        _ => Err(Box::new(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "chunk_unavailable",
+            format!("the chunk holding agent {name} is unavailable"),
+        ))),
+    }
+}
+
+/// Agent calls that only need the agent's chunk: tools, reads, events, status.
+async fn agent_call(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    let Some(name) = params
+        .iter()
+        .find(|(k, _)| k == "name")
+        .map(|(_, v)| v.clone())
+    else {
+        return error(StatusCode::NOT_FOUND, "not_found", "no agent");
+    };
+    let route = match live_route(&r, &p, &name).await {
+        Ok(route) => route,
+        Err(resp) => return *resp,
+    };
+    let (parts, body) = req.into_parts();
+    let pq = parts
+        .uri
+        .path_and_query()
+        .map(|x| x.as_str())
+        .unwrap_or("/")
+        .to_owned();
+    // Bodies stream on the first attempt; a 421 retry needs them again, so keep small ones.
+    let small = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .is_some_and(|n| n <= 1 << 20);
+    let (first, again) = if small {
+        match axum::body::to_bytes(body, 1 << 20).await {
+            Ok(b) => (reqwest::Body::from(b.clone()), Some(b)),
+            Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_body", e.to_string()),
+        }
+    } else {
+        (reqwest::Body::wrap_stream(body.into_data_stream()), None)
+    };
+    let resp = match forward::send(
+        &r,
+        &route.endpoint,
+        &p,
+        parts.method.clone(),
+        &pq,
+        &parts.headers,
+        first,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => return chunk_unavailable(&route.endpoint, e),
+    };
+    if resp.status() != StatusCode::MISDIRECTED_REQUEST {
+        return resp;
+    }
+    // The chunk doesn't hold it: the cached route was stale. Ask the store once.
+    r.forget(&p.tenant, &name);
+    let fresh = match live_route(&r, &p, &name).await {
+        Ok(f) => f,
+        Err(resp) => return *resp,
+    };
+    if fresh.chunk_id == route.chunk_id {
+        return error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("agent {name} not found"),
+        );
+    }
+    let Some(body) = again else {
+        // A streamed body is gone; the route is fixed now, so a retry lands right.
+        let mut resp = error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "agent_moved",
+            format!("agent {name} moved; retry"),
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("0"));
+        return resp;
+    };
+    match forward::send(
+        &r,
+        &fresh.endpoint,
+        &p,
+        parts.method,
+        &pq,
+        &parts.headers,
+        reqwest::Body::from(body),
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => chunk_unavailable(&fresh.endpoint, e),
+    }
+}
+
+/// `DELETE agents/{name}`: on the chunk its row names, then from the store. A chunk that is gone
+/// (lease lapsed) can't be asked, so its agent's row is removed anyway.
+async fn delete_agent(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let row = match r.store().agent(&p.tenant, &name).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("agent {name} not found"),
+            );
+        }
+        Err(e) => return store_error(e),
+    };
+    let live = row
+        .chunk_id
+        .as_deref()
+        .and_then(|id| r.chunk(id))
+        .filter(|c| c.live(chrono::Utc::now()));
+    let mut answer = None;
+    if let Some(chunk) = &live {
+        let path = format!("{AGENTS}/{name}");
+        let resp = match forward::send(
+            &r,
+            &chunk.endpoint,
+            &p,
+            Method::DELETE,
+            &path,
+            &headers,
+            reqwest::Body::from(""),
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(e) => return chunk_unavailable(&chunk.endpoint, e),
+        };
+        let gone = resp.status().is_success()
+            || resp.status() == StatusCode::NOT_FOUND
+            || resp.status() == StatusCode::MISDIRECTED_REQUEST;
+        if !gone {
+            return resp;
+        }
+        if resp.status().is_success() {
+            answer = Some(resp);
+        }
+    }
+    if let Err(e) = r.store().delete_agent(&p.tenant, &name).await {
+        return store_error(e);
+    }
+    if let (Some(chunk), true) = (&live, row.phase.holds_room()) {
+        r.add_pending(
+            &chunk.id,
+            Need {
+                cpu_millis: -row.need.cpu_millis,
+                memory_bytes: -row.need.memory_bytes,
+            },
+        );
+    }
+    r.forget(&p.tenant, &name);
+    answer.unwrap_or_else(|| Json(json!({"deleted": true})).into_response())
+}
+
+/// `GET agents`: this tenant's agents, from the store.
+async fn list_agents(State(r): State<Router>, Extension(p): Extension<Principal>) -> Response {
+    match r.store().agents(&p.tenant).await {
+        Ok(rows) => {
+            let items: Vec<Value> = rows
+                .into_iter()
+                .map(|a| {
+                    json!({
+                        "apiVersion": "basera.dev/v1alpha1",
+                        "kind": "Agent",
+                        "metadata": {"name": a.name, "uid": a.uid, "tenant": a.tenant},
+                        "spec": a.spec,
+                        "status": {"phase": a.phase.as_str(), "chunk": a.chunk_id},
+                    })
+                })
+                .collect();
+            Json(json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentList", "items": items}))
+                .into_response()
+        }
+        Err(e) => store_error(e),
+    }
+}
+
+// A small xorshift for picking candidates; placement needs spread, not cryptographic randomness.
+fn seed() -> u64 {
+    let mut b = [0u8; 8];
+    let _ = getrandom::fill(&mut b);
+    u64::from_le_bytes(b) | 1
+}
+
+fn next(s: &mut u64) -> usize {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    *s as usize
+}
+
+/// `GET /apis`: the kinds a chunk serves, which every chunk shares.
+async fn discovery(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    headers: HeaderMap,
+) -> Response {
+    let now = chrono::Utc::now();
+    let Some(c) = r.chunks().into_iter().find(|c| c.live(now)) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_chunks",
+            "no chunk is available",
+        );
+    };
+    match forward::send(
+        &r,
+        &c.endpoint,
+        &p,
+        Method::GET,
+        "/apis",
+        &headers,
+        reqwest::Body::from(""),
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(e) => chunk_unavailable(&c.endpoint, e),
+    }
+}

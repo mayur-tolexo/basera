@@ -20,6 +20,7 @@ basera-api.workspace = true
 basera-core.workspace = true
 basera-platform.workspace = true
 basera-server.workspace = true
+basera-cluster.workspace = true
 basera-store.workspace = true
 anyhow.workspace = true
 opentelemetry = "0.33"

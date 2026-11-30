@@ -3,6 +3,7 @@
 
 pub mod agents;
 pub mod auth;
+pub mod cluster_auth;
 mod error;
 pub mod gateway;
 mod handlers;
@@ -28,6 +29,8 @@ pub struct AppState {
     pub defs: Arc<tokio::sync::RwLock<()>>,
     /// Runs agents' sandboxes; `None` in a daemon that serves only the resource API.
     pub agents: Option<Arc<agents::AgentManager>>,
+    /// Accepts callers named by a cluster router; `None` outside cluster mode.
+    pub cluster: Option<cluster_auth::ClusterTrust>,
 }
 
 /// Holds the definitions lock for the rest of a handler.
@@ -67,8 +70,10 @@ pub fn routes_with_agents(
 pub fn routes_remote(
     store: Arc<Store>,
     agents: Option<Arc<agents::AgentManager>>,
+    cluster: Option<cluster_auth::ClusterTrust>,
 ) -> Result<Router, ServerError> {
-    let (router, state) = api(store, agents)?;
+    let (router, mut state) = api(store, agents)?;
+    state.cluster = cluster;
     Ok(router
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -87,6 +92,7 @@ fn api(
         registry,
         defs: Arc::default(),
         agents,
+        cluster: None,
     };
     let router = Router::new()
         .route("/apis", get(handlers::discovery))
@@ -116,6 +122,7 @@ fn api(
         .route("/tokens", get(auth::list).post(auth::create))
         .route("/tokens/{id}", axum::routing::delete(auth::revoke))
         .route("/metrics", get(serve_metrics))
+        .route("/capacity", get(serve_capacity))
         .layer(axum::middleware::from_fn(count_requests))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
     Ok((router, state))
@@ -155,6 +162,32 @@ async fn count_requests(
 }
 
 /// `GET /metrics`: Prometheus text format. Agent counts are taken at scrape time.
+/// This node's name for the capacity report: `BASERA_NODE_NAME` (the downward API's
+/// `spec.nodeName` in Kubernetes), else the host name.
+fn node_name() -> String {
+    std::env::var("BASERA_NODE_NAME")
+        .ok()
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|h| h.trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// `GET /capacity`: what this node may hand out and what its running agents hold, for a
+/// router placing agents across nodes.
+async fn serve_capacity(
+    axum::extract::State(s): axum::extract::State<AppState>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match &s.agents {
+        Some(m) => axum::Json(m.capacity(&node_name())).into_response(),
+        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn serve_metrics(
     axum::extract::State(s): axum::extract::State<AppState>,
 ) -> axum::response::Response {
@@ -200,6 +233,7 @@ pub fn metrics_router(
         registry,
         defs: Arc::default(),
         agents,
+        cluster: None,
     };
     Ok(Router::new()
         .route("/metrics", get(serve_metrics))

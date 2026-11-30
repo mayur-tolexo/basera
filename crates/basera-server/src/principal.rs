@@ -7,4 +7,6 @@ pub struct Principal {
     pub tenant: Option<TenantId>,
     /// May write platform-scoped kinds such as `ResourceDefinition`.
     pub platform_admin: bool,
+    /// Named by a cluster router rather than authenticated here.
+    pub cluster: bool,
 }
