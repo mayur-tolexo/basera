@@ -365,13 +365,38 @@ impl Default for JanitorSection {
 pub struct ImagesSection {
     /// Registries images may be pulled from, as written in references.
     pub registries: Vec<String>,
+    /// The platform's registry credentials, as a Docker `config.json` (`auths`), used for pulls
+    /// that bring none of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials_file: Option<PathBuf>,
 }
 
 impl Default for ImagesSection {
     fn default() -> Self {
         Self {
             registries: basera_image::ImagePolicy::default().registries,
+            credentials_file: None,
         }
+    }
+}
+
+impl ImagesSection {
+    /// The pull policy, reading the credentials file if one is set.
+    pub fn policy(&self) -> anyhow::Result<basera_image::ImagePolicy> {
+        let credentials = match &self.credentials_file {
+            Some(f) => {
+                let text = std::fs::read_to_string(f)
+                    .map_err(|e| anyhow::anyhow!("images.credentials_file {}: {e}", f.display()))?;
+                basera_image::parse_docker_config(&text)
+                    .map_err(|e| anyhow::anyhow!("images.credentials_file {}: {e}", f.display()))?
+            }
+            None => Default::default(),
+        };
+        Ok(basera_image::ImagePolicy {
+            registries: self.registries.clone(),
+            credentials,
+            ..Default::default()
+        })
     }
 }
 
@@ -527,6 +552,31 @@ mod tests {
             );
             Ok(())
         });
+    }
+
+    #[test]
+    fn images_read_platform_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.json");
+        std::fs::write(&f, r#"{"auths": {"r.example.com": {"auth": "dTpw"}}}"#).unwrap();
+        let s = ImagesSection {
+            registries: vec!["r.example.com".into()],
+            credentials_file: Some(f.clone()),
+        };
+        let p = s.policy().unwrap();
+        assert_eq!(
+            p.credentials["r.example.com"],
+            basera_image::Credential::new("u", "p")
+        );
+        std::fs::write(&f, "{").unwrap();
+        assert!(s.policy().is_err());
+        assert!(
+            ImagesSection::default()
+                .policy()
+                .unwrap()
+                .credentials
+                .is_empty()
+        );
     }
 
     #[test]

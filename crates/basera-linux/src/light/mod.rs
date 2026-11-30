@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
-    PlatformError, ProbeStatus, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure,
-    Signal, WorkerId, kernel,
+    PlatformError, ProbeStatus, Resized, ResourceLimits, RuntimeCapabilities, SandboxSpec,
+    SandboxStats, SetupFailure, Signal, WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, InitSpec, Mode, Request};
 use control::{Control, Events};
@@ -595,5 +595,17 @@ impl Isolator for LightRuntime {
     async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError> {
         let w = self.worker(worker)?;
         Ok(w.cgroup.as_deref().map(cgroup::stats).unwrap_or_default())
+    }
+
+    async fn resize(
+        &self,
+        worker: &WorkerId,
+        limits: &ResourceLimits,
+    ) -> Result<Resized, PlatformError> {
+        let w = self.worker(worker)?;
+        match (&self.cgroups, &w.cgroup) {
+            (Some(c), Some(dir)) => c.update(dir, limits, true).map_err(driver),
+            _ => Ok(Resized::default()),
+        }
     }
 }

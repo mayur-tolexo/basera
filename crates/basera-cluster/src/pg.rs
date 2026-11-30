@@ -590,6 +590,61 @@ impl ClusterStore for PgStore {
         Ok(())
     }
 
+    async fn resize_in_place(
+        &self,
+        tenant: &str,
+        name: &str,
+        spec: &serde_json::Value,
+        need: Need,
+    ) -> Result<bool, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        // The agent row first, then its chunk's: the order every other writer takes them in.
+        let Some(row) = tx
+            .query_opt(
+                "select * from agents where tenant = $1 and name = $2 for update",
+                &[&tenant, &name],
+            )
+            .await
+            .map_err(db)?
+        else {
+            return Err(StoreError::Conflict(format!("agent {name} does not exist")));
+        };
+        let a = agent_row(&row)?;
+        if let (Some(chunk), true) = (&a.chunk_id, a.phase.holds_room()) {
+            let (dc, dm) = (
+                need.cpu_millis - a.need.cpu_millis,
+                need.memory_bytes - a.need.memory_bytes,
+            );
+            let fits = tx
+                .query_opt(
+                    "update chunks set res_cpu_millis = greatest(res_cpu_millis + $2::bigint, 0),
+                       res_memory_bytes = greatest(res_memory_bytes + $3::bigint, 0)
+                     where id = $1
+                       and ($2::bigint <= 0
+                            or res_cpu_millis + $2::bigint <= (cap_cpu_millis * cpu_overcommit)::bigint)
+                       and ($3::bigint <= 0 or res_memory_bytes + $3::bigint <= cap_memory_bytes)
+                     returning id",
+                    &[chunk, &dc, &dm],
+                )
+                .await
+                .map_err(db)?
+                .is_some();
+            if !fits {
+                return Ok(false);
+            }
+        }
+        tx.execute(
+            "update agents set spec = $3, cpu_millis = $4, memory_bytes = $5, version = version + 1
+             where tenant = $1 and name = $2",
+            &[&tenant, &name, spec, &need.cpu_millis, &need.memory_bytes],
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
     async fn delete_agent(&self, tenant: &str, name: &str) -> Result<bool, StoreError> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;

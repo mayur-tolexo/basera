@@ -730,6 +730,12 @@ fn object_payload(obj: &Object) -> Result<Value> {
     if let Some(m) = v.get_mut("metadata").and_then(Value::as_object_mut) {
         m.remove("resourceVersion");
     }
+    // The journal is append-only and read widely: secrets stay in the object alone.
+    if obj.api_version.starts_with("basera.dev/")
+        && let Some(spec) = v.get_mut("spec")
+    {
+        basera_api::secrets::redact_spec(&obj.kind, spec);
+    }
     Ok(v)
 }
 

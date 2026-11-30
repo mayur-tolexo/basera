@@ -50,6 +50,9 @@ containers:
       - {name: BASERA_GATEWAY__TENANT, value: {{ .Values.gateway.tenant | quote }}}
       - {name: BASERA_GATEWAY__AGENT_HEADER, value: {{ .Values.gateway.agentHeader | quote }}}
       {{- end }}
+      {{- if .Values.images.credentialsSecretName }}
+      - {name: BASERA_IMAGES__CREDENTIALS_FILE, value: /etc/basera/registries/config.json}
+      {{- end }}
       {{- with .Values.tracing.otlpEndpoint }}
       - {name: BASERA_TRACING__OTLP_ENDPOINT, value: {{ . | quote }}}
       {{- end }}
@@ -117,6 +120,9 @@ containers:
       {{- if .Values.api.tlsSecretName }}
       - {name: tls, mountPath: /etc/basera/tls, readOnly: true}
       {{- end }}
+      {{- if .Values.images.credentialsSecretName }}
+      - {name: registries, mountPath: /etc/basera/registries, readOnly: true}
+      {{- end }}
 {{- if and (ne .Values.runtime "gvisor") (eq .Values.security "unconfined") }}
 hostUsers: false
 {{- end }}
@@ -130,6 +136,10 @@ volumes:
   {{- if .Values.api.tlsSecretName }}
   - name: tls
     secret: {secretName: {{ .Values.api.tlsSecretName }}}
+  {{- end }}
+  {{- if .Values.images.credentialsSecretName }}
+  - name: registries
+    secret: {secretName: {{ .Values.images.credentialsSecretName }}}
   {{- end }}
   {{- if $chunk }}
   - name: data

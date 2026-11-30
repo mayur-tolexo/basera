@@ -595,6 +595,15 @@ impl ClusterStore for ToggleStore {
     ) -> Result<(), StoreError> {
         fwd!(self, self.inner.update_spec(t, n, s, need))
     }
+    async fn resize_in_place(
+        &self,
+        t: &str,
+        n: &str,
+        s: &serde_json::Value,
+        need: Need,
+    ) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.resize_in_place(t, n, s, need))
+    }
     async fn delete_agent(&self, t: &str, n: &str) -> Result<bool, StoreError> {
         fwd!(self, self.inner.delete_agent(t, n))
     }

@@ -3,14 +3,15 @@
 pub mod error;
 pub mod kinds;
 pub mod object;
+pub mod secrets;
 pub mod tools;
 pub mod watch;
 
 pub use error::ApiError;
 pub use kinds::{
-    AgentClassSpec, AgentSpec, AgentStatus, ApiResource, PolicySpec, QuotaSpec,
-    ResourceDefinitionSpec, ResourceDefinitionVersion, Resources, RestartPolicy, RuntimeClassSpec,
-    Scope,
+    AgentClassSpec, AgentSpec, AgentStatus, ApiResource, EnvVar, PolicySpec, QuotaSpec,
+    RegistryCredentialSpec, ResourceDefinitionSpec, ResourceDefinitionVersion, ResourceStatus,
+    Resources, RestartPolicy, RuntimeClassSpec, Scope,
 };
 pub use object::{Object, ObjectMeta};
 pub use watch::{JournalEvent, WatchEvent, WatchEventType};

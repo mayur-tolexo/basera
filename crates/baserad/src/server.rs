@@ -75,10 +75,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 )
             })?,
             journal_sync,
-            images: basera_image::ImagePolicy {
-                registries: config.images.registries.clone(),
-                ..Default::default()
-            },
+            images: config.images.policy()?,
             capacity: capacity(&config.cluster)?,
             snapshot_sink: uploader
                 .clone()

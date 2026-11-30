@@ -1013,3 +1013,101 @@ mod remote_auth {
         );
     }
 }
+
+fn tenant_user(tenant: &str) -> Principal {
+    Principal {
+        name: "token:user".into(),
+        tenant: Some(TenantId::new(tenant).unwrap()),
+        platform_admin: false,
+        cluster: false,
+    }
+}
+
+#[tokio::test]
+async fn env_values_are_hidden_from_tenants_and_kept_on_rewrite() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let user = app_with(store.clone(), tenant_user("acme"));
+    let admin = app_with(store.clone(), owner("acme"));
+    let spec = json!({"class": "py", "env": [{"name": "TOKEN", "value": "s3cret"}]});
+    let (code, put) = call(
+        &user,
+        "PUT",
+        &format!("{AGENTS}/r1"),
+        Some(agent("r1", spec)),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{put}");
+    assert_eq!(put["spec"]["env"], json!([{"name": "TOKEN"}]));
+    let (_, got) = call(&user, "GET", &format!("{AGENTS}/r1"), None).await;
+    assert_eq!(got["spec"]["env"], json!([{"name": "TOKEN"}]));
+    let (_, list) = call(&user, "GET", AGENTS, None).await;
+    assert_eq!(list["items"][0]["spec"]["env"], json!([{"name": "TOKEN"}]));
+    // Writing back what a read returned keeps the stored value.
+    let mut back = got.clone();
+    back["spec"]["state"] = json!("Suspended");
+    back["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resourceVersion");
+    let (code, _) = call(&user, "PUT", &format!("{AGENTS}/r1"), Some(back)).await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, full) = call(&admin, "GET", &format!("{AGENTS}/r1"), None).await;
+    assert_eq!(full["spec"]["env"][0]["value"], "s3cret");
+    assert_eq!(full["spec"]["state"], "Suspended");
+}
+
+#[tokio::test]
+async fn env_needs_valid_unique_names_and_a_value() {
+    let (app, _) = app();
+    for (env, why) in [
+        (json!([{"name": "1BAD", "value": "x"}]), "name"),
+        (
+            json!([{"name": "A", "value": "1"}, {"name": "A", "value": "2"}]),
+            "twice",
+        ),
+        (json!([{"name": "NEW"}]), "value"),
+    ] {
+        let (code, body) = call(
+            &app,
+            "PUT",
+            &format!("{AGENTS}/r2"),
+            Some(agent("r2", json!({"class": "py", "env": env}))),
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{why}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn registry_passwords_are_hidden_and_kept() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let user = app_with(store.clone(), tenant_user("acme"));
+    let admin = app_with(store.clone(), owner("acme"));
+    let uri = "/apis/basera.dev/v1alpha1/registrycredentials/private";
+    let cred = |spec: Value| {
+        json!({"apiVersion": "basera.dev/v1alpha1", "kind": "RegistryCredential",
+               "metadata": {"name": "private"}, "spec": spec})
+    };
+    let (code, put) = call(
+        &user,
+        "PUT",
+        uri,
+        Some(cred(
+            json!({"registry": "r.example", "username": "u", "password": "p"}),
+        )),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{put}");
+    assert!(put["spec"].get("password").is_none());
+    let (code, _) = call(
+        &user,
+        "PUT",
+        uri,
+        Some(cred(json!({"registry": "r.example", "username": "u2"}))),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, full) = call(&admin, "GET", uri, None).await;
+    assert_eq!(full["spec"]["password"], "p");
+    assert_eq!(full["spec"]["username"], "u2");
+}

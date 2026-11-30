@@ -65,6 +65,15 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
         spec: &serde_json::Value,
         need: Need,
     ) -> Result<(), StoreError>;
+    /// Records a new spec and size. An agent holding room on its chunk takes the difference
+    /// there, all at once; false, with nothing written, when its chunk lacks the room.
+    async fn resize_in_place(
+        &self,
+        tenant: &str,
+        name: &str,
+        spec: &serde_json::Value,
+        need: Need,
+    ) -> Result<bool, StoreError>;
     async fn delete_agent(&self, tenant: &str, name: &str) -> Result<bool, StoreError>;
     async fn put_shared(&self, o: &SharedObject) -> Result<(), StoreError>;
     async fn delete_shared(&self, kind: &str, tenant: &str, name: &str)

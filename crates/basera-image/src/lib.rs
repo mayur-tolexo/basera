@@ -35,6 +35,8 @@ pub enum ImageError {
     Unpack(String, String),
     #[error("image {0} is {1} bytes, over the {2}-byte limit")]
     TooLarge(String, u64, u64),
+    #[error("image {0} is private: credentials for its registry are needed")]
+    Unauthorized(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -48,6 +50,91 @@ pub struct Image {
     pub env: Vec<String>,
 }
 
+/// A username and password (or token) for one registry.
+#[derive(Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Credential {
+    pub username: String,
+    pub password: String,
+}
+
+impl Credential {
+    pub fn new(username: &str, password: &str) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+        }
+    }
+
+    fn auth(&self) -> RegistryAuth {
+        RegistryAuth::Basic(self.username.clone(), self.password.clone())
+    }
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Registry credentials from a Docker `config.json` (`auths`), keyed by registry as written in
+/// image references (Docker Hub's legacy URL becomes `docker.io`). Entries with no credentials,
+/// such as ones that defer to a credential helper, are skipped.
+pub fn parse_docker_config(json: &str) -> Result<HashMap<String, Credential>, String> {
+    use base64::Engine as _;
+    #[derive(serde::Deserialize)]
+    struct Config {
+        #[serde(default)]
+        auths: HashMap<String, Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        auth: Option<String>,
+        username: Option<String>,
+        password: Option<String>,
+    }
+    let cfg: Config = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let mut out = HashMap::new();
+    for (host, e) in cfg.auths {
+        let cred = match (e.username, e.password, e.auth) {
+            (Some(u), Some(p), _) => Credential::new(&u, &p),
+            (_, _, Some(a)) => {
+                let raw = base64::engine::general_purpose::STANDARD
+                    .decode(a.trim())
+                    .map_err(|e| format!("{host}: auth is not base64: {e}"))?;
+                let raw = String::from_utf8(raw).map_err(|e| format!("{host}: {e}"))?;
+                let (u, p) = raw
+                    .split_once(':')
+                    .ok_or_else(|| format!("{host}: auth is not user:password"))?;
+                Credential::new(u, p)
+            }
+            _ => continue,
+        };
+        out.insert(registry_key(&host), cred);
+    }
+    Ok(out)
+}
+
+/// The registry an image reference names, as the allowlist and credentials key it.
+pub fn registry_of(reference: &str) -> Result<String, ImageError> {
+    let r: Reference = reference.parse().map_err(|e: oci_client::ParseError| {
+        ImageError::Reference(reference.into(), e.to_string())
+    })?;
+    Ok(r.registry().to_owned())
+}
+
+fn registry_key(host: &str) -> String {
+    let h = host
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let h = h.split('/').next().unwrap_or(h);
+    match h {
+        "index.docker.io" | "registry-1.docker.io" => "docker.io".into(),
+        _ => h.to_owned(),
+    }
+}
+
 /// Limits and policy for pulls.
 #[derive(Debug, Clone)]
 pub struct ImagePolicy {
@@ -59,6 +146,8 @@ pub struct ImagePolicy {
     pub max_entries: u64,
     /// Bound on a whole pull, so a slow registry can't hold a start forever.
     pub timeout: Duration,
+    /// The platform's own credentials per registry, used when a pull brings none.
+    pub credentials: HashMap<String, Credential>,
 }
 
 impl Default for ImagePolicy {
@@ -78,6 +167,7 @@ impl Default for ImagePolicy {
             max_bytes: 8 << 30,
             max_entries: 2_000_000,
             timeout: Duration::from_secs(600),
+            credentials: HashMap::new(),
         }
     }
 }
@@ -174,6 +264,14 @@ const PLAIN: &[&str] = &[
     "application/vnd.docker.image.rootfs.diff.tar",
 ];
 
+fn new_client() -> Client {
+    Client::new(ClientConfig {
+        // The daemon's own OS and architecture: the image runs on this host.
+        platform_resolver: Some(Box::new(current_platform_resolver)),
+        ..Default::default()
+    })
+}
+
 /// Removes a pull's scratch directory however the pull ends.
 struct Scratch(PathBuf);
 
@@ -188,11 +286,7 @@ impl ImageStore {
         // Registries are reached over rustls with ring, like the rest of Basera; installing it
         // as the process default is a no-op if something already did.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = Client::new(ClientConfig {
-            // The daemon's own OS and architecture: the image runs on this host.
-            platform_resolver: Some(Box::new(current_platform_resolver)),
-            ..Default::default()
-        });
+        let client = new_client();
         Self {
             dir,
             client,
@@ -207,9 +301,21 @@ impl ImageStore {
         self.dir.join("refs").join(hex::encode(h))
     }
 
+    /// Marks a reference pulled with credentials: the cache serves it only to a caller who can
+    /// still pull it.
+    fn private_marker(&self, reference: &str) -> PathBuf {
+        self.ref_file(reference).with_extension("private")
+    }
+
     /// The image's root filesystem. A reference this node has pulled before resolves locally,
-    /// without the registry; otherwise the image is pulled.
-    pub async fn ensure(&self, reference: &str) -> Result<Image, ImageError> {
+    /// without the registry, unless it took credentials; otherwise the image is pulled.
+    /// `credential` is the caller's for the image's registry; without one the platform's own
+    /// for that registry, if any, is used.
+    pub async fn ensure(
+        &self,
+        reference: &str,
+        credential: Option<&Credential>,
+    ) -> Result<Image, ImageError> {
         let r: Reference = reference.parse().map_err(|e: oci_client::ParseError| {
             ImageError::Reference(reference.into(), e.to_string())
         })?;
@@ -219,17 +325,33 @@ impl ImageStore {
                 self.policy.registries.join(", "),
             ));
         }
-        if let Some(img) = self.cached(reference) {
-            return Ok(img);
-        }
-        tokio::time::timeout(self.policy.timeout, self.pull(reference, &r))
-            .await
-            .map_err(|_| {
-                ImageError::Pull(
-                    reference.into(),
-                    format!("timed out after {:?}", self.policy.timeout),
-                )
-            })?
+        let credential = credential.or_else(|| self.policy.credentials.get(r.registry()));
+        tokio::time::timeout(self.policy.timeout, async {
+            if let Some(img) = self.cached(reference) {
+                if !self.private_marker(reference).exists() {
+                    return Ok(img);
+                }
+                // Proven access, not a warm cache, is what serves a private image.
+                let Some(c) = credential else {
+                    return Err(ImageError::Unauthorized(reference.into()));
+                };
+                let digest = new_client()
+                    .fetch_manifest_digest(&r, &c.auth())
+                    .await
+                    .map_err(|e| ImageError::Pull(reference.into(), e.to_string()))?;
+                if digest == img.digest {
+                    return Ok(img);
+                }
+            }
+            self.pull(reference, &r, credential).await
+        })
+        .await
+        .map_err(|_| {
+            ImageError::Pull(
+                reference.into(),
+                format!("timed out after {:?}", self.policy.timeout),
+            )
+        })?
     }
 
     fn cached(&self, reference: &str) -> Option<Image> {
@@ -325,10 +447,20 @@ impl ImageStore {
         Ok(out)
     }
 
-    async fn pull(&self, reference: &str, r: &Reference) -> Result<Image, ImageError> {
-        let (manifest, digest, config) = self
-            .client
-            .pull_manifest_and_config(r, &RegistryAuth::Anonymous)
+    async fn pull(
+        &self,
+        reference: &str,
+        r: &Reference,
+        credential: Option<&Credential>,
+    ) -> Result<Image, ImageError> {
+        // A client caches the registry's tokens: credentialed pulls get one of their own, so
+        // no other caller ever rides on their access.
+        let (client, auth) = match credential {
+            Some(c) => (new_client(), c.auth()),
+            None => (self.client.clone(), RegistryAuth::Anonymous),
+        };
+        let (manifest, digest, config) = client
+            .pull_manifest_and_config(r, &auth)
             .await
             .map_err(|e| ImageError::Pull(reference.into(), e.to_string()))?;
         let key = digest.replace(':', "-");
@@ -341,8 +473,16 @@ impl ImageStore {
         };
         let img = {
             let _held = lock.lock().await;
-            self.unpack_once(reference, r, &manifest.layers, &digest, &key, &config)
-                .await
+            self.unpack_once(
+                &client,
+                reference,
+                r,
+                &manifest.layers,
+                &digest,
+                &key,
+                &config,
+            )
+            .await
         };
         if let Ok(mut m) = self.unpacking.lock()
             && m.get(&key).is_some_and(|l| Arc::strong_count(l) <= 2)
@@ -351,12 +491,19 @@ impl ImageStore {
         }
         let img = img?;
         std::fs::create_dir_all(self.dir.join("refs"))?;
+        if credential.is_some() {
+            std::fs::write(self.private_marker(reference), "")?;
+        } else {
+            let _ = std::fs::remove_file(self.private_marker(reference));
+        }
         std::fs::write(self.ref_file(reference), &img.digest)?;
         Ok(img)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn unpack_once(
         &self,
+        client: &Client,
         reference: &str,
         r: &Reference,
         layers: &[OciDescriptor],
@@ -395,7 +542,7 @@ impl ImageStore {
         let started = std::time::Instant::now();
         let files = try_join_all(layers.iter().enumerate().map(|(i, layer)| {
             let path = scratch.0.join("layers").join(i.to_string());
-            self.fetch(r, layer, path)
+            self.fetch(client, r, layer, path)
         }))
         .await?;
         let fetched = started.elapsed();
@@ -443,6 +590,7 @@ impl ImageStore {
 
     async fn fetch(
         &self,
+        client: &Client,
         r: &Reference,
         layer: &OciDescriptor,
         path: PathBuf,
@@ -453,7 +601,7 @@ impl ImageStore {
             inner: file,
             left: layer.size.max(0) as u64,
         };
-        self.client
+        client
             .pull_blob(r, layer, capped)
             .await
             .map_err(|e| ImageError::Pull(r.whole(), format!("layer {}: {e}", layer.digest)))?;
@@ -1044,8 +1192,59 @@ mod tests {
     async fn registries_outside_the_allowlist_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let s = ImageStore::new(tmp.path().to_path_buf(), ImagePolicy::default(), false);
-        let e = s.ensure("169.254.169.254/latest:x").await.unwrap_err();
+        let e = s
+            .ensure("169.254.169.254/latest:x", None)
+            .await
+            .unwrap_err();
         assert!(matches!(e, ImageError::Registry(..)), "{e}");
+    }
+
+    #[test]
+    fn docker_config_credentials_parse() {
+        let cfg = r#"{"auths": {
+            "registry.example.com": {"auth": "dXNlcjpwYXNz"},
+            "https://index.docker.io/v1/": {"username": "hub", "password": "tok"},
+            "ghcr.io": {}
+        }}"#;
+        let c = parse_docker_config(cfg).unwrap();
+        assert_eq!(c["registry.example.com"], Credential::new("user", "pass"));
+        assert_eq!(c["docker.io"], Credential::new("hub", "tok"));
+        assert!(
+            !c.contains_key("ghcr.io"),
+            "an entry without credentials is skipped"
+        );
+        assert!(parse_docker_config("not json").is_err());
+        assert_eq!(registry_of("python:3.12").unwrap(), "docker.io");
+        assert_eq!(registry_of("r.example.com/a/b:1").unwrap(), "r.example.com");
+        assert!(
+            !format!("{:?}", c["docker.io"]).contains("tok"),
+            "Debug hides the password"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_private_image_in_the_cache_needs_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = ImageStore::new(tmp.path().to_path_buf(), ImagePolicy::default(), false);
+        let reference = "ghcr.io/example/private:1";
+        // As if pulled earlier with someone's credentials.
+        let root = tmp.path().join("sha256-abc");
+        std::fs::create_dir_all(root.join("rootfs")).unwrap();
+        let img = Image {
+            digest: "sha256:abc".into(),
+            rootfs: root.join("rootfs"),
+            env: vec![],
+        };
+        std::fs::write(root.join("image.json"), serde_json::to_vec(&img).unwrap()).unwrap();
+        std::fs::create_dir_all(tmp.path().join("refs")).unwrap();
+        std::fs::write(s.ref_file(reference), "sha256:abc").unwrap();
+        std::fs::write(s.private_marker(reference), "").unwrap();
+        let e = s.ensure(reference, None).await.unwrap_err();
+        assert!(matches!(e, ImageError::Unauthorized(..)), "{e}");
+        // A public reference cached the same way is served without the registry.
+        let public = "ghcr.io/example/public:1";
+        std::fs::write(s.ref_file(public), "sha256:abc").unwrap();
+        assert_eq!(s.ensure(public, None).await.unwrap().digest, "sha256:abc");
     }
 
     #[tokio::test]

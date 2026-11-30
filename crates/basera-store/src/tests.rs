@@ -376,3 +376,16 @@ fn restore_keeps_the_uid_and_never_overwrites() {
     assert_eq!(kept.metadata.uid.as_deref(), Some("uid-1"));
     assert_eq!(kept.spec["class"], "default");
 }
+
+#[test]
+fn journal_entries_leave_secrets_out() {
+    let s = Store::open_in_memory().unwrap();
+    let spec = json!({"class": "py", "env": [{"name": "TOKEN", "value": "s3cret"}]});
+    let (a, _) = apply(&s, key("acme", "r"), spec.clone(), None).unwrap();
+    // The object keeps the value; its journal entry does not.
+    assert_eq!(s.get(key("acme", "r")).unwrap().unwrap().spec, spec);
+    let uid = a.metadata.uid.unwrap();
+    let evs = s.events_for_uid(&uid, 0, 10).unwrap();
+    assert_eq!(evs[0].payload["spec"]["env"], json!([{"name": "TOKEN"}]));
+    assert!(!evs.iter().any(|e| e.payload.to_string().contains("s3cret")));
+}

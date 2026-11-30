@@ -668,3 +668,44 @@ variable.
   whole snapshot to find its record; a record object of its own would save the download if
   stores grow large. The Helm chart's single mode keeps the database and workspaces on one
   volume, so it doesn't offer `[snapshots]`.
+
+## ADR-046 Agent env, private registries, disk sizes and live resize (2026-12-01)
+- **`spec.env`.** `[{name, value}]` on the Agent, after the class's `env` and before the egress
+  gateway's proxy variables, so an agent overrides its class but can't unset the gateway's. Names
+  must be POSIX and appear once. Applied at every start and restore, and to new commands as soon
+  as the spec changes (a running process keeps the environment it started with).
+- **Secrets stay in the object.** Env values and a `RegistryCredential`'s password are dropped
+  from journal entries (and so from watches) and from reads by anyone but a platform admin. A
+  write that leaves a value out keeps the stored one, so a read-modify-write (`basera suspend`)
+  can't erase it; a new variable without a value is refused. Routers do the same on their agent
+  rows and shared objects, which is what a chunk receives on a move. Values are stored in plain
+  text in the daemon's SQLite store and the cluster's Postgres: protect those as secrets.
+- **Private registries.** `[images] credentials_file` (a Docker `config.json`) holds the
+  platform's credentials per registry; a tenant's `RegistryCredential` (`registry`, `username`,
+  `password`) named by `spec.imagePullSecret` overrides it for that image, and must be for the
+  image's registry. The allowlist still decides first (403 `registry_not_allowed`); a failed pull
+  is 502 `image_pull_failed`. Pulls with credentials use their own registry client, so a cached
+  token can't serve another caller, and a reference pulled with credentials is served from the
+  node's cache only after the caller's credentials fetch the same manifest digest.
+- **Credentials in a cluster.** A `RegistryCredential` is a tenant-scoped shared object: routers
+  store it and push it only to chunks whose pools hold that tenant, so a chunk carries the
+  credentials of the tenants it serves and nothing else (a dedicated pool, those of one tenant).
+  Chosen over short-lived pull tokens, which no registry protocol makes portable. A pool's Helm
+  release can mount its own platform credentials (`images.credentialsSecretName`).
+- **`spec.resources.disk`.** The workspace becomes a sparse ext4 image of that size,
+  loop-mounted (`nosuid,nodev`), so writes past it fail with ENOSPC on either runtime; existing
+  files move in on first use. Mounting needs root with `CAP_SYS_ADMIN` and e2fsprogs (gVisor
+  hosts, privileged pods, Light with `light.allow_root`); elsewhere an agent asking for a disk is
+  refused (422 `disk_unsupported`) rather than run unbounded. A disk grows in place
+  (`resize2fs` online); a shrink is refused. Disks aren't part of a chunk's capacity yet.
+- **Live resize.** Changing `spec.resources` of a running agent applies CPU live on both
+  runtimes (the sandbox's cgroup) and memory live on Light; under gVisor the Sentry fixes the
+  memory it shows the workload at boot, so memory waits for the next start. A node reserves the
+  new size first and refuses (keeping the old) when it lacks room. `status.resources` on reads
+  of a running agent shows `applied` and the `pending` fields.
+- **Resize in a cluster.** The router takes the difference on the agent's chunk in one
+  transaction. When the chunk lacks room and a snapshot store is configured, the agent is
+  suspended there, given its new size and woken from the snapshot that suspend took on a chunk
+  with room; without one the resize is 507 and nothing changes. If the snapshot isn't stored
+  within 60 s the agent stays suspended with its new size (202) and wakes on the next call.
+

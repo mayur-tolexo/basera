@@ -308,6 +308,7 @@ dependencies = [
 name = "basera-image"
 version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
  "flate2",
  "futures",
  "hex",
@@ -416,6 +417,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http-body-util",
  "jsonschema",
+ "libc",
  "prometheus-client",
  "serde",
  "serde_json",

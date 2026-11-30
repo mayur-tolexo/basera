@@ -131,6 +131,15 @@ spec: {runtimeClass: gvisor, image: docker.io/library/python:3.12, resources: {c
 - **Untrusted input.** Images are treated as untrusted. Every path is resolved inside the image
   root, so symlinks can't reach the host. Downloads stop at the declared size. Unpacked size and
   file count are bounded. Only the registries in `[images] registries` are allowed.
+- **Private registries.** Platform credentials go in a Docker `config.json` named by
+  `[images] credentials_file` (Helm: `images.credentialsSecretName`, a Secret with key
+  `config.json`). A tenant brings its own as a `RegistryCredential` named by the agent's
+  `spec.imagePullSecret`. A private image cached on the node is served only to callers whose
+  credentials still pull it. In a cluster, a tenant's credentials reach only the chunks of pools
+  that serve it.
+- **Disk sizes.** `spec.resources.disk` puts the workspace on its own size-limited filesystem,
+  which takes root with `CAP_SYS_ADMIN` and e2fsprogs: gVisor hosts and privileged pods have
+  both (the official images ship e2fsprogs); unprivileged Light daemons refuse such agents.
 - **Policy.** An image agent needs a policy that allows writing and executing in `/tmp`. Its
   root adds nothing beyond that scratch space, so a tenant that narrowed `/tmp` can't be escaped
   this way.

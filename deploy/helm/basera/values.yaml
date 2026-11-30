@@ -167,6 +167,12 @@ gateway:
   tenant: gateway
   agentHeader: x-sandbox-id
 
+images:
+  # A Secret holding a Docker config.json under key "config.json": registry credentials for
+  # pulls that bring none of their own (an agent's spec.imagePullSecret wins). Mounted into the
+  # daemon or chunks only; in cluster mode each pool's release can name its own.
+  credentialsSecretName: ""
+
 metrics:
   enabled: true
   port: 9464

@@ -69,17 +69,49 @@ fn with_warning(mut resp: Response, failed: &[String]) -> Response {
     resp
 }
 
+/// The kind name (`Agent`, `RegistryCredential`) in an object body.
+fn kind_name(v: &Value) -> &str {
+    v["kind"].as_str().unwrap_or_default()
+}
+
+/// The object as `p` may read it: secrets only for platform admins.
+pub(crate) fn reveal(p: &Principal, mut v: Value) -> Value {
+    if !p.platform_admin {
+        let kind = kind_name(&v).to_owned();
+        if let Some(spec) = v.get_mut("spec") {
+            basera_api::secrets::redact_spec(&kind, spec);
+        }
+    }
+    v
+}
+
 pub async fn put_object(
     State(r): State<Router>,
     Extension(p): Extension<Principal>,
     Path(o): Path<ObjectPath>,
     body: Bytes,
 ) -> Response {
-    let v: Value = match serde_json::from_slice(&body) {
+    let mut v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_body", e.to_string()),
     };
     let kind = kind_key(&o.group, &o.version, &o.plural);
+    // Secrets a write leaves out come from the stored copy, which every chunk is given.
+    let stored = match r.store().shared().await {
+        Ok(all) => all
+            .into_iter()
+            .find(|s| s.kind == kind && s.tenant == p.tenant && s.name == o.name)
+            .map(|s| s.body),
+        Err(e) => return store_error(e),
+    };
+    let name = kind_name(&v).to_owned();
+    let old_spec = stored.as_ref().map(|b| b["spec"].clone());
+    if let Some(spec) = v.get_mut("spec")
+        && let Err(e) = basera_api::secrets::keep_stored(&name, spec, old_spec.as_ref())
+    {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e);
+    }
+    let body = Bytes::from(serde_json::to_vec(&v).unwrap_or_default());
     let obj = SharedObject {
         kind: kind.clone(),
         tenant: p.tenant.clone(),
@@ -181,7 +213,7 @@ pub async fn get_object(
         Ok(all) => match all.into_iter().find(|s| {
             s.kind == kind && s.name == o.name && (s.tenant == p.tenant || p.platform_admin)
         }) {
-            Some(s) => Json(s.body).into_response(),
+            Some(s) => Json(reveal(&p, s.body)).into_response(),
             None => error(
                 StatusCode::NOT_FOUND,
                 "not_found",
@@ -210,7 +242,7 @@ pub async fn list_objects(
             let items: Vec<Value> = all
                 .into_iter()
                 .filter(|s| s.kind == kind && (s.tenant == p.tenant || p.platform_admin))
-                .map(|s| s.body)
+                .map(|s| reveal(&p, s.body))
                 .collect();
             Json(json!({"items": items})).into_response()
         }

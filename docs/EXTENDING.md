@@ -197,6 +197,35 @@ spec:
 An agent's own `spec.policy` replaces the class policy as the agent layer. Neither can widen the
 tenant layer, and the tenant layer can't widen the platform layer.
 
+An Agent can also set, for itself:
+
+| Field | Effect |
+|---|---|
+| `env` | `[{name, value}]` after the class's `env`. Values never reach the journal and are left out of reads by anyone but a platform admin; writing an entry without a value keeps the stored one. A change reaches new commands at once. |
+| `imagePullSecret` | A `RegistryCredential` in the tenant to pull `image` with |
+| `resources.disk` | The workspace's size (`10Gi`); writes past it fail with "no space left on device". Needs a root daemon that can mount (gVisor hosts, privileged pods); refused elsewhere. Grows in place, never shrinks. |
+
+`resources` can change on a running agent: CPU applies live, memory live on Light (at the next
+start under gVisor), and a read of the agent shows `status.resources.applied` and what's
+`pending`.
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: RegistryCredential
+metadata: {name: private}
+spec: {registry: registry.example.com, username: ci, password: "<token>"}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: build}
+spec:
+  class: py
+  image: registry.example.com/team/builder:1.4
+  imagePullSecret: private
+  env: [{name: API_TOKEN, value: "<secret>"}]
+  resources: {cpu: "2", memory: 4Gi, disk: 20Gi}
+```
+
 ## 4. Custom kinds and controllers
 
 This is the main extension point. A `ResourceDefinition` gives your concept everything a built-in

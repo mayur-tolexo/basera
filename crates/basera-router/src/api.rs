@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json};
-use basera_cluster::{Need, NewAgent, Phase, Placed, StoreError};
+use basera_cluster::{AgentRow, Need, NewAgent, Phase, Placed, StoreError};
 use serde_json::{Value, json};
 
 const AGENTS: &str = "/apis/basera.dev/v1alpha1/agents";
@@ -230,10 +230,22 @@ async fn put_agent(
     if let Some(resp) = invalid_name(&name) {
         return resp;
     }
-    let v: Value = match serde_json::from_slice(&body) {
+    let mut v: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_body", e.to_string()),
     };
+    // Env values a write leaves out are the stored ones; the row carries them to any chunk.
+    if v["spec"]["env"].is_array() {
+        let stored = match r.store().agent(&p.tenant, &name).await {
+            Ok(row) => row.map(|row| row.spec),
+            Err(e) => return store_error(e),
+        };
+        if let Some(spec) = v.get_mut("spec")
+            && let Err(e) = basera_api::secrets::keep_stored("Agent", spec, stored.as_ref())
+        {
+            return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e);
+        }
+    }
     let class = match class_of(&r, &p.tenant, &v).await {
         Ok(c) => c,
         Err(e) => return store_error(e),
@@ -428,6 +440,16 @@ async fn update(
     };
     let to = phase_after(v);
     let resuming = row.phase == Phase::Suspended && to != Phase::Suspended;
+    // Asleep it holds no room, so its new size is recorded before any is taken again.
+    if resuming
+        && need != row.need
+        && let Err(e) = r
+            .store()
+            .update_spec(&p.tenant, name, &v["spec"], need)
+            .await
+    {
+        return store_error(e);
+    }
     if resuming {
         let req = crate::plugins::request(
             crate::plugins::Action::Start,
@@ -486,8 +508,25 @@ async fn update(
         phase: row.phase,
         epoch: row.epoch,
     };
+    if !resuming && to != Phase::Suspended && row.phase.holds_room() && need != row.need {
+        match r
+            .store()
+            .resize_in_place(&p.tenant, name, &v["spec"], need)
+            .await
+        {
+            Ok(true) => r.add_pending(
+                &route.chunk_id,
+                Need {
+                    cpu_millis: need.cpu_millis - row.need.cpu_millis,
+                    memory_bytes: need.memory_bytes - row.need.memory_bytes,
+                },
+            ),
+            Ok(false) => return resize_by_moving(r, p, name, v, need, row, route, headers).await,
+            Err(e) => return store_error(e),
+        }
+    }
     if resuming {
-        r.add_pending(&route.chunk_id, row.need);
+        r.add_pending(&route.chunk_id, need);
     }
     let body =
         Bytes::from(serde_json::to_vec(&crate::wake::with_placement(v, &row)).unwrap_or_default());
@@ -569,6 +608,120 @@ async fn update(
     }
     r.forget(&p.tenant, name);
     resp
+}
+
+/// A running agent grows past its chunk's room: suspended where it is, given its new size, and
+/// woken on a chunk with room from the snapshot it took. Without a snapshot store it can't move.
+#[allow(clippy::too_many_arguments)]
+async fn resize_by_moving(
+    r: &Router,
+    p: &Principal,
+    name: &str,
+    v: &Value,
+    need: Need,
+    row: AgentRow,
+    route: &AgentRoute,
+    headers: &HeaderMap,
+) -> Response {
+    if r.config().snapshots.is_none() {
+        return error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "insufficient_capacity",
+            format!(
+                "agent {name}'s chunk has no room for its new size, and without a snapshot store \
+                 it can't move to one that has"
+            ),
+        );
+    }
+    let before = row.snapshot_seq;
+    let mut asleep = v.clone();
+    asleep["spec"]["state"] = json!("Suspended");
+    let body = Bytes::from(
+        serde_json::to_vec(&crate::wake::with_placement(&asleep, &row)).unwrap_or_default(),
+    );
+    let path = format!("{AGENTS}/{name}");
+    match forward::send(
+        r,
+        route.into(),
+        p,
+        Method::PUT,
+        &path,
+        headers,
+        reqwest::Body::from(body),
+    )
+    .await
+    {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => return resp,
+        Err(e) => return chunk_unavailable(&route.endpoint, e),
+    }
+    match r
+        .store()
+        .set_phase(&p.tenant, name, &[row.phase], Phase::Suspended, true)
+        .await
+    {
+        Ok(Some(_)) => r.add_pending(
+            &route.chunk_id,
+            Need {
+                cpu_millis: -row.need.cpu_millis,
+                memory_bytes: -row.need.memory_bytes,
+            },
+        ),
+        Ok(None) => {
+            return error(
+                StatusCode::CONFLICT,
+                "conflict",
+                format!("agent {name} changed while it was being resized; try again"),
+            );
+        }
+        Err(e) => return store_error(e),
+    }
+    if let Err(e) = r
+        .store()
+        .update_spec(&p.tenant, name, &v["spec"], need)
+        .await
+    {
+        return store_error(e);
+    }
+    r.forget(&p.tenant, name);
+    // The snapshot taken by this suspend, not an older one, is what it wakes from.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let row = loop {
+        match r.store().agent(&p.tenant, name).await {
+            Ok(Some(now))
+                if now.snapshot_seq > before
+                    && !now.snapshot_pending
+                    && now.snapshot_ref.is_some() =>
+            {
+                break now;
+            }
+            Ok(Some(_)) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Ok(Some(_)) => {
+                return error(
+                    StatusCode::ACCEPTED,
+                    "resize_pending",
+                    format!(
+                        "agent {name} is suspended with its new size; its snapshot is not stored \
+                         yet, and it wakes on a chunk with room at its next call"
+                    ),
+                );
+            }
+            Ok(None) => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("agent {name} not found"),
+                );
+            }
+            Err(e) => return store_error(e),
+        }
+    };
+    match crate::wake::move_and_start(r, p, row, Some(v), headers).await {
+        Ok((_, resp)) => resp,
+        Err(resp) => resp,
+    }
 }
 
 fn with_status(resp: Response, status: StatusCode) -> Response {
@@ -805,14 +958,17 @@ async fn list_agents(State(r): State<Router>, Extension(p): Extension<Principal>
             let items: Vec<Value> = rows
                 .into_iter()
                 .map(|a| {
-                    json!({
-                        "apiVersion": "basera.dev/v1alpha1",
-                        "kind": "Agent",
-                        "metadata": {"name": a.name, "uid": a.uid, "tenant": a.tenant},
-                        "spec": a.spec,
-                        "status": {"phase": a.phase.as_str(), "chunk": a.chunk_id,
-                                   "reason": a.failure_reason},
-                    })
+                    crate::shared::reveal(
+                        &p,
+                        json!({
+                            "apiVersion": "basera.dev/v1alpha1",
+                            "kind": "Agent",
+                            "metadata": {"name": a.name, "uid": a.uid, "tenant": a.tenant},
+                            "spec": a.spec,
+                            "status": {"phase": a.phase.as_str(), "chunk": a.chunk_id,
+                                       "reason": a.failure_reason},
+                        }),
+                    )
                 })
                 .collect();
             Json(json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentList", "items": items}))
