@@ -1,0 +1,151 @@
+{{/* One Basera daemon: the single-node StatefulSet's pod, or a cluster chunk. */}}
+{{- define "basera.podSpec" -}}
+containers:
+  - name: basera
+    image: {{ include "basera.image" . }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    command: ["basera", "up", "--tenant", {{ .Values.tenant | quote }}, "--allow-without-cgroup"]
+    env:
+      - {name: HOME, value: /home/basera}
+      {{- if eq .Values.mode "cluster" }}
+      - name: POD_IP
+        valueFrom: {fieldRef: {fieldPath: status.podIP}}
+      - name: BASERA_CLUSTER__CHUNK_ID
+        valueFrom: {fieldRef: {fieldPath: metadata.name}}
+      - {name: BASERA_CLUSTER__ENDPOINT, value: "$(POD_IP):{{ .Values.api.port }}"}
+      - {name: BASERA_CLUSTER__CAPACITY_DIR, value: /run/basera/capacity}
+      - {name: BASERA_CLUSTER__CPU_OVERCOMMIT, value: {{ .Values.cluster.cpuOvercommit | quote }}}
+      - {name: BASERA_CLUSTER__DEFAULT_CPU, value: {{ .Values.cluster.defaultCpu | quote }}}
+      - {name: BASERA_CLUSTER__DEFAULT_MEMORY, value: {{ .Values.cluster.defaultMemory | quote }}}
+      - {name: BASERA_CLUSTER__STORE_DSN_FILE, value: /etc/basera/store/dsn}
+      - {name: BASERA_CLUSTER__SECRET_FILE, value: /etc/basera/cluster/secret}
+      {{- end }}
+      - {name: BASERA_AGENTS__IDLE_TIMEOUT, value: {{ .Values.agents.idleTimeout | quote }}}
+      - {name: BASERA_AGENTS__SUSPEND_AFTER, value: {{ .Values.agents.suspendAfter | quote }}}
+      - {name: BASERA_AGENTS__JOURNAL_SYNC, value: {{ .Values.agents.journalSync | quote }}}
+      - {name: BASERA_AGENTS__JOURNAL_INTERVAL, value: {{ .Values.agents.journalInterval | quote }}}
+      {{- if .Values.api.enabled }}
+      - {name: BASERA_API__LISTEN, value: "0.0.0.0:{{ .Values.api.port }}"}
+      - {name: BASERA_API__ADMIN_TOKEN_FILE, value: /etc/basera/admin/token}
+      {{- if .Values.api.tlsSecretName }}
+      - {name: BASERA_API__TLS_CERT, value: /etc/basera/tls/tls.crt}
+      - {name: BASERA_API__TLS_KEY, value: /etc/basera/tls/tls.key}
+      {{- else }}
+      - {name: BASERA_API__ALLOW_PLAINTEXT, value: "true"}
+      {{- end }}
+      {{- end }}
+      {{- if .Values.metrics.enabled }}
+      - {name: BASERA_METRICS__LISTEN, value: "0.0.0.0:{{ .Values.metrics.port }}"}
+      {{- end }}
+      {{- if .Values.gateway.enabled }}
+      - {name: BASERA_GATEWAY__LISTEN, value: "0.0.0.0:{{ .Values.gateway.port }}"}
+      - {name: BASERA_GATEWAY__TENANT, value: {{ .Values.gateway.tenant | quote }}}
+      - {name: BASERA_GATEWAY__AGENT_HEADER, value: {{ .Values.gateway.agentHeader | quote }}}
+      {{- end }}
+      {{- with .Values.tracing.otlpEndpoint }}
+      - {name: BASERA_TRACING__OTLP_ENDPOINT, value: {{ . | quote }}}
+      {{- end }}
+      {{- if eq .Values.runtime "gvisor" }}
+      - {name: BASERA_GVISOR__IGNORE_CGROUPS, value: {{ .Values.gvisor.ignoreCgroups | quote }}}
+      - {name: BASERA_GVISOR__CGROUPS, value: {{ .Values.gvisor.cgroups | quote }}}
+      {{- with .Values.gvisor.platform }}
+      - {name: BASERA_GVISOR__PLATFORM, value: {{ . | quote }}}
+      {{- end }}
+      {{- end }}
+    ports:
+      {{- if .Values.api.enabled }}
+      - {name: api, containerPort: {{ .Values.api.port }}}
+      {{- end }}
+      {{- if .Values.metrics.enabled }}
+      - {name: metrics, containerPort: {{ .Values.metrics.port }}}
+      {{- end }}
+      {{- if .Values.gateway.enabled }}
+      - {name: gateway, containerPort: {{ .Values.gateway.port }}}
+      {{- end }}
+    readinessProbe:
+      exec: {command: ["basera", "api-resources"]}
+      periodSeconds: 5
+    livenessProbe:
+      exec: {command: ["basera", "api-resources"]}
+      initialDelaySeconds: 20
+      periodSeconds: 20
+    securityContext:
+      {{- if or (eq .Values.runtime "gvisor") (eq .Values.security "privileged") }}
+      privileged: true
+      {{- else }}
+      allowPrivilegeEscalation: false
+      procMount: Unmasked
+      seccompProfile: {type: Unconfined}
+      appArmorProfile: {type: Unconfined}
+      {{- end }}
+      {{- if eq .Values.runtime "gvisor" }}
+      runAsUser: 0
+      runAsGroup: 0
+      {{- else }}
+      runAsUser: 1000
+      runAsGroup: 1000
+      {{- end }}
+    resources: {{- toYaml (ternary .Values.cluster.chunk.resources .Values.resources (eq .Values.mode "cluster")) | nindent 6 }}
+    volumeMounts:
+      - name: data
+        mountPath: /home/basera/.basera
+        {{- if and (eq .Values.mode "cluster") .Values.cluster.chunk.stateDir }}
+        subPathExpr: $(BASERA_CLUSTER__CHUNK_ID)
+        {{- end }}
+      {{- if eq .Values.mode "cluster" }}
+      - {name: capacity, mountPath: /run/basera/capacity, readOnly: true}
+      - {name: store, mountPath: /etc/basera/store, readOnly: true}
+      - {name: cluster, mountPath: /etc/basera/cluster, readOnly: true}
+      {{- end }}
+      {{- if .Values.api.enabled }}
+      - {name: admin-token, mountPath: /etc/basera/admin, readOnly: true}
+      {{- end }}
+      {{- if .Values.api.tlsSecretName }}
+      - {name: tls, mountPath: /etc/basera/tls, readOnly: true}
+      {{- end }}
+{{- if and (ne .Values.runtime "gvisor") (eq .Values.security "unconfined") }}
+hostUsers: false
+{{- end }}
+securityContext:
+  fsGroup: {{ if eq .Values.runtime "gvisor" }}0{{ else }}1000{{ end }}
+volumes:
+  {{- if .Values.api.enabled }}
+  - name: admin-token
+    secret: {secretName: {{ include "basera.adminSecret" . }}}
+  {{- end }}
+  {{- if .Values.api.tlsSecretName }}
+  - name: tls
+    secret: {secretName: {{ .Values.api.tlsSecretName }}}
+  {{- end }}
+  {{- if eq .Values.mode "cluster" }}
+  - name: data
+    {{- if .Values.cluster.chunk.stateDir }}
+    hostPath: {path: {{ .Values.cluster.chunk.stateDir }}, type: DirectoryOrCreate}
+    {{- else }}
+    emptyDir: {}
+    {{- end }}
+  - name: capacity
+    downwardAPI:
+      items:
+        - path: cpu_millicores
+          resourceFieldRef: {containerName: basera, resource: limits.cpu, divisor: 1m}
+        - path: memory_bytes
+          resourceFieldRef: {containerName: basera, resource: limits.memory, divisor: "1"}
+  - name: store
+    secret: {secretName: {{ include "basera.storeSecret" . }}}
+  - name: cluster
+    secret: {secretName: {{ include "basera.clusterSecret" . }}}
+  {{- else if not .Values.persistence.enabled }}
+  - name: data
+    emptyDir: {}
+  {{- end }}
+{{- with .Values.nodeSelector }}
+nodeSelector: {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.tolerations }}
+tolerations: {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.affinity }}
+affinity: {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}

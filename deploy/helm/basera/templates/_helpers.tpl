@@ -22,3 +22,12 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- define "basera.adminSecret" -}}
 {{- default (printf "%s-admin" (include "basera.fullname" .)) .Values.api.adminTokenSecretName -}}
 {{- end -}}
+
+{{- define "basera.clusterSecret" -}}
+{{ include "basera.fullname" . }}-cluster
+{{- end -}}
+
+{{/* The Secret with key "dsn": bring your own, or the bundled Postgres's. */}}
+{{- define "basera.storeSecret" -}}
+{{- if .Values.postgres.bundled -}}{{ include "basera.fullname" . }}-store{{- else -}}{{ required "mode=cluster needs postgres.external.dsnSecretName or postgres.bundled=true" .Values.postgres.external.dsnSecretName }}{{- end -}}
+{{- end -}}

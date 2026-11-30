@@ -1,0 +1,66 @@
+# Cluster mode on one machine: Postgres, two chunks and a router. Used by scripts/cluster-e2e.sh;
+# also a quick way to try it. Secrets are files under ./secrets, written by the script.
+name: basera-cluster
+
+x-chunk: &chunk
+  build: ../..
+  image: basera:cluster-dev
+  privileged: true            # Light-tier sandboxes need namespaces and mounts, as in the Helm chart
+  command: ["basera", "up", "--tenant", "default", "--allow-without-cgroup"]
+  depends_on:
+    postgres: {condition: service_healthy}
+  healthcheck:
+    test: ["CMD", "basera", "api-resources"]
+    interval: 2s
+    retries: 30
+  volumes:
+    - ./secrets:/etc/basera/secrets:ro
+
+x-chunk-env: &chunk-env
+  BASERA_API__LISTEN: 0.0.0.0:7878
+  BASERA_API__ALLOW_PLAINTEXT: "true"
+  BASERA_CLUSTER__CPU: "2"
+  BASERA_CLUSTER__MEMORY: 2Gi
+  BASERA_CLUSTER__STORE_DSN_FILE: /etc/basera/secrets/dsn
+  BASERA_CLUSTER__SECRET_FILE: /etc/basera/secrets/cluster-secret
+  BASERA_AGENTS__JOURNAL_SYNC: interval
+
+services:
+  postgres:
+    image: postgres:17
+    environment: {POSTGRES_PASSWORD: basera, POSTGRES_DB: basera}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+
+  chunk1:
+    <<: *chunk
+    environment:
+      <<: *chunk-env
+      BASERA_CLUSTER__CHUNK_ID: chunk1
+      BASERA_CLUSTER__ENDPOINT: chunk1:7878
+
+  chunk2:
+    <<: *chunk
+    environment:
+      <<: *chunk-env
+      BASERA_CLUSTER__CHUNK_ID: chunk2
+      BASERA_CLUSTER__ENDPOINT: chunk2:7878
+
+  router:
+    image: basera:cluster-dev
+    command:
+      - basera
+      - router
+      - --store-dsn-file=/etc/basera/secrets/dsn
+      - --cluster-secret-file=/etc/basera/secrets/cluster-secret
+      - --admin-token-file=/etc/basera/secrets/admin-token
+      - --admin-tenant=default
+    depends_on:
+      chunk1: {condition: service_healthy}
+      chunk2: {condition: service_healthy}
+    ports: ["127.0.0.1:7878:7878"]
+    volumes:
+      - ./secrets:/etc/basera/secrets:ro
+      - ../../scripts:/scripts:ro

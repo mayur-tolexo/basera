@@ -11,6 +11,7 @@ fn owner(tenant: &str) -> Principal {
         name: "local:test".into(),
         tenant: Some(TenantId::new(tenant).unwrap()),
         platform_admin: true,
+        cluster: false,
     }
 }
 
@@ -222,6 +223,7 @@ async fn tenants_are_separated() {
             name: "x".into(),
             tenant: None,
             platform_admin: false,
+            cluster: false,
         },
     );
     let (code, body) = call(&nobody, "GET", AGENTS, None).await;
@@ -378,6 +380,7 @@ async fn bad_definitions_are_refused() {
         Arc::new(Store::open_in_memory().unwrap()),
         Principal {
             platform_admin: false,
+            cluster: false,
             ..owner("acme")
         },
     );
@@ -759,6 +762,7 @@ async fn only_controllers_write_status() {
         store,
         Principal {
             platform_admin: false,
+            cluster: false,
             ..owner("acme")
         },
     );
@@ -907,10 +911,11 @@ mod remote_auth {
                 name: "local".into(),
                 tenant: Some(basera_core::TenantId::new("acme").unwrap()),
                 platform_admin: true,
+                cluster: false,
             },
         )
         .unwrap();
-        let remote = crate::routes_remote(store.clone(), None).unwrap();
+        let remote = crate::routes_remote(store.clone(), None, None).unwrap();
 
         // The owner, on the socket, issues a token for tenant "beta".
         let (code, made) = send(

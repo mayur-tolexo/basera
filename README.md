@@ -108,7 +108,7 @@ claude mcp add basera -- docker exec -i basera basera mcp --agent my-project
 The container doesn't need `--privileged`. The daemon inside runs as an ordinary user, and agents
 can use the image's Python, Node, git, curl and C toolchain.
 
-**Kubernetes** (Helm, one Basera node per release):
+**Kubernetes** (Helm: one daemon, or `--set mode=cluster` for chunks behind routers):
 
 ```sh
 helm install basera oci://ghcr.io/mayur-tolexo/charts/basera   # add --set runtime=gvisor for untrusted tenants

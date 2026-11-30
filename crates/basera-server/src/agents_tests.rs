@@ -176,6 +176,7 @@ fn owner(t: &str) -> Principal {
         name: "local:test".into(),
         tenant: Some(TenantId::new(t).unwrap()),
         platform_admin: true,
+        cluster: false,
     }
 }
 
@@ -184,6 +185,16 @@ async fn env_with(fake: Fake, principal: Principal, idle: Duration) -> Env {
 }
 
 async fn env_with_sync(fake: Fake, principal: Principal, idle: Duration, sync: JournalSync) -> Env {
+    env_full(fake, principal, idle, sync, None).await
+}
+
+async fn env_full(
+    fake: Fake,
+    principal: Principal,
+    idle: Duration,
+    sync: JournalSync,
+    capacity: Option<crate::agents::Capacity>,
+) -> Env {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = tempfile::tempdir().unwrap();
     let fake = Arc::new(fake);
@@ -200,6 +211,7 @@ async fn env_with_sync(fake: Fake, principal: Principal, idle: Duration, sync: J
             default_suspend_after: Duration::from_secs(3600),
             journal_sync: sync,
             images: Default::default(),
+            capacity,
         },
     );
     mgr.run_background();
@@ -523,6 +535,56 @@ async fn a_trusted_gateway_runs_tools_in_the_daemon_protocol() {
     );
     let (code, _) = send(vec![], json!({"tool": "exec", "args": {}})).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "no agent header, no call");
+}
+
+#[tokio::test]
+async fn a_node_refuses_agents_beyond_its_capacity() {
+    let cap = crate::agents::Capacity {
+        cpu_millis: 1000,
+        memory_bytes: 512 << 20,
+        cpu_overcommit: 1.0,
+        default_cpu_millis: 500,
+        default_memory_bytes: 256 << 20,
+    };
+    let e = env_full(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        Some(cap),
+    )
+    .await;
+    for n in ["a", "b", "c"] {
+        agent(&e, n, json!({"class": "default"})).await;
+    }
+    assert_eq!(
+        tool(&e, "a", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        tool(&e, "b", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::OK
+    );
+    let (code, out) = tool(&e, "c", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::INSUFFICIENT_STORAGE, "{out}");
+    assert_eq!(out["code"], "insufficient_capacity");
+    let r = e.mgr.capacity("n1");
+    assert_eq!(
+        (r.agents, r.reserved_cpu_millis, r.reserved_memory_bytes),
+        (2, 1000, 512 << 20)
+    );
+    // Deleting one frees its share.
+    call(&e, "DELETE", &format!("{A}/a"), None).await;
+    for _ in 0..40 {
+        if e.mgr.capacity("n1").agents == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        tool(&e, "c", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -897,6 +959,7 @@ async fn restart_marks_running_agents_suspended() {
             default_suspend_after: Duration::from_secs(3600),
             journal_sync: JournalSync::Always,
             images: Default::default(),
+            capacity: None,
         },
     );
     fresh.recover().await;
@@ -996,6 +1059,7 @@ async fn restart_marks_frozen_agents_suspended() {
             default_suspend_after: Duration::from_secs(3600),
             journal_sync: JournalSync::Always,
             images: Default::default(),
+            capacity: None,
         },
     );
     fresh.recover().await;
@@ -1037,6 +1101,7 @@ async fn only_platform_admins_set_quotas() {
         name: "token:dev".into(),
         tenant: Some(TenantId::new("me").unwrap()),
         platform_admin: false,
+        cluster: false,
     };
     let e = env_with(Fake::default(), tenant_user, Duration::from_secs(600)).await;
     let q = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Quota", "metadata": {"name": "default"}, "spec": {"maxAgents": 1000}});
@@ -1045,5 +1110,94 @@ async fn only_platform_admins_set_quotas() {
         (code, body["code"].as_str()),
         (StatusCode::FORBIDDEN, Some("forbidden")),
         "{body}"
+    );
+}
+
+#[tokio::test]
+async fn cluster_principal_gets_421_for_unknown_agent() {
+    let e = env().await;
+    let secret = "k".repeat(40);
+    let app = crate::routes_remote(
+        e.store.clone(),
+        Some(e.mgr.clone()),
+        Some(crate::cluster_auth::ClusterTrust::new(secret.clone()).unwrap()),
+    )
+    .unwrap();
+    let req = |agent: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/apis/basera.dev/v1alpha1/agents/{agent}/tools/exec"
+            ))
+            .header("x-basera-cluster-secret", &secret)
+            .header("x-basera-tenant", "acme")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"command":["true"]}"#))
+            .unwrap()
+    };
+    let resp = tower::ServiceExt::oneshot(app.clone(), req("ghost"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+    // A wrong secret is refused outright, not treated as "no cluster".
+    let bad = Request::builder()
+        .uri("/apis/basera.dev/v1alpha1/agents")
+        .header("x-basera-cluster-secret", "wrong")
+        .body(Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, bad).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_fenced_chunk_refuses_routed_calls() {
+    let e = env().await;
+    let secret = "k".repeat(40);
+    let fence = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let trust = crate::cluster_auth::ClusterTrust::new(secret.clone())
+        .unwrap()
+        .with_fence(fence.clone());
+    let app = crate::routes_remote(e.store.clone(), Some(e.mgr.clone()), Some(trust)).unwrap();
+    let req = || {
+        Request::builder()
+            .uri("/apis/basera.dev/v1alpha1/agents")
+            .header("x-basera-cluster-secret", &secret)
+            .header("x-basera-tenant", "acme")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let resp = tower::ServiceExt::oneshot(app.clone(), req())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    fence.store(false, std::sync::atomic::Ordering::SeqCst);
+    let resp = tower::ServiceExt::oneshot(app, req()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cluster_principal_gets_404_for_a_missing_tool_on_an_agent_it_holds() {
+    let e = env().await;
+    agent(&e, "held", json!({"class": "default"})).await;
+    let secret = "k".repeat(40);
+    let app = crate::routes_remote(
+        e.store.clone(),
+        Some(e.mgr.clone()),
+        Some(crate::cluster_auth::ClusterTrust::new(secret.clone()).unwrap()),
+    )
+    .unwrap();
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("{A}/held/tools/no_such_tool"))
+        .header("x-basera-cluster-secret", &secret)
+        .header("x-basera-tenant", "me")
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "a missing tool is not a missing agent"
     );
 }

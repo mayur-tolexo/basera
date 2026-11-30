@@ -1,0 +1,316 @@
+#![allow(clippy::unwrap_used)]
+mod common;
+use serde_json::json;
+use std::time::Duration;
+
+#[tokio::test]
+async fn stale_route_is_repaired_once() {
+    let Some(h) = common::harness(&[("c1", 8), ("c2", 8)]).await else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    h.call("acme", "a", "exec").await; // cache the route
+    let from = h.where_is("acme", "a").await;
+    let to = if from == "c1" { "c2" } else { "c1" };
+    h.move_behind_the_routers_back("acme", "a", &from, to).await;
+    // The change feed has repaired the cache by now; plant the stale route again so the
+    // chunk's 421 is what must repair it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let old = h.chunk(&from).endpoint.clone();
+    h.router.remember(
+        "acme",
+        "a",
+        basera_router::AgentRoute {
+            chunk_id: from.clone(),
+            endpoint: old,
+            phase: basera_cluster::Phase::Running,
+            epoch: 1,
+        },
+    );
+    let r = h.call("acme", "a", "exec").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["chunk"], to);
+}
+
+#[tokio::test]
+async fn dead_chunk_gets_nothing_new_and_fails_fast() {
+    let Some(h) =
+        common::harness_with_ttl(&[("c1", 8), ("c2", 8)], Duration::from_millis(500)).await
+    else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    let dead = h.where_is("acme", "a").await;
+    h.stop_renewing(&dead);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    h.router.refresh_chunks().await.unwrap();
+    let t = std::time::Instant::now();
+    let r = h.call("acme", "a", "exec").await;
+    assert_eq!(r.status(), 503);
+    assert!(t.elapsed() < Duration::from_millis(200), "failed fast");
+    for i in 0..5 {
+        let name = format!("n{i}");
+        assert_eq!(
+            h.put("acme", &name, json!({"spec": {"state": "Running"}}))
+                .await
+                .status(),
+            201
+        );
+        assert_ne!(h.where_is("acme", &name).await, dead);
+    }
+}
+
+#[tokio::test]
+async fn tool_calls_survive_a_store_outage() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    h.call("acme", "a", "exec").await; // warms the route and token caches
+    h.break_store();
+    assert_eq!(h.call("acme", "a", "exec").await.status(), 200);
+    assert_eq!(
+        h.put("acme", "b", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        503
+    );
+}
+
+#[tokio::test]
+async fn suspend_releases_and_resume_reserves_again() {
+    let Some(h) = common::harness(&[("c1", 2)]).await else {
+        return;
+    };
+    let spec = |state: &str| json!({"spec": {"state": state, "resources": {"memory": "2Gi"}}});
+    assert_eq!(h.put("acme", "a", spec("Running")).await.status(), 201);
+    assert_eq!(h.put("acme", "a", spec("Suspended")).await.status(), 200);
+    assert_eq!(h.store_reserved("c1").await, 0);
+    // While it's suspended, its room can go to another agent; then resuming finds no room.
+    assert_eq!(h.put("acme", "b", spec("Running")).await.status(), 201);
+    assert_eq!(h.put("acme", "a", spec("Running")).await.status(), 507);
+    assert_eq!(h.delete("acme", "b").await.status(), 200);
+    assert_eq!(h.put("acme", "a", spec("Running")).await.status(), 200);
+    assert_eq!(h.store_reserved("c1").await, 2 << 30);
+}
+
+#[tokio::test]
+async fn delete_frees_and_list_is_per_tenant() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    h.put("globex", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    assert_eq!(h.list("acme").await.len(), 1);
+    assert_eq!(h.delete("acme", "a").await.status(), 200);
+    assert_eq!(h.list("acme").await.len(), 0);
+    assert_eq!(h.list("globex").await.len(), 1);
+    assert_eq!(h.store_reserved("c1").await, 256 << 20);
+    assert_eq!(h.call("acme", "a", "exec").await.status(), 404);
+}
+
+#[tokio::test]
+async fn large_bodies_stream_through() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    let r = h
+        .raw_call("acme", "a", "fs_write", vec![b'x'; 10 << 20])
+        .await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["bytes"],
+        10 << 20
+    );
+}
+
+#[tokio::test]
+async fn a_large_call_after_a_move_is_retryable() {
+    let Some(h) = common::harness(&[("c1", 8), ("c2", 8)]).await else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    let from = h.where_is("acme", "a").await;
+    let to = if from == "c1" { "c2" } else { "c1" };
+    h.move_behind_the_routers_back("acme", "a", &from, to).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.router.remember(
+        "acme",
+        "a",
+        basera_router::AgentRoute {
+            chunk_id: from.clone(),
+            endpoint: h.chunk(&from).endpoint.clone(),
+            phase: basera_cluster::Phase::Running,
+            epoch: 1,
+        },
+    );
+    let r = h
+        .raw_call("acme", "a", "fs_write", vec![b'x'; 2 << 20])
+        .await;
+    assert_eq!(r.status(), 503);
+    assert!(r.headers().contains_key("retry-after"));
+    let r = h
+        .raw_call("acme", "a", "fs_write", vec![b'x'; 2 << 20])
+        .await;
+    assert_eq!(r.status(), 200, "the retry goes to the new chunk");
+}
+
+#[tokio::test]
+async fn a_store_outage_is_not_an_authentication_failure() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await; // caches acme's token
+    tokio::time::sleep(Duration::from_millis(200)).await; // the create's notifications settle
+    h.call("acme", "a", "exec").await; // caches the route
+    let fresh = common::token(&h.store, "acme", false).await; // never seen by the router
+    h.break_store();
+    // An uncached token can't be checked: that's the store's fault, not the caller's.
+    let r = h.put_with(&fresh, "b", json!({"spec": {}})).await;
+    assert_eq!(r.status(), 503);
+    // A token verified before keeps working past its cache TTL while the store is down.
+    tokio::time::sleep(Duration::from_millis(100)).await; // past the harness's 50 ms cache TTL
+    assert_eq!(h.call("acme", "a", "exec").await.status(), 200);
+}
+
+#[tokio::test]
+async fn update_and_delete_follow_the_row_not_a_stale_route() {
+    let Some(h) = common::harness(&[("c1", 8), ("c2", 8)]).await else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    let at = h.where_is("acme", "a").await;
+    let other = if at == "c1" { "c2" } else { "c1" };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.router.remember(
+        "acme",
+        "a",
+        basera_router::AgentRoute {
+            chunk_id: other.into(),
+            endpoint: h.chunk(other).endpoint.clone(),
+            phase: basera_cluster::Phase::Running,
+            epoch: 1,
+        },
+    );
+    assert_eq!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        200
+    );
+    assert!(
+        !h.chunk(other).holds("acme", "a"),
+        "no second copy on the stale chunk"
+    );
+    assert_eq!(h.delete("acme", "a").await.status(), 200);
+    assert!(
+        !h.chunk(&at).holds("acme", "a"),
+        "deleted where it actually ran"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_on_a_lost_chunk_can_still_be_deleted() {
+    let Some(h) =
+        common::harness_with_ttl(&[("c1", 8), ("c2", 8)], Duration::from_millis(500)).await
+    else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    let dead = h.where_is("acme", "a").await;
+    h.chunk(&dead).stop();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    h.router.refresh_chunks().await.unwrap();
+    assert_eq!(h.delete("acme", "a").await.status(), 200);
+    assert_eq!(h.store_agents("acme").await, 0, "the name is free again");
+    assert_eq!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        201
+    );
+}
+
+#[tokio::test]
+async fn a_lost_reply_to_create_leaves_one_agent_not_two() {
+    let Some(h) = common::harness(&[("c1", 8), ("c2", 8)]).await else {
+        return;
+    };
+    for c in &h.chunks {
+        c.fake
+            .crash_after_put
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let r = h
+        .put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    assert_eq!(r.status(), 503, "the outcome is unknown: retry");
+    let started: usize = h.chunks.iter().map(|c| c.count()).sum();
+    assert_eq!(started, 1, "not tried on a second chunk");
+    // The retry finds the row and completes on the chunk that has the agent.
+    for c in &h.chunks {
+        c.fake
+            .crash_after_put
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    assert!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status()
+            .is_success()
+    );
+    let started: usize = h.chunks.iter().map(|c| c.count()).sum();
+    assert_eq!(started, 1);
+    assert_eq!(h.store_agents("acme").await, 1);
+}
+
+#[tokio::test]
+async fn object_writes_are_capped_at_the_chunks_limit() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    let big = "x".repeat(2 << 20);
+    // Refused early: either the 413 is read, or the router closes while the body is still being
+    // written. Both mean nothing was buffered or placed.
+    let refused = |r: Result<reqwest::Response, reqwest::Error>| match r {
+        Ok(r) => r.status() == 413,
+        Err(e) => e.is_request() || e.is_body(),
+    };
+    let agent = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent",
+        "spec": {"state": "Running"}, "pad": big});
+    let r = h
+        .http
+        .put(h.url("a"))
+        .bearer_auth(&h.tokens["acme"])
+        .json(&agent)
+        .send()
+        .await;
+    assert!(
+        refused(r),
+        "the router does not buffer what a chunk would refuse"
+    );
+    assert_eq!(h.store_agents("acme").await, 0);
+    let class = json!({"kind": "AgentClass", "pad": big});
+    let r = h
+        .http
+        .put(format!(
+            "{}/apis/basera.dev/v1alpha1/agentclasses/c",
+            h.base
+        ))
+        .bearer_auth(&h.tokens["admin"])
+        .json(&class)
+        .send()
+        .await;
+    assert!(refused(r));
+}

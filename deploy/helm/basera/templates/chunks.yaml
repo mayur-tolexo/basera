@@ -1,0 +1,29 @@
+{{- if eq .Values.mode "cluster" }}
+# Chunks: Basera daemons of a fixed size; the scheduler sees their requests, Basera packs agents in.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "basera.fullname" . }}-chunk
+  labels: {{- include "basera.labels" . | nindent 4 }}
+    app.kubernetes.io/component: chunk
+spec:
+  replicas: {{ .Values.cluster.chunk.replicas }}
+  selector:
+    matchLabels: {{- include "basera.selector" . | nindent 6 }}
+      app.kubernetes.io/component: chunk
+  template:
+    metadata:
+      labels: {{- include "basera.selector" . | nindent 8 }}
+        app.kubernetes.io/component: chunk
+      annotations:
+        {{- if .Values.metrics.enabled }}
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.metrics.port | quote }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{- end }}
+    spec:
+      # Time for running agents to checkpoint on shutdown.
+      terminationGracePeriodSeconds: 40
+      {{- include "basera.podSpec" . | trim | nindent 6 }}
+{{- end }}

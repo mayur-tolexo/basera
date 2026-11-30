@@ -1,8 +1,10 @@
 //! Core types shared by every Basera crate. Nothing here performs I/O.
 
+pub mod cluster;
 pub mod name;
 pub mod phase;
 pub mod policy;
+pub mod quantity;
 pub mod runtime;
 
 pub use name::{AgentName, InvalidName, TenantId};

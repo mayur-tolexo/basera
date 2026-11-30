@@ -11,6 +11,39 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
+# single  - one Basera daemon: a StatefulSet with a volume.
+# cluster - chunks (Basera daemons of a fixed size) behind stateless routers, with Postgres as the
+#           cluster store. Clients use the same Service and API either way.
+mode: single
+
+cluster:
+  chunk:
+    replicas: 2
+    # Requests equal limits, so the scheduler reserves what agents may use. A chunk offers its
+    # limits to agents.
+    resources:
+      requests: {cpu: "4", memory: 16Gi}
+      limits: {cpu: "4", memory: 16Gi}
+    # Node-local disk for agents' workspaces, one subdirectory per chunk pod. Empty: emptyDir.
+    stateDir: ""
+  router:
+    replicas: 2
+    resources:
+      requests: {cpu: 100m, memory: 64Mi}
+  # What an agent without resources counts as.
+  defaultCpu: 250m
+  defaultMemory: 256Mi
+  cpuOvercommit: "1"
+
+postgres:
+  # A single-replica Postgres for trying cluster mode out. In production, point
+  # external.dsnSecretName at a Secret with key "dsn".
+  bundled: false
+  image: postgres:17
+  storage: 10Gi
+  external:
+    dsnSecretName: ""
+
 # Tenant that owns this installation's agents (the Light runtime serves only this tenant).
 tenant: default
 

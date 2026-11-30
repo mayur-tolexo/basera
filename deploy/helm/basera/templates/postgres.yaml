@@ -1,0 +1,70 @@
+{{- if and (eq .Values.mode "cluster") .Values.postgres.bundled }}
+{{- $name := printf "%s-postgres" (include "basera.fullname" .) }}
+{{- $secret := printf "%s-store" (include "basera.fullname" .) }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $secret }}
+{{- $password := randAlphaNum 32 }}
+{{- if $existing }}{{ $password = index $existing.data "password" | b64dec }}{{ end }}
+# A single Postgres for trying cluster mode out. Production: postgres.external.dsnSecretName.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secret }}
+  labels: {{- include "basera.labels" . | nindent 4 }}
+type: Opaque
+data:
+  password: {{ $password | b64enc }}
+  dsn: {{ printf "postgres://basera:%s@%s:5432/basera" $password $name | b64enc }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "basera.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "basera.selector" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+  ports:
+    - {name: postgres, port: 5432}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "basera.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels: {{- include "basera.selector" . | nindent 6 }}
+      app.kubernetes.io/component: postgres
+  template:
+    metadata:
+      labels: {{- include "basera.selector" . | nindent 8 }}
+        app.kubernetes.io/component: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.image }}
+          env:
+            - {name: POSTGRES_USER, value: basera}
+            - {name: POSTGRES_DB, value: basera}
+            - {name: PGDATA, value: /var/lib/postgresql/data/pgdata}
+            - name: POSTGRES_PASSWORD
+              valueFrom: {secretKeyRef: {name: {{ $secret }}, key: password}}
+          ports:
+            - {name: postgres, containerPort: 5432}
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", "basera"]}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ .Values.postgres.storage }}
+{{- end }}

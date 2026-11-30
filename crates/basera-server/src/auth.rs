@@ -30,7 +30,7 @@ fn sha256_hex(s: &str) -> String {
 }
 
 /// Equal-length strings compared without an early exit, so timing reveals nothing.
-fn constant_time_eq(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
@@ -97,6 +97,7 @@ pub fn verify(store: &basera_store::Store, token: &str) -> Result<Principal, &'s
         name: format!("token:{}", rec.name),
         tenant: TenantId::new(&rec.tenant).ok(),
         platform_admin: rec.platform_admin,
+        cluster: false,
     })
 }
 
@@ -106,6 +107,25 @@ pub async fn bearer(
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    if let Some(trust) = &s.cluster {
+        match trust.principal(req.headers()) {
+            Ok(Some(_)) if trust.fenced() => {
+                use axum::response::IntoResponse;
+                return ApiErr::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "lease_lost",
+                    "this chunk's cluster lease lapsed",
+                )
+                .into_response();
+            }
+            Ok(Some(p)) => {
+                req.extensions_mut().insert(p);
+                return next.run(req).await;
+            }
+            Ok(None) => {}
+            Err(why) => return unauthorized(why),
+        }
+    }
     // X-Basera-Token is for callers behind a proxy that uses Authorization itself, such as a
     // Kubernetes API server's service proxy.
     let token = req

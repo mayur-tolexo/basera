@@ -25,6 +25,9 @@ tokio = { workspace = true, features = ["io-std", "io-util"] }
 yaml_serde.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+axum.workspace = true
+basera-cluster.workspace = true
+basera-router.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 tokio-rustls.workspace = true

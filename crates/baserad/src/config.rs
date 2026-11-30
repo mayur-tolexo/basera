@@ -29,6 +29,8 @@ pub struct Config {
     pub images: ImagesSection,
     #[serde(default)]
     pub gateway: GatewaySection,
+    #[serde(default)]
+    pub cluster: ClusterSection,
 }
 
 /// The network API: every request needs a bearer token (`basera token create`). Off unless
@@ -156,6 +158,112 @@ impl Default for GatewaySection {
             listen: None,
             tenant: default_gateway_tenant(),
             agent_header: default_agent_header(),
+        }
+    }
+}
+
+/// This node's share of the machine when Basera runs as a cluster behind a router. Unset
+/// `cpu` and `memory` admit every agent, as a single node always has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterSection {
+    /// File holding the cluster store's Postgres DSN; makes this daemon a chunk of a cluster.
+    #[serde(default)]
+    pub store_dsn_file: Option<std::path::PathBuf>,
+    /// This chunk's id in the cluster; defaults to the host name (the pod name in Kubernetes).
+    #[serde(default)]
+    pub chunk_id: Option<String>,
+    /// The pool this chunk belongs to.
+    #[serde(default = "default_pool")]
+    pub pool: String,
+    /// Where routers reach this chunk's API, like `10.0.0.5:7878`.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Labels placement can select on.
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// File holding the secret cluster routers present; enables the trusted cluster principal.
+    #[serde(default)]
+    pub secret_file: Option<std::path::PathBuf>,
+    /// A directory with `cpu_millicores` and `memory_bytes` files (a Kubernetes downward API
+    /// volume); they take precedence over `cpu` and `memory`.
+    #[serde(default)]
+    pub capacity_dir: Option<std::path::PathBuf>,
+    /// CPU agents may hold, like `4` or `3500m`.
+    #[serde(default, deserialize_with = "quantity_opt")]
+    pub cpu: Option<String>,
+    /// Memory agents may hold, like `16Gi`.
+    #[serde(default, deserialize_with = "quantity_opt")]
+    pub memory: Option<String>,
+    /// CPU handed out may exceed `cpu` by this factor, like `"2"`; memory never does.
+    #[serde(default = "default_overcommit", deserialize_with = "quantity")]
+    pub cpu_overcommit: String,
+    /// What an agent without `resources` counts as.
+    #[serde(default = "default_agent_cpu")]
+    pub default_cpu: String,
+    #[serde(default = "default_agent_memory")]
+    pub default_memory: String,
+}
+
+/// A quantity written as a string or a bare number: environment variables like
+/// `BASERA_CLUSTER__CPU=8` arrive as numbers.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Quantity {
+    S(String),
+    U(u64),
+    F(f64),
+}
+
+impl From<Quantity> for String {
+    fn from(q: Quantity) -> Self {
+        match q {
+            Quantity::S(s) => s,
+            Quantity::U(n) => n.to_string(),
+            Quantity::F(f) => f.to_string(),
+        }
+    }
+}
+
+fn quantity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Quantity::deserialize(d).map(String::from)
+}
+
+fn quantity_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<Quantity>::deserialize(d).map(|q| q.map(String::from))
+}
+
+fn default_pool() -> String {
+    "default".into()
+}
+
+fn default_overcommit() -> String {
+    "1".into()
+}
+
+fn default_agent_cpu() -> String {
+    "250m".into()
+}
+
+fn default_agent_memory() -> String {
+    "256Mi".into()
+}
+
+impl Default for ClusterSection {
+    fn default() -> Self {
+        Self {
+            store_dsn_file: None,
+            chunk_id: None,
+            pool: default_pool(),
+            endpoint: None,
+            labels: Default::default(),
+            secret_file: None,
+            capacity_dir: None,
+            cpu: None,
+            memory: None,
+            cpu_overcommit: default_overcommit(),
+            default_cpu: default_agent_cpu(),
+            default_memory: default_agent_memory(),
         }
     }
 }
@@ -326,6 +434,20 @@ mod tests {
                 c.host.owner_tenant.as_ref().map(TenantId::as_str),
                 Some("acme")
             );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn cluster_quantities_may_be_bare_numbers() {
+        Jail::expect_with(|jail| {
+            jail.set_env("BASERA_CLUSTER__CPU", "8");
+            jail.set_env("BASERA_CLUSTER__MEMORY", "17179869184");
+            jail.set_env("BASERA_CLUSTER__CPU_OVERCOMMIT", "1.5");
+            let c = Config::load(None).map_err(|e| e.to_string())?;
+            assert_eq!(c.cluster.cpu.as_deref(), Some("8"));
+            assert_eq!(c.cluster.memory.as_deref(), Some("17179869184"));
+            assert_eq!(c.cluster.cpu_overcommit, "1.5");
             Ok(())
         });
     }

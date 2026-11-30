@@ -563,3 +563,36 @@ chart creates the admin token, and the daemon registers it at start. `runtime` p
 variant: Light runs as uid 1000, gVisor as root with `runsc`. Scaling across nodes needs a router
 and shared storage (M8b in the plan), not more replicas.
 
+
+## 15. Cluster mode
+
+Chunks are Basera daemons of a fixed size; routers place agents on them and forward their calls;
+Postgres holds what the cluster knows ([RFC-0004](rfcs/0004-cluster-mode.md), ADR-037).
+
+```mermaid
+flowchart LR
+    C["client<br/>SDK · MCP · CLI"]:::store
+    R["basera router<br/>auth · place · forward<br/>stateless, N replicas"]:::cp
+    K1["chunk<br/>Basera daemon<br/>4 CPU · 16 GiB"]:::dp
+    K2["chunk<br/>Basera daemon"]:::dp
+    P[("Postgres<br/>chunks · agents · shared kinds · tokens")]:::store
+
+    C -->|"Basera API"| R
+    R -->|"tool calls<br/>no store access"| K1
+    R --> K2
+    R -->|"1 txn per lifecycle op"| P
+    P -->|"NOTIFY route changes"| R
+    K1 -->|"lease every 2 s"| P
+    K2 -->|"lease"| P
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+| Crate | Role |
+|---|---|
+| `basera-cluster` | `ClusterStore` and its Postgres implementation; `ChunkLease` |
+| `basera-router` | Chunk view, route cache, placement, forwarding, shared kinds, tokens |
+| `basera-server` | `ClusterTrust`: the router-named principal on chunks, 421 for agents a chunk doesn't hold, fencing |

@@ -196,6 +196,24 @@ without contacting the registry.
 
 `journal_sync = "always"` adds two fsyncs per call; on this server's NVMe, 10 ms.
 
+## Cluster mode
+
+What the router costs on a tool call, measured by `scripts/cluster-e2e.sh`. The setup is
+Postgres, two chunks and a router in Docker on one arm64 machine (Apple M4 Pro, Docker Desktop).
+`scripts/cluster-bench.py` runs 500 sequential `exec true` calls on one agent from inside the
+network, once through the router and once straight to the agent's chunk, over keep-alive
+connections.
+
+| Path | p50 | p95 | p99 |
+|---|---|---|---|
+| Through the router | 0.71 ms | 0.86 ms | 1.11 ms |
+| Straight to the chunk | 0.65 ms | 0.75 ms | 0.83 ms |
+| **Router adds** | **+0.06 ms** | **+0.12 ms** | |
+
+A tool call through the router is a token check and a route lookup in memory, then one forwarded
+request: no Postgres access. Create, suspend, resume and delete each add one Postgres
+transaction. The CI `cluster` job reruns this on every pull request.
+
 ## Frozen versus suspended
 
 Idle agents are frozen first (ADR-026). The thaw itself costs 0.05 ms. Over the API, a call to a

@@ -1,0 +1,38 @@
+[package]
+name = "basera-router"
+description = "Places Basera agents on chunks and forwards their calls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+basera-cluster.workspace = true
+basera-core.workspace = true
+bytes = "1"
+chrono.workspace = true
+futures-util.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json", "http2"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+getrandom = "0.3"
+
+[dev-dependencies]
+async-trait.workspace = true
+axum = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+basera-cluster = { workspace = true, features = ["test-util"] }
+sha2 = "0.10"
+uuid = { workspace = true, features = ["v4", "v7"] }
+
+[lints]
+workspace = true

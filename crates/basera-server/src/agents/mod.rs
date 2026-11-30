@@ -45,6 +45,58 @@ pub struct AgentsConfig {
     pub journal_sync: JournalSync,
     /// Where `spec.image` may come from, and how big it may be.
     pub images: basera_image::ImagePolicy,
+    /// What this node may hand out to running agents; `None` admits everything.
+    pub capacity: Option<Capacity>,
+}
+
+/// A node's share of the machine for agents, and how its agents count against it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Capacity {
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+    /// CPU handed out may exceed `cpu_millis` by this factor; memory never does.
+    pub cpu_overcommit: f64,
+    /// What an agent without `resources` counts as.
+    pub default_cpu_millis: u64,
+    pub default_memory_bytes: u64,
+}
+
+/// A node's capacity and what its running agents hold, as `GET /capacity` reports it.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapacityReport {
+    pub node: String,
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+    pub cpu_overcommit: f64,
+    pub reserved_cpu_millis: u64,
+    pub reserved_memory_bytes: u64,
+    pub agents: usize,
+}
+
+type Reservations = Arc<Mutex<HashMap<String, (u64, u64)>>>;
+
+/// Held while an agent starts; dropped without `keep`, it gives the reservation back.
+struct Reservation {
+    all: Reservations,
+    uid: String,
+    kept: bool,
+}
+
+impl Reservation {
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.kept
+            && let Ok(mut r) = self.all.lock()
+        {
+            r.remove(&self.uid);
+        }
+    }
 }
 
 /// When a tool call's journal entries must be on disk.
@@ -420,6 +472,8 @@ pub struct AgentManager {
     /// Restarts for `restartPolicy: Always`, carried out by the background loop.
     restart_tx: tokio::sync::mpsc::UnboundedSender<(String, String)>,
     restart_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<(String, String)>>>,
+    /// (cpu millis, memory bytes) held by each running agent, against `cfg.capacity`.
+    reserved: Reservations,
 }
 
 /// Runs a task the daemon can't work without. If it ever panics the process exits, so the
@@ -478,36 +532,7 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f).await?
 }
 
-/// `500m`, `2`, `1.5` CPUs as millicores.
-pub fn parse_cpu(s: &str) -> Option<u64> {
-    if let Some(m) = s.strip_suffix('m') {
-        return m.parse().ok();
-    }
-    s.parse::<f64>()
-        .ok()
-        .filter(|v| *v > 0.0)
-        .map(|v| (v * 1000.0).round() as u64)
-}
-
-/// `512Mi`, `1Gi`, `2G`, `1048576` as bytes.
-pub fn parse_memory(s: &str) -> Option<u64> {
-    let units: [(&str, u64); 8] = [
-        ("Ki", 1 << 10),
-        ("Mi", 1 << 20),
-        ("Gi", 1 << 30),
-        ("Ti", 1 << 40),
-        ("K", 1000),
-        ("M", 1_000_000),
-        ("G", 1_000_000_000),
-        ("T", 1_000_000_000_000),
-    ];
-    for (u, mult) in units {
-        if let Some(n) = s.strip_suffix(u) {
-            return n.parse::<u64>().ok().and_then(|n| n.checked_mul(mult));
-        }
-    }
-    s.parse().ok()
-}
+pub use basera_core::quantity::{parse_cpu, parse_memory};
 
 /// `30s`, `10m`, `1h`, or plain seconds.
 pub fn parse_duration(s: &str) -> Option<Duration> {
@@ -622,6 +647,7 @@ impl AgentManager {
             held: Mutex::default(),
             restart_tx,
             restart_rx: Mutex::new(Some(restart_rx)),
+            reserved: Arc::default(),
             journal: Journal::start(store.clone(), cfg.journal_sync),
             images: basera_image::ImageStore::new(
                 cfg.state_dir.join("images"),
@@ -706,8 +732,73 @@ impl AgentManager {
         }
     }
 
+    /// Counts a starting agent against this node's capacity, or refuses it. Checked and
+    /// recorded under one lock, so two starts can't both take the last of it.
+    fn reserve(&self, uid: &str, r: &ResourceLimits) -> Result<Reservation, ApiErr> {
+        let guard = Reservation {
+            all: self.reserved.clone(),
+            uid: uid.to_owned(),
+            kept: false,
+        };
+        let Some(cap) = self.cfg.capacity else {
+            return Ok(guard);
+        };
+        let cpu = r.cpu_millis.unwrap_or(cap.default_cpu_millis);
+        let mem = r.memory_bytes.unwrap_or(cap.default_memory_bytes);
+        let mut all = self
+            .reserved
+            .lock()
+            .map_err(|_| ApiErr::internal("lock poisoned"))?;
+        let (used_cpu, used_mem) = all
+            .iter()
+            .filter(|(k, _)| k.as_str() != uid)
+            .fold((0u64, 0u64), |(c, m), (_, (rc, rm))| (c + rc, m + rm));
+        let cpu_cap = (cap.cpu_millis as f64 * cap.cpu_overcommit) as u64;
+        if used_cpu + cpu > cpu_cap || used_mem + mem > cap.memory_bytes {
+            return Err(ApiErr::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "insufficient_capacity",
+                format!(
+                    "this node has {}m CPU and {} MiB free; the agent needs {cpu}m and {} MiB",
+                    cpu_cap.saturating_sub(used_cpu),
+                    cap.memory_bytes.saturating_sub(used_mem) >> 20,
+                    mem >> 20
+                ),
+            ));
+        }
+        all.insert(uid.to_owned(), (cpu, mem));
+        Ok(guard)
+    }
+
+    /// This node's capacity and what its running agents hold.
+    pub fn capacity(&self, node: &str) -> CapacityReport {
+        let (cpu, mem, n) = self
+            .reserved
+            .lock()
+            .map(|r| {
+                r.values()
+                    .fold((0u64, 0u64, 0usize), |(c, m, n), (rc, rm)| {
+                        (c + rc, m + rm, n + 1)
+                    })
+            })
+            .unwrap_or_default();
+        let cap = self.cfg.capacity;
+        CapacityReport {
+            node: node.to_owned(),
+            cpu_millis: cap.map(|c| c.cpu_millis).unwrap_or(0),
+            memory_bytes: cap.map(|c| c.memory_bytes).unwrap_or(0),
+            cpu_overcommit: cap.map(|c| c.cpu_overcommit).unwrap_or(1.0),
+            reserved_cpu_millis: cpu,
+            reserved_memory_bytes: mem,
+            agents: n,
+        }
+    }
+
     /// Removes a running agent from both tables.
     fn forget(&self, uid: &str) -> Option<Arc<Live>> {
+        if let Ok(mut r) = self.reserved.lock() {
+            r.remove(uid);
+        }
         let live = self.live.lock().ok().and_then(|mut l| l.remove(uid))?;
         if let Ok(mut m) = self.by_name.lock() {
             m.remove(&(live.tenant.clone(), live.name.clone()));
@@ -911,6 +1002,7 @@ impl AgentManager {
             .unwrap_or(1)
             .max(if wants_ports { 4 } else { 1 });
         let resources = limits(class.resources.as_ref(), spec.resources.as_ref())?;
+        let reservation = self.reserve(&uid, &resources)?;
         let idle = spec
             .idle_timeout
             .as_deref()
@@ -1077,6 +1169,7 @@ impl AgentManager {
             let _ = std::fs::remove_dir_all(&dir);
             match restored {
                 Ok(Ok(w)) => {
+                    reservation.keep();
                     return self
                         .finish_start(
                             tenant,
@@ -1137,6 +1230,7 @@ impl AgentManager {
                 ));
             }
         };
+        reservation.keep();
         self.finish_start(
             tenant,
             &name,

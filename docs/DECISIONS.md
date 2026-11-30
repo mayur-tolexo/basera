@@ -444,3 +444,22 @@ variable.
   `suspend_after = "off"` leave pausing to the platform. A call then costs a header read, an
   in-memory agent lookup and the fork in the sandbox.
 
+## ADR-037 Cluster mode: chunks, a data-plane router, Postgres (2026-11-30)
+- **Decision.** Implements part 1 of [RFC-0004](rfcs/0004-cluster-mode.md). A chunk is a Basera
+  daemon of a fixed size that admits agents against it (`[cluster] cpu`/`memory`, or a downward
+  API directory). `basera router` is stateless; Postgres holds chunks, agents, shared kinds and
+  tokens. A single daemon without `[cluster]` is unchanged.
+- **Hot path.** A tool call to a running agent is a cache lookup and one forwarded request: no
+  store access, no plugin. Routes are invalidated by `LISTEN/NOTIFY`; a stale one is caught by
+  the chunk (421 `agent_not_here`) and repaired with one store read.
+- **Lifecycle.** Each create, suspend, resume or delete is one transaction. Placement is power of
+  two choices over the router's view of chunks, confirmed by a conditional reservation in
+  Postgres, with the chunk's admission as the final check. A chunk's reservation is recomputed
+  from its agents on every lease renewal, so it heals itself.
+- **Trust.** Routers authenticate callers and name them to chunks in headers backed by a shared
+  secret (`[cluster] secret_file`); chunks trust nothing else on those headers.
+- **Leases.** Chunks renew every 2 s with a 10 s TTL. Routers stop placing on and fail fast for a
+  lapsed chunk; a chunk that can't renew refuses routed calls (`503 lease_lost`).
+- **Not yet.** Snapshots in object storage, restoring agents after a lost chunk, the route feed
+  for edges, plugins, and the `ChunkPool` controller are parts 2 and 3 of RFC-0004.
+

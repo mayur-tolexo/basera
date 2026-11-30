@@ -11,3 +11,4 @@ poc/wasm-tier0/assets/
 # The hosted sandbox tool catalogue is not vendored yet (ADR-003).
 docs/schema/sandbox-mcp-schema.json
 /dist/bin/
+deploy/compose/secrets/

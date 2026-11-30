@@ -9,6 +9,8 @@ mod commands;
 #[cfg(unix)]
 mod mcp;
 #[cfg(unix)]
+mod router;
+#[cfg(unix)]
 mod up;
 
 use basera_platform::{HostReport, ProbeStatus};
@@ -59,6 +61,8 @@ pub enum Command {
         #[arg(long)]
         allow_without_cgroup: bool,
     },
+    /// Run a cluster router: places agents on chunks and forwards their calls.
+    Router(Box<RouterArgs>),
     /// Report what this host supports: kernel, Landlock ABI, seccomp, cgroups, namespaces, runsc, KVM.
     Doctor {
         /// Print the report as JSON.
@@ -201,6 +205,33 @@ pub enum Command {
     },
 }
 
+#[derive(Debug, clap::Args)]
+pub struct RouterArgs {
+    /// File holding the cluster store's Postgres DSN.
+    #[arg(long, env = "BASERA_ROUTER_STORE_DSN_FILE")]
+    pub store_dsn_file: PathBuf,
+    /// File holding the secret chunks trust.
+    #[arg(long, env = "BASERA_ROUTER_CLUSTER_SECRET_FILE")]
+    pub cluster_secret_file: PathBuf,
+    /// Where the router serves the Basera API.
+    #[arg(long, default_value = "0.0.0.0:7878", env = "BASERA_ROUTER_LISTEN")]
+    pub listen: String,
+    /// Seconds between reads of the chunk list.
+    #[arg(long, default_value_t = 2)]
+    pub refresh: u64,
+    /// What an agent without resources is placed as.
+    #[arg(long, default_value = "250m")]
+    pub default_cpu: String,
+    #[arg(long, default_value = "256Mi")]
+    pub default_memory: String,
+    /// A token to register as a platform admin, as `api.admin_token_file` does on a daemon.
+    #[arg(long, env = "BASERA_ROUTER_ADMIN_TOKEN_FILE")]
+    pub admin_token_file: Option<PathBuf>,
+    /// The admin token's tenant.
+    #[arg(long, default_value = "admin")]
+    pub admin_tenant: String,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum TokenAction {
     /// Create a token; it is printed once and never shown again.
@@ -282,6 +313,7 @@ async fn dispatch(
         None => client::Client::new(socket.clone()),
     };
     match cmd {
+        Command::Router(args) => router::run(*args).await.map(|_| 0),
         Command::Up {
             tenant,
             allow_without_cgroup,
