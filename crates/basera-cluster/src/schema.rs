@@ -132,4 +132,18 @@ end $$;
 create trigger agents_events after insert or update or delete on agents
   for each row execute function basera_agent_event();
 "#,
+    // Pool sizing, set by admins: the controller keeps `headroom` empty chunks between min and
+    // max. A draining chunk takes no placements while its removal is under way.
+    r#"
+create table pool_scaling (
+  pool_id text primary key references pools(id) on delete cascade,
+  min_chunks int not null,
+  max_chunks int not null,
+  headroom int not null,
+  scaler jsonb not null,
+  -- 'flag' rows follow the routers' --pool-scale flags; 'api' rows are left alone by them.
+  source text not null default 'api'
+);
+alter table chunks add column draining_since timestamptz;
+"#,
 ];

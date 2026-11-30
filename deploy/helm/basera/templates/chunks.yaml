@@ -9,7 +9,15 @@ metadata:
     app.kubernetes.io/component: chunk
     basera.dev/pool: {{ include "basera.poolName" . | quote }}
 spec:
+  {{- $scaled := or (and (eq .Values.mode "pool") .Values.pool.scaling.enabled) (and (eq .Values.mode "cluster") .Values.cluster.quickstartPool.scaling.enabled) }}
+  {{- $live := lookup "apps/v1" "Deployment" .Release.Namespace (printf "%s-chunk" (include "basera.fullname" .)) }}
+  {{- if and $scaled $live }}
+  # The routers own the count once scaling is on: keep what is running, so an upgrade (or
+  # turning scaling on) never shrinks the pool.
+  replicas: {{ $live.spec.replicas }}
+  {{- else }}
   replicas: {{ .Values.chunk.replicas }}
+  {{- end }}
   selector:
     matchLabels: {{- include "basera.selector" . | nindent 6 }}
       app.kubernetes.io/component: chunk

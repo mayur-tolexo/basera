@@ -73,6 +73,8 @@ containers:
     readinessProbe:
       exec: {command: ["basera", "api-resources"]}
       periodSeconds: 5
+      # A busy chunk mustn't look unready: the ReplicaSet removes unready pods first.
+      timeoutSeconds: 5
     livenessProbe:
       exec: {command: ["basera", "api-resources"]}
       initialDelaySeconds: 20

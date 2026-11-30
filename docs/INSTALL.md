@@ -394,6 +394,13 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   Each webhook needs `fail_mode` (`open` or `closed`) and takes `timeout` and `cache_ttl`.
   Tenant Quotas (`maxAgents`, `maxRunning`) hold across the whole cluster.
 
+- **Pool sizing.** `cluster.quickstartPool.scaling` (or `pool.scaling` on a pool install plus an
+  entry in the control plane's `cluster.poolScaling`) keeps `headroom` empty chunks warm between
+  `min` and `max`: creates land on a warm chunk instead of waiting for a pod, and surplus empty
+  chunks are removed. Only chunks with no agents are ever removed. Without it, scale the chunk
+  Deployment yourself or with an HPA or KEDA on the routers' metrics
+  (`basera_cluster_free_memory_bytes{pool=...}` and friends, on `metrics.port`).
+
 Outside Kubernetes, run `basera router --store-dsn-file … --cluster-secret-file … --pool …` and,
 on each machine, `baserad` with `[cluster] router`, `pool` and `secret_file` (the output of
 `basera pool-secret`); `deploy/compose/cluster.yaml` is a working example on one machine.

@@ -30,6 +30,12 @@ pub struct RouterConfig {
     pub event_retention: Duration,
     /// Admission hooks, authenticators and placement beyond the built-ins.
     pub plugins: crate::plugins::Plugins,
+    /// How often the controller resizes scaled pools.
+    pub scale_every: Duration,
+    /// The Kubernetes API, for pools a Deployment scales.
+    pub kube: Option<Arc<crate::scale::KubeApi>>,
+    /// Signs scale webhook requests (`X-Basera-Signature`).
+    pub scale_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -178,6 +184,7 @@ impl Router {
     /// Rereads chunks every `refresh`, and drops routes as the store announces agent changes.
     pub fn spawn_background(&self) {
         self.spawn_controller();
+        self.spawn_scaler();
         self.spawn_events();
         let r = self.clone();
         tokio::spawn(async move {

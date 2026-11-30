@@ -11,6 +11,21 @@ impl Router {
         self.leading_flag().load(Ordering::SeqCst)
     }
 
+    /// Resizes scaled pools, on the controller only.
+    pub(crate) fn spawn_scaler(&self) {
+        let r = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(r.config().scale_every).await;
+                if r.leading()
+                    && let Err(e) = r.scale_pools().await
+                {
+                    tracing::warn!(error = %e, "controller: could not resize pools");
+                }
+            }
+        });
+    }
+
     pub(crate) fn spawn_controller(&self) {
         let r = self.clone();
         tokio::spawn(async move {

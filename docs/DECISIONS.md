@@ -568,3 +568,32 @@ variable.
 - **Not yet.** gRPC adapters (the opt-in placement scorer and out-of-process snapshot stores),
   cluster quotas on CPU and memory.
 
+## ADR-042 Pool sizing: headroom, scalers and capacity metrics (2026-11-30)
+- **Decision.** Implements RFC-0004 seam 9 without a Kubernetes operator in Basera: a pool's
+  sizing (`minChunks`, `maxChunks`, `headroom` and a scaler) lives in the cluster store, set by
+  platform admins (`--pool-scale`, `PUT /cluster/v1/pools/<id>/scaling`, Helm), never by chunks.
+- **Controller.** The leader keeps `headroom` empty chunks per scaled pool between min and max.
+  It removes only chunks with no agent rows: each is first drained under the chunk's row lock,
+  checking for agents only once the lock is held (placement needs an active chunk, so a racing
+  placement either lands first and stops the drain, or fails over to another chunk). A scale
+  that fails undrains its chunks at once; a drain the scaler accepted but didn't carry out is
+  undone after 5 minutes. `headroom` must be at least 1 unless `max = min`, since headroom is
+  what grows a pool.
+- **Scalers.** Kubernetes: reads the chunk Deployment's live replica count, marks the drained
+  pods `controller.kubernetes.io/pod-deletion-cost: -1000`, then sets the count up or down by
+  the change, so pods the store doesn't count (starting, lost but running) are never taken as
+  spare; a pod it can't mark stops the scale. The ReplicaSet still removes unready pods before
+  marked ones, so chunks get a 5 s readiness timeout. The service account token is read on every
+  call (it rotates); without one the router runs, minus this scaler. The router's
+  ServiceAccount gets a Role in each scaled pool's namespace for that Deployment and its pods.
+  Webhook: a `ScaleRequest` (`pool`, `replicas`, `add`, `remove`), signed with
+  `--scale-webhook-secret-file`.
+- **Flags.** `--pool-scale` rows follow the flags: a flag removed stops resizing its pool; rows
+  set through the API are left alone. Turning scaling on in Helm keeps the running replica count.
+- **Metrics instead.** `--metrics-listen` exports per-pool `basera_cluster_chunks`,
+  `basera_cluster_empty_chunks` and `basera_cluster_free_{cpu_millis,memory_bytes}`, so an HPA or
+  KEDA can scale pools when the controller doesn't. They name pools (a dedicated pool carries its
+  tenant's name), so Helm serves them on their own Service, not the API's.
+- **Not yet.** Draining chunks that still hold idle agents (suspend, wait for their snapshots,
+  then remove), and a `ChunkPool` custom resource.
+

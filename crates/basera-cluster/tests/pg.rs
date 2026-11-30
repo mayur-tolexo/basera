@@ -1070,3 +1070,119 @@ async fn a_refused_placement_leaves_no_event_gap() {
         "no id was used by the refused placement"
     );
 }
+
+fn scaling(pool: &str, min: i32, max: i32, headroom: i32) -> PoolScaling {
+    PoolScaling {
+        pool: pool.into(),
+        min_chunks: min,
+        max_chunks: max,
+        headroom,
+        scaler: Scaler::Webhook {
+            url: "https://scale.example".into(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn pool_scaling_round_trips_and_validates() {
+    let Some(s) = store().await else { return };
+    s.put_scaling(&scaling("default", 1, 5, 1)).await.unwrap();
+    assert_eq!(
+        s.scalings().await.unwrap(),
+        vec![scaling("default", 1, 5, 1)]
+    );
+    let k = PoolScaling {
+        scaler: Scaler::Kubernetes {
+            namespace: "org-a".into(),
+            deployment: "org-a-basera-chunk".into(),
+        },
+        ..scaling("default", 0, 3, 1)
+    };
+    s.put_scaling(&k).await.unwrap();
+    assert_eq!(s.scalings().await.unwrap(), vec![k]);
+    assert!(
+        scaling("default", 4, 2, 0).validate().is_err(),
+        "min over max"
+    );
+    assert!(
+        scaling("default", 0, 2, 3).validate().is_err(),
+        "headroom over max"
+    );
+    assert!(
+        s.put_scaling(&scaling("nope", 0, 1, 0)).await.is_err(),
+        "unknown pool"
+    );
+    assert!(s.delete_scaling("default").await.unwrap());
+    assert!(s.scalings().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_an_empty_active_chunk_drains_and_renewal_keeps_it_draining() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("busy", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("idle", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "busy", 1).await;
+    assert_eq!(
+        s.chunk_agent_counts().await.unwrap().get("busy").copied(),
+        Some(1)
+    );
+    assert!(!s.drain_chunk("busy").await.unwrap(), "holds an agent");
+    assert!(s.drain_chunk("idle").await.unwrap());
+    assert!(!s.drain_chunk("idle").await.unwrap(), "already draining");
+    s.renew_chunk(&reg("idle", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let state = |id: &str, cs: &[ChunkRow]| cs.iter().find(|c| c.id == id).unwrap().state.clone();
+    let cs = s.chunks().await.unwrap();
+    assert_eq!(state("idle", &cs), "draining");
+    // Nothing lands on a draining chunk.
+    assert_eq!(
+        s.place(&agent("acme", "b", 1), "idle").await.unwrap(),
+        Placed::NoRoom
+    );
+    // A drain the scaler never finished goes back into service.
+    assert_eq!(s.undrain_stale(Duration::from_secs(60)).await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(s.undrain_stale(Duration::from_millis(10)).await.unwrap(), 1);
+    assert_eq!(state("idle", &s.chunks().await.unwrap()), "active");
+}
+
+#[tokio::test]
+async fn flag_scalings_follow_the_flags_and_leave_api_rows() {
+    let Some(s) = store().await else { return };
+    s.put_pool(&PoolRow {
+        id: "other".into(),
+        tenancy: Tenancy::Shared,
+        tenant: None,
+        tiers: vec![],
+    })
+    .await
+    .unwrap();
+    s.put_scaling(&scaling("other", 1, 3, 1)).await.unwrap();
+    s.sync_flag_scalings(&[scaling("default", 1, 5, 1)])
+        .await
+        .unwrap();
+    assert_eq!(s.scalings().await.unwrap().len(), 2);
+    // The flag goes away: its row does too; the API's stays.
+    s.sync_flag_scalings(&[]).await.unwrap();
+    let left = s.scalings().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].pool, "other");
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(s.drain_chunk("c1").await.unwrap());
+    s.undrain("c1").await.unwrap();
+    let c1 = s
+        .chunks()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == "c1")
+        .unwrap();
+    assert_eq!(c1.state, "active");
+}

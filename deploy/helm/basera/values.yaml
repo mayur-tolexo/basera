@@ -31,6 +31,17 @@ cluster:
   quickstartPool:
     enabled: true
     name: shared
+    # Keep `headroom` empty chunks warm between min and max (the controller scales the chunk
+    # Deployment, removing only empty chunks). Off: chunk.replicas, fixed.
+    scaling:
+      enabled: false
+      min: 1
+      max: 5
+      headroom: 1
+  # Sizing for other pools, as router flags: "<pool>=kubernetes:<namespace>/<deployment>,min=1,max=10,headroom=1"
+  # (install that pool with pool.scaling.enabled so the routers may scale it) or
+  # "<pool>=webhook:<url>,...". Pool sizing can also be set through /cluster/v1/pools/<id>/scaling.
+  poolScaling: []
   # What an agent without resources counts as.
   defaultCpu: 250m
   defaultMemory: 256Mi
@@ -94,6 +105,11 @@ pool:
   routerNamespace: ""   # where the routers run; only they may reach the chunks
   # A Secret with key "secret": `basera pool-secret <name>` run against the router key.
   secretName: ""
+  # Let the routers scale this pool's chunk Deployment (a Role in this namespace for their
+  # ServiceAccount). Name the pool in the control plane's cluster.poolScaling.
+  scaling:
+    enabled: false
+    routerServiceAccount: basera-router   # <control-plane release>-router
   # The tenant's hard limit on this namespace, as a ResourceQuota (e.g. {requests.cpu: "32",
   # requests.memory: 128Gi}). Empty: none.
   quota: {}
@@ -104,6 +120,7 @@ postgres:
   bundled: false
   image: postgres:17
   storage: 10Gi
+  storageClassName: ""    # the cluster's default when empty
   external:
     dsnSecretName: ""
 
