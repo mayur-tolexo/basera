@@ -40,18 +40,31 @@ async fn dead_chunk_gets_nothing_new_and_fails_fast() {
     let Some(h) = common::harness_full(
         &[("c1", 8, "default"), ("c2", 8, "default")],
         &[],
-        Duration::from_millis(500),
+        Duration::from_secs(30),
         |c| c.lost_after = Duration::from_secs(60),
     )
     .await
     else {
         return;
     };
-    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+    let created = h
+        .put("acme", "a", json!({"spec": {"state": "Running"}}))
         .await;
+    assert_eq!(created.status(), 201);
     let dead = h.where_is("acme", "a").await;
+    // Its lease ends now, not after a short TTL a slow runner could also outlive for the others.
     h.stop_renewing(&dead);
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    // Twice, a pause apart: a renewal already in flight can't bring the lease back.
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        h.store
+            .exec_for_tests(
+                "update chunks set lease_until = now() - interval '1 second' where id = $1",
+                &[&dead],
+            )
+            .await
+            .unwrap();
+    }
     h.router.refresh_chunks().await.unwrap();
     let t = std::time::Instant::now();
     let r = h.call("acme", "a", "exec").await;

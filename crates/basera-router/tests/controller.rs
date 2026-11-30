@@ -16,9 +16,7 @@ async fn wait_phase(h: &common::Harness, name: &str, want: Phase) {
 
 #[tokio::test]
 async fn a_lost_chunks_agents_wake_elsewhere() {
-    let Some(h) =
-        common::harness_with_ttl(&[("c1", 4), ("c2", 4)], Duration::from_millis(500)).await
-    else {
+    let Some(h) = common::harness(&[("c1", 4), ("c2", 4)]).await else {
         return;
     };
     assert_eq!(
@@ -29,7 +27,7 @@ async fn a_lost_chunks_agents_wake_elsewhere() {
     );
     common::record(&h.store, "acme", "a", 1).await;
     let lost = h.where_is("acme", "a").await;
-    h.chunk(&lost).stop();
+    end_lease(&h, &lost).await;
     // No one marks it by hand: the controller notices the lapsed lease.
     wait_phase(&h, "a", Phase::Suspended).await;
     h.router.refresh_chunks().await.unwrap();
@@ -44,9 +42,7 @@ async fn a_lost_chunks_agents_wake_elsewhere() {
 
 #[tokio::test]
 async fn agents_without_a_snapshot_fail_visibly() {
-    let Some(h) =
-        common::harness_with_ttl(&[("c1", 4), ("c2", 4)], Duration::from_millis(500)).await
-    else {
+    let Some(h) = common::harness(&[("c1", 4), ("c2", 4)]).await else {
         return;
     };
     assert_eq!(
@@ -56,7 +52,7 @@ async fn agents_without_a_snapshot_fail_visibly() {
         201
     );
     let lost = h.where_is("acme", "a").await;
-    h.chunk(&lost).stop();
+    end_lease(&h, &lost).await;
     wait_phase(&h, "a", Phase::Failed).await;
     let resp = h.call("acme", "a", "exec").await;
     assert_eq!(resp.status(), 409);
@@ -159,4 +155,20 @@ async fn a_half_done_wake_is_abandoned_not_run() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("the stale start was not settled");
+}
+
+/// The chunk stops and its lease ends now; the others keep theirs, however slow the runner.
+async fn end_lease(h: &common::Harness, chunk: &str) {
+    h.chunk(chunk).stop();
+    // Twice, a pause apart: a renewal already in flight can't bring the lease back.
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        h.store
+            .exec_for_tests(
+                "update chunks set lease_until = now() - interval '1 second' where id = $1",
+                &[&chunk],
+            )
+            .await
+            .unwrap();
+    }
 }
