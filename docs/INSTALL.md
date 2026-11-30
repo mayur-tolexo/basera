@@ -385,6 +385,15 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   routing and waking as API calls; that tenant needs a pool and the AgentClasses its agents
   use. Like a daemon's gateway listener it checks no credentials.
 
+- **Plugins** (`cluster.plugins`, a TOML file). `[placement] strategy = "pack"` fills chunks
+  one at a time instead of spreading agents; agents and classes can set
+  `placement.selector` to land only on chunks with those labels. `[[auth.oidc]]` accepts JWTs
+  from your identity provider (`issuer`, `audience`, `jwks_url`, `tenant_claim`, and
+  `admin_claim`/`admin_value` for platform admins); `[[auth.webhook]]` asks your service to
+  verify other tokens. `[[admission.webhook]]` lets billing or policy refuse creates and starts.
+  Each webhook needs `fail_mode` (`open` or `closed`) and takes `timeout` and `cache_ttl`.
+  Tenant Quotas (`maxAgents`, `maxRunning`) hold across the whole cluster.
+
 Outside Kubernetes, run `basera router --store-dsn-file … --cluster-secret-file … --pool …` and,
 on each machine, `baserad` with `[cluster] router`, `pool` and `secret_file` (the output of
 `basera pool-secret`); `deploy/compose/cluster.yaml` is a working example on one machine.

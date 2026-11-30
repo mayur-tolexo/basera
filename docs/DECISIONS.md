@@ -540,3 +540,31 @@ variable.
 - **Not yet.** gRPC sinks and admission, placement and authenticator plugins (part 3b); the
   `ChunkPool` controller and headroom (part 3c).
 
+## ADR-041 Authenticator, admission and placement plugins (2026-11-30)
+- **Decision.** Implements RFC-0004 extension seams 1, 3 and 5, loaded from one router file
+  (`basera router --plugins`, Helm `cluster.plugins`).
+- **Authenticators.** Basera tokens stay built in; other tokens go through a chain: OIDC/JWT
+  (verified locally against the issuer's JWKS, RSA and EC keys only, issuer, audience and expiry
+  checked, tenant from a claim, platform admin by a claim value, keys refetched on an unknown id
+  at most once a second) and HTTP verify webhooks (`TokenReview`). Successes are cached by token
+  hash, never past the credential's expiry; an outage keeps serving callers verified in the last
+  10 minutes, but never a token refused since. An issuer only sees tokens that name it, so
+  several issuers and a webhook share the chain.
+- **Admission.** On create and on every start (created running, resumed, woken), the router
+  enforces each tenant's Quota (`maxAgents`, `maxRunning`) across the cluster, then asks each
+  admission webhook (`AdmissionReview`) configured for that action; a create that runs at once
+  also asks the hooks that judge starts. A denial is 403 `admission_denied` and leaves nothing
+  behind. The cluster quota is checked before placement, not in its transaction: requests that
+  race can pass it together (each chunk still enforces its own share). Only platform admins set
+  or delete Quotas.
+- **Hooks.** Every webhook must name its timeout, fail mode (`open` or `closed`) and cache TTL
+  (at least 1 s for verify webhooks, so authentication answers from cache), speaks
+  `basera.dev/v1`, and answers in another version count as failures.
+- **Placement.** The tenant's pools filter first, always; then the label selector
+  (`spec.placement.selector`, or the class's); then `spread` (power of two choices, the default)
+  or `pack` (fullest chunk that fits first, so the rest can be scaled away).
+- **Schema.** AgentSpec and AgentClassSpec gain `placement`; AgentClassSpec gains `wakeOnCall`,
+  which chunks refused before (ADR-038 documented it, but a real chunk rejected the class).
+- **Not yet.** gRPC adapters (the opt-in placement scorer and out-of-process snapshot stores),
+  cluster quotas on CPU and memory.
+

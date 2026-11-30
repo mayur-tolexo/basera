@@ -34,6 +34,15 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn chunks(&self) -> Result<Vec<ChunkRow>, StoreError>;
     async fn agent(&self, tenant: &str, name: &str) -> Result<Option<AgentRow>, StoreError>;
     async fn agents(&self, tenant: &str) -> Result<Vec<AgentRow>, StoreError>;
+    /// How many agents a tenant has, and how many hold room (starting, running or paused).
+    async fn tenant_counts(&self, tenant: &str) -> Result<(i64, i64), StoreError>;
+    /// One shared object, unless deleted.
+    async fn shared_object(
+        &self,
+        kind: &str,
+        tenant: &str,
+        name: &str,
+    ) -> Result<Option<SharedObject>, StoreError>;
     /// Every Running agent with a chunk, in every tenant: the route feed's snapshot.
     async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError>;
     /// Creates the agent on `chunk_id` and reserves its room there, in one transaction.

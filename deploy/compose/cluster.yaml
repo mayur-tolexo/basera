@@ -69,12 +69,14 @@ services:
       - --event-webhook-secret-file=/etc/basera/secrets/hook-secret
       - --gateway-listen=0.0.0.0:44772
       - --gateway-tenant=default
+      - --plugins=/etc/basera/plugins.toml
     depends_on:
       postgres: {condition: service_healthy}
       s3: {condition: service_started}
     ports: ["127.0.0.1:7878:7878", "127.0.0.1:44772:44772"]
     volumes:
       - ./secrets:/etc/basera/secrets:ro
+      - ./plugins.toml:/etc/basera/plugins.toml:ro
       - ../../scripts:/scripts:ro
 
   shared-1:

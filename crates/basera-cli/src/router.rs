@@ -101,6 +101,11 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
         .map(|p| basera_router::pools::parse_pool_flag(p).map_err(anyhow::Error::msg))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let snapshots = snapshots(&a, &secret)?;
+    let plugins = match &a.plugins {
+        Some(f) => basera_router::plugins::Plugins::load(&read(f)?)
+            .map_err(|e| anyhow::anyhow!("--plugins {}: {e}", f.display()))?,
+        None => basera_router::plugins::Plugins::default(),
+    };
     let hook_secret = a
         .event_webhook_secret_file
         .as_deref()
@@ -151,6 +156,7 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             stale_start_after: Duration::from_secs(600),
             event_sinks: sinks,
             event_retention: Duration::from_secs(7 * 86400),
+            plugins,
         },
     )
     .await?;

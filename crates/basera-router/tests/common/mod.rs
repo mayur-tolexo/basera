@@ -43,6 +43,7 @@ pub fn config() -> RouterConfig {
         stale_start_after: Duration::from_secs(2),
         event_sinks: vec![],
         event_retention: Duration::from_secs(7 * 86400),
+        plugins: basera_router::plugins::Plugins::default(),
         refresh: Duration::from_secs(60),
         default_need: Need {
             cpu_millis: 250,
@@ -623,6 +624,17 @@ impl ClusterStore for ToggleStore {
         p: &str,
     ) -> Result<Option<AgentRow>, StoreError> {
         fwd!(self, self.inner.want_snapshot(f, p))
+    }
+    async fn tenant_counts(&self, t: &str) -> Result<(i64, i64), StoreError> {
+        fwd!(self, self.inner.tenant_counts(t))
+    }
+    async fn shared_object(
+        &self,
+        k: &str,
+        t: &str,
+        n: &str,
+    ) -> Result<Option<SharedObject>, StoreError> {
+        fwd!(self, self.inner.shared_object(k, t, n))
     }
     async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError> {
         fwd!(self, self.inner.running_agents())

@@ -1474,3 +1474,19 @@ async fn a_returning_chunk_drops_agents_it_no_longer_holds() {
         .await;
     assert_eq!(dropped, 0);
 }
+
+#[tokio::test]
+async fn chunks_accept_cluster_fields_on_classes_and_agents() {
+    let e = env().await;
+    let class = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass",
+        "metadata": {"name": "sleepy"},
+        "spec": {"runtimeClass": "fake", "wakeOnCall": false,
+                 "placement": {"selector": {"accel": "gpu"}}}});
+    let (code, body) = put(&e, "/apis/basera.dev/v1alpha1/agentclasses/sleepy", class).await;
+    assert!(code.is_success(), "{code} {body}");
+    let agent = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent",
+        "metadata": {"name": "p"},
+        "spec": {"class": "sleepy", "placement": {"selector": {"accel": "gpu"}}}});
+    let (code, body) = put(&e, &format!("{A}/p"), agent).await;
+    assert!(code.is_success(), "{code} {body}");
+}

@@ -1,7 +1,6 @@
 //! The router's HTTP API: the Basera API, spread over chunks.
 
 use crate::forward;
-use crate::place::candidates;
 use crate::state::{AgentRoute, Principal, Router};
 use axum::body::Bytes;
 use axum::extract::{Path, Request, State};
@@ -181,7 +180,11 @@ fn need_of(r: &Router, v: &Value, class: Option<&Value>) -> Need {
 }
 
 /// The agent's AgentClass as stored by routers, preferring the caller's tenant's.
-async fn class_of(r: &Router, tenant: &str, v: &Value) -> Result<Option<Value>, StoreError> {
+pub(crate) async fn class_of(
+    r: &Router,
+    tenant: &str,
+    v: &Value,
+) -> Result<Option<Value>, StoreError> {
     let name = v["spec"]["class"].as_str().unwrap_or("default");
     let all = r.store().shared().await?;
     let mut found = all
@@ -235,7 +238,18 @@ async fn put_agent(
     let path = format!("{AGENTS}/{name}");
     match r.route(&p.tenant, &name).await {
         Ok(Some(_)) => update(&r, &p, &name, &v, need, &headers).await,
-        Ok(None) => create(&r, &p, &name, &v, need, &path, &headers).await,
+        // No route: a new agent, or one with no chunk (its chunk was lost).
+        Ok(None) => match r.store().agent(&p.tenant, &name).await {
+            // Its chunk was lost: an update, not a create (nor counted as one).
+            Ok(Some(row)) if row.chunk_id.is_none() => {
+                update(&r, &p, &name, &v, need, &headers).await
+            }
+            Ok(_) => {
+                let selector = crate::place::selector_of(&v["spec"], class.as_ref());
+                create(&r, &p, &name, &v, need, selector, &path, &headers).await
+            }
+            Err(e) => store_error(e),
+        },
         Err(e) => store_error(e),
     }
 }
@@ -247,9 +261,20 @@ async fn create(
     name: &str,
     v: &Value,
     need: Need,
+    selector: std::collections::BTreeMap<String, String>,
     path: &str,
     headers: &HeaderMap,
 ) -> Response {
+    let req = crate::plugins::request(
+        crate::plugins::Action::Create,
+        &p.tenant,
+        name,
+        &v["spec"],
+        need,
+    );
+    if let Err(resp) = r.admit(&req).await {
+        return resp;
+    }
     let pools = r.pools_for(&p.tenant);
     if pools.is_empty() {
         return error(
@@ -267,9 +292,18 @@ async fn create(
         need,
     };
     let mut rng = seed();
-    let list = candidates(&r.chunks(), &pools, &need, chrono::Utc::now(), &mut |n| {
-        next(&mut rng) % n
-    });
+    let placement = crate::place::PlacementRequest {
+        pools,
+        need,
+        selector,
+    };
+    let list = crate::place::place(
+        r.config().plugins.placement,
+        &placement,
+        &r.chunks(),
+        chrono::Utc::now(),
+        &mut |n| next(&mut rng) % n,
+    );
     for chunk_id in list {
         let Some(chunk) = r.chunk(&chunk_id) else {
             continue;
@@ -383,6 +417,18 @@ async fn update(
     };
     let to = phase_after(v);
     let resuming = row.phase == Phase::Suspended && to != Phase::Suspended;
+    if resuming {
+        let req = crate::plugins::request(
+            crate::plugins::Action::Start,
+            &p.tenant,
+            name,
+            &v["spec"],
+            need,
+        );
+        if let Err(resp) = r.admit(&req).await {
+            return resp;
+        }
+    }
     // The row, not a cached route, says where the agent lives.
     let live = row
         .chunk_id
@@ -405,6 +451,17 @@ async fn update(
         };
     }
     let Some(chunk) = live else {
+        // Asleep with no chunk (its chunk was lost) and staying asleep: only the spec changes.
+        if row.chunk_id.is_none() && row.phase == Phase::Suspended {
+            return match r
+                .store()
+                .update_spec(&p.tenant, name, &v["spec"], need)
+                .await
+            {
+                Ok(()) => Json(v.clone()).into_response(),
+                Err(e) => store_error(e),
+            };
+        }
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "chunk_unavailable",
@@ -845,6 +902,14 @@ async fn wake_for_call(r: &Router, p: &Principal, name: &str) -> Result<AgentRou
             format!("agent {name} is suspended and its class does not wake on calls"),
         ));
     }
+    let req = crate::plugins::request(
+        crate::plugins::Action::Start,
+        &p.tenant,
+        name,
+        &row.spec,
+        row.need,
+    );
+    r.admit(&req).await?;
     crate::wake::move_and_start(r, p, row, None, &HeaderMap::new())
         .await
         .map(|(route, _)| route)

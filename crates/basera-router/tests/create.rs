@@ -115,3 +115,43 @@ async fn unauthenticated_is_401() {
     let r = h.put_with("bsr_nope_x", "a", json!({"spec": {}})).await;
     assert_eq!(r.status(), 401);
 }
+
+#[tokio::test]
+async fn pack_puts_agents_on_one_chunk_until_it_is_full() {
+    let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| {
+        c.plugins.placement = basera_router::place::Strategy::Pack;
+    })
+    .await
+    else {
+        return;
+    };
+    let mut on = vec![];
+    for i in 0..3 {
+        let r = h
+            .put(
+                "acme",
+                &format!("p{i}"),
+                json!({"spec": {"state": "Running", "resources": {"memory": "1Gi"}}}),
+            )
+            .await;
+        assert_eq!(r.status(), 201);
+        on.push(h.where_is("acme", &format!("p{i}")).await);
+    }
+    assert!(on.iter().all(|c| *c == on[0]), "{on:?}");
+}
+
+#[tokio::test]
+async fn a_selector_no_chunk_matches_is_507() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    let r = h
+        .put(
+            "acme",
+            "g",
+            json!({"spec": {"state": "Running", "placement": {"selector": {"accel": "gpu"}}}}),
+        )
+        .await;
+    assert_eq!(r.status(), 507);
+    assert_eq!(h.store_agents("acme").await, 0);
+}

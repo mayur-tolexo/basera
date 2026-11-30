@@ -1,0 +1,10 @@
+# Plugins for the compose cluster: an admission webhook (the e2e's receiver).
+[placement]
+strategy = "spread"
+
+[[admission.webhook]]
+url = "http://hooks:8080/admit"
+timeout = "2s"
+fail_mode = "closed"
+cache_ttl = "0s"
+actions = ["create"]
