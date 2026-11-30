@@ -1186,3 +1186,46 @@ async fn flag_scalings_follow_the_flags_and_leave_api_rows() {
         .unwrap();
     assert_eq!(c1.state, "active");
 }
+
+#[tokio::test]
+async fn renewal_keeps_a_reservation_committed_while_it_waited() {
+    let Some(s) = store().await else {
+        return;
+    };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    // A create mid-transaction: its agent is inserted and it holds the chunk row.
+    let dsn = std::env::var("BASERA_TEST_PG").unwrap();
+    let (mut raw, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let tx = raw.transaction().await.unwrap();
+    tx.execute(
+        "insert into agents (tenant, name, uid, spec, phase, chunk_id, cpu_millis, memory_bytes, pool_id)
+         values ('acme', 'a', 'u1', '{}', 'Starting', 'c1', 500, $1, 'default')",
+        &[&(1i64 << 30)],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "update chunks set res_cpu_millis = res_cpu_millis + 500,
+           res_memory_bytes = res_memory_bytes + $1 where id = 'c1'",
+        &[&(1i64 << 30)],
+    )
+    .await
+    .unwrap();
+    // The renewal starts now and waits for the chunk row.
+    let renew = {
+        let s = &*s;
+        async move { s.renew_chunk(&reg("c1", 8), Duration::from_secs(10)).await }
+    };
+    let commit = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tx.commit().await.unwrap();
+    };
+    let (r, ()) = tokio::join!(renew, commit);
+    r.unwrap();
+    assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 1 << 30);
+}

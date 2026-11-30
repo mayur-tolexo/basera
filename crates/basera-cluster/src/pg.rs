@@ -250,23 +250,19 @@ impl ClusterStore for PgStore {
         c: &ChunkRegistration,
         ttl: Duration,
     ) -> Result<Vec<Assignment>, StoreError> {
-        let client = self.client().await?;
-        let sql = format!(
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(db)?;
+        let sql =
             "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until)
              values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))
              on conflict (id) do update set endpoint = excluded.endpoint,
                labels = excluded.labels, cap_cpu_millis = excluded.cap_cpu_millis,
                cap_memory_bytes = excluded.cap_memory_bytes, cpu_overcommit = excluded.cpu_overcommit,
                lease_until = excluded.lease_until,
-               state = case when chunks.state in ('lost', 'draining') then chunks.state else 'active' end,
-               res_cpu_millis = (select coalesce(sum(cpu_millis), 0)::bigint from agents
-                                 where chunk_id = $1 and phase in {HOLDING}),
-               res_memory_bytes = (select coalesce(sum(memory_bytes), 0)::bigint from agents
-                                   where chunk_id = $1 and phase in {HOLDING})
-             where chunks.pool = excluded.pool"
-        );
-        let st = client.prepare_cached(&sql).await.map_err(db)?;
-        let n = client
+               state = case when chunks.state in ('lost', 'draining') then chunks.state else 'active' end
+             where chunks.pool = excluded.pool";
+        let st = tx.prepare_cached(sql).await.map_err(db)?;
+        let n = tx
             .execute(
                 &st,
                 &[
@@ -288,13 +284,24 @@ impl ClusterStore for PgStore {
                 c.id
             )));
         }
-        let st = client
+        // A statement of its own, after the row lock: it sees every reservation committed while
+        // the upsert waited, which one statement's earlier snapshot would overwrite.
+        let sql = format!(
+            "update chunks set
+               res_cpu_millis = (select coalesce(sum(cpu_millis), 0)::bigint from agents
+                                 where chunk_id = $1 and phase in {HOLDING}),
+               res_memory_bytes = (select coalesce(sum(memory_bytes), 0)::bigint from agents
+                                   where chunk_id = $1 and phase in {HOLDING})
+             where id = $1"
+        );
+        tx.execute(&sql, &[&c.id]).await.map_err(db)?;
+        let st = tx
             .prepare_cached(
                 "select tenant, name, uid, epoch from agents where chunk_id = $1 order by tenant, name",
             )
             .await
             .map_err(db)?;
-        client
+        let rows = tx
             .query(&st, &[&c.id])
             .await
             .map_err(db)?
@@ -307,7 +314,9 @@ impl ClusterStore for PgStore {
                     epoch: r.try_get("epoch").map_err(db)?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        tx.commit().await.map_err(db)?;
+        Ok(rows)
     }
 
     async fn chunks(&self) -> Result<Vec<ChunkRow>, StoreError> {
