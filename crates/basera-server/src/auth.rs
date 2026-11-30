@@ -106,11 +106,18 @@ pub async fn bearer(
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    // X-Basera-Token is for callers behind a proxy that uses Authorization itself, such as a
+    // Kubernetes API server's service proxy.
     let token = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
+        .or_else(|| {
+            req.headers()
+                .get("x-basera-token")
+                .and_then(|v| v.to_str().ok())
+        })
         .map(str::to_owned);
     let Some(token) = token else {
         return unauthorized("missing bearer token");

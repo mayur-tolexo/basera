@@ -165,6 +165,7 @@ impl Isolator for Fake {
 
 struct Env {
     app: Router,
+    mgr: Arc<AgentManager>,
     fake: Arc<Fake>,
     store: Arc<Store>,
     state: tempfile::TempDir,
@@ -202,9 +203,11 @@ async fn env_with_sync(fake: Fake, principal: Principal, idle: Duration, sync: J
         },
     );
     mgr.run_background();
+    let mgr_handle = mgr.clone();
     let app = routes_with_agents(store.clone(), principal, Some(mgr)).unwrap();
     let e = Env {
         app,
+        mgr: mgr_handle,
         fake,
         store,
         state,
@@ -471,6 +474,55 @@ fn restart_backoff_doubles_to_five_minutes() {
     assert_eq!(b(1), Duration::from_secs(2));
     assert_eq!(b(5), Duration::from_secs(32));
     assert_eq!(b(30), Duration::from_secs(300));
+}
+
+#[tokio::test]
+async fn a_trusted_gateway_runs_tools_in_the_daemon_protocol() {
+    let e = env().await;
+    agent(&e, "sb-1", json!({"class": "default"})).await;
+    let gw = crate::gateway::router(
+        e.mgr.clone(),
+        crate::gateway::GatewayConfig {
+            tenant: "me".into(),
+            agent_header: "x-sandbox-id".into(),
+        },
+    );
+    let send = |headers: Vec<(&'static str, &'static str)>, body: Value| {
+        let gw = gw.clone();
+        async move {
+            let mut req = Request::builder().method("POST").uri("/v1/tools/call");
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let resp = gw
+                .oneshot(req.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+        }
+    };
+    let (code, out) = send(
+        vec![("x-sandbox-id", "SB-1"), ("x-protocol-version", "1")],
+        json!({"tool": "exec", "args": {"program": "echo", "args": ["hi"]}}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["result"]["stdout"], "hi\n");
+    let (code, out) = send(
+        vec![("x-sandbox-id", "nope")],
+        json!({"tool": "exec", "args": {"program": "echo"}}),
+    )
+    .await;
+    assert_eq!(
+        (code, out["reason_code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("not_found"))
+    );
+    let (code, _) = send(vec![], json!({"tool": "exec", "args": {}})).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "no agent header, no call");
 }
 
 #[tokio::test]

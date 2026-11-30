@@ -32,6 +32,14 @@ api:
   # token and keeps it across upgrades.
   adminTokenSecretName: ""
 
+# A listener for a trusted gateway in front of Basera (sandbox-daemon tool protocol, the agent
+# named in a header). It checks no credentials: allow only the gateway to reach this port.
+gateway:
+  enabled: false
+  port: 44772
+  tenant: gateway
+  agentHeader: x-sandbox-id
+
 metrics:
   enabled: true
   port: 9464
