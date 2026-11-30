@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Bas waking up in 0.05 ms"><title>Bas waking up in 0.05 ms</title><defs>
+<radialGradient id="basBody" cx="0.38" cy="0.3" r="0.8"><stop offset="0" stop-color="#ddd6ff"/><stop offset="0.55" stop-color="#a99cf8"/><stop offset="1" stop-color="#7a6de8"/></radialGradient>
+<linearGradient id="basBox" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6ff0c6"/><stop offset="1" stop-color="#14a88f"/></linearGradient>
+<linearGradient id="basRim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0d5f55"/><stop offset="1" stop-color="#0a3f3a"/></linearGradient>
+<radialGradient id="basGlow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#7cf0c8" stop-opacity="0.5"/><stop offset="1" stop-color="#7cf0c8" stop-opacity="0"/></radialGradient>
+<linearGradient id="basWing" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9c90f5"/><stop offset="1" stop-color="#6a5ed9"/></linearGradient>
+</defs><ellipse cx="128" cy="222" rx="96" ry="22" fill="url(#basGlow)"/>
+<path d="M50 150 L206 150 L196 136 L60 136 Z" fill="url(#basRim)"/>
+<circle cx="128" cy="118" r="64" fill="url(#basBody)"/>
+<path d="M124 56 C 116 40, 130 30, 138 38 C 144 44, 136 52, 130 48" fill="none" stroke="#8f84f2" stroke-width="6" stroke-linecap="round"/>
+<ellipse cx="128" cy="150" rx="40" ry="22" fill="#efeaff" opacity="0.9"/>
+<ellipse cx="106" cy="118" rx="12" ry="14" fill="#221c4d"/>
+<circle cx="102" cy="112" r="5" fill="#fff"/><circle cx="110" cy="124" r="2.2" fill="#fff"/><path d="M140 121 Q150 128 160 121" fill="none" stroke="#2a2357" stroke-width="5" stroke-linecap="round"/>
+<ellipse cx="88" cy="138" rx="11" ry="7" fill="#ff8fb1" opacity="0.65"/>
+<ellipse cx="168" cy="138" rx="11" ry="7" fill="#ff8fb1" opacity="0.65"/>
+<path d="M120 133 Q128 128 136 133 Q128 144 120 133 Z" fill="#f3b23a"/>
+
+<rect x="48" y="148" width="160" height="78" rx="18" fill="url(#basBox)"/>
+<rect x="48" y="148" width="160" height="78" rx="18" fill="none" stroke="#c8fff0" stroke-opacity="0.55" stroke-width="2"/>
+<rect x="60" y="154" width="136" height="6" rx="3" fill="#ffffff" opacity="0.35"/>
+<path d="M98 178 L112 188 L98 198" fill="none" stroke="#0a3f3a" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M122 199 L150 199" stroke="#0a3f3a" stroke-width="7" stroke-linecap="round"/>
+<ellipse cx="78" cy="156" rx="17" ry="12" fill="url(#basWing)" transform="rotate(-20 78 156)"/>
+<ellipse cx="178" cy="156" rx="17" ry="12" fill="url(#basWing)" transform="rotate(20 178 156)"/>
+<g fill="#f3c25a"><path d="M196 54 l4 10 l10 4 l-10 4 l-4 10 l-4 -10 l-10 -4 l10 -4 Z"/>
+<path d="M62 70 l3 7 l7 3 l-7 3 l-3 7 l-3 -7 l-7 -3 l7 -3 Z"/></g>
+<text x="170" y="40" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="16" font-weight="800" fill="#f3c25a">0.05 ms</text></svg>
