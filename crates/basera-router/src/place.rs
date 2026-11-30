@@ -22,16 +22,19 @@ fn load(c: &ChunkView) -> f64 {
     cpu.max(mem)
 }
 
-/// Chunk ids to try, best first: the less loaded of two random fits, the other, then every
-/// remaining fit by load. `pick(n)` returns an index in `0..n`.
+/// Chunk ids to try, best first, among the chunks of `pools`: the less loaded of two random
+/// fits, the other, then every remaining fit by load. `pick(n)` returns an index in `0..n`.
 pub fn candidates(
     chunks: &[ChunkView],
+    pools: &[String],
     need: &Need,
     now: DateTime<Utc>,
     pick: &mut impl FnMut(usize) -> usize,
 ) -> Vec<String> {
     let mut fit: Vec<&ChunkView> = chunks
         .iter()
+        // The pool filter comes first and is never optional: it is the tenant boundary.
+        .filter(|c| pools.contains(&c.pool))
         .filter(|c| c.lease_until > now)
         .filter(|c| {
             let (cpu, mem) = free(c);
@@ -61,6 +64,7 @@ mod tests {
     fn chunk(id: &str, mem_gib: i64, used_gib: i64, live: bool) -> ChunkView {
         ChunkView {
             id: id.into(),
+            pool: "p".into(),
             endpoint: format!("{id}:1"),
             labels: serde_json::json!({}),
             capacity: ChunkCapacity {
@@ -81,6 +85,26 @@ mod tests {
         }
     }
 
+    fn p() -> Vec<String> {
+        vec!["p".into()]
+    }
+
+    #[test]
+    fn only_chunks_of_the_given_pools() {
+        let mut other = chunk("other", 64, 0, true);
+        other.pool = "q".into();
+        let cs = vec![other, chunk("mine", 4, 0, true)];
+        let need = Need {
+            cpu_millis: 100,
+            memory_bytes: 1 << 30,
+        };
+        assert_eq!(
+            candidates(&cs, &p(), &need, Utc::now(), &mut |_| 0),
+            vec!["mine"]
+        );
+        assert!(candidates(&cs, &[], &need, Utc::now(), &mut |_| 0).is_empty());
+    }
+
     #[test]
     fn two_choices_picks_the_less_loaded_and_lists_the_rest() {
         let cs = vec![
@@ -93,7 +117,7 @@ mod tests {
             memory_bytes: 1 << 30,
         };
         let mut seq = [0usize, 0].into_iter();
-        let got = candidates(&cs, &need, Utc::now(), &mut |_| seq.next().unwrap());
+        let got = candidates(&cs, &p(), &need, Utc::now(), &mut |_| seq.next().unwrap());
         assert_eq!(got, vec!["b", "a", "c"]);
     }
 
@@ -108,12 +132,15 @@ mod tests {
             cpu_millis: 100,
             memory_bytes: 1 << 30,
         };
-        assert_eq!(candidates(&cs, &need, Utc::now(), &mut |_| 0), vec!["ok"]);
+        assert_eq!(
+            candidates(&cs, &p(), &need, Utc::now(), &mut |_| 0),
+            vec!["ok"]
+        );
         let big = Need {
             cpu_millis: 100,
             memory_bytes: 8 << 30,
         };
-        assert!(candidates(&cs, &big, Utc::now(), &mut |_| 0).is_empty());
+        assert!(candidates(&cs, &p(), &big, Utc::now(), &mut |_| 0).is_empty());
     }
 
     #[test]
@@ -126,6 +153,7 @@ mod tests {
         assert!(
             candidates(
                 &[c],
+                &p(),
                 &Need {
                     cpu_millis: 1,
                     memory_bytes: 1

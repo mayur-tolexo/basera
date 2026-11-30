@@ -278,46 +278,96 @@ Kubernetes' defaults block all three, exactly as Docker's do (see the container 
   namespaces. It is not verified yet: kind can't start pods with `hostUsers: false`.
 - **gVisor:** `runsc` runs as root and always uses a privileged pod.
 
-**One daemon or a cluster.** By default the chart runs one Basera daemon. With `mode=cluster`
-it runs **chunks** (Basera daemons of a fixed size) behind stateless **routers**, with Postgres as
-the cluster store ([RFC-0004](rfcs/0004-cluster-mode.md)). Clients use the same Service and API.
+**One daemon or a cluster.** By default the chart runs one Basera daemon. A cluster
+([RFC-0004](rfcs/0004-cluster-mode.md)) is two kinds of install: `mode=cluster`, the control
+plane (stateless **routers** and Postgres), and `mode=pool`, one **pool** of **chunks** (Basera
+daemons of a fixed size) in its own namespace. Clients use the same Service and API as with one
+daemon.
 
 ```sh
-# Trying it out, with a bundled single-replica Postgres:
-helm install basera oci://ghcr.io/mayur-tolexo/charts/basera --set mode=cluster --set postgres.bundled=true
+# Trying it out: the control plane, a bundled Postgres and a quickstart shared pool, in one go.
+helm install basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --create-namespace \
+  --set mode=cluster --set postgres.bundled=true
 # Production: your Postgres, in a Secret with key "dsn":
-kubectl create secret generic basera-store --from-literal=dsn='postgres://user:pass@db:5432/basera?sslmode=require'
-helm install basera oci://ghcr.io/mayur-tolexo/charts/basera --set mode=cluster --set postgres.external.dsnSecretName=basera-store
+kubectl create secret generic basera-store -n basera \
+  --from-literal=dsn='postgres://user:pass@db:5432/basera?sslmode=require'
+helm install basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera \
+  --set mode=cluster --set postgres.external.dsnSecretName=basera-store
+# Snapshots in S3-compatible object storage (credentials go to routers only):
+kubectl create secret generic basera-s3 -n basera \
+  --from-literal=credentials=$'access_key = AKIA...\nsecret_key = ...'
+helm upgrade basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --reuse-values \
+  --set cluster.snapshots.kind=s3 --set cluster.snapshots.s3.endpoint=https://s3.us-east-1.amazonaws.com \
+  --set cluster.snapshots.s3.bucket=my-basera-snapshots --set cluster.snapshots.s3.credentialsSecretName=basera-s3
 ```
 
+A pool dedicated to one tenant, in that tenant's namespace:
+
+```sh
+# Its secret, derived from the router key; the chunks never see the key itself.
+kubectl exec -n basera deploy/basera-router -- \
+  basera pool-secret --cluster-secret-file /etc/basera/router-key/key org-a > org-a.secret
+kubectl create namespace org-a
+kubectl create secret generic basera-pool -n org-a --from-file=secret=org-a.secret
+# The routers must know the pool: add "dedicated:org-a:org-a" to cluster.pools, or
+#   curl -X PUT $BASERA_URL/cluster/v1/pools/org-a -H "authorization: Bearer $ADMIN" \
+#        -d '{"tenancy": "dedicated", "tenant": "org-a"}'
+helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
+  --set mode=pool --set pool.name=org-a --set pool.tenant=org-a --set pool.secretName=basera-pool \
+  --set pool.routerUrl=http://basera.basera.svc:7878 --set pool.routerNamespace=basera \
+  --set pool.quota.requests\.cpu=32 --set pool.quota.requests\.memory=128Gi
+```
+
+- **Pools are the tenant boundary.** A tenant's agents run only on its dedicated pool if it has
+  one, else on a shared pool its tier allows (`shared:<id>:<tier>,...`; a shared pool without
+  tiers takes everyone; `PUT /cluster/v1/tenants/<id> {"tier": ...}` sets a tenant's tier), else
+  creates are refused with 403 `no_capacity_assigned`. A full dedicated pool answers 507; it
+  never spills into a shared one. Moves and restores stay in the pool.
+- **Credentials.** Only routers hold the Postgres DSN, the object-storage credentials and the
+  router key (`<release>-router-key`). A chunk holds its pool's secret: it leases and records
+  snapshots through the routers as its pool, and moves snapshots through URLs presigned for one
+  key. A dedicated pool's chunks refuse every other tenant (403 `tenant_not_in_pool`), and a
+  NetworkPolicy lets only routers reach them.
 - **Resources the scheduler sees.** A chunk is a pod whose requests equal its limits
-  (`cluster.chunk.resources`, 4 CPU and 16 GiB by default). It offers exactly that to agents and
-  refuses a start that doesn't fit (507 `insufficient_capacity`). More capacity is
-  `kubectl scale deploy/basera-chunk --replicas=N`; the cluster autoscaler adds nodes for pending
-  chunks.
+  (`chunk.resources`, 4 CPU and 16 GiB by default). It offers exactly that to agents and refuses
+  a start that doesn't fit (507 `insufficient_capacity`). More capacity is
+  `kubectl scale deploy/<release>-chunk -n <pool namespace> --replicas=N`; the cluster autoscaler
+  adds nodes for pending chunks. `pool.quota` caps what a tenant's namespace may hold.
 - **Per-agent limits.** Every agent counts against its chunk: its `resources`, or
   `cluster.defaultCpu`/`defaultMemory`. Limits are also enforced inside the chunk on the gVisor
   runtime (`gvisor.cgroups`, on by default). A Light chunk enforces them only where its pod
   delegates a cgroup to Basera; without one it refuses agents that set `resources`, so on Light
   leave them unset and size agents with the defaults.
-- **Placement.** A router places a new agent on a chunk with room (power of two choices, the less
-  loaded wins), confirmed by one Postgres transaction, and the chunk's own admission is the final
+- **Placement.** A router places a new agent on a chunk of the tenant's pool with room (power of
+  two choices), confirmed by one Postgres transaction, and the chunk's own admission is the final
   check. Every later call goes straight to that chunk; tool calls never touch Postgres.
-- **Failure.** A chunk renews a lease every 2 s. One that misses it for 10 s gets no new agents,
-  and calls to its agents fail at once with 503 `chunk_unavailable`. A chunk that can't reach
-  Postgres stops serving routed calls itself, so it never serves an agent the cluster moved.
-- **State.** Workspaces live on the chunk's disk (`cluster.chunk.stateDir` for a node directory,
-  else an `emptyDir`). Moving agents between chunks and restoring them after a lost chunk come
-  with checkpoints in object storage, the next part of RFC-0004.
+- **Failure.** A chunk renews its lease through a router every 2 s. One that misses it for 10 s
+  gets no new agents, and calls to its agents fail at once with 503 `chunk_unavailable`. A chunk
+  that can't renew stops serving routed calls itself, so it never serves an agent the cluster
+  moved. 10 s later the controller (one router at a time, elected through Postgres) declares the
+  chunk lost. It also settles agents whose start never finished (a router died mid-way).
+- **Snapshots** (`cluster.snapshots`). After every suspend, a chunk packs the agent's workspace
+  and checkpoint (never following a symlink), asks a router for an upload URL, uploads, and asks
+  it to record the snapshot. The router records it only for the agent's current uid and epoch,
+  and deletes snapshots that no longer count. A suspend never waits for the upload; a move waits
+  for it rather than restore an older snapshot. A chunk that stops cleanly (a rollout, a drain)
+  suspends every agent and waits for the uploads first.
+- **What survives a lost chunk.** Agents with a snapshot become suspended and wake on another
+  chunk of their pool at their next call, with their files (and memory, on gVisor) as of their
+  last snapshot; work since then is lost. Agents with no snapshot become `Failed`, with the
+  reason in their status, and answer 409 `agent_failed`: delete and recreate them. A chunk that
+  comes back drops its copies of agents that moved.
+- **Moving.** Resuming an agent whose chunk is full or gone moves it to a chunk with room, using
+  its snapshot. A class with `wakeOnCall: false` keeps its lost agents asleep until resumed.
+- **State.** Workspaces live on the chunk's disk (`chunk.stateDir` for a node directory, else an
+  `emptyDir`); snapshots are what outlives the chunk.
 - **Shared kinds and tokens.** AgentClasses, policies and quotas are stored once and pushed to
-  every chunk, including chunks that join later. Tokens live in Postgres, so every router accepts
-  them; `basera token create` works through the router.
-- **Security.** Routers authenticate callers and name them to chunks with a shared secret
-  (`<release>-cluster`). A NetworkPolicy lets only routers reach a chunk's API.
+  the chunks whose pool holds their tenant, including chunks that join later. Tokens live in
+  Postgres, so every router accepts them; `basera token create` works through the router.
 
-Outside Kubernetes, run `baserad` with a `[cluster]` section on each machine and
-`basera router --store-dsn-file … --cluster-secret-file …` in front;
-`deploy/compose/cluster.yaml` is a working example on one machine.
+Outside Kubernetes, run `basera router --store-dsn-file … --cluster-secret-file … --pool …` and,
+on each machine, `baserad` with `[cluster] router`, `pool` and `secret_file` (the output of
+`basera pool-secret`); `deploy/compose/cluster.yaml` is a working example on one machine.
 
 ## Release artifacts
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Cluster mode end to end: Postgres, two real chunks and a router (deploy/compose/cluster.yaml).
+# Cluster mode end to end: Postgres, a router and two pools of real chunks
+# (deploy/compose/cluster.yaml): a shared pool of two chunks and one dedicated to tenant org-b.
 # Usage: scripts/cluster-e2e.sh            (KEEP=1 leaves the cluster running)
 set -euo pipefail
 
@@ -13,14 +14,25 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 cleanup() { [ "${KEEP:-}" = 1 ] || "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
-mkdir -p "$secrets"
+mkdir -p "$secrets/pools/shared" "$secrets/pools/org-b"
 echo "postgres://postgres:basera@postgres:5432/basera" > "$secrets/dsn"
-printf 'e2e-%s' "$(openssl rand -hex 24)" > "$secrets/cluster-secret"
+printf 'e2e-%s' "$(openssl rand -hex 24)" > "$secrets/router-key"
 printf 'bsr_e2eadmin_%s' "$(openssl rand -hex 24)" > "$secrets/admin-token"
+printf 'access_key = basera\nsecret_key = basera-secret-key\n' > "$secrets/s3-credentials"
 token=$(cat "$secrets/admin-token")
+# A pool's secret is derived from the router key, as `basera pool-secret` prints it.
+pool_secret() { printf 'basera pool v1:%s' "$1" | openssl dgst -sha256 -hmac "$(cat "$secrets/router-key")" -r | cut -d' ' -f1; }
+for p in shared org-b; do pool_secret "$p" > "$secrets/pools/$p/secret"; done
 
-echo "== starting Postgres, two chunks and a router"
-"${compose[@]}" up -d --build --wait --wait-timeout 300 >/dev/null
+echo "== starting Postgres, object storage, a router and three chunks in two pools"
+"${compose[@]}" build >/dev/null
+[ "$("${compose[@]}" run --rm --no-deps -T router basera pool-secret \
+      --cluster-secret-file /etc/basera/secrets/router-key org-b)" = "$(cat "$secrets/pools/org-b/secret")" ] \
+  || fail "basera pool-secret disagrees with the derivation"
+"${compose[@]}" up -d --wait --wait-timeout 300 >/dev/null
+for _ in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:9100/ && break; sleep 1; done
+curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user basera:basera-secret-key -X PUT http://127.0.0.1:9100/basera >/dev/null \
+  || fail "could not create the snapshot bucket"
 
 api() { # method path [json]
   local m=$1 p=$2
@@ -38,18 +50,19 @@ chunk_of() { api GET "$agents" >/dev/null; body | jq -r --arg n "$1" '.items[] |
 
 # Chunks register within a lease period; the router reads them every 2 s.
 for _ in $(seq 1 30); do
-  [ "$(api GET /capacity)" = 200 ] && [ "$(body | jq '.chunks | length')" = 2 ] && break
+  [ "$(api GET /capacity)" = 200 ] && [ "$(body | jq '.chunks | length')" = 3 ] && break
   sleep 1
 done
-[ "$(body | jq '.chunks | length')" = 2 ] || fail "two chunks did not register: $(body)"
+[ "$(body | jq '.chunks | length')" = 3 ] || fail "three chunks did not register: $(body)"
 
-echo "== six agents spread over both chunks, and run commands"
+echo "== six agents spread over the shared pool's chunks, and run commands"
 for i in 1 2 3 4 5 6; do
   code=$(api PUT "$agents/a$i" -d "$(agent "a$i" Running)")
   [ "$code" = 201 ] || fail "create a$i: $code $(body)"
 done
-used=$(for i in 1 2 3 4 5 6; do chunk_of "a$i"; done | sort -u | wc -l | tr -d ' ')
-[ "$used" = 2 ] || fail "agents all landed on one chunk"
+used=$(for i in 1 2 3 4 5 6; do chunk_of "a$i"; done | sort -u)
+[ "$(echo "$used" | wc -l | tr -d ' ')" = 2 ] || fail "agents all landed on one chunk: $used"
+echo "$used" | grep -q org-b && fail "a shared-tier tenant reached org-b's dedicated pool"
 for i in 1 2 3 4 5 6; do
   code=$(api POST "$agents/a$i/tools/exec" -d '{"program":"sh","args":["-c","echo hi-$HOSTNAME"]}')
   [ "$code" = 200 ] && body | jq -e '.stdout | startswith("hi-")' >/dev/null || fail "exec in a$i: $code $(body)"
@@ -63,7 +76,8 @@ for i in $(seq 1 20); do
   [ "$code" = 507 ] || fail "fill f$i: $code $(body)"
   break
 done
-# 2 chunks x 2 GiB, 6 x 256 MiB already held: exactly (4096 - 1536) / 256 = 10 more.
+# 2 shared chunks x 2 GiB, 6 x 256 MiB already held: exactly (4096 - 1536) / 256 = 10 more.
+# org-b's chunk is empty, and never used for this tenant.
 [ "$placed" = 10 ] || fail "placed $placed more agents, expected 10"
 api GET /capacity >/dev/null
 res=$(body | jq '.totals.reservedMemoryBytes')
@@ -80,14 +94,55 @@ api GET /capacity >/dev/null
 [ "$(api PUT "$agents/a1" -d "$(agent a1 Running)")" = 200 ] || fail "resume: $(body)"
 [ "$(api POST "$agents/a1/tools/exec" -d '{"program":"true"}')" = 200 ] || fail "exec after resume: $(body)"
 
+echo "== a dedicated pool: only its tenant, only its chunks"
+[ "$(api POST /tokens -d '{"name":"org-b","tenant":"org-b"}')" = 201 ] || fail "token for org-b: $(body)"
+org_b=$(body | jq -r .token)
+as_b() { # method path [json]
+  local m=$1 p=$2
+  shift 2
+  curl -sS -o /tmp/cluster-e2e.out -w '%{http_code}' -X "$m" -H "authorization: Bearer $org_b" \
+    -H 'content-type: application/json' "$url$p" "$@"
+}
+for i in 1 2; do
+  [ "$(as_b PUT "$agents/b$i" -d "$(agent "b$i" Running)")" = 201 ] || fail "org-b create: $(body)"
+done
+as_b GET "$agents" >/dev/null
+[ "$(body | jq -r '[.items[].status.chunk] | unique | join(",")')" = org-b-1 ] \
+  || fail "org-b's agents left its pool: $(body)"
+[ "$(as_b POST "$agents/b1/tools/exec" -d '{"program":"true"}')" = 200 ] || fail "org-b exec: $(body)"
+# Straight to org-b's chunk from inside the network: another pool's secret is refused, and so is
+# another tenant even with the right secret.
+direct() { # secret tenant
+  "${compose[@]}" exec -T router curl -s -o /dev/null -w '%{http_code}' \
+    -H "x-basera-cluster-secret: $1" -H "x-basera-tenant: $2" "http://org-b-1:7878$agents"
+}
+[ "$(direct "$(cat "$secrets/pools/shared/secret")" org-b)" = 401 ] || fail "org-b's chunk took the shared pool's secret"
+[ "$(direct "$(cat "$secrets/pools/org-b/secret")" default)" = 403 ] || fail "org-b's chunk served another tenant"
+[ "$(direct "$(cat "$secrets/pools/org-b/secret")" org-b)" = 200 ] || fail "org-b's chunk refused its own tenant"
+# Chunks hold no cluster credentials.
+"${compose[@]}" exec -T org-b-1 sh -c 'env; ls /etc/basera' | grep -qiE 'postgres|s3-credentials|router-key' \
+  && fail "a chunk can see cluster credentials"
+
 echo "== measure: router against the chunk directly"
 c=$(chunk_of a2)
 "${compose[@]}" exec -T router python3 /scripts/cluster-bench.py a2 "$c:7878" | tee /tmp/cluster-bench.txt
 
-echo "== a chunk goes away"
+echo "== an agent survives a lost chunk"
 victim=$(chunk_of a2)
-other=$([ "$victim" = chunk1 ] && echo chunk2 || echo chunk1)
-"${compose[@]}" stop "$victim" >/dev/null
+other=$([ "$victim" = shared-1 ] && echo shared-2 || echo shared-1)
+# An agent on the chunk about to go, with a file, suspended so its snapshot is uploaded.
+saved=""
+for i in 1 2 3 4 5 6 7 8; do
+  [ "$(api PUT "$agents/s$i" -d "$(agent "s$i" Running)")" = 201 ] || fail "create s$i: $(body)"
+  if [ "$(chunk_of "s$i")" = "$victim" ]; then saved="s$i"; break; fi
+done
+[ -n "$saved" ] || fail "no agent landed on $victim"
+[ "$(api POST "$agents/$saved/tools/exec" -d '{"program":"sh","args":["-c","echo survived > note.txt"]}')" = 200 ] \
+  || fail "write in $saved: $(body)"
+[ "$(api PUT "$agents/$saved" -d "$(agent "$saved" Suspended)")" = 200 ] || fail "suspend $saved: $(body)"
+sleep 3 # the snapshot uploads in the background
+# A crash, not a clean stop: a stopping chunk snapshots every agent before it exits.
+"${compose[@]}" kill "$victim" >/dev/null
 sleep 12
 start=$(date +%s%N)
 code=$(api POST "$agents/a2/tools/exec" -d '{"program":"true"}')
@@ -96,7 +151,22 @@ ms=$(( ($(date +%s%N) - start) / 1000000 ))
 [ "$ms" -lt 1000 ] || fail "took ${ms} ms to fail"
 for i in 1 2; do
   [ "$(api PUT "$agents/n$i" -d "$(agent "n$i" Running)")" = 201 ] || fail "create after loss: $(body)"
-  [ "$(chunk_of "n$i")" = "$other" ] || fail "n$i landed on the stopped chunk"
+  [ "$(chunk_of "n$i")" = "$other" ] || fail "n$i landed on $(chunk_of "n$i"), not $other"
 done
+# The controller declares the chunk lost; the saved agent wakes on the other chunk with its file.
+for _ in $(seq 1 30); do
+  code=$(api POST "$agents/a2/tools/exec" -d '{"program":"true"}')
+  [ "$code" = 409 ] && break
+  sleep 1
+done
+[ "$code" = 409 ] && body | jq -e '.code == "agent_failed"' >/dev/null \
+  || fail "an agent with no snapshot should fail visibly: $code $(body)"
+start=$(date +%s%N)
+code=$(api POST "$agents/$saved/tools/exec" -d '{"program":"cat","args":["note.txt"]}')
+wake_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+[ "$code" = 200 ] && body | jq -e '.stdout == "survived\n"' >/dev/null \
+  || fail "$saved did not wake with its file: $code $(body)"
+[ "$(chunk_of "$saved")" = "$other" ] || fail "$saved woke on the wrong chunk"
+echo "woke $saved on $other with its files in ${wake_ms} ms"
 
 echo "PASS"

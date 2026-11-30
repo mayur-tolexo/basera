@@ -14,6 +14,8 @@ pub struct ClusterTrust {
     secret: String,
     /// Set while this chunk's lease may have lapsed: routed calls are refused.
     fence: Option<Arc<AtomicBool>>,
+    /// A dedicated pool's tenant: calls for any other are refused.
+    tenant: Option<TenantId>,
 }
 
 impl std::fmt::Debug for ClusterTrust {
@@ -31,7 +33,19 @@ impl ClusterTrust {
         Ok(Self {
             secret,
             fence: None,
+            tenant: None,
         })
+    }
+
+    /// Serves only `tenant`, as a chunk of its dedicated pool.
+    pub fn with_tenant(mut self, tenant: TenantId) -> Self {
+        self.tenant = Some(tenant);
+        self
+    }
+
+    /// Whether a call for `tenant` may be served here.
+    pub fn allows(&self, tenant: Option<&TenantId>) -> bool {
+        self.tenant.is_none() || self.tenant.as_ref() == tenant
     }
 
     pub fn with_fence(mut self, fence: Arc<AtomicBool>) -> Self {

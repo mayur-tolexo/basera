@@ -23,15 +23,32 @@ pub async fn store() -> Option<Arc<PgStore>> {
     Some(Arc::new(s))
 }
 
+/// What a chunk of `pool` holds and checks routers by.
+pub fn pool_secret(pool: &str) -> String {
+    basera_router::pools::pool_secret(SECRET, pool)
+}
+
+/// A local snapshot store in a directory that outlives the test, signed with the router key.
+pub fn snapshot_store() -> Arc<dyn basera_snapshot::SnapshotStore> {
+    let dir = tempfile::tempdir().unwrap().keep();
+    Arc::new(
+        basera_snapshot::LocalStore::new(dir).with_signing(basera_router::pools::blob_key(SECRET)),
+    )
+}
+
 pub fn config() -> RouterConfig {
     RouterConfig {
-        cluster_secret: SECRET.into(),
+        router_key: SECRET.into(),
+        snapshots: Some(snapshot_store()),
+        stale_start_after: Duration::from_secs(2),
         refresh: Duration::from_secs(60),
         default_need: Need {
             cpu_millis: 250,
             memory_bytes: 256 << 20,
         },
         token_cache_ttl: Duration::from_millis(50),
+        lost_after: Duration::from_millis(300),
+        controller_every: Duration::from_millis(100),
     }
 }
 
@@ -47,11 +64,22 @@ pub async fn router() -> Option<(Arc<PgStore>, Router, tokio::sync::MutexGuard<'
 }
 
 pub async fn register_at(store: &PgStore, id: &str, endpoint: &str, mem_gib: i64, ttl: Duration) {
+    register_in(store, id, "default", endpoint, mem_gib, ttl).await
+}
+
+pub async fn register_in(
+    store: &PgStore,
+    id: &str,
+    pool: &str,
+    endpoint: &str,
+    mem_gib: i64,
+    ttl: Duration,
+) {
     store
         .renew_chunk(
             &ChunkRegistration {
                 id: id.into(),
-                pool: "default".into(),
+                pool: pool.into(),
                 endpoint: endpoint.into(),
                 labels: serde_json::json!({}),
                 capacity: ChunkCapacity {
@@ -82,6 +110,7 @@ pub async fn place(store: &PgStore, tenant: &str, name: &str, chunk: &str) {
         tenant: tenant.into(),
         name: name.into(),
         uid: uuid::Uuid::now_v7().to_string(),
+        pool: "default".into(),
         spec: serde_json::json!({"state": "Running"}),
         need: Need {
             cpu_millis: 250,
@@ -96,6 +125,28 @@ pub async fn place(store: &PgStore, tenant: &str, name: &str, chunk: &str) {
         .set_phase(tenant, name, &[Phase::Starting], Phase::Running, false)
         .await
         .unwrap();
+}
+
+/// Records snapshot `seq` of an agent the way its chunk does (ask, then record); its ref.
+pub async fn record(store: &PgStore, tenant: &str, name: &str, seq: i64) -> String {
+    let row = store.agent(tenant, name).await.unwrap().unwrap();
+    let f = SnapshotFence {
+        tenant: tenant.into(),
+        name: name.into(),
+        uid: row.uid.clone(),
+        epoch: row.epoch,
+        seq,
+    };
+    let r = format!("local:tenants/{tenant}/{name}/{}-{seq}.tar", row.epoch);
+    store.want_snapshot(&f, &row.pool).await.unwrap().unwrap();
+    assert!(
+        store
+            .record_snapshot(&f, &row.pool, &r)
+            .await
+            .unwrap()
+            .recorded
+    );
+    r
 }
 
 pub async fn move_agent(store: &PgStore, tenant: &str, name: &str, chunk: &str) {
@@ -148,6 +199,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub struct Fake {
     pub id: String,
     pub memory: u64,
+    /// The pool secret a router must present.
+    pub secret: String,
+    /// The only tenant a dedicated pool's chunk serves.
+    pub tenant: Option<String>,
     /// (tenant, name) → memory held (0 when suspended).
     pub agents: Mutex<HashMap<(String, String), u64>>,
     pub objects: Mutex<HashSet<(String, String)>>,
@@ -156,6 +211,16 @@ pub struct Fake {
     pub refuse_objects: AtomicBool,
     /// Accept a PUT, then drop the connection before answering.
     pub crash_after_put: AtomicBool,
+    /// (tenant, name, snapshot) for every restore this chunk was asked to do.
+    pub restores: Mutex<Vec<(String, String, String)>>,
+    /// The download URL of each restore.
+    pub restore_urls: Mutex<Vec<String>>,
+    /// The uid label of the last PUT per agent.
+    pub uids: Mutex<HashMap<(String, String), String>>,
+    /// Refuse every restore, like a chunk whose download fails.
+    pub refuse_restore: AtomicBool,
+    /// The epoch label of the last PUT per agent.
+    pub epochs: Mutex<HashMap<(String, String), String>>,
     pub requests: AtomicUsize,
 }
 
@@ -184,6 +249,9 @@ impl StandIn {
         self.renewing.store(false, Ordering::SeqCst);
         self.shutdown.notify_one();
     }
+    pub fn restores(&self) -> Vec<(String, String, String)> {
+        self.fake.restores.lock().unwrap().clone()
+    }
     pub fn has_object(&self, plural: &str, name: &str) -> bool {
         self.fake
             .objects
@@ -193,17 +261,22 @@ impl StandIn {
     }
 }
 
-fn who(h: &HeaderMap) -> Result<String, Response> {
+fn who_at(f: &Fake, h: &HeaderMap) -> Result<String, Response> {
     if h.get(basera_core::cluster::SECRET)
         .and_then(|v| v.to_str().ok())
-        != Some(SECRET)
+        != Some(f.secret.as_str())
     {
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
-    Ok(h.get(basera_core::cluster::TENANT)
+    let tenant = h
+        .get(basera_core::cluster::TENANT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
-        .to_owned())
+        .to_owned();
+    if f.tenant.as_ref().is_some_and(|t| *t != tenant) {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    Ok(tenant)
 }
 
 fn mem_of(v: &serde_json::Value) -> u64 {
@@ -220,7 +293,7 @@ async fn put_agent(
     body: Bytes,
 ) -> Response {
     f.requests.fetch_add(1, Ordering::SeqCst);
-    let tenant = match who(&h) {
+    let tenant = match who_at(&f, &h) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -233,6 +306,12 @@ async fn put_agent(
     }
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     let key = (tenant, name.clone());
+    if let Some(e) = v["metadata"]["labels"]["basera.dev/epoch"].as_str() {
+        f.epochs.lock().unwrap().insert(key.clone(), e.to_owned());
+    }
+    if let Some(u) = v["metadata"]["labels"]["basera.dev/uid"].as_str() {
+        f.uids.lock().unwrap().insert(key.clone(), u.to_owned());
+    }
     let mut agents = f.agents.lock().unwrap();
     let existed = agents.contains_key(&key);
     let want = if v["spec"]["state"] == "Suspended" {
@@ -270,16 +349,27 @@ async fn put_agent(
 }
 
 async fn get_agent(State(f): State<Arc<Fake>>, Path(name): Path<String>, h: HeaderMap) -> Response {
-    let tenant = match who(&h) {
+    let tenant = match who_at(&f, &h) {
         Ok(t) => t,
         Err(r) => return r,
     };
-    if f.agents
-        .lock()
-        .unwrap()
-        .contains_key(&(tenant, name.clone()))
-    {
-        axum::Json(serde_json::json!({"metadata": {"name": name}, "chunk": f.id})).into_response()
+    let key = (tenant, name.clone());
+    let held = f.agents.lock().unwrap().get(&key).copied();
+    if let Some(mem) = held {
+        let epoch = f
+            .epochs
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let phase = if mem == 0 { "Suspended" } else { "Running" };
+        axum::Json(serde_json::json!({
+            "metadata": {"name": name, "labels": {"basera.dev/epoch": epoch}},
+            "status": {"phase": phase},
+            "chunk": f.id,
+        }))
+        .into_response()
     } else {
         StatusCode::MISDIRECTED_REQUEST.into_response()
     }
@@ -290,7 +380,7 @@ async fn delete_agent(
     Path(name): Path<String>,
     h: HeaderMap,
 ) -> Response {
-    let tenant = match who(&h) {
+    let tenant = match who_at(&f, &h) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -307,7 +397,7 @@ async fn tool(
     body: Bytes,
 ) -> Response {
     f.requests.fetch_add(1, Ordering::SeqCst);
-    let tenant = match who(&h) {
+    let tenant = match who_at(&f, &h) {
         Ok(t) => t,
         Err(r) => return r,
     };
@@ -320,12 +410,45 @@ async fn tool(
     axum::Json(serde_json::json!({"chunk": f.id})).into_response()
 }
 
+async fn restore(
+    State(f): State<Arc<Fake>>,
+    Path(name): Path<String>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // As strict as a real chunk's JSON extractor.
+    if h.get("content-type").and_then(|v| v.to_str().ok()) != Some("application/json") {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !f
+        .agents
+        .lock()
+        .unwrap()
+        .contains_key(&(tenant.clone(), name.clone()))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    if f.refuse_restore.load(Ordering::SeqCst) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let snap = v["snapshot"].as_str().unwrap_or_default().to_owned();
+    let url = v["url"].as_str().unwrap_or_default().to_owned();
+    f.restores.lock().unwrap().push((tenant, name, snap));
+    f.restore_urls.lock().unwrap().push(url);
+    StatusCode::OK.into_response()
+}
+
 async fn put_object(
     State(f): State<Arc<Fake>>,
     Path((_g, _v, plural, name)): Path<(String, String, String, String)>,
     h: HeaderMap,
 ) -> Response {
-    if let Err(r) = who(&h) {
+    if let Err(r) = who_at(&f, &h) {
         return r;
     }
     if f.refuse_objects.load(Ordering::SeqCst) {
@@ -340,7 +463,7 @@ async fn delete_object(
     Path((_g, _v, plural, name)): Path<(String, String, String, String)>,
     h: HeaderMap,
 ) -> Response {
-    if let Err(r) = who(&h) {
+    if let Err(r) = who_at(&f, &h) {
         return r;
     }
     if f.refuse_objects.load(Ordering::SeqCst) {
@@ -351,9 +474,15 @@ async fn delete_object(
 }
 
 pub async fn stand_in(id: &str, mem_gib: u64) -> StandIn {
+    stand_in_pool(id, mem_gib, "default", None).await
+}
+
+pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&str>) -> StandIn {
     let fake = Arc::new(Fake {
         id: id.into(),
         memory: mem_gib << 30,
+        secret: pool_secret(pool),
+        tenant: tenant.map(Into::into),
         ..Default::default()
     });
     let g = "/apis/basera.dev/v1alpha1/agents";
@@ -363,6 +492,7 @@ pub async fn stand_in(id: &str, mem_gib: u64) -> StandIn {
             put(put_agent).get(get_agent).delete(delete_agent),
         )
         .route(&format!("{g}/{{name}}/tools/{{tool}}"), post(tool))
+        .route("/cluster/v1/agents/{name}/restore", post(restore))
         .route(
             "/apis/{g}/{v}/{plural}/{name}",
             put(put_object).delete(delete_object),
@@ -415,7 +545,11 @@ impl ClusterStore for ToggleStore {
     async fn migrate(&self) -> Result<(), StoreError> {
         fwd!(self, self.inner.migrate())
     }
-    async fn renew_chunk(&self, c: &ChunkRegistration, t: Duration) -> Result<(), StoreError> {
+    async fn renew_chunk(
+        &self,
+        c: &ChunkRegistration,
+        t: Duration,
+    ) -> Result<Vec<Assignment>, StoreError> {
         fwd!(self, self.inner.renew_chunk(c, t))
     }
     async fn chunks(&self) -> Result<Vec<ChunkRow>, StoreError> {
@@ -479,6 +613,66 @@ impl ClusterStore for ToggleStore {
     async fn revoke_token(&self, id: &str) -> Result<bool, StoreError> {
         fwd!(self, self.inner.revoke_token(id))
     }
+    async fn want_snapshot(
+        &self,
+        f: &SnapshotFence,
+        p: &str,
+    ) -> Result<Option<AgentRow>, StoreError> {
+        fwd!(self, self.inner.want_snapshot(f, p))
+    }
+    async fn abandon_snapshot(&self, f: &SnapshotFence, p: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.abandon_snapshot(f, p))
+    }
+    async fn record_snapshot(
+        &self,
+        f: &SnapshotFence,
+        p: &str,
+        r: &str,
+    ) -> Result<Recorded, StoreError> {
+        fwd!(self, self.inner.record_snapshot(f, p, r))
+    }
+    async fn abandon_start(&self, t: &str, n: &str, e: i64, why: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.abandon_start(t, n, e, why))
+    }
+    async fn stale_starts(&self, o: Duration) -> Result<Vec<AgentRow>, StoreError> {
+        fwd!(self, self.inner.stale_starts(o))
+    }
+    async fn pools(&self) -> Result<Vec<PoolRow>, StoreError> {
+        fwd!(self, self.inner.pools())
+    }
+    async fn put_pool(&self, p: &PoolRow) -> Result<(), StoreError> {
+        fwd!(self, self.inner.put_pool(p))
+    }
+    async fn delete_pool(&self, id: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.delete_pool(id))
+    }
+    async fn tenants(&self) -> Result<Vec<TenantRow>, StoreError> {
+        fwd!(self, self.inner.tenants())
+    }
+    async fn put_tenant(&self, t: &TenantRow) -> Result<(), StoreError> {
+        fwd!(self, self.inner.put_tenant(t))
+    }
+    async fn delete_tenant(&self, id: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.delete_tenant(id))
+    }
+    async fn wake_move(
+        &self,
+        t: &str,
+        n: &str,
+        v: i64,
+        c: &str,
+    ) -> Result<Option<AgentRow>, StoreError> {
+        fwd!(self, self.inner.wake_move(t, n, v, c))
+    }
+    async fn mark_chunk_lost(&self, c: &str, g: Duration) -> Result<LostReport, StoreError> {
+        fwd!(self, self.inner.mark_chunk_lost(c, g))
+    }
+    async fn lapsed_chunks(&self, g: Duration) -> Result<Vec<String>, StoreError> {
+        fwd!(self, self.inner.lapsed_chunks(g))
+    }
+    async fn acquire_leadership(&self) -> Result<Option<Box<dyn Leadership>>, StoreError> {
+        fwd!(self, self.inner.acquire_leadership())
+    }
     async fn listen_agents(&self) -> Result<tokio::sync::mpsc::Receiver<String>, StoreError> {
         fwd!(self, self.inner.listen_agents())
     }
@@ -501,19 +695,37 @@ pub async fn harness(chunks: &[(&str, u64)]) -> Option<Harness> {
 }
 
 pub async fn harness_with_ttl(chunks: &[(&str, u64)], ttl: Duration) -> Option<Harness> {
+    let chunks: Vec<_> = chunks.iter().map(|(id, g)| (*id, *g, "default")).collect();
+    harness_pools(&chunks, &[], ttl).await
+}
+
+/// Chunks as (id, GiB, pool), with `pools` created first (`default` always exists).
+pub async fn harness_pools(
+    chunks: &[(&str, u64, &str)],
+    pools: &[PoolRow],
+    ttl: Duration,
+) -> Option<Harness> {
     std::env::var("BASERA_TEST_PG").ok()?;
     let lock = DB.lock().await;
     let store = store().await?;
+    for p in pools {
+        store.put_pool(p).await.unwrap();
+    }
     let mut stand_ins = Vec::new();
-    for (id, gib) in chunks {
-        let s = stand_in(id, *gib).await;
-        renew_loop(store.clone(), s.clone(), *gib as i64, ttl);
-        register_at(&store, id, &s.endpoint, *gib as i64, ttl).await;
+    for (id, gib, pool) in chunks {
+        let tenant = pools
+            .iter()
+            .find(|p| p.id == *pool)
+            .and_then(|p| p.tenant.as_deref());
+        let s = stand_in_pool(id, *gib, pool, tenant).await;
+        renew_loop(store.clone(), s.clone(), pool.to_string(), *gib as i64, ttl);
+        register_in(&store, id, pool, &s.endpoint, *gib as i64, ttl).await;
         stand_ins.push(s);
     }
     let mut tokens = HashMap::new();
     tokens.insert("acme".to_owned(), token(&store, "acme", false).await);
     tokens.insert("globex".to_owned(), token(&store, "globex", false).await);
+    tokens.insert("org-a".to_owned(), token(&store, "org-a", false).await);
     tokens.insert("admin".to_owned(), token(&store, "acme", true).await);
     let down = Arc::new(AtomicBool::new(false));
     let toggle = Arc::new(ToggleStore {
@@ -537,12 +749,12 @@ pub async fn harness_with_ttl(chunks: &[(&str, u64)], ttl: Duration) -> Option<H
     })
 }
 
-fn renew_loop(store: Arc<PgStore>, s: StandIn, gib: i64, ttl: Duration) {
+fn renew_loop(store: Arc<PgStore>, s: StandIn, pool: String, gib: i64, ttl: Duration) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if s.renewing.load(Ordering::SeqCst) {
-                register_at(&store, &s.id, &s.endpoint, gib, ttl).await;
+                register_in(&store, &s.id, &pool, &s.endpoint, gib, ttl).await;
             }
         }
     });
@@ -559,6 +771,21 @@ pub async fn serve(router: Router) -> String {
 const G: &str = "/apis/basera.dev/v1alpha1/agents";
 
 impl Harness {
+    /// The chunk dies and the controller's verdict lands at once: its lease ended a minute ago.
+    pub async fn lose(&self, chunk: &str) {
+        self.chunk(chunk).stop();
+        self.store
+            .exec_for_tests(
+                "update chunks set lease_until = now() - interval '1 minute' where id = $1",
+                &[&chunk],
+            )
+            .await
+            .unwrap();
+        self.store
+            .mark_chunk_lost(chunk, Duration::ZERO)
+            .await
+            .unwrap();
+    }
     pub fn url(&self, name: &str) -> String {
         format!("{}{G}/{name}", self.base)
     }

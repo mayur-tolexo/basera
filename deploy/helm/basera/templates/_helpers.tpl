@@ -23,8 +23,31 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default (printf "%s-admin" (include "basera.fullname" .)) .Values.api.adminTokenSecretName -}}
 {{- end -}}
 
-{{- define "basera.clusterSecret" -}}
-{{ include "basera.fullname" . }}-cluster
+{{/* The router key: every pool's secret is derived from it. Never mounted on a chunk. */}}
+{{- define "basera.routerKeySecret" -}}
+{{ include "basera.fullname" . }}-router-key
+{{- end -}}
+
+{{/* Whether this release runs chunks. */}}
+{{- define "basera.chunks" -}}
+{{- if or (eq .Values.mode "pool") (and (eq .Values.mode "cluster") .Values.cluster.quickstartPool.enabled) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "basera.poolName" -}}
+{{- if eq .Values.mode "pool" -}}{{ required "mode=pool needs pool.name" .Values.pool.name }}{{- else -}}{{ .Values.cluster.quickstartPool.name }}{{- end -}}
+{{- end -}}
+
+{{- define "basera.poolSecret" -}}
+{{- if eq .Values.mode "pool" -}}{{ required "mode=pool needs pool.secretName (basera pool-secret)" .Values.pool.secretName }}{{- else -}}{{ include "basera.fullname" . }}-pool-{{ .Values.cluster.quickstartPool.name }}{{- end -}}
+{{- end -}}
+
+{{- define "basera.routerUrl" -}}
+{{- if eq .Values.mode "pool" -}}{{ required "mode=pool needs pool.routerUrl" .Values.pool.routerUrl }}{{- else -}}http://{{ include "basera.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.api.port }}{{- end -}}
+{{- end -}}
+
+{{/* The tenant whose default classes a daemon bootstraps: a dedicated pool's, else the install's. */}}
+{{- define "basera.ownerTenant" -}}
+{{- if and (eq .Values.mode "pool") .Values.pool.tenant -}}{{ .Values.pool.tenant }}{{- else -}}{{ .Values.tenant }}{{- end -}}
 {{- end -}}
 
 {{/* The Secret with key "dsn": bring your own, or the bundled Postgres's. */}}

@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+basera-snapshot.workspace = true
 basera-api.workspace = true
 basera-core.workspace = true
 basera-store.workspace = true
@@ -31,6 +32,7 @@ tracing.workspace = true
 basera-image = { version = "0.1.0", path = "../basera-image" }
 
 [dev-dependencies]
+tar = "0.4"
 tempfile.workspace = true
 async-trait.workspace = true
 http-body-util.workspace = true

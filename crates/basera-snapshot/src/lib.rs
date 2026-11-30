@@ -1,0 +1,67 @@
+//! Where agent snapshots live between chunks: a local directory or S3-compatible object storage,
+//! and a tar format for an agent's workspace and checkpoint that refuses to unpack outside its
+//! target.
+
+mod local;
+mod pack;
+pub mod presigned;
+mod s3;
+
+pub use local::{BLOB_PATH, BlobMethod, LocalStore};
+pub use pack::{pack, unpack};
+pub use s3::{S3Config, S3Store};
+
+use std::path::Path;
+use std::time::Duration;
+
+/// One snapshot of an agent: at an epoch, and a sequence number within it, so two suspends at
+/// the same epoch never overwrite each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotKey {
+    pub tenant: String,
+    pub name: String,
+    pub epoch: i64,
+    pub seq: u64,
+}
+
+impl SnapshotKey {
+    pub fn path(&self) -> String {
+        format!(
+            "tenants/{}/{}/{}-{}.tar",
+            self.tenant, self.name, self.epoch, self.seq
+        )
+    }
+}
+
+/// Where a snapshot was stored; opaque to everyone but the store that wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRef(pub String);
+
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("snapshot not found: {0}")]
+    NotFound(String),
+    #[error("refused: {0}")]
+    Refused(String),
+    #[error("object storage: {0}")]
+    Remote(String),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[async_trait::async_trait]
+pub trait SnapshotStore: Send + Sync + std::fmt::Debug {
+    async fn put(&self, key: &SnapshotKey, file: &Path) -> Result<SnapshotRef, SnapshotError>;
+    async fn get(&self, r: &SnapshotRef, into: &Path) -> Result<(), SnapshotError>;
+    async fn delete(&self, r: &SnapshotRef) -> Result<(), SnapshotError>;
+    /// Where `key` is stored once uploaded.
+    fn ref_for(&self, key: &SnapshotKey) -> SnapshotRef;
+    /// A URL that uploads exactly `key`, for `ttl`.
+    fn presign_put(&self, key: &SnapshotKey, ttl: Duration) -> Result<String, SnapshotError>;
+    /// A URL that downloads exactly `r`, for `ttl`.
+    fn presign_get(&self, r: &SnapshotRef, ttl: Duration) -> Result<String, SnapshotError>;
+    /// The local store behind blob URLs, which its router serves itself.
+    fn as_local(&self) -> Option<&LocalStore> {
+        None
+    }
+}

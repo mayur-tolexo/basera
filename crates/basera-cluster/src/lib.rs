@@ -1,22 +1,36 @@
 //! The cluster store: which chunks exist and what they hold, where each agent lives, shared
 //! kinds and tokens. Written on lifecycle changes only; tool calls never touch it.
 
+mod client;
 mod lease;
 mod pg;
 mod schema;
 mod types;
 
-pub use lease::ChunkLease;
+pub use client::{RouterClient, UploadUrl};
+pub use lease::{ChunkLease, OnAssigned, Renew, StoreRenew};
 pub use pg::PgStore;
 pub use types::*;
 
 use std::time::Duration;
 
+/// The controller role. Dropping it gives the role up.
+pub trait Leadership: Send + Sync + std::fmt::Debug {
+    /// False once the connection holding the role is gone.
+    fn held(&self) -> bool;
+}
+
 #[async_trait::async_trait]
 pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn migrate(&self) -> Result<(), StoreError>;
     /// Registers or renews a chunk, and recomputes what its agents hold.
-    async fn renew_chunk(&self, c: &ChunkRegistration, ttl: Duration) -> Result<(), StoreError>;
+    /// Returns the agents the cluster says this chunk holds. A chunk declared lost stays lost,
+    /// and a chunk id stays in the pool it first registered in (Conflict otherwise).
+    async fn renew_chunk(
+        &self,
+        c: &ChunkRegistration,
+        ttl: Duration,
+    ) -> Result<Vec<Assignment>, StoreError>;
     async fn chunks(&self) -> Result<Vec<ChunkRow>, StoreError>;
     async fn agent(&self, tenant: &str, name: &str) -> Result<Option<AgentRow>, StoreError>;
     async fn agents(&self, tenant: &str) -> Result<Vec<AgentRow>, StoreError>;
@@ -53,6 +67,63 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn put_token(&self, t: &TokenRow) -> Result<(), StoreError>;
     async fn tokens(&self) -> Result<Vec<TokenRow>, StoreError>;
     async fn revoke_token(&self, id: &str) -> Result<bool, StoreError>;
+    /// Notes that a chunk of `pool` is uploading snapshot `f`: the agent is pending until it (or
+    /// a newer one) is recorded, so a move waits rather than restore an older one. `None`
+    /// when the agent is not that pool's at that uid and epoch.
+    async fn want_snapshot(
+        &self,
+        f: &SnapshotFence,
+        pool: &str,
+    ) -> Result<Option<AgentRow>, StoreError>;
+    /// The chunk gave up on upload `f`: the agent stops waiting for it if it was the newest.
+    async fn abandon_snapshot(&self, f: &SnapshotFence, pool: &str) -> Result<bool, StoreError>;
+    /// Records an uploaded snapshot only while uid, epoch and pool still match and no newer
+    /// sequence is recorded.
+    async fn record_snapshot(
+        &self,
+        f: &SnapshotFence,
+        pool: &str,
+        snapshot: &str,
+    ) -> Result<Recorded, StoreError>;
+    /// Moves a suspended agent to `to_chunk`, in its own pool, if its row is still at `version`
+    /// and its newest snapshot is recorded: epoch + 1, room reserved there, phase Starting.
+    /// `None` when another caller won, there is no room, or a snapshot is still uploading.
+    async fn wake_move(
+        &self,
+        tenant: &str,
+        name: &str,
+        version: i64,
+        to_chunk: &str,
+    ) -> Result<Option<AgentRow>, StoreError>;
+    /// A start at `epoch` failed: no chunk and its room released. With a snapshot it is
+    /// Suspended, so the next call starts it again; without one it is Failed with `reason`.
+    async fn abandon_start(
+        &self,
+        tenant: &str,
+        name: &str,
+        epoch: i64,
+        reason: &str,
+    ) -> Result<bool, StoreError>;
+    /// Declares a chunk lost if its lease is still more than `grace` overdue: its agents become
+    /// Suspended (with a snapshot) or Failed, each at a new epoch.
+    async fn mark_chunk_lost(&self, chunk: &str, grace: Duration)
+    -> Result<LostReport, StoreError>;
+    /// Agents Starting for longer than `older_than`: their starter may have died.
+    async fn stale_starts(&self, older_than: Duration) -> Result<Vec<AgentRow>, StoreError>;
+    async fn pools(&self) -> Result<Vec<PoolRow>, StoreError>;
+    async fn put_pool(&self, p: &PoolRow) -> Result<(), StoreError>;
+    /// Conflict while chunks or agents still belong to it.
+    async fn delete_pool(&self, id: &str) -> Result<bool, StoreError>;
+    async fn tenants(&self) -> Result<Vec<TenantRow>, StoreError>;
+    async fn put_tenant(&self, t: &TenantRow) -> Result<(), StoreError>;
+    async fn delete_tenant(&self, id: &str) -> Result<bool, StoreError>;
+    /// Active chunks whose lease ran out more than `grace` ago.
+    async fn lapsed_chunks(&self, grace: Duration) -> Result<Vec<String>, StoreError>;
+    /// The cluster-wide controller role, if no one else holds it. Held while the returned
+    /// handle lives and its connection does.
+    async fn acquire_leadership(&self) -> Result<Option<Box<dyn Leadership>>, StoreError> {
+        Ok(None)
+    }
     /// Streams "tenant/name" for every agent row change.
     async fn listen_agents(&self) -> Result<tokio::sync::mpsc::Receiver<String>, StoreError>;
 }

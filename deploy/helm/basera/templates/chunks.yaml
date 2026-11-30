@@ -1,13 +1,15 @@
-{{- if eq .Values.mode "cluster" }}
-# Chunks: Basera daemons of a fixed size; the scheduler sees their requests, Basera packs agents in.
+{{- if include "basera.chunks" . }}
+# A pool's chunks: Basera daemons of a fixed size; the scheduler sees their requests, Basera
+# packs agents in. They hold only the pool's secret.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "basera.fullname" . }}-chunk
   labels: {{- include "basera.labels" . | nindent 4 }}
     app.kubernetes.io/component: chunk
+    basera.dev/pool: {{ include "basera.poolName" . | quote }}
 spec:
-  replicas: {{ .Values.cluster.chunk.replicas }}
+  replicas: {{ .Values.chunk.replicas }}
   selector:
     matchLabels: {{- include "basera.selector" . | nindent 6 }}
       app.kubernetes.io/component: chunk
@@ -15,6 +17,7 @@ spec:
     metadata:
       labels: {{- include "basera.selector" . | nindent 8 }}
         app.kubernetes.io/component: chunk
+        basera.dev/pool: {{ include "basera.poolName" . | quote }}
       annotations:
         {{- if .Values.metrics.enabled }}
         prometheus.io/scrape: "true"
@@ -25,5 +28,47 @@ spec:
     spec:
       # Time for running agents to checkpoint on shutdown.
       terminationGracePeriodSeconds: 40
+      # Chunks call nothing of Kubernetes.
+      automountServiceAccountToken: false
       {{- include "basera.podSpec" . | trim | nindent 6 }}
+---
+# Only routers may call a chunk's API; agents' traffic never reaches it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "basera.fullname" . }}-chunk
+  labels: {{- include "basera.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "basera.selector" . | nindent 6 }}
+      app.kubernetes.io/component: chunk
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: basera
+              app.kubernetes.io/component: router
+          {{- if eq .Values.mode "pool" }}
+          namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "mode=pool needs pool.routerNamespace (where the routers run)" .Values.pool.routerNamespace }}
+          {{- end }}
+      ports:
+        - {port: {{ .Values.api.port }}}
+    {{- if .Values.metrics.enabled }}
+    - ports:
+        - {port: {{ .Values.metrics.port }}}
+    {{- end }}
+{{- if and (eq .Values.mode "pool") .Values.pool.quota }}
+---
+# The tenant's hard limit: no more chunks than this namespace may hold.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "basera.fullname" . }}-pool
+  labels: {{- include "basera.labels" . | nindent 4 }}
+spec:
+  hard: {{- toYaml .Values.pool.quota | nindent 4 }}
+{{- end }}
 {{- end }}

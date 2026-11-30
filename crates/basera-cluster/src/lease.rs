@@ -1,7 +1,36 @@
-use crate::{ChunkRegistration, ClusterStore};
+use crate::{Assignment, ChunkRegistration, ClusterStore, StoreError};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Renews a chunk's lease: through a router, or (before routers served leases) the store.
+#[async_trait::async_trait]
+pub trait Renew: Send + Sync + std::fmt::Debug {
+    /// The agents the cluster assigns to this chunk.
+    async fn renew(
+        &self,
+        reg: &ChunkRegistration,
+        ttl: Duration,
+    ) -> Result<Vec<Assignment>, StoreError>;
+}
+
+/// Renews straight against the cluster store.
+#[derive(Debug, Clone)]
+pub struct StoreRenew(pub Arc<dyn ClusterStore>);
+
+#[async_trait::async_trait]
+impl Renew for StoreRenew {
+    async fn renew(
+        &self,
+        reg: &ChunkRegistration,
+        ttl: Duration,
+    ) -> Result<Vec<Assignment>, StoreError> {
+        self.0.renew_chunk(reg, ttl).await
+    }
+}
+
+/// Called with the agents the cluster assigns to this chunk after every renewal.
+pub type OnAssigned = Arc<dyn Fn(Vec<Assignment>) + Send + Sync>;
 
 /// Keeps this chunk registered. Fences it (refuses routed calls) once its lease could have
 /// lapsed, so a partitioned chunk never serves an agent the cluster has moved.
@@ -12,7 +41,7 @@ pub struct ChunkLease {
 
 impl ChunkLease {
     pub fn start(
-        store: Arc<dyn ClusterStore>,
+        store: Arc<dyn Renew>,
         reg: ChunkRegistration,
         every: Duration,
         ttl: Duration,
@@ -22,11 +51,23 @@ impl ChunkLease {
 
     /// As `start`, sharing a fence flag the caller already handed out.
     pub fn start_fenced(
-        store: Arc<dyn ClusterStore>,
+        store: Arc<dyn Renew>,
         reg: ChunkRegistration,
         every: Duration,
         ttl: Duration,
         fenced: Arc<AtomicBool>,
+    ) -> Self {
+        Self::start_with(store, reg, every, ttl, fenced, None)
+    }
+
+    /// As `start_fenced`, telling `on_assigned` what the cluster says this chunk holds.
+    pub fn start_with(
+        store: Arc<dyn Renew>,
+        reg: ChunkRegistration,
+        every: Duration,
+        ttl: Duration,
+        fenced: Arc<AtomicBool>,
+        on_assigned: Option<OnAssigned>,
     ) -> Self {
         let f = fenced.clone();
         // Fence one renewal early: the store's clock started the lease before we saw the answer.
@@ -38,15 +79,18 @@ impl ChunkLease {
                 tick.tick().await;
                 let started = Instant::now();
                 // A black-holed store must not stall the loop past its fence check.
-                let result = match tokio::time::timeout(every, store.renew_chunk(&reg, ttl)).await {
+                let result = match tokio::time::timeout(every, store.renew(&reg, ttl)).await {
                     Ok(r) => r,
                     Err(_) => Err(crate::StoreError::Unavailable(
                         "lease renewal timed out".into(),
                     )),
                 };
                 match result {
-                    Ok(()) => {
+                    Ok(assigned) => {
                         last_ok = started;
+                        if let Some(on) = &on_assigned {
+                            on(assigned);
+                        }
                         if f.swap(false, Ordering::SeqCst) {
                             tracing::info!(chunk = %reg.id, "lease renewed, serving again");
                         }

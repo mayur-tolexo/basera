@@ -1,5 +1,7 @@
-# Cluster mode on one machine: Postgres, two chunks and a router. Used by scripts/cluster-e2e.sh;
-# also a quick way to try it. Secrets are files under ./secrets, written by the script.
+# Cluster mode on one machine: Postgres, object storage, a router and two pools (a shared pool
+# of two chunks and a pool dedicated to tenant org-b). Used by scripts/cluster-e2e.sh; also a
+# quick way to try it. Secrets are files under ./secrets, written by the script. Only the router
+# holds the database DSN and object-storage credentials; each chunk holds its pool's secret.
 name: basera-cluster
 
 x-chunk: &chunk
@@ -8,24 +10,27 @@ x-chunk: &chunk
   privileged: true            # Light-tier sandboxes need namespaces and mounts, as in the Helm chart
   command: ["basera", "up", "--tenant", "default", "--allow-without-cgroup"]
   depends_on:
-    postgres: {condition: service_healthy}
+    router: {condition: service_started}
   healthcheck:
     test: ["CMD", "basera", "api-resources"]
     interval: 2s
     retries: 30
-  volumes:
-    - ./secrets:/etc/basera/secrets:ro
 
 x-chunk-env: &chunk-env
   BASERA_API__LISTEN: 0.0.0.0:7878
   BASERA_API__ALLOW_PLAINTEXT: "true"
   BASERA_CLUSTER__CPU: "2"
   BASERA_CLUSTER__MEMORY: 2Gi
-  BASERA_CLUSTER__STORE_DSN_FILE: /etc/basera/secrets/dsn
-  BASERA_CLUSTER__SECRET_FILE: /etc/basera/secrets/cluster-secret
+  BASERA_CLUSTER__ROUTER: http://router:7878
   BASERA_AGENTS__JOURNAL_SYNC: interval
 
 services:
+  # Any S3-compatible store works; this one has an image anyone can pull.
+  s3:
+    image: rustfs/rustfs:latest
+    environment: {RUSTFS_ACCESS_KEY: basera, RUSTFS_SECRET_KEY: basera-secret-key}
+    ports: ["127.0.0.1:9100:9000"]
+
   postgres:
     image: postgres:17
     environment: {POSTGRES_PASSWORD: basera, POSTGRES_DB: basera}
@@ -34,33 +39,64 @@ services:
       interval: 2s
       retries: 30
 
-  chunk1:
-    <<: *chunk
-    environment:
-      <<: *chunk-env
-      BASERA_CLUSTER__CHUNK_ID: chunk1
-      BASERA_CLUSTER__ENDPOINT: chunk1:7878
-
-  chunk2:
-    <<: *chunk
-    environment:
-      <<: *chunk-env
-      BASERA_CLUSTER__CHUNK_ID: chunk2
-      BASERA_CLUSTER__ENDPOINT: chunk2:7878
-
   router:
+    build: ../..
     image: basera:cluster-dev
     command:
       - basera
       - router
       - --store-dsn-file=/etc/basera/secrets/dsn
-      - --cluster-secret-file=/etc/basera/secrets/cluster-secret
+      - --cluster-secret-file=/etc/basera/secrets/router-key
       - --admin-token-file=/etc/basera/secrets/admin-token
       - --admin-tenant=default
+      - --lost-after=4
+      - --pool=shared:shared
+      - --pool=dedicated:org-b:org-b
+      - --snapshots-kind=s3
+      - --s3-endpoint=http://s3:9000
+      - --s3-bucket=basera
+      - --s3-path-style
+      - --s3-credentials-file=/etc/basera/secrets/s3-credentials
     depends_on:
-      chunk1: {condition: service_healthy}
-      chunk2: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+      s3: {condition: service_started}
     ports: ["127.0.0.1:7878:7878"]
     volumes:
       - ./secrets:/etc/basera/secrets:ro
       - ../../scripts:/scripts:ro
+
+  shared-1:
+    <<: *chunk
+    environment:
+      <<: *chunk-env
+      BASERA_CLUSTER__CHUNK_ID: shared-1
+      BASERA_CLUSTER__ENDPOINT: shared-1:7878
+      BASERA_CLUSTER__POOL: shared
+      BASERA_CLUSTER__SECRET_FILE: /etc/basera/pool/secret
+    volumes:
+      - ./secrets/pools/shared:/etc/basera/pool:ro
+
+  shared-2:
+    <<: *chunk
+    environment:
+      <<: *chunk-env
+      BASERA_CLUSTER__CHUNK_ID: shared-2
+      BASERA_CLUSTER__ENDPOINT: shared-2:7878
+      BASERA_CLUSTER__POOL: shared
+      BASERA_CLUSTER__SECRET_FILE: /etc/basera/pool/secret
+    volumes:
+      - ./secrets/pools/shared:/etc/basera/pool:ro
+
+  org-b-1:
+    <<: *chunk
+    # Its owner tenant gets the default classes: the only tenant this chunk serves.
+    command: ["basera", "up", "--tenant", "org-b", "--allow-without-cgroup"]
+    environment:
+      <<: *chunk-env
+      BASERA_CLUSTER__CHUNK_ID: org-b-1
+      BASERA_CLUSTER__ENDPOINT: org-b-1:7878
+      BASERA_CLUSTER__POOL: org-b
+      BASERA_CLUSTER__TENANT: org-b
+      BASERA_CLUSTER__SECRET_FILE: /etc/basera/pool/secret
+    volumes:
+      - ./secrets/pools/org-b:/etc/basera/pool:ro

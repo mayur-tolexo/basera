@@ -89,6 +89,35 @@ pub struct AgentRow {
     pub epoch: i64,
     pub need: Need,
     pub version: i64,
+    /// The pool it was placed in; it never leaves it.
+    pub pool: String,
+    /// The last durable snapshot, and the epoch and sequence it was taken at.
+    pub snapshot_ref: Option<String>,
+    pub snapshot_epoch: Option<i64>,
+    pub snapshot_seq: Option<i64>,
+    /// A newer snapshot is on its way: a move waits for it rather than restoring an older one.
+    pub snapshot_pending: bool,
+    /// Why it failed, when it did.
+    pub failure_reason: Option<String>,
+}
+
+/// An agent a chunk holds, as the cluster sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assignment {
+    pub tenant: String,
+    pub name: String,
+    /// Its cluster uid: a local copy of an older agent of the same name is not this one.
+    pub uid: String,
+    pub epoch: i64,
+}
+
+/// What declaring a chunk lost did to its agents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LostReport {
+    /// Had a durable snapshot: suspended, to wake elsewhere.
+    pub suspended: usize,
+    /// Had none: failed, with nothing to restore.
+    pub failed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +125,7 @@ pub struct NewAgent {
     pub tenant: String,
     pub name: String,
     pub uid: String,
+    pub pool: String,
     pub spec: serde_json::Value,
     pub need: Need,
 }
@@ -107,6 +137,91 @@ pub enum Placed {
     Exists(AgentRow),
     /// The chunk is unknown, expired or full.
     NoRoom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Tenancy {
+    /// Any tenant its tiers allow, that has no dedicated pool.
+    Shared,
+    /// One tenant only.
+    Dedicated,
+}
+
+impl Tenancy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tenancy::Shared => "shared",
+            Tenancy::Dedicated => "dedicated",
+        }
+    }
+}
+
+impl std::str::FromStr for Tenancy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "shared" => Ok(Tenancy::Shared),
+            "dedicated" => Ok(Tenancy::Dedicated),
+            other => Err(format!("unknown tenancy {other:?}")),
+        }
+    }
+}
+
+/// A set of chunks of one tenancy: the tenant boundary and the unit of capacity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolRow {
+    pub id: String,
+    pub tenancy: Tenancy,
+    /// The tenant of a dedicated pool.
+    #[serde(default)]
+    pub tenant: Option<String>,
+    /// Tiers a shared pool takes; empty takes every tier.
+    #[serde(default)]
+    pub tiers: Vec<String>,
+}
+
+impl PoolRow {
+    pub fn validate(&self) -> Result<(), String> {
+        match (self.tenancy, &self.tenant) {
+            (Tenancy::Dedicated, None) => Err("a dedicated pool names its tenant".into()),
+            (Tenancy::Shared, Some(_)) => Err("a shared pool names no tenant".into()),
+            (Tenancy::Dedicated, Some(_)) if !self.tiers.is_empty() => {
+                Err("a dedicated pool takes no tiers".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TenantRow {
+    pub id: String,
+    pub tier: String,
+}
+
+/// Which snapshot of which agent placement: a record lands only while all of it still holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotFence {
+    pub tenant: String,
+    pub name: String,
+    pub uid: String,
+    pub epoch: i64,
+    pub seq: i64,
+}
+
+/// What recording a snapshot did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Recorded {
+    pub recorded: bool,
+    /// The snapshot it replaced, now unused.
+    pub superseded: Option<String>,
+    /// Not recorded because a newer sequence of the same placement was: this upload is unused.
+    /// False when the fence missed, so nothing about the key is known to be safe to delete.
+    pub outdated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

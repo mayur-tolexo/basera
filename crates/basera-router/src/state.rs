@@ -1,6 +1,6 @@
 //! What a router keeps in memory: the chunks, where agents live, and verified tokens.
 
-use basera_cluster::{ChunkCapacity, ClusterStore, Need, Phase, StoreError};
+use basera_cluster::{ChunkCapacity, ClusterStore, Need, Phase, PoolRow, StoreError};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -9,19 +9,28 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct RouterConfig {
-    /// Presented to chunks, which then trust the caller this router names.
-    pub cluster_secret: String,
+    /// Every pool's secret is derived from it; it never leaves the routers.
+    pub router_key: String,
+    /// Where snapshots live; chunks reach it only through URLs this router presigns.
+    pub snapshots: Option<Arc<dyn basera_snapshot::SnapshotStore>>,
     /// How often the chunk view is reread.
     pub refresh: Duration,
     /// What an agent without resources is placed as.
     pub default_need: Need,
     pub token_cache_ttl: Duration,
+    /// How long after its lease runs out a chunk is declared lost.
+    pub lost_after: Duration,
+    /// How often the controller looks for lost chunks.
+    pub controller_every: Duration,
+    /// How long an agent may stay Starting before the controller settles it.
+    pub stale_start_after: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChunkView {
     pub id: String,
+    pub pool: String,
     pub endpoint: String,
     pub labels: serde_json::Value,
     pub capacity: ChunkCapacity,
@@ -40,6 +49,7 @@ impl ChunkView {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentRoute {
     pub chunk_id: String,
+    pub pool: String,
     pub endpoint: String,
     pub phase: Phase,
     pub epoch: i64,
@@ -68,6 +78,10 @@ struct Inner {
     chunks: RwLock<HashMap<String, ChunkView>>,
     routes: RwLock<HashMap<(String, String), AgentRoute>>,
     tokens: RwLock<HashMap<String, (Principal, Instant)>>,
+    pools: RwLock<Vec<PoolRow>>,
+    tiers: RwLock<HashMap<String, String>>,
+    secrets: RwLock<HashMap<String, String>>,
+    leading: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone)]
@@ -116,8 +130,16 @@ impl Router {
             chunks: RwLock::default(),
             routes: RwLock::default(),
             tokens: RwLock::default(),
+            pools: RwLock::default(),
+            tiers: RwLock::default(),
+            secrets: RwLock::default(),
+            leading: std::sync::atomic::AtomicBool::new(false),
         }));
         Ok(r)
+    }
+
+    pub(crate) fn leading_flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.0.leading
     }
 
     pub fn store(&self) -> &Arc<dyn ClusterStore> {
@@ -134,6 +156,7 @@ impl Router {
 
     /// Rereads chunks every `refresh`, and drops routes as the store announces agent changes.
     pub fn spawn_background(&self) {
+        self.spawn_controller();
         let r = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(r.0.cfg.refresh);
@@ -175,16 +198,28 @@ impl Router {
         });
     }
 
+    /// Rereads chunks, pools and tenant tiers. A chunk of a pool nobody created is ignored.
     pub async fn refresh_chunks(&self) -> Result<(), StoreError> {
+        let pools = self.0.store.pools().await?;
+        let tiers: HashMap<String, String> = self
+            .0
+            .store
+            .tenants()
+            .await?
+            .into_iter()
+            .map(|t| (t.id, t.tier))
+            .collect();
         let rows = self.0.store.chunks().await?;
         let view: HashMap<String, ChunkView> = rows
             .into_iter()
             .filter(|c| c.state == "active")
+            .filter(|c| pools.iter().any(|p| p.id == c.pool))
             .map(|c| {
                 (
                     c.id.clone(),
                     ChunkView {
                         id: c.id,
+                        pool: c.pool,
                         endpoint: c.endpoint,
                         labels: c.labels,
                         capacity: c.capacity,
@@ -198,7 +233,59 @@ impl Router {
         if let Ok(mut chunks) = self.0.chunks.write() {
             *chunks = view;
         }
+        if let Ok(mut p) = self.0.pools.write() {
+            *p = pools;
+        }
+        if let Ok(mut t) = self.0.tiers.write() {
+            *t = tiers;
+        }
         Ok(())
+    }
+
+    /// What this router presents to a chunk of `pool`, and expects from it.
+    pub fn secret_for(&self, pool: &str) -> String {
+        if let Some(s) = self
+            .0
+            .secrets
+            .read()
+            .ok()
+            .and_then(|m| m.get(pool).cloned())
+        {
+            return s;
+        }
+        let s = crate::pools::pool_secret(&self.0.cfg.router_key, pool);
+        if let Ok(mut m) = self.0.secrets.write() {
+            m.insert(pool.to_owned(), s.clone());
+        }
+        s
+    }
+
+    pub fn pool(&self, id: &str) -> Option<PoolRow> {
+        self.0
+            .pools
+            .read()
+            .ok()?
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+    }
+
+    /// Whether a chunk of `pool` may hold `tenant`'s agents and objects: a pool its agents may be
+    /// placed in.
+    pub fn pool_holds(&self, pool: &str, tenant: &str) -> bool {
+        self.pools_for(tenant).iter().any(|p| p == pool)
+    }
+
+    /// The pools `tenant`'s new agents may go to; empty when it has none.
+    pub fn pools_for(&self, tenant: &str) -> Vec<String> {
+        let pools = self.0.pools.read().map(|p| p.clone()).unwrap_or_default();
+        let tier = self
+            .0
+            .tiers
+            .read()
+            .ok()
+            .and_then(|t| t.get(tenant).cloned());
+        crate::pools::pools_for(&pools, tier.as_deref(), tenant)
     }
 
     pub fn chunk(&self, id: &str) -> Option<ChunkView> {
@@ -238,8 +325,13 @@ impl Router {
         let Some(chunk) = self.chunk(&chunk_id) else {
             return Ok(None);
         };
+        if chunk.pool != row.pool {
+            tracing::error!(agent = %name, chunk = %chunk_id, "agent and chunk in different pools");
+            return Ok(None);
+        }
         let route = AgentRoute {
             chunk_id,
+            pool: chunk.pool,
             endpoint: chunk.endpoint,
             phase: row.phase,
             epoch: row.epoch,

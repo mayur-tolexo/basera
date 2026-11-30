@@ -118,6 +118,15 @@ pub async fn bearer(
                 )
                 .into_response();
             }
+            Ok(Some(p)) if !trust.allows(p.tenant.as_ref()) => {
+                use axum::response::IntoResponse;
+                return ApiErr::new(
+                    StatusCode::FORBIDDEN,
+                    "tenant_not_in_pool",
+                    "this chunk's pool does not hold that tenant",
+                )
+                .into_response();
+            }
             Ok(Some(p)) => {
                 req.extensions_mut().insert(p);
                 return next.run(req).await;

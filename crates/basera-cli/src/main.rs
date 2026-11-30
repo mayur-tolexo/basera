@@ -63,6 +63,13 @@ pub enum Command {
     },
     /// Run a cluster router: places agents on chunks and forwards their calls.
     Router(Box<RouterArgs>),
+    /// Print a pool's secret, derived from the router key: give it to that pool's chunks.
+    PoolSecret {
+        /// File holding the router key (the routers' `--cluster-secret-file`).
+        #[arg(long, env = "BASERA_ROUTER_CLUSTER_SECRET_FILE")]
+        cluster_secret_file: PathBuf,
+        pool: String,
+    },
     /// Report what this host supports: kernel, Landlock ABI, seccomp, cgroups, namespaces, runsc, KVM.
     Doctor {
         /// Print the report as JSON.
@@ -210,9 +217,32 @@ pub struct RouterArgs {
     /// File holding the cluster store's Postgres DSN.
     #[arg(long, env = "BASERA_ROUTER_STORE_DSN_FILE")]
     pub store_dsn_file: PathBuf,
-    /// File holding the secret chunks trust.
+    /// File holding the router key: every pool's secret is derived from it.
     #[arg(long, env = "BASERA_ROUTER_CLUSTER_SECRET_FILE")]
     pub cluster_secret_file: PathBuf,
+    /// A pool to create or update at start: `shared:<id>[:<tier>,...]` or
+    /// `dedicated:<id>:<tenant>`. Repeatable.
+    #[arg(long = "pool", env = "BASERA_ROUTER_POOLS", value_delimiter = ' ')]
+    pub pools: Vec<String>,
+    /// Where snapshots live: `local` (a directory this router serves) or `s3`.
+    #[arg(long, env = "BASERA_ROUTER_SNAPSHOTS_KIND")]
+    pub snapshots_kind: Option<String>,
+    /// The directory of a `local` snapshot store.
+    #[arg(long, env = "BASERA_ROUTER_SNAPSHOTS_DIR")]
+    pub snapshots_dir: Option<PathBuf>,
+    #[arg(long, env = "BASERA_ROUTER_S3_ENDPOINT")]
+    pub s3_endpoint: Option<String>,
+    #[arg(long, default_value = "us-east-1", env = "BASERA_ROUTER_S3_REGION")]
+    pub s3_region: String,
+    #[arg(long, env = "BASERA_ROUTER_S3_BUCKET")]
+    pub s3_bucket: Option<String>,
+    #[arg(long, default_value = "", env = "BASERA_ROUTER_S3_PREFIX")]
+    pub s3_prefix: String,
+    /// `access_key = ...` and `secret_key = ...` lines.
+    #[arg(long, env = "BASERA_ROUTER_S3_CREDENTIALS_FILE")]
+    pub s3_credentials_file: Option<PathBuf>,
+    #[arg(long, env = "BASERA_ROUTER_S3_PATH_STYLE")]
+    pub s3_path_style: bool,
     /// Where the router serves the Basera API.
     #[arg(long, default_value = "0.0.0.0:7878", env = "BASERA_ROUTER_LISTEN")]
     pub listen: String,
@@ -230,6 +260,9 @@ pub struct RouterArgs {
     /// The admin token's tenant.
     #[arg(long, default_value = "admin")]
     pub admin_tenant: String,
+    /// Seconds after its lease runs out before a chunk is declared lost.
+    #[arg(long, default_value_t = 10)]
+    pub lost_after: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -314,6 +347,10 @@ async fn dispatch(
     };
     match cmd {
         Command::Router(args) => router::run(*args).await.map(|_| 0),
+        Command::PoolSecret {
+            cluster_secret_file,
+            pool,
+        } => router::pool_secret(&cluster_secret_file, &pool).map(|_| 0),
         Command::Up {
             tenant,
             allow_without_cgroup,

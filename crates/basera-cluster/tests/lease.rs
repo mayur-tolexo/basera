@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+/// Tests share one database: each holds this lock for its whole run.
+static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn reg(id: &str) -> ChunkRegistration {
     ChunkRegistration {
         id: id.into(),
@@ -21,79 +24,19 @@ fn reg(id: &str) -> ChunkRegistration {
 #[derive(Debug)]
 struct FailingStore;
 
-fn down<T>() -> Result<T, StoreError> {
-    Err(StoreError::Unavailable("down".into()))
+#[async_trait::async_trait]
+impl Renew for FailingStore {
+    async fn renew(
+        &self,
+        _: &ChunkRegistration,
+        _: Duration,
+    ) -> Result<Vec<Assignment>, StoreError> {
+        Err(StoreError::Unavailable("down".into()))
+    }
 }
 
-#[async_trait::async_trait]
-impl ClusterStore for FailingStore {
-    async fn migrate(&self) -> Result<(), StoreError> {
-        down()
-    }
-    async fn renew_chunk(&self, _: &ChunkRegistration, _: Duration) -> Result<(), StoreError> {
-        down()
-    }
-    async fn chunks(&self) -> Result<Vec<ChunkRow>, StoreError> {
-        down()
-    }
-    async fn agent(&self, _: &str, _: &str) -> Result<Option<AgentRow>, StoreError> {
-        down()
-    }
-    async fn agents(&self, _: &str) -> Result<Vec<AgentRow>, StoreError> {
-        down()
-    }
-    async fn place(&self, _: &NewAgent, _: &str) -> Result<Placed, StoreError> {
-        down()
-    }
-    async fn set_phase(
-        &self,
-        _: &str,
-        _: &str,
-        _: &[Phase],
-        _: Phase,
-        _: bool,
-    ) -> Result<Option<AgentRow>, StoreError> {
-        down()
-    }
-    async fn reserve_again(&self, _: &str, _: &str) -> Result<bool, StoreError> {
-        down()
-    }
-    async fn update_spec(
-        &self,
-        _: &str,
-        _: &str,
-        _: &serde_json::Value,
-        _: Need,
-    ) -> Result<(), StoreError> {
-        down()
-    }
-    async fn delete_agent(&self, _: &str, _: &str) -> Result<bool, StoreError> {
-        down()
-    }
-    async fn put_shared(&self, _: &SharedObject) -> Result<(), StoreError> {
-        down()
-    }
-    async fn delete_shared(&self, _: &str, _: &str, _: &str) -> Result<bool, StoreError> {
-        down()
-    }
-    async fn shared(&self) -> Result<Vec<SharedObject>, StoreError> {
-        down()
-    }
-    async fn token(&self, _: &str) -> Result<Option<TokenRow>, StoreError> {
-        down()
-    }
-    async fn put_token(&self, _: &TokenRow) -> Result<(), StoreError> {
-        down()
-    }
-    async fn tokens(&self) -> Result<Vec<TokenRow>, StoreError> {
-        down()
-    }
-    async fn revoke_token(&self, _: &str) -> Result<bool, StoreError> {
-        down()
-    }
-    async fn listen_agents(&self) -> Result<tokio::sync::mpsc::Receiver<String>, StoreError> {
-        down()
-    }
+fn direct(s: &Arc<PgStore>) -> Arc<dyn Renew> {
+    Arc::new(StoreRenew(s.clone()))
 }
 
 #[tokio::test]
@@ -101,11 +44,12 @@ async fn renews_and_fences_when_the_store_is_gone() {
     let Ok(dsn) = std::env::var("BASERA_TEST_PG") else {
         return;
     };
+    let _lock = DB.lock().await;
     let s = Arc::new(PgStore::connect(&dsn).await.unwrap());
     s.migrate().await.unwrap();
     s.reset_for_tests().await.unwrap();
     let lease = ChunkLease::start(
-        s.clone(),
+        direct(&s),
         reg("lease-1"),
         Duration::from_millis(50),
         Duration::from_millis(300),
@@ -136,78 +80,18 @@ async fn renews_and_fences_when_the_store_is_gone() {
     assert!(lease2.fenced.load(Ordering::SeqCst));
 }
 
-/// A store that never answers (a black-holed connection), for renewals only.
+/// A store that never answers (a black-holed connection).
 #[derive(Debug)]
 struct HangingStore;
 
 #[async_trait::async_trait]
-impl ClusterStore for HangingStore {
-    async fn migrate(&self) -> Result<(), StoreError> {
-        down()
-    }
-    async fn renew_chunk(&self, _: &ChunkRegistration, _: Duration) -> Result<(), StoreError> {
+impl Renew for HangingStore {
+    async fn renew(
+        &self,
+        _: &ChunkRegistration,
+        _: Duration,
+    ) -> Result<Vec<Assignment>, StoreError> {
         std::future::pending().await
-    }
-    async fn chunks(&self) -> Result<Vec<ChunkRow>, StoreError> {
-        down()
-    }
-    async fn agent(&self, _: &str, _: &str) -> Result<Option<AgentRow>, StoreError> {
-        down()
-    }
-    async fn agents(&self, _: &str) -> Result<Vec<AgentRow>, StoreError> {
-        down()
-    }
-    async fn place(&self, _: &NewAgent, _: &str) -> Result<Placed, StoreError> {
-        down()
-    }
-    async fn set_phase(
-        &self,
-        _: &str,
-        _: &str,
-        _: &[Phase],
-        _: Phase,
-        _: bool,
-    ) -> Result<Option<AgentRow>, StoreError> {
-        down()
-    }
-    async fn reserve_again(&self, _: &str, _: &str) -> Result<bool, StoreError> {
-        down()
-    }
-    async fn update_spec(
-        &self,
-        _: &str,
-        _: &str,
-        _: &serde_json::Value,
-        _: Need,
-    ) -> Result<(), StoreError> {
-        down()
-    }
-    async fn delete_agent(&self, _: &str, _: &str) -> Result<bool, StoreError> {
-        down()
-    }
-    async fn put_shared(&self, _: &SharedObject) -> Result<(), StoreError> {
-        down()
-    }
-    async fn delete_shared(&self, _: &str, _: &str, _: &str) -> Result<bool, StoreError> {
-        down()
-    }
-    async fn shared(&self) -> Result<Vec<SharedObject>, StoreError> {
-        down()
-    }
-    async fn token(&self, _: &str) -> Result<Option<TokenRow>, StoreError> {
-        down()
-    }
-    async fn put_token(&self, _: &TokenRow) -> Result<(), StoreError> {
-        down()
-    }
-    async fn tokens(&self) -> Result<Vec<TokenRow>, StoreError> {
-        down()
-    }
-    async fn revoke_token(&self, _: &str) -> Result<bool, StoreError> {
-        down()
-    }
-    async fn listen_agents(&self) -> Result<tokio::sync::mpsc::Receiver<String>, StoreError> {
-        down()
     }
 }
 
@@ -224,5 +108,54 @@ async fn a_hanging_store_fences_before_the_lease_can_lapse() {
     assert!(
         lease.fenced.load(Ordering::SeqCst),
         "fenced before the lease could lapse"
+    );
+}
+
+#[tokio::test]
+async fn renewals_report_the_chunks_assignments() {
+    let Ok(dsn) = std::env::var("BASERA_TEST_PG") else {
+        return;
+    };
+    let _lock = DB.lock().await;
+    let s = Arc::new(PgStore::connect(&dsn).await.unwrap());
+    s.migrate().await.unwrap();
+    s.reset_for_tests().await.unwrap();
+    s.renew_chunk(&reg("lease-3"), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = NewAgent {
+        tenant: "acme".into(),
+        name: "a".into(),
+        uid: "u".into(),
+        pool: "default".into(),
+        spec: serde_json::json!({}),
+        need: Need {
+            cpu_millis: 1,
+            memory_bytes: 1,
+        },
+    };
+    s.place(&a, "lease-3").await.unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let on: OnAssigned = Arc::new(move |got: Vec<Assignment>| sink.lock().unwrap().push(got));
+    let _lease = ChunkLease::start_with(
+        direct(&s),
+        reg("lease-3"),
+        Duration::from_millis(50),
+        Duration::from_millis(300),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Some(on),
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert_eq!(
+        seen[0],
+        vec![Assignment {
+            tenant: "acme".into(),
+            name: "a".into(),
+            uid: "u".into(),
+            epoch: 1
+        }]
     );
 }

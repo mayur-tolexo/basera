@@ -18,7 +18,7 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | M8a Kubernetes, one node | Helm chart: a StatefulSet with a volume, Light or gVisor, an admin token Secret, API and metrics Services, ServiceMonitor | Done |
 | M7b Runtime hardening | Configurable journal durability; per-sandbox cgroups on gVisor; OCI images (BYOI) with a confined unpacker and offline cache; sandbox-death detection, `restartPolicy`, checkpoint on clean stop; release artifacts for both image variants and the Helm chart | Done |
 | M7c Storage and extensions | `SnapshotStore` (local, S3) so checkpoints outlive a node; a janitor for orphans, image cache size and checkpoint retention; lifecycle webhooks (`pre-start`, `post-checkpoint`, `pre-restore`) | Next |
-| M8b Kubernetes, many nodes | [RFC-0004](rfcs/0004-cluster-mode.md). Done: chunks, a stateless router, Postgres cluster store, leases, Helm `mode: cluster` (ADR-037). Next: snapshots in object storage and restore after a lost chunk; then the route feed, plugins and the `ChunkPool` controller | In progress |
+| M8b Kubernetes, many nodes | [RFC-0004](rfcs/0004-cluster-mode.md). Done: chunks, a stateless router, Postgres cluster store, leases, Helm `mode: cluster` (ADR-037); snapshots in object storage, waking agents on any chunk, a controller for lost chunks (ADR-038). Next: the route feed, plugins and the `ChunkPool` controller; timed checkpoints of running agents once runtimes can checkpoint without stopping | In progress |
 | M9 Snapshots and fork | Named snapshots, fork an agent from a snapshot and a journal position, journal blobs and retention | Planned |
 | M10 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |
 

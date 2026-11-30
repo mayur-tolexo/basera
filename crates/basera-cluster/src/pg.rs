@@ -1,12 +1,14 @@
 use crate::schema::MIGRATIONS;
 use crate::*;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_postgres::{Row, error::SqlState};
 
+/// Reserves room on chunk $1 of pool $4.
 const RESERVE: &str = "
 update chunks set res_cpu_millis = res_cpu_millis + $2, res_memory_bytes = res_memory_bytes + $3
-where id = $1 and state = 'active' and lease_until > now()
+where id = $1 and pool = $4 and state = 'active' and lease_until > now()
   and res_cpu_millis + $2 <= (cap_cpu_millis * cpu_overcommit)::bigint
   and res_memory_bytes + $3 <= cap_memory_bytes
 returning id";
@@ -15,6 +17,9 @@ const RELEASE: &str = "
 update chunks set res_cpu_millis = greatest(res_cpu_millis - $2, 0),
                   res_memory_bytes = greatest(res_memory_bytes - $3, 0)
 where id = $1";
+
+/// The advisory lock that elects the controller; session-scoped, so it goes with the connection.
+const LEADER_LOCK: i64 = 4243;
 
 const HOLDING: &str = "('Starting', 'Running', 'Paused')";
 
@@ -80,6 +85,12 @@ fn agent_row(r: &Row) -> Result<AgentRow, StoreError> {
             memory_bytes: r.try_get("memory_bytes").map_err(db)?,
         },
         version: r.try_get("version").map_err(db)?,
+        pool: r.try_get("pool_id").map_err(db)?,
+        snapshot_ref: r.try_get("snapshot_ref").map_err(db)?,
+        snapshot_epoch: r.try_get("snapshot_epoch").map_err(db)?,
+        snapshot_seq: r.try_get("snapshot_seq").map_err(db)?,
+        snapshot_pending: r.try_get("snapshot_pending").map_err(db)?,
+        failure_reason: r.try_get("failure_reason").map_err(db)?,
     })
 }
 
@@ -100,6 +111,16 @@ fn chunk_row(r: &Row) -> Result<ChunkRow, StoreError> {
         },
         lease_until: r.try_get("lease_until").map_err(db)?,
         state: r.try_get("state").map_err(db)?,
+    })
+}
+
+fn pool_row(r: &Row) -> Result<PoolRow, StoreError> {
+    let tenancy: String = r.try_get("tenancy").map_err(db)?;
+    Ok(PoolRow {
+        id: r.try_get("id").map_err(db)?,
+        tenancy: tenancy.parse().map_err(StoreError::Other)?,
+        tenant: r.try_get("tenant").map_err(db)?,
+        tiers: r.try_get("tiers").map_err(db)?,
     })
 }
 
@@ -162,9 +183,14 @@ impl PgStore {
     #[cfg(feature = "test-util")]
     pub async fn reset_for_tests(&self) -> Result<(), StoreError> {
         let c = self.client().await?;
-        c.batch_execute("truncate agents, chunks, shared_objects, tokens")
-            .await
-            .map_err(db)
+        c.batch_execute(
+            "truncate agents, chunks, shared_objects, tokens, tenants;
+             delete from pools where id <> 'default';
+             insert into pools (id, tenancy) values ('default', 'shared')
+               on conflict (id) do update set tenancy = 'shared', tenant = null, tiers = '{}'",
+        )
+        .await
+        .map_err(db)
     }
 
     #[cfg(feature = "test-util")]
@@ -203,22 +229,28 @@ impl ClusterStore for PgStore {
         tx.commit().await.map_err(db)
     }
 
-    async fn renew_chunk(&self, c: &ChunkRegistration, ttl: Duration) -> Result<(), StoreError> {
+    async fn renew_chunk(
+        &self,
+        c: &ChunkRegistration,
+        ttl: Duration,
+    ) -> Result<Vec<Assignment>, StoreError> {
         let client = self.client().await?;
         let sql = format!(
             "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until)
              values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))
-             on conflict (id) do update set pool = excluded.pool, endpoint = excluded.endpoint,
+             on conflict (id) do update set endpoint = excluded.endpoint,
                labels = excluded.labels, cap_cpu_millis = excluded.cap_cpu_millis,
                cap_memory_bytes = excluded.cap_memory_bytes, cpu_overcommit = excluded.cpu_overcommit,
-               lease_until = excluded.lease_until, state = 'active',
+               lease_until = excluded.lease_until,
+               state = case when chunks.state = 'lost' then 'lost' else 'active' end,
                res_cpu_millis = (select coalesce(sum(cpu_millis), 0)::bigint from agents
                                  where chunk_id = $1 and phase in {HOLDING}),
                res_memory_bytes = (select coalesce(sum(memory_bytes), 0)::bigint from agents
-                                   where chunk_id = $1 and phase in {HOLDING})"
+                                   where chunk_id = $1 and phase in {HOLDING})
+             where chunks.pool = excluded.pool"
         );
         let st = client.prepare_cached(&sql).await.map_err(db)?;
-        client
+        let n = client
             .execute(
                 &st,
                 &[
@@ -234,7 +266,32 @@ impl ClusterStore for PgStore {
             )
             .await
             .map_err(db)?;
-        Ok(())
+        if n == 0 {
+            return Err(StoreError::Conflict(format!(
+                "chunk {} is registered in another pool",
+                c.id
+            )));
+        }
+        let st = client
+            .prepare_cached(
+                "select tenant, name, uid, epoch from agents where chunk_id = $1 order by tenant, name",
+            )
+            .await
+            .map_err(db)?;
+        client
+            .query(&st, &[&c.id])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| {
+                Ok(Assignment {
+                    tenant: r.try_get("tenant").map_err(db)?,
+                    name: r.try_get("name").map_err(db)?,
+                    uid: r.try_get("uid").map_err(db)?,
+                    epoch: r.try_get("epoch").map_err(db)?,
+                })
+            })
+            .collect()
     }
 
     async fn chunks(&self) -> Result<Vec<ChunkRow>, StoreError> {
@@ -284,10 +341,10 @@ impl ClusterStore for PgStore {
         let tx = c.transaction().await.map_err(db)?;
         let inserted = tx
             .query_opt(
-                "insert into agents (tenant, name, uid, spec, phase, chunk_id, cpu_millis, memory_bytes)
-                 values ($1, $2, $3, $4, 'Starting', $5, $6, $7)
+                "insert into agents (tenant, name, uid, spec, phase, chunk_id, cpu_millis, memory_bytes, pool_id)
+                 values ($1, $2, $3, $4, 'Starting', $5, $6, $7, $8)
                  on conflict (tenant, name) do nothing returning *",
-                &[&a.tenant, &a.name, &a.uid, &a.spec, &chunk_id, &a.need.cpu_millis, &a.need.memory_bytes],
+                &[&a.tenant, &a.name, &a.uid, &a.spec, &chunk_id, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
             )
             .await;
         let inserted = match inserted {
@@ -310,7 +367,7 @@ impl ClusterStore for PgStore {
         let reserved = tx
             .query_opt(
                 RESERVE,
-                &[&chunk_id, &a.need.cpu_millis, &a.need.memory_bytes],
+                &[&chunk_id, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
             )
             .await
             .map_err(db)?;
@@ -334,7 +391,8 @@ impl ClusterStore for PgStore {
         let from: Vec<&str> = from.iter().map(|p| p.as_str()).collect();
         let row = tx
             .query_opt(
-                "update agents set phase = $3, version = version + 1
+                "update agents set phase = $3, version = version + 1, phase_since = now(),
+                   failure_reason = case when $3 = 'Failed' then failure_reason end
                  where tenant = $1 and name = $2 and phase = any($4) returning *",
                 &[&tenant, &name, &to.as_str(), &from],
             )
@@ -374,7 +432,10 @@ impl ClusterStore for PgStore {
             return Ok(true);
         }
         if tx
-            .query_opt(RESERVE, &[chunk, &a.need.cpu_millis, &a.need.memory_bytes])
+            .query_opt(
+                RESERVE,
+                &[chunk, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
+            )
             .await
             .map_err(db)?
             .is_none()
@@ -382,7 +443,8 @@ impl ClusterStore for PgStore {
             return Ok(false);
         }
         tx.execute(
-            "update agents set phase = 'Starting', version = version + 1 where tenant = $1 and name = $2",
+            "update agents set phase = 'Starting', version = version + 1, phase_since = now()
+             where tenant = $1 and name = $2",
             &[&tenant, &name],
         )
         .await
@@ -566,14 +628,366 @@ impl ClusterStore for PgStore {
         Ok(n > 0)
     }
 
+    async fn want_snapshot(
+        &self,
+        f: &SnapshotFence,
+        pool: &str,
+    ) -> Result<Option<AgentRow>, StoreError> {
+        let c = self.client().await?;
+        // No version bump: a snapshot must not lose a concurrent move its race.
+        c.query_opt(
+            "update agents set snapshot_wanted = greatest(coalesce(snapshot_wanted, 0), $5),
+               snapshot_pending = true
+             where tenant = $1 and name = $2 and uid = $3 and epoch = $4 and pool_id = $6
+             returning *",
+            &[&f.tenant, &f.name, &f.uid, &f.epoch, &f.seq, &pool],
+        )
+        .await
+        .map_err(db)?
+        .as_ref()
+        .map(agent_row)
+        .transpose()
+    }
+
+    async fn record_snapshot(
+        &self,
+        f: &SnapshotFence,
+        pool: &str,
+        snapshot: &str,
+    ) -> Result<Recorded, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let Some(row) = tx
+            .query_opt(
+                "select * from agents
+                 where tenant = $1 and name = $2 and uid = $3 and epoch = $4 and pool_id = $5
+                 for update",
+                &[&f.tenant, &f.name, &f.uid, &f.epoch, &pool],
+            )
+            .await
+            .map_err(db)?
+        else {
+            return Ok(Recorded::default());
+        };
+        let a = agent_row(&row)?;
+        if a.snapshot_epoch == Some(f.epoch) && a.snapshot_seq.is_some_and(|s| s > f.seq) {
+            return Ok(Recorded {
+                outdated: true,
+                ..Recorded::default()
+            });
+        }
+        tx.execute(
+            "update agents set snapshot_ref = $3, snapshot_epoch = $4, snapshot_seq = $5,
+               snapshot_pending = snapshot_pending and coalesce(snapshot_wanted, 0) > $5
+             where tenant = $1 and name = $2",
+            &[&f.tenant, &f.name, &snapshot, &f.epoch, &f.seq],
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(Recorded {
+            recorded: true,
+            superseded: a.snapshot_ref.filter(|r| r != snapshot),
+            outdated: false,
+        })
+    }
+
+    async fn abandon_snapshot(&self, f: &SnapshotFence, pool: &str) -> Result<bool, StoreError> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "update agents set snapshot_pending = false
+                 where tenant = $1 and name = $2 and uid = $3 and epoch = $4 and pool_id = $5
+                   and snapshot_pending and coalesce(snapshot_wanted, 0) <= $6",
+                &[&f.tenant, &f.name, &f.uid, &f.epoch, &pool, &f.seq],
+            )
+            .await
+            .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn wake_move(
+        &self,
+        tenant: &str,
+        name: &str,
+        version: i64,
+        to_chunk: &str,
+    ) -> Result<Option<AgentRow>, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let Some(row) = tx
+            .query_opt(
+                "select * from agents where tenant = $1 and name = $2 and version = $3
+                   and phase = 'Suspended' and snapshot_ref is not null and not snapshot_pending
+                 for update",
+                &[&tenant, &name, &version],
+            )
+            .await
+            .map_err(db)?
+        else {
+            return Ok(None);
+        };
+        let a = agent_row(&row)?;
+        if tx
+            .query_opt(
+                RESERVE,
+                &[&to_chunk, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
+            )
+            .await
+            .map_err(db)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let moved = tx
+            .query_one(
+                "update agents set phase = 'Starting', epoch = epoch + 1, chunk_id = $3,
+                   version = version + 1, phase_since = now(), snapshot_wanted = null,
+                   snapshot_pending = false
+                 where tenant = $1 and name = $2 returning *",
+                &[&tenant, &name, &to_chunk],
+            )
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(Some(agent_row(&moved)?))
+    }
+
+    async fn abandon_start(
+        &self,
+        tenant: &str,
+        name: &str,
+        epoch: i64,
+        reason: &str,
+    ) -> Result<bool, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let Some(row) = tx
+            .query_opt(
+                "select * from agents where tenant = $1 and name = $2 and epoch = $3
+                   and phase = 'Starting' for update",
+                &[&tenant, &name, &epoch],
+            )
+            .await
+            .map_err(db)?
+        else {
+            return Ok(false);
+        };
+        let a = agent_row(&row)?;
+        if let Some(chunk) = &a.chunk_id {
+            tx.execute(RELEASE, &[chunk, &a.need.cpu_millis, &a.need.memory_bytes])
+                .await
+                .map_err(db)?;
+        }
+        tx.execute(
+            "update agents set chunk_id = null, version = version + 1, phase_since = now(),
+               phase = case when snapshot_ref is null then 'Failed' else 'Suspended' end,
+               failure_reason = case when snapshot_ref is null then $3 end
+             where tenant = $1 and name = $2",
+            &[&tenant, &name, &reason],
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
+    async fn mark_chunk_lost(
+        &self,
+        chunk: &str,
+        grace: Duration,
+    ) -> Result<LostReport, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        // Checked again here: the chunk may have renewed since the controller looked.
+        let lost = tx
+            .execute(
+                "update chunks set state = 'lost', lost_at = now(), res_cpu_millis = 0,
+                   res_memory_bytes = 0
+                 where id = $1 and state = 'active'
+                   and lease_until < now() - make_interval(secs => $2)",
+                &[&chunk, &grace.as_secs_f64()],
+            )
+            .await
+            .map_err(db)?;
+        if lost == 0 {
+            return Ok(LostReport::default());
+        }
+        let suspended = tx
+            .execute(
+                "update agents set phase = 'Suspended', chunk_id = null, epoch = epoch + 1,
+                   version = version + 1, phase_since = now(), snapshot_pending = false,
+                   snapshot_wanted = null
+                 where chunk_id = $1 and snapshot_ref is not null",
+                &[&chunk],
+            )
+            .await
+            .map_err(db)?;
+        let failed = tx
+            .execute(
+                "update agents set phase = 'Failed', chunk_id = null, epoch = epoch + 1,
+                   version = version + 1, phase_since = now(),
+                   failure_reason = 'chunk lost, no snapshot'
+                 where chunk_id = $1",
+                &[&chunk],
+            )
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(LostReport {
+            suspended: suspended as usize,
+            failed: failed as usize,
+        })
+    }
+
+    async fn stale_starts(&self, older_than: Duration) -> Result<Vec<AgentRow>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "select * from agents where phase = 'Starting'
+               and phase_since < now() - make_interval(secs => $1) order by phase_since",
+            &[&older_than.as_secs_f64()],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(agent_row)
+        .collect()
+    }
+
+    async fn pools(&self) -> Result<Vec<PoolRow>, StoreError> {
+        let c = self.client().await?;
+        c.query("select * from pools order by id", &[])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(pool_row)
+            .collect()
+    }
+
+    async fn put_pool(&self, p: &PoolRow) -> Result<(), StoreError> {
+        p.validate().map_err(StoreError::Other)?;
+        let c = self.client().await?;
+        c.execute(
+            "insert into pools (id, tenancy, tenant, tiers) values ($1, $2, $3, $4)
+             on conflict (id) do update set tenancy = excluded.tenancy,
+               tenant = excluded.tenant, tiers = excluded.tiers",
+            &[&p.id, &p.tenancy.as_str(), &p.tenant, &p.tiers],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn delete_pool(&self, id: &str) -> Result<bool, StoreError> {
+        let c = self.client().await?;
+        let used: bool = c
+            .query_one(
+                "select exists (select 1 from chunks where pool = $1 and state = 'active')
+                     or exists (select 1 from agents where pool_id = $1)",
+                &[&id],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if used {
+            return Err(StoreError::Conflict(format!(
+                "pool {id} still has chunks or agents"
+            )));
+        }
+        let n = c
+            .execute("delete from pools where id = $1", &[&id])
+            .await
+            .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn tenants(&self) -> Result<Vec<TenantRow>, StoreError> {
+        let c = self.client().await?;
+        c.query("select id, tier from tenants order by id", &[])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| {
+                Ok(TenantRow {
+                    id: r.try_get("id").map_err(db)?,
+                    tier: r.try_get("tier").map_err(db)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn put_tenant(&self, t: &TenantRow) -> Result<(), StoreError> {
+        let c = self.client().await?;
+        c.execute(
+            "insert into tenants (id, tier) values ($1, $2)
+             on conflict (id) do update set tier = excluded.tier",
+            &[&t.id, &t.tier],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn delete_tenant(&self, id: &str) -> Result<bool, StoreError> {
+        let c = self.client().await?;
+        let n = c
+            .execute("delete from tenants where id = $1", &[&id])
+            .await
+            .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn lapsed_chunks(&self, grace: Duration) -> Result<Vec<String>, StoreError> {
+        let c = self.client().await?;
+        let rows = c
+            .query(
+                "select id from chunks where state = 'active'
+                   and lease_until < now() - make_interval(secs => $1) order by id",
+                &[&grace.as_secs_f64()],
+            )
+            .await
+            .map_err(db)?;
+        rows.iter().map(|r| r.try_get(0).map_err(db)).collect()
+    }
+
+    async fn acquire_leadership(&self) -> Result<Option<Box<dyn Leadership>>, StoreError> {
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cfg = dedicated_config(&self.dsn)?;
+        let client = if self.tls {
+            let t = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config());
+            let (client, conn) = cfg.connect(t).await.map_err(db)?;
+            drive(conn, held.clone());
+            client
+        } else {
+            let (client, conn) = cfg.connect(tokio_postgres::NoTls).await.map_err(db)?;
+            drive(conn, held.clone());
+            client
+        };
+        let got: bool = client
+            .query_one("select pg_try_advisory_lock($1)", &[&LEADER_LOCK])
+            .await
+            .map_err(db)?
+            .get(0);
+        if !got {
+            return Ok(None);
+        }
+        let client = Arc::new(client);
+        ping(Arc::downgrade(&client), held.clone());
+        Ok(Some(Box::new(PgLeadership {
+            _client: client,
+            held,
+        })))
+    }
+
     async fn listen_agents(&self) -> Result<tokio::sync::mpsc::Receiver<String>, StoreError> {
         let (tx, rx) = tokio::sync::mpsc::channel(1024);
         if self.tls {
             let t = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config());
-            let (client, conn) = tokio_postgres::connect(&self.dsn, t).await.map_err(db)?;
+            let (client, conn) = dedicated_config(&self.dsn)?.connect(t).await.map_err(db)?;
             spawn_listener(client, conn, tx).await?;
         } else {
-            let (client, conn) = tokio_postgres::connect(&self.dsn, tokio_postgres::NoTls)
+            let (client, conn) = dedicated_config(&self.dsn)?
+                .connect(tokio_postgres::NoTls)
                 .await
                 .map_err(db)?;
             spawn_listener(client, conn, tx).await?;
@@ -628,4 +1042,63 @@ where
         .map_err(db)?;
     let _ = hand_over.send(client);
     Ok(())
+}
+
+/// A long-lived connection that notices a dead or black-holed server within seconds.
+fn dedicated_config(dsn: &str) -> Result<tokio_postgres::Config, StoreError> {
+    let mut cfg: tokio_postgres::Config = dsn
+        .parse()
+        .map_err(|e| StoreError::Other(format!("dsn: {e}")))?;
+    cfg.keepalives(true)
+        .keepalives_idle(Duration::from_secs(5))
+        .keepalives_interval(Duration::from_secs(2))
+        .keepalives_retries(3)
+        .tcp_user_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5));
+    Ok(cfg)
+}
+
+/// Gives the role up when the server stops answering, before another router can take it.
+fn ping(client: std::sync::Weak<tokio_postgres::Client>, held: Arc<std::sync::atomic::AtomicBool>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(c) = client.upgrade() else { return };
+            let ok = matches!(
+                tokio::time::timeout(Duration::from_secs(3), c.simple_query("select 1")).await,
+                Ok(Ok(_))
+            );
+            if !ok {
+                tracing::warn!("leadership connection stopped answering");
+                held.store(false, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+        }
+    });
+}
+
+#[derive(Debug)]
+struct PgLeadership {
+    _client: Arc<tokio_postgres::Client>,
+    held: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Leadership for PgLeadership {
+    fn held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Drives a dedicated connection, marking `held` false when it ends.
+fn drive<S, T>(conn: tokio_postgres::Connection<S, T>, held: Arc<std::sync::atomic::AtomicBool>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::warn!(error = %e, "leadership connection closed");
+        }
+        held.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
 }

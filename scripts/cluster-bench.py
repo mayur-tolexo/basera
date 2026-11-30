@@ -4,7 +4,7 @@ import http.client, json, os, sys, time
 N = int(os.environ.get("N", "500"))
 secrets = "/etc/basera/secrets"
 token = open(f"{secrets}/admin-token").read().strip()
-secret = open(f"{secrets}/cluster-secret").read().strip()
+secret = open(f"{secrets}/pools/shared/secret").read().strip()  # the chunk's pool
 agent = sys.argv[1]
 chunk = sys.argv[2]  # host:port of the chunk holding `agent`
 path = f"/apis/basera.dev/v1alpha1/agents/{agent}/tools/exec"

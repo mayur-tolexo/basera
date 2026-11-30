@@ -28,6 +28,7 @@ yaml_serde.workspace = true
 axum.workspace = true
 basera-cluster.workspace = true
 basera-router.workspace = true
+basera-snapshot.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 tokio-rustls.workspace = true

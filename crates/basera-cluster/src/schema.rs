@@ -60,4 +60,32 @@ create trigger agents_notify after insert or update or delete on agents
 "#,
     // Deletes become tombstones until every chunk has had the chance to apply them.
     r#"alter table shared_objects add column deleted_at timestamptz;"#,
+    // The last durable snapshot of each agent, and when a chunk was declared lost.
+    r#"alter table agents add column snapshot_ref text, add column snapshot_epoch bigint;
+       alter table chunks add column lost_at timestamptz;"#,
+    // Pools are the tenant boundary. Chunks from before pools join a shared `default` pool.
+    r#"
+create table pools (
+  id text primary key,
+  tenancy text not null check (tenancy in ('shared', 'dedicated')),
+  tenant text,
+  tiers text[] not null default '{}',
+  created_at timestamptz not null default now(),
+  check ((tenancy = 'dedicated') = (tenant is not null))
+);
+create unique index pools_dedicated_tenant on pools (tenant) where tenancy = 'dedicated';
+create table tenants (id text primary key, tier text not null);
+insert into pools (id, tenancy) values ('default', 'shared');
+insert into pools (id, tenancy) select distinct pool, 'shared' from chunks on conflict do nothing;
+alter table agents
+  add column pool_id text references pools(id),
+  add column snapshot_seq bigint,
+  add column snapshot_wanted bigint,
+  add column snapshot_pending boolean not null default false,
+  add column failure_reason text,
+  add column phase_since timestamptz not null default now();
+update agents a set pool_id = coalesce((select c.pool from chunks c where c.id = a.chunk_id), 'default');
+alter table agents alter column pool_id set not null;
+create index agents_starting on agents (phase_since) where phase = 'Starting';
+"#,
 ];

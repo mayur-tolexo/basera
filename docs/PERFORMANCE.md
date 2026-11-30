@@ -210,6 +210,11 @@ connections.
 | Straight to the chunk | 0.65 ms | 0.75 ms | 0.83 ms |
 | **Router adds** | **+0.06 ms** | **+0.12 ms** | |
 
+Waking an agent on another chunk after its own chunk was lost took **77 ms** from the call to
+its answer: the compare-and-set that claims it, creating it on the new chunk, downloading and
+unpacking its snapshot from S3-compatible storage (a small Light-tier workspace), resuming it,
+and running the call.
+
 A tool call through the router is a token check and a route lookup in memory, then one forwarded
 request: no Postgres access. Create, suspend, resume and delete each add one Postgres
 transaction. The CI `cluster` job reruns this on every pull request.

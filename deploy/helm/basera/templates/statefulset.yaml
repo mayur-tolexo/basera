@@ -1,4 +1,4 @@
-{{- if ne .Values.mode "cluster" }}
+{{- if eq .Values.mode "single" }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

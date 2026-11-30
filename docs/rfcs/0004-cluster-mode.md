@@ -137,9 +137,9 @@ flowchart LR
 
 | Component | Runs as | State | Job |
 |---|---|---|---|
-| Pool | A set of chunks of one size and one tenancy (`shared`, or `dedicated` to one tenant). On Kubernetes, a Deployment in a namespace: the tenant's for a dedicated pool | Its secret (hashed in Postgres) | The tenant boundary and the unit of capacity |
+| Pool | A set of chunks of one size and one tenancy (`shared`, or `dedicated` to one tenant). On Kubernetes, a Deployment in a namespace: the tenant's for a dedicated pool | A row in Postgres; its secret is derived from the router key, never stored | The tenant boundary and the unit of capacity |
 | Chunk | A Basera daemon. On Kubernetes, a pod in its pool | Its agents' workspaces and local snapshots on local disk; its pool's secret | Runs agents of the tenants its pool holds, admits them against its size, renews its lease through a router, uploads snapshots to presigned URLs |
-| `basera-router` | Stateless, any number of replicas, in the control-plane namespace | Caches only; holds the database DSN, object-storage credentials and every pool's secret hash | Authenticates (unless an edge did), places within pools, wakes, creates, forwards, serves lifecycle calls, and serves the chunk-facing API (leases, snapshot records, presigned URLs) |
+| `basera-router` | Stateless, any number of replicas, in the control-plane namespace | Caches only; holds the database DSN, object-storage credentials and the router key every pool's secret derives from | Authenticates (unless an edge did), places within pools, wakes, creates, forwards, serves lifecycle calls, and serves the chunk-facing API (leases, snapshot records, presigned URLs) |
 | Controller | Inside the routers, one leader at a time (Postgres advisory lock) | None | Declares lost chunks, re-places their agents, keeps headroom per pool, drains idle chunks, delivers the outbox |
 | Postgres | External, or bundled for quickstarts; reachable only from routers | Pools, chunks (with leases), agents, outbox | The cluster's source of truth |
 | Object storage | External (S3-compatible) or a local directory; credentials only in routers | Snapshots under `tenants/<tenant>/<agent>/` | Durable agent state |
@@ -184,7 +184,7 @@ Moves (wake, resume elsewhere, a lost chunk) stay inside the pool the agent was 
 
 | Part | Holds | Reaches |
 |---|---|---|
-| Router | Database DSN, object-storage credentials, every pool's secret hash | Everything; runs no tenant code |
+| Router | Database DSN, object-storage credentials, the router key (every pool's secret is an HMAC of it) | Everything; runs no tenant code |
 | Chunk | Its pool's secret | The agents its pool holds; the router's chunk-facing API as its pool; one snapshot key per presigned URL, for minutes |
 | Agent sandbox | Nothing of the cluster's | Its own workspace and the network its policy allows |
 
@@ -217,7 +217,7 @@ make that exposure one tenant's; credentials off chunks keep it from becoming th
 ### Data model (sketch)
 
 ```sql
-pools       (id, tenancy 'shared'|'dedicated', tenant null, secret_sha256, chunk_size jsonb,
+pools       (id, tenancy 'shared'|'dedicated', tenant null, chunk_size jsonb,
              min_chunks, max_chunks, headroom, tiers text[])          -- tiers allowed on a shared pool
 agents      (tenant, name, uid, pool_id, spec jsonb, phase, chunk_id null, epoch bigint,
              snapshot_ref null, snapshot_epoch, snapshot_seq, failure_reason null,
@@ -391,9 +391,8 @@ feed so an edge can skip the router.
   Postgres or an external DSN). A pool is installed separately, into its namespace, with its
   tenancy; a quickstart installs one shared pool next to the control plane.
 - **Chunks built before pools.** The first implementation registered chunks with a database DSN
-  and a cluster-wide secret, with no pools. Its chunks become members of a `default` shared pool,
-  and one release accepts both: a chunk with `store_dsn_file` keeps working, logs a deprecation
-  warning, and the next release removes it in favour of the router's chunk-facing API.
+  and a cluster-wide secret. Cluster mode had not been released, so chunks move to the router's
+  chunk-facing API in one step, with no compatibility path.
 
 ## Risks and open questions
 

@@ -1,0 +1,162 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+mod common;
+use basera_cluster::{ClusterStore, Phase};
+use serde_json::json;
+use std::time::Duration;
+
+async fn wait_phase(h: &common::Harness, name: &str, want: Phase) {
+    for _ in 0..60 {
+        if h.store.agent("acme", name).await.unwrap().map(|a| a.phase) == Some(want) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{name} never reached {want:?}");
+}
+
+#[tokio::test]
+async fn a_lost_chunks_agents_wake_elsewhere() {
+    let Some(h) =
+        common::harness_with_ttl(&[("c1", 4), ("c2", 4)], Duration::from_millis(500)).await
+    else {
+        return;
+    };
+    assert_eq!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        201
+    );
+    common::record(&h.store, "acme", "a", 1).await;
+    let lost = h.where_is("acme", "a").await;
+    h.chunk(&lost).stop();
+    // No one marks it by hand: the controller notices the lapsed lease.
+    wait_phase(&h, "a", Phase::Suspended).await;
+    h.router.refresh_chunks().await.unwrap();
+    let resp = h.call("acme", "a", "exec").await;
+    assert_eq!(resp.status(), 200);
+    let other = if lost == "c1" { "c2" } else { "c1" };
+    assert_eq!(
+        resp.json::<serde_json::Value>().await.unwrap()["chunk"],
+        other
+    );
+}
+
+#[tokio::test]
+async fn agents_without_a_snapshot_fail_visibly() {
+    let Some(h) =
+        common::harness_with_ttl(&[("c1", 4), ("c2", 4)], Duration::from_millis(500)).await
+    else {
+        return;
+    };
+    assert_eq!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        201
+    );
+    let lost = h.where_is("acme", "a").await;
+    h.chunk(&lost).stop();
+    wait_phase(&h, "a", Phase::Failed).await;
+    let resp = h.call("acme", "a", "exec").await;
+    assert_eq!(resp.status(), 409);
+    assert_eq!(
+        resp.json::<serde_json::Value>().await.unwrap()["code"],
+        "agent_failed"
+    );
+    assert_eq!(
+        h.delete("acme", "a").await.status(),
+        200,
+        "its name is usable again"
+    );
+    h.router.refresh_chunks().await.unwrap();
+    assert_eq!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        201
+    );
+}
+
+#[tokio::test]
+async fn one_router_controls_at_a_time() {
+    let Some(h) = common::harness(&[("c1", 4)]).await else {
+        return;
+    };
+    let second = h.second_router().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.router.leading() as u8 + second.router.leading() as u8, 1);
+}
+
+#[tokio::test]
+async fn stale_starts_are_settled() {
+    let Some(h) = common::harness(&[("c1", 4)]).await else {
+        return;
+    };
+    // One the chunk really runs, one it never got (its router died before forwarding).
+    assert_eq!(
+        h.put("acme", "running", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        201
+    );
+    common::place(&h.store, "acme", "ghost", "c1").await;
+    for n in ["running", "ghost"] {
+        h.store
+            .exec_for_tests(
+                "update agents set phase = 'Starting', phase_since = now() - interval '1 hour'
+                 where tenant = 'acme' and name = $1",
+                &[&n],
+            )
+            .await
+            .unwrap();
+    }
+    for _ in 0..50 {
+        let ghost = h.store.agent("acme", "ghost").await.unwrap().unwrap();
+        let running = h.store.agent("acme", "running").await.unwrap().unwrap();
+        if ghost.phase == Phase::Failed && running.phase == Phase::Running {
+            assert_eq!(ghost.failure_reason.as_deref(), Some("start interrupted"));
+            let list = h.list("acme").await;
+            let g = list
+                .iter()
+                .find(|a| a["metadata"]["name"] == "ghost")
+                .unwrap();
+            assert_eq!(g["status"]["reason"], "start interrupted");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("stale starts were not settled");
+}
+
+#[tokio::test]
+async fn a_half_done_wake_is_abandoned_not_run() {
+    let Some(h) = common::harness(&[("c1", 4)]).await else {
+        return;
+    };
+    // The chunk has the agent only as the first wake step left it: created suspended.
+    assert_eq!(
+        h.put("acme", "half", json!({"spec": {"state": "Suspended"}}))
+            .await
+            .status(),
+        201
+    );
+    common::record(&h.store, "acme", "half", 1).await;
+    h.store
+        .exec_for_tests(
+            "update agents set phase = 'Starting', phase_since = now() - interval '1 hour'
+             where tenant = 'acme' and name = 'half'",
+            &[],
+        )
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        let row = h.store.agent("acme", "half").await.unwrap().unwrap();
+        if row.phase != Phase::Starting {
+            assert_eq!((row.phase, row.chunk_id), (Phase::Suspended, None));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the stale start was not settled");
+}

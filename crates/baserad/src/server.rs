@@ -47,6 +47,14 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             "agents.journal_sync {other:?} must be \"always\", \"interval\" or \"off\""
         ),
     };
+    let router = router_client(&config.cluster)?;
+    let uploader = router
+        .clone()
+        .map(|r| crate::snapshots::Uploader::new(r, config.daemon.state_dir.join("exports")));
+    if router.is_some() {
+        // A half-done restore from before a restart is never resumed.
+        let _ = std::fs::remove_dir_all(config.daemon.state_dir.join("imports"));
+    }
     let agents = basera_server::agents::AgentManager::new(
         store.clone(),
         basera_server::agents::AgentsConfig {
@@ -70,17 +78,24 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 ..Default::default()
             },
             capacity: capacity(&config.cluster)?,
+            snapshot_sink: uploader
+                .clone()
+                .map(|u| Arc::new(u) as Arc<dyn basera_server::agents::SnapshotSink>),
+            router: config.cluster.router.clone(),
         },
     );
     let mut trust = cluster_trust(&config.cluster)?;
-    if let Some(reg) = registration(&config.cluster, capacity(&config.cluster)?)? {
+    if let (Some(reg), Some(router)) = (
+        registration(&config.cluster, capacity(&config.cluster)?)?,
+        router,
+    ) {
         let Some(t) = trust.take() else {
             anyhow::bail!("a cluster chunk needs [cluster] secret_file");
         };
         // Fenced until the first renewal: routers can't reach an unregistered chunk anyway.
         let fence = Arc::new(std::sync::atomic::AtomicBool::new(true));
         trust = Some(t.with_fence(fence.clone()));
-        start_chunk_lease(&config.cluster, reg, fence)?;
+        start_chunk_lease(router, reg, fence, agents.clone());
     }
     if let Some(file) = &config.api.admin_token_file {
         let token = std::fs::read_to_string(file)
@@ -164,49 +179,61 @@ pub fn restrict_umask() {
     }
 }
 
-/// Connects to the cluster store in the background (retrying) and keeps this chunk's lease.
-fn start_chunk_lease(
+/// The client for this chunk's router, when `[cluster] router` is set.
+fn router_client(
     c: &crate::config::ClusterSection,
-    reg: basera_cluster::ChunkRegistration,
-    fence: Arc<std::sync::atomic::AtomicBool>,
-) -> anyhow::Result<()> {
-    let Some(file) = &c.store_dsn_file else {
-        return Ok(());
+) -> anyhow::Result<Option<basera_cluster::RouterClient>> {
+    let Some(router) = &c.router else {
+        return Ok(None);
     };
-    let dsn = std::fs::read_to_string(file)
-        .map_err(|e| anyhow::anyhow!("cluster.store_dsn_file {}: {e}", file.display()))?
-        .trim()
-        .to_owned();
-    tokio::spawn(async move {
-        use basera_cluster::ClusterStore;
-        let store = loop {
-            match basera_cluster::PgStore::connect(&dsn).await {
-                Ok(s) => match s.migrate().await {
-                    Ok(()) => break s,
-                    Err(e) => tracing::warn!(error = %e, "cluster store migration failed"),
-                },
-                Err(e) => tracing::warn!(error = %e, "cluster store unreachable"),
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        };
-        tracing::info!(chunk = %reg.id, endpoint = %reg.endpoint, "joined the cluster");
-        basera_cluster::ChunkLease::start_fenced(
-            Arc::new(store),
-            reg,
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_secs(10),
-            fence,
-        );
-    });
-    Ok(())
+    let file = c
+        .secret_file
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("a cluster chunk needs [cluster] secret_file"))?;
+    let secret = std::fs::read_to_string(file)
+        .map_err(|e| anyhow::anyhow!("cluster.secret_file {}: {e}", file.display()))?;
+    basera_cluster::RouterClient::new(router, &c.pool, &secret)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("cluster.router: {e}"))
 }
 
-/// This daemon's chunk registration when `[cluster] store_dsn_file` is set.
+/// Keeps this chunk's lease through its router, and drops local copies of agents the cluster
+/// moved away while this chunk was cut off.
+fn start_chunk_lease(
+    router: basera_cluster::RouterClient,
+    reg: basera_cluster::ChunkRegistration,
+    fence: Arc<std::sync::atomic::AtomicBool>,
+    agents: Arc<basera_server::agents::AgentManager>,
+) {
+    tracing::info!(chunk = %reg.id, pool = %reg.pool, router = %router.base(), "joining the cluster");
+    let on_assigned: basera_cluster::OnAssigned = Arc::new(move |assigned| {
+        let agents = agents.clone();
+        tokio::spawn(async move {
+            let pairs: Vec<(String, String, String)> = assigned
+                .into_iter()
+                .map(|a| (a.tenant, a.name, a.uid))
+                .collect();
+            agents
+                .reconcile_cluster(&pairs, std::time::Duration::from_secs(10))
+                .await;
+        });
+    });
+    basera_cluster::ChunkLease::start_with(
+        Arc::new(router),
+        reg,
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(10),
+        fence,
+        Some(on_assigned),
+    );
+}
+
+/// This daemon's chunk registration when `[cluster] router` is set.
 fn registration(
     c: &crate::config::ClusterSection,
     capacity: Option<basera_server::agents::Capacity>,
 ) -> anyhow::Result<Option<basera_cluster::ChunkRegistration>> {
-    if c.store_dsn_file.is_none() {
+    if c.router.is_none() {
         return Ok(None);
     }
     let cap = capacity
@@ -247,9 +274,14 @@ fn cluster_trust(
     };
     let secret = std::fs::read_to_string(file)
         .map_err(|e| anyhow::anyhow!("cluster.secret_file {}: {e}", file.display()))?;
-    basera_server::cluster_auth::ClusterTrust::new(secret)
-        .map(Some)
-        .map_err(|e| anyhow::anyhow!("cluster.secret_file: {e}"))
+    let trust = basera_server::cluster_auth::ClusterTrust::new(secret)
+        .map_err(|e| anyhow::anyhow!("cluster.secret_file: {e}"))?;
+    Ok(Some(match &c.tenant {
+        Some(t) => trust.with_tenant(
+            basera_core::TenantId::new(t).map_err(|e| anyhow::anyhow!("cluster.tenant: {e}"))?,
+        ),
+        None => trust,
+    }))
 }
 
 fn capacity(
@@ -404,7 +436,9 @@ pub async fn serve_unix(
     let _ = std::fs::remove_file(socket);
     // Running gVisor agents are checkpointed so they come back with their memory, and an
     // interval journal is flushed.
-    basera_server::agents::shutdown_all(std::time::Duration::from_secs(25)).await;
+    basera_server::agents::shutdown_all(std::time::Duration::from_secs(20)).await;
+    // A chunk's last snapshots must reach object storage before it goes.
+    crate::snapshots::drain(std::time::Duration::from_secs(15)).await;
     result
 }
 
@@ -550,10 +584,10 @@ mod tests {
         let none = ClusterSection::default();
         assert!(
             registration(&none, None).unwrap().is_none(),
-            "no store: not a chunk"
+            "no router: not a chunk"
         );
         let mut c = ClusterSection {
-            store_dsn_file: Some("/dev/null".into()),
+            router: Some("http://router:7878".into()),
             chunk_id: Some("chunk-a".into()),
             ..Default::default()
         };

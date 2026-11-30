@@ -3,6 +3,7 @@
 
 pub mod agents;
 pub mod auth;
+mod cluster_api;
 pub mod cluster_auth;
 mod error;
 pub mod gateway;
@@ -123,6 +124,10 @@ fn api(
         .route("/tokens/{id}", axum::routing::delete(auth::revoke))
         .route("/metrics", get(serve_metrics))
         .route("/capacity", get(serve_capacity))
+        .route(
+            "/cluster/v1/agents/{name}/restore",
+            axum::routing::post(cluster_api::restore),
+        )
         .layer(axum::middleware::from_fn(count_requests))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
     Ok((router, state))

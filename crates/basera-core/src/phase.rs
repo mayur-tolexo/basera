@@ -36,6 +36,8 @@ impl Phase {
                 (self, to),
                 (Created, Running)
                     | (Created, Failed)
+                    // Restored from a snapshot: it begins suspended, to resume from that state.
+                    | (Created, Suspended)
                     | (Running, Frozen)
                     | (Frozen, Running)
                     | (Frozen, Suspending)
@@ -77,6 +79,7 @@ mod tests {
         let legal: &[(Phase, Phase)] = &[
             (Created, Running),
             (Created, Failed),
+            (Created, Suspended),
             (Running, Frozen),
             (Frozen, Running),
             (Frozen, Suspending),

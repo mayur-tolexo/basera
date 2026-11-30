@@ -1,0 +1,260 @@
+#![cfg(unix)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use basera_cluster::*;
+use basera_server::agents::{SnapshotSink, SuspendedAgent};
+use basera_snapshot::{LocalStore, SnapshotRef, SnapshotStore};
+use baserad::snapshots::Uploader;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const KEY: &str = "router-key-for-uploader-tests-0123456789";
+
+async fn store() -> Option<Arc<PgStore>> {
+    let dsn = std::env::var("BASERA_TEST_PG").ok()?;
+    let store = Arc::new(PgStore::connect(&dsn).await.unwrap());
+    store.migrate().await.unwrap();
+    store.reset_for_tests().await.unwrap();
+    Some(store)
+}
+
+/// The agent's row, placed on chunk c1 of the default pool.
+async fn placed(store: &PgStore) -> AgentRow {
+    store
+        .renew_chunk(
+            &ChunkRegistration {
+                id: "c1".into(),
+                pool: "default".into(),
+                endpoint: "c1:1".into(),
+                labels: serde_json::json!({}),
+                capacity: ChunkCapacity {
+                    cpu_millis: 4000,
+                    memory_bytes: 8 << 30,
+                    cpu_overcommit: 1.0,
+                },
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    let a = NewAgent {
+        tenant: "acme".into(),
+        name: "a".into(),
+        uid: "cluster-uid-1".into(),
+        pool: "default".into(),
+        spec: serde_json::json!({}),
+        need: Need {
+            cpu_millis: 100,
+            memory_bytes: 1 << 20,
+        },
+    };
+    match store.place(&a, "c1").await.unwrap() {
+        Placed::Created(row) => row,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A router on `l` with a local snapshot store in `snaps`.
+async fn router(store: Arc<PgStore>, snaps: &Path, l: tokio::net::TcpListener) {
+    let snapshots: Arc<dyn SnapshotStore> =
+        Arc::new(LocalStore::new(snaps).with_signing(basera_router::pools::blob_key(KEY)));
+    router_with(store, Some(snapshots), l).await
+}
+
+async fn router_with(
+    store: Arc<PgStore>,
+    snapshots: Option<Arc<dyn SnapshotStore>>,
+    l: tokio::net::TcpListener,
+) {
+    let r = basera_router::Router::new(
+        store,
+        basera_router::RouterConfig {
+            router_key: KEY.into(),
+            snapshots,
+            refresh: Duration::from_secs(60),
+            default_need: Need::default(),
+            token_cache_ttl: Duration::from_secs(1),
+            lost_after: Duration::from_secs(60),
+            controller_every: Duration::from_secs(60),
+            stale_start_after: Duration::from_secs(600),
+        },
+    )
+    .await
+    .unwrap();
+    r.refresh_chunks().await.unwrap();
+    tokio::spawn(async move { axum::serve(l, basera_router::api(r)).await.unwrap() });
+}
+
+fn client(base: &str) -> RouterClient {
+    RouterClient::new(
+        base,
+        "default",
+        &basera_router::pools::pool_secret(KEY, "default"),
+    )
+    .unwrap()
+}
+
+fn suspended(ws: &Path, row: &AgentRow, uid: &str) -> SuspendedAgent {
+    SuspendedAgent {
+        tenant: "acme".into(),
+        name: "a".into(),
+        uid: "local-uid".into(),
+        epoch: Some(row.epoch),
+        cluster_uid: Some(uid.into()),
+        workspace: ws.to_path_buf(),
+        checkpoint: None,
+    }
+}
+
+async fn wait_for_ref(store: &PgStore) -> Option<String> {
+    for _ in 0..100 {
+        if let Some(r) = store
+            .agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_ref
+        {
+            return Some(r);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn suspend_uploads_through_the_router_and_records() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = placed(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("notes.txt"), "kept").unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router(store.clone(), &dir.path().join("snaps"), l).await;
+    let up = Uploader::new(client(&base), dir.path().join("exports"));
+    up.suspended(suspended(&ws, &row, &row.uid));
+    let r = wait_for_ref(&store).await.expect("recorded");
+    assert!(r.contains("tenants/acme/a/"), "{r}");
+    let tar = dir.path().join("got.tar");
+    LocalStore::new(dir.path().join("snaps"))
+        .get(&SnapshotRef(r), &tar)
+        .await
+        .unwrap();
+    let out = dir.path().join("out");
+    basera_snapshot::unpack(&tar, &out).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(out.join("workspace/notes.txt")).unwrap(),
+        "kept"
+    );
+}
+
+#[tokio::test]
+async fn suspend_succeeds_while_the_router_is_down() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = placed(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    // The router's port is known but nothing listens yet.
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    drop(l);
+    let up = Uploader::new(
+        client(&format!("http://{addr}")),
+        dir.path().join("exports"),
+    )
+    .with_backoff(Duration::from_millis(50));
+    let t = Instant::now();
+    up.suspended(suspended(&ws, &row, &row.uid));
+    assert!(
+        t.elapsed() < Duration::from_millis(50),
+        "the suspend never waits for the upload"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let l = tokio::net::TcpListener::bind(addr).await.unwrap();
+    router(store.clone(), &dir.path().join("snaps"), l).await;
+    assert!(wait_for_ref(&store).await.is_some());
+}
+
+#[tokio::test]
+async fn a_snapshot_of_another_uid_is_never_recorded() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = placed(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router(store.clone(), &dir.path().join("snaps"), l).await;
+    let up = Uploader::new(client(&base), dir.path().join("exports"));
+    up.suspended(suspended(&ws, &row, "an-older-agent-of-the-same-name"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        store
+            .agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_ref,
+        None
+    );
+    assert!(
+        std::fs::read_dir(dir.path().join("exports"))
+            .map(|d| d.count() == 0)
+            .unwrap_or(true),
+        "nothing left in exports"
+    );
+}
+
+#[tokio::test]
+async fn without_a_snapshot_store_nothing_waits() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = placed(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router_with(store.clone(), None, l).await;
+    let up = Uploader::new(client(&base), dir.path().join("exports"));
+    up.suspended(suspended(&ws, &row, &row.uid));
+    // The upload gives up at once, and the agent never waits for a snapshot.
+    baserad::snapshots::drain(Duration::from_secs(5)).await;
+    let now = store.agent("acme", "a").await.unwrap().unwrap();
+    assert!(!now.snapshot_pending);
+    assert_eq!(now.snapshot_ref, None);
+}
+
+#[tokio::test]
+async fn drain_waits_for_uploads() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = placed(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("f"), vec![1u8; 4 << 20]).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router(store.clone(), &dir.path().join("snaps"), l).await;
+    let up = Uploader::new(client(&base), dir.path().join("exports"));
+    up.suspended(suspended(&ws, &row, &row.uid));
+    baserad::snapshots::drain(Duration::from_secs(10)).await;
+    // Done when drain returns, without polling.
+    assert!(
+        store
+            .agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_ref
+            .is_some()
+    );
+}

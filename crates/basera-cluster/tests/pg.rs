@@ -48,6 +48,7 @@ fn agent(tenant: &str, name: &str, mem_gib: i64) -> NewAgent {
         tenant: tenant.into(),
         name: name.into(),
         uid: uuid::Uuid::now_v7().to_string(),
+        pool: "default".into(),
         spec: serde_json::json!({"state": "Running"}),
         need: Need {
             cpu_millis: 500,
@@ -195,5 +196,736 @@ async fn the_change_feed_ends_when_its_connection_dies() {
     assert!(
         matches!(end, Ok(None)),
         "the receiver must see the feed end: {end:?}"
+    );
+}
+
+fn fence(a: &AgentRow, seq: i64) -> SnapshotFence {
+    SnapshotFence {
+        tenant: a.tenant.clone(),
+        name: a.name.clone(),
+        uid: a.uid.clone(),
+        epoch: a.epoch,
+        seq,
+    }
+}
+
+/// Records snapshot `seq` the way a chunk does: ask, upload, record.
+async fn snapshot(s: &PgStore, a: &AgentRow, seq: i64, r: &str) -> Recorded {
+    let f = fence(a, seq);
+    s.want_snapshot(&f, &a.pool).await.unwrap();
+    s.record_snapshot(&f, &a.pool, r).await.unwrap()
+}
+
+const NOW: Duration = Duration::ZERO;
+
+/// Ends a chunk's lease a minute ago, as if it stopped renewing.
+async fn expire(s: &PgStore, id: &str) {
+    s.exec_for_tests(
+        "update chunks set lease_until = now() - interval '1 minute' where id = $1",
+        &[&id],
+    )
+    .await
+    .unwrap();
+}
+
+/// Suspends a running agent and records the snapshot its chunk then uploads.
+async fn suspended(s: &PgStore, tenant: &str, name: &str, seq: i64) -> AgentRow {
+    let a = s
+        .set_phase(tenant, name, &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !a.snapshot_pending,
+        "pending only once a chunk starts an upload"
+    );
+    assert!(
+        snapshot(s, &a, seq, &format!("local:{tenant}/{name}/{seq}.tar"))
+            .await
+            .recorded
+    );
+    s.agent(tenant, name).await.unwrap().unwrap()
+}
+
+async fn running(s: &PgStore, tenant: &str, name: &str, chunk: &str, gib: i64) -> AgentRow {
+    assert!(matches!(
+        s.place(&agent(tenant, name, gib), chunk).await.unwrap(),
+        Placed::Created(_)
+    ));
+    s.set_phase(tenant, name, &[Phase::Starting], Phase::Running, false)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn stale_epoch_snapshot_is_refused() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    assert_eq!(a.epoch, 1);
+    assert!(snapshot(&s, &a, 1, "local:acme/a/1.tar").await.recorded);
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.snapshot_ref.as_deref(), Some("local:acme/a/1.tar"));
+    assert_eq!(row.snapshot_epoch, Some(1));
+    // A move bumps the epoch; a late upload from the old placement must not win.
+    suspended(&s, "acme", "a", 2).await;
+    s.renew_chunk(&reg("c2", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let v = s.agent("acme", "a").await.unwrap().unwrap().version;
+    let moved = s.wake_move("acme", "a", v, "c2").await.unwrap().unwrap();
+    assert_eq!(moved.epoch, 2);
+    assert!(
+        !s.record_snapshot(&fence(&a, 3), "default", "local:acme/a/1-late.tar")
+            .await
+            .unwrap()
+            .recorded
+    );
+    assert_eq!(
+        s.agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_ref
+            .as_deref(),
+        Some("local:acme/a/2.tar")
+    );
+}
+
+#[tokio::test]
+async fn wake_move_is_a_cas_and_reserves() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("c2", 2), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 2).await;
+    suspended(&s, "acme", "a", 1).await;
+    let v = s.agent("acme", "a").await.unwrap().unwrap().version;
+    assert!(
+        s.wake_move("acme", "a", v + 1, "c2")
+            .await
+            .unwrap()
+            .is_none(),
+        "stale version"
+    );
+    let m = s.wake_move("acme", "a", v, "c2").await.unwrap().unwrap();
+    assert_eq!(
+        (m.phase, m.chunk_id.as_deref()),
+        (Phase::Starting, Some("c2"))
+    );
+    let chunks = s.chunks().await.unwrap();
+    let res = |id: &str| {
+        chunks
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap()
+            .reserved
+            .memory_bytes
+    };
+    assert_eq!((res("c1"), res("c2")), (0, 2 << 30));
+    // A running agent can't be moved.
+    s.set_phase("acme", "a", &[Phase::Starting], Phase::Running, false)
+        .await
+        .unwrap();
+    let v = s.agent("acme", "a").await.unwrap().unwrap().version;
+    assert!(s.wake_move("acme", "a", v, "c1").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn concurrent_wake_moves_one_winner() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("c2", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    suspended(&s, "acme", "a", 1).await;
+    let v = s.agent("acme", "a").await.unwrap().unwrap().version;
+    let (x, y) = tokio::join!(
+        s.wake_move("acme", "a", v, "c1"),
+        s.wake_move("acme", "a", v, "c2")
+    );
+    assert_eq!(x.unwrap().is_some() as u8 + y.unwrap().is_some() as u8, 1);
+    let total: i64 = s
+        .chunks()
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.reserved.memory_bytes)
+        .sum();
+    assert_eq!(total, 1 << 30);
+}
+
+#[tokio::test]
+async fn lost_chunk_suspends_or_fails_its_agents() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let saved = running(&s, "acme", "saved", "c1", 1).await;
+    running(&s, "acme", "unsaved", "c1", 1).await;
+    snapshot(&s, &saved, 1, "local:acme/saved/1.tar").await;
+    expire(&s, "c1").await;
+    let report = s.mark_chunk_lost("c1", NOW).await.unwrap();
+    assert_eq!((report.suspended, report.failed), (1, 1));
+    let saved = s.agent("acme", "saved").await.unwrap().unwrap();
+    assert_eq!(
+        (saved.phase, saved.chunk_id.clone(), saved.epoch),
+        (Phase::Suspended, None, 2)
+    );
+    let unsaved = s.agent("acme", "unsaved").await.unwrap().unwrap();
+    assert_eq!(
+        (unsaved.phase, unsaved.chunk_id, unsaved.epoch),
+        (Phase::Failed, None, 2)
+    );
+    assert_eq!(
+        unsaved.failure_reason.as_deref(),
+        Some("chunk lost, no snapshot")
+    );
+    // A failed agent can still be deleted.
+    assert!(s.delete_agent("acme", "unsaved").await.unwrap());
+}
+
+#[tokio::test]
+async fn renew_returns_assignments_and_lost_stays_lost() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    let got = s
+        .renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![Assignment {
+            tenant: "acme".into(),
+            name: "a".into(),
+            uid: s.agent("acme", "a").await.unwrap().unwrap().uid,
+            epoch: 1
+        }]
+    );
+    expire(&s, "c1").await;
+    s.mark_chunk_lost("c1", NOW).await.unwrap();
+    let got = s
+        .renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(got.is_empty(), "a returning chunk gets nothing back");
+    let c1 = s
+        .chunks()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.id == "c1")
+        .unwrap();
+    assert_eq!(c1.state, "lost");
+}
+
+#[tokio::test]
+async fn one_leader_at_a_time() {
+    let Some(s) = store().await else { return };
+    let dsn = std::env::var("BASERA_TEST_PG").unwrap();
+    let other = PgStore::connect(&dsn).await.unwrap();
+    let first = s
+        .acquire_leadership()
+        .await
+        .unwrap()
+        .expect("the first caller leads");
+    assert!(first.held());
+    assert!(
+        other.acquire_leadership().await.unwrap().is_none(),
+        "one leader at a time"
+    );
+    drop(first);
+    let mut took_over = false;
+    for _ in 0..50 {
+        if other.acquire_leadership().await.unwrap().is_some() {
+            took_over = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(took_over, "leadership passes on when the leader goes");
+}
+
+#[tokio::test]
+async fn lapsed_chunks_are_found_after_the_grace_period() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("fresh", 8), Duration::from_secs(30))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("stale", 8), Duration::from_millis(1))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        s.lapsed_chunks(Duration::from_millis(10)).await.unwrap(),
+        vec!["stale".to_string()]
+    );
+    assert!(
+        s.lapsed_chunks(Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty(),
+        "still within grace"
+    );
+    s.mark_chunk_lost("stale", NOW).await.unwrap();
+    assert!(
+        s.lapsed_chunks(Duration::from_millis(10))
+            .await
+            .unwrap()
+            .is_empty(),
+        "lost chunks aren't found again"
+    );
+}
+
+fn pool(id: &str, tenancy: Tenancy, tenant: Option<&str>) -> PoolRow {
+    PoolRow {
+        id: id.into(),
+        tenancy,
+        tenant: tenant.map(Into::into),
+        tiers: vec![],
+    }
+}
+
+fn in_pool(mut r: ChunkRegistration, pool: &str) -> ChunkRegistration {
+    r.pool = pool.into();
+    r
+}
+
+#[tokio::test]
+async fn migration_4_makes_a_default_shared_pool() {
+    let Some(s) = store().await else { return };
+    let pools = s.pools().await.unwrap();
+    assert!(
+        pools.contains(&pool("default", Tenancy::Shared, None)),
+        "{pools:?}"
+    );
+}
+
+#[tokio::test]
+async fn pools_and_tenants_round_trip() {
+    let Some(s) = store().await else { return };
+    let mut free = pool("free", Tenancy::Shared, None);
+    free.tiers = vec!["free".into()];
+    s.put_pool(&free).await.unwrap();
+    s.put_pool(&pool("org-a", Tenancy::Dedicated, Some("org-a")))
+        .await
+        .unwrap();
+    // One dedicated pool per tenant.
+    assert!(matches!(
+        s.put_pool(&pool("org-a-2", Tenancy::Dedicated, Some("org-a")))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    let pools = s.pools().await.unwrap();
+    assert!(pools.contains(&free) && pools.len() == 3, "{pools:?}");
+    s.put_tenant(&TenantRow {
+        id: "org-b".into(),
+        tier: "free".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.tenants().await.unwrap().len(), 1);
+    assert!(s.delete_tenant("org-b").await.unwrap());
+    assert!(s.delete_pool("free").await.unwrap());
+    assert!(!s.delete_pool("free").await.unwrap());
+}
+
+#[tokio::test]
+async fn delete_pool_in_use_conflicts() {
+    let Some(s) = store().await else { return };
+    s.put_pool(&pool("org-a", Tenancy::Dedicated, Some("org-a")))
+        .await
+        .unwrap();
+    s.renew_chunk(&in_pool(reg("a1", 8), "org-a"), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.delete_pool("org-a").await,
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn chunk_id_stays_in_its_pool() {
+    let Some(s) = store().await else { return };
+    s.put_pool(&pool("org-a", Tenancy::Dedicated, Some("org-a")))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.renew_chunk(&in_pool(reg("c1", 8), "org-a"), Duration::from_secs(10))
+            .await,
+        Err(StoreError::Conflict(_))
+    ));
+    let c1 = s.chunks().await.unwrap().into_iter().find(|c| c.id == "c1");
+    assert_eq!(c1.unwrap().pool, "default");
+}
+
+#[tokio::test]
+async fn place_refuses_a_chunk_of_another_pool() {
+    let Some(s) = store().await else { return };
+    s.put_pool(&pool("org-a", Tenancy::Dedicated, Some("org-a")))
+        .await
+        .unwrap();
+    s.renew_chunk(&in_pool(reg("a1", 8), "org-a"), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = agent("org-b", "x", 1);
+    assert_eq!(s.place(&a, "a1").await.unwrap(), Placed::NoRoom);
+    let mut ok = agent("org-a", "x", 1);
+    ok.pool = "org-a".into();
+    assert!(matches!(
+        s.place(&ok, "a1").await.unwrap(),
+        Placed::Created(r) if r.pool == "org-a"
+    ));
+}
+
+#[tokio::test]
+async fn record_fences_on_uid_epoch_pool_and_seq() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    assert!(snapshot(&s, &a, 5, "local:5").await.recorded);
+    // An older sequence never replaces a newer one.
+    assert!(!snapshot(&s, &a, 4, "local:4").await.recorded);
+    // Another pool's chunk can neither ask nor record.
+    assert!(
+        s.want_snapshot(&fence(&a, 6), "other")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !s.record_snapshot(&fence(&a, 6), "other", "local:6")
+            .await
+            .unwrap()
+            .recorded
+    );
+    // Same name, recreated: a late upload for the old uid is refused.
+    s.delete_agent("acme", "a").await.unwrap();
+    let b = running(&s, "acme", "a", "c1", 1).await;
+    assert_eq!(b.epoch, a.epoch);
+    assert!(!snapshot(&s, &a, 7, "local:7").await.recorded);
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.snapshot_ref, None);
+}
+
+#[tokio::test]
+async fn record_returns_the_superseded_ref() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    assert_eq!(snapshot(&s, &a, 1, "local:1").await.superseded, None);
+    let r = snapshot(&s, &a, 2, "local:2").await;
+    assert_eq!(
+        r,
+        Recorded {
+            recorded: true,
+            superseded: Some("local:1".into()),
+            outdated: false
+        }
+    );
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.snapshot_seq, Some(2));
+}
+
+#[tokio::test]
+async fn wake_move_waits_for_a_pending_snapshot() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("c2", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    snapshot(&s, &a, 1, "local:1").await;
+    let a = s
+        .set_phase("acme", "a", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap()
+        .unwrap();
+    // The chunk starts uploading seq 2.
+    s.want_snapshot(&fence(&a, 2), "default").await.unwrap();
+    let a = s.agent("acme", "a").await.unwrap().unwrap();
+    assert!(a.snapshot_pending);
+    assert!(
+        s.wake_move("acme", "a", a.version, "c2")
+            .await
+            .unwrap()
+            .is_none(),
+        "the older snapshot is never restored while a newer one uploads"
+    );
+    // The chunk asks for seq 3; recording seq 2 (an older upload) is not enough.
+    s.want_snapshot(&fence(&a, 3), "default").await.unwrap();
+    snapshot(&s, &a, 2, "local:2").await;
+    assert!(
+        s.agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_pending
+    );
+    snapshot(&s, &a, 3, "local:3").await;
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert!(!row.snapshot_pending);
+    let moved = s.wake_move("acme", "a", row.version, "c2").await.unwrap();
+    assert_eq!(moved.unwrap().snapshot_ref.as_deref(), Some("local:3"));
+}
+
+#[tokio::test]
+async fn wake_move_stays_in_the_pool() {
+    let Some(s) = store().await else { return };
+    s.put_pool(&pool("other", Tenancy::Shared, None))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&in_pool(reg("o1", 8), "other"), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    let a = suspended(&s, "acme", "a", 1).await;
+    assert!(
+        s.wake_move("acme", "a", a.version, "o1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let o1 = s.chunks().await.unwrap().into_iter().find(|c| c.id == "o1");
+    assert_eq!(o1.unwrap().reserved.memory_bytes, 0);
+}
+
+#[tokio::test]
+async fn abandon_start_frees_the_chunk_and_keeps_the_snapshot() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("c2", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    let a = suspended(&s, "acme", "a", 1).await;
+    let m = s
+        .wake_move("acme", "a", a.version, "c2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !s.abandon_start("acme", "a", m.epoch - 1, "x")
+            .await
+            .unwrap(),
+        "old epoch"
+    );
+    assert!(s.abandon_start("acme", "a", m.epoch, "x").await.unwrap());
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(
+        (row.phase, row.chunk_id, row.snapshot_ref.as_deref()),
+        (Phase::Suspended, None, Some("local:acme/a/1.tar"))
+    );
+    let c2 = s.chunks().await.unwrap().into_iter().find(|c| c.id == "c2");
+    assert_eq!(c2.unwrap().reserved.memory_bytes, 0);
+}
+
+#[tokio::test]
+async fn lost_recheck_skips_a_renewed_chunk() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    // The controller saw it lapse, but it renewed before the mark.
+    let r = s
+        .mark_chunk_lost("c1", Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(r, LostReport::default());
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.chunk_id.as_deref(), Some("c1"));
+    let c1 = s.chunks().await.unwrap().into_iter().find(|c| c.id == "c1");
+    assert_eq!(c1.unwrap().state, "active");
+}
+
+#[tokio::test]
+async fn stale_starts_are_listed_and_abandoned() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "saved", "c1", 1).await;
+    let saved = suspended(&s, "acme", "saved", 1).await;
+    s.wake_move("acme", "saved", saved.version, "c1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        s.place(&agent("acme", "new", 1), "c1").await.unwrap(),
+        Placed::Created(_)
+    ));
+    assert!(
+        s.stale_starts(Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let stale = s.stale_starts(Duration::from_millis(10)).await.unwrap();
+    assert_eq!(stale.len(), 2);
+    for a in &stale {
+        assert!(
+            s.abandon_start(&a.tenant, &a.name, a.epoch, "start interrupted")
+                .await
+                .unwrap()
+        );
+    }
+    let saved = s.agent("acme", "saved").await.unwrap().unwrap();
+    assert_eq!((saved.phase, saved.chunk_id), (Phase::Suspended, None));
+    let new = s.agent("acme", "new").await.unwrap().unwrap();
+    assert_eq!((new.phase, new.chunk_id), (Phase::Failed, None));
+    assert_eq!(new.failure_reason.as_deref(), Some("start interrupted"));
+    let c1 = s.chunks().await.unwrap().into_iter().find(|c| c.id == "c1");
+    assert_eq!(c1.unwrap().reserved.memory_bytes, 0);
+}
+
+#[tokio::test]
+async fn leadership_ends_with_its_connection() {
+    let Some(s) = store().await else { return };
+    let l = s.acquire_leadership().await.unwrap().expect("leads");
+    s.exec_for_tests(
+        "select pg_terminate_backend(pid) from pg_locks
+         where locktype = 'advisory' and objid = 4243",
+        &[],
+    )
+    .await
+    .unwrap();
+    for _ in 0..60 {
+        if !l.held() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("leadership still held after its connection was killed");
+}
+
+#[tokio::test]
+async fn only_a_lost_race_marks_an_upload_outdated() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    snapshot(&s, &a, 5, "local:5").await;
+    // A fence miss (another pool, another uid) is never "outdated": nothing may be deleted.
+    let other = s
+        .record_snapshot(&fence(&a, 9), "other", "local:9")
+        .await
+        .unwrap();
+    assert_eq!(other, Recorded::default());
+    let mut f = fence(&a, 9);
+    f.uid = "someone".into();
+    assert_eq!(
+        s.record_snapshot(&f, "default", "local:9").await.unwrap(),
+        Recorded::default()
+    );
+    // An older sequence of the same placement lost to a newer one: its copy is unused.
+    let old = s
+        .record_snapshot(&fence(&a, 4), "default", "local:4")
+        .await
+        .unwrap();
+    assert!(!old.recorded && old.outdated);
+}
+
+#[tokio::test]
+async fn an_older_upload_never_clears_a_newer_want() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    // Suspend, upload T1 starts; resume in place; suspend again, upload T2 starts.
+    s.want_snapshot(&fence(&a, 1), "default").await.unwrap();
+    s.want_snapshot(&fence(&a, 2), "default").await.unwrap();
+    s.record_snapshot(&fence(&a, 1), "default", "local:1")
+        .await
+        .unwrap();
+    assert!(
+        s.agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_pending
+    );
+    s.record_snapshot(&fence(&a, 2), "default", "local:2")
+        .await
+        .unwrap();
+    assert!(
+        !s.agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_pending
+    );
+}
+
+#[tokio::test]
+async fn a_suspend_with_no_upload_is_not_pending() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    snapshot(&s, &a, 1, "local:1").await;
+    let a = s
+        .set_phase("acme", "a", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!a.snapshot_pending);
+}
+
+#[tokio::test]
+async fn an_abandoned_upload_unblocks_moves() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    s.want_snapshot(&fence(&a, 1), "default").await.unwrap();
+    s.want_snapshot(&fence(&a, 2), "default").await.unwrap();
+    assert!(
+        !s.abandon_snapshot(&fence(&a, 1), "default").await.unwrap(),
+        "not the newest"
+    );
+    assert!(
+        !s.abandon_snapshot(&fence(&a, 2), "other").await.unwrap(),
+        "another pool"
+    );
+    assert!(s.abandon_snapshot(&fence(&a, 2), "default").await.unwrap());
+    assert!(
+        !s.agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_pending
     );
 }
