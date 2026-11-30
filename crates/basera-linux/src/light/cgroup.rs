@@ -3,14 +3,18 @@
 use basera_platform::{ResourceLimits, SandboxStats};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug)]
 pub struct Cgroups {
+    /// The cgroup2 mount, which paths given to runsc are relative to.
+    mount: PathBuf,
     root: PathBuf,
     controllers: Vec<String>,
 }
 
-fn own_cgroup_dir() -> Option<PathBuf> {
+/// The cgroup2 mount and the daemon's own cgroup under it.
+fn own_cgroup_dir() -> Option<(PathBuf, PathBuf)> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
     let mount = mountinfo.lines().find_map(|line| {
         let (left, right) = line.split_once(" - ")?;
@@ -20,15 +24,16 @@ fn own_cgroup_dir() -> Option<PathBuf> {
     })?;
     let own = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let rel = own.lines().find_map(|l| l.strip_prefix("0::"))?;
-    Some(mount.join(rel.trim_start_matches('/')))
+    let dir = mount.join(rel.trim_start_matches('/'));
+    Some((mount, dir))
 }
 
 impl Cgroups {
     /// Takes over the daemon's own cgroup: the daemon moves into a `daemon` leaf (cgroup v2
     /// forbids processes in a cgroup that delegates controllers), then cpu, memory and pids are
     /// enabled for agent leaves. Returns why not, if the host does not delegate.
-    pub fn take_over() -> Result<Self, String> {
-        let own = own_cgroup_dir().ok_or("no cgroup v2 hierarchy")?;
+    fn take_over() -> Result<Self, String> {
+        let (mount, own) = own_cgroup_dir().ok_or("no cgroup v2 hierarchy")?;
         let daemon = own.join("daemon");
         std::fs::create_dir_all(&daemon).map_err(|e| format!("{}: {e}", daemon.display()))?;
         std::fs::write(daemon.join("cgroup.procs"), "0")
@@ -60,9 +65,30 @@ impl Cgroups {
                 .map_err(|e| format!("enable {enable}: {e}"))?;
         }
         Ok(Self {
+            mount,
             root: own,
             controllers: wanted,
         })
+    }
+
+    /// The daemon's cgroup, taken over once and shared by every runtime: a second take-over
+    /// would nest the daemon inside its own `daemon` leaf.
+    pub fn shared() -> Result<Arc<Self>, String> {
+        static SHARED: OnceLock<Result<Arc<Cgroups>, String>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| Self::take_over().map(Arc::new))
+            .clone()
+    }
+
+    /// `dir` as runsc's `linux.cgroupsPath` wants it: absolute from the cgroup2 mount.
+    pub fn oci_path(&self, dir: &Path) -> Option<String> {
+        dir.strip_prefix(&self.mount)
+            .ok()
+            .map(|r| format!("/{}", r.display()))
+    }
+
+    pub fn dir(&self, name: &str) -> PathBuf {
+        self.root.join(name)
     }
 
     pub fn create(&self, name: &str, limits: &ResourceLimits) -> io::Result<PathBuf> {
@@ -94,6 +120,15 @@ impl Cgroups {
         }
         tracing::warn!(cgroup = %dir.display(), "could not remove agent cgroup");
     }
+}
+
+/// Whether the kernel's OOM killer has killed anything in this cgroup.
+pub fn oom_killed(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("memory.events"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.strip_prefix("oom_kill "))
+        .any(|n| n.trim().parse::<u64>().is_ok_and(|n| n > 0))
 }
 
 pub fn stats(dir: &Path) -> SandboxStats {

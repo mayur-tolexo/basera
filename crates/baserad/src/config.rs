@@ -25,6 +25,8 @@ pub struct Config {
     pub metrics: MetricsSection,
     #[serde(default)]
     pub tracing: TracingSection,
+    #[serde(default)]
+    pub images: ImagesSection,
 }
 
 /// The network API: every request needs a bearer token (`basera token create`). Off unless
@@ -79,6 +81,10 @@ pub struct GvisorSection {
     /// runsc `--ignore-cgroups`, where runsc can't manage cgroups (for example inside a container).
     #[serde(default)]
     pub ignore_cgroups: bool,
+    /// Per-sandbox cgroups, so agents' `resources` are enforced. Needs the daemon's cgroup
+    /// delegated to it.
+    #[serde(default)]
+    pub cgroups: bool,
 }
 
 impl Default for GvisorSection {
@@ -87,6 +93,7 @@ impl Default for GvisorSection {
             runsc: "runsc".into(),
             platform: None,
             ignore_cgroups: false,
+            cgroups: false,
         }
     }
 }
@@ -118,6 +125,22 @@ impl Default for LightSection {
     }
 }
 
+/// OCI images for `spec.image` (gVisor tier).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagesSection {
+    /// Registries images may be pulled from, as written in references.
+    pub registries: Vec<String>,
+}
+
+impl Default for ImagesSection {
+    fn default() -> Self {
+        Self {
+            registries: basera_image::ImagePolicy::default().registries,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentsSection {
@@ -127,10 +150,24 @@ pub struct AgentsSection {
     /// Fully suspend an agent (release its memory) after it has been frozen this long.
     #[serde(default = "default_suspend_after")]
     pub suspend_after: String,
+    /// `always`: a tool call answers once its journal entries are on disk. `interval`: entries
+    /// are committed in the background every `journal_interval`, and a crash can lose that much.
+    #[serde(default = "default_journal_sync")]
+    pub journal_sync: String,
+    #[serde(default = "default_journal_interval")]
+    pub journal_interval: String,
 }
 
 fn default_suspend_after() -> String {
     "1h".into()
+}
+
+fn default_journal_sync() -> String {
+    "always".into()
+}
+
+fn default_journal_interval() -> String {
+    "5ms".into()
 }
 
 impl Default for AgentsSection {
@@ -138,6 +175,8 @@ impl Default for AgentsSection {
         Self {
             idle_timeout: "1m".into(),
             suspend_after: default_suspend_after(),
+            journal_sync: default_journal_sync(),
+            journal_interval: default_journal_interval(),
         }
     }
 }

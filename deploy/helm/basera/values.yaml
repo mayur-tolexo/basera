@@ -17,6 +17,10 @@ tenant: default
 agents:
   idleTimeout: 1m       # freeze idle agents (processes and memory kept)
   suspendAfter: 1h      # then release their memory
+  # always: a call answers once its journal entries are on disk. interval: entries are
+  # committed every journalInterval in the background; a crash can lose that much journal.
+  journalSync: always
+  journalInterval: 5ms
 
 api:
   enabled: true
@@ -39,8 +43,11 @@ tracing:
   otlpEndpoint: ""       # e.g. http://otel-collector.observability:4318
 
 gvisor:
-  # runsc can't manage cgroups from inside a pod on most clusters.
-  ignoreCgroups: true
+  # Each sandbox gets its own cgroup (CPU, memory, pids) under the pod's, so agents' resources
+  # are enforced. Needs the pod's cgroup writable, which a privileged pod has.
+  cgroups: true
+  # Only where the pod's cgroup isn't writable: runsc then ignores cgroups and limits can't apply.
+  ignoreCgroups: false
   platform: ""           # systrap (default) or kvm
 
 persistence:

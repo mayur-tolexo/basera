@@ -25,3 +25,6 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+basera-image = { path = "../basera-image" }

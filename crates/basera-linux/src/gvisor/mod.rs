@@ -5,7 +5,7 @@
 mod control;
 mod spec;
 
-use crate::light::{base_env, resolve_cwd};
+use crate::light::{Cgroups, base_env, oom_killed, resolve_cwd};
 use async_trait::async_trait;
 use base64::Engine;
 use basera_core::{Checkpoint, Isolation, Tier};
@@ -36,6 +36,9 @@ pub struct GvisorConfig {
     pub platform: Option<String>,
     /// runsc `--ignore-cgroups`, for hosts (and containers) where runsc can't manage cgroups.
     pub ignore_cgroups: bool,
+    /// Give each sandbox its own cgroup under the daemon's, so `resources` are enforced. Needs
+    /// the daemon's cgroup delegated (systemd `Delegate=yes`, or a pod's own cgroup).
+    pub cgroups: bool,
 }
 
 struct Kernel {
@@ -52,14 +55,20 @@ struct Worker {
 
 /// Interpreters of a checkpointed agent: their processes live on in the checkpoint, so their
 /// ids are kept to reattach after a restore.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Parked {
     kernels: Vec<(String, u64)>,
     next_id: u64,
 }
 
+/// Kept with the checkpoint, so a daemon that restarted can reattach the interpreters too.
+const PARKED_FILE: &str = "parked.json";
+
 pub struct GvisorRuntime {
     cfg: GvisorConfig,
     unavailable: Option<String>,
+    /// Per-sandbox cgroups under the daemon's; `None` runs runsc with `--ignore-cgroups`.
+    cgroups: Option<Arc<Cgroups>>,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
     parked: Mutex<HashMap<String, Parked>>,
 }
@@ -123,9 +132,20 @@ fn availability(cfg: &GvisorConfig) -> Option<String> {
 impl GvisorRuntime {
     pub fn new(cfg: GvisorConfig) -> Self {
         let unavailable = availability(&cfg);
+        let cgroups = match (&unavailable, cfg.cgroups && !cfg.ignore_cgroups) {
+            (None, true) => match Cgroups::shared() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(reason = %e, "no cgroup delegation; gVisor agents get no resource limits");
+                    None
+                }
+            },
+            _ => None,
+        };
         let rt = Self {
             cfg,
             unavailable,
+            cgroups,
             workers: Mutex::default(),
             parked: Mutex::default(),
         };
@@ -142,7 +162,9 @@ impl GvisorRuntime {
     fn runsc(&self) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(&self.cfg.runsc);
         c.arg(format!("--root={}", self.root().display()));
-        if self.cfg.ignore_cgroups {
+        // With per-sandbox cgroups runsc joins the leaf it's given; without, it behaves as it
+        // always has unless told to ignore cgroups.
+        if self.cfg.ignore_cgroups || (self.cfg.cgroups && self.cgroups.is_none()) {
             c.arg("--ignore-cgroups");
         }
         if let Some(p) = &self.cfg.platform {
@@ -204,15 +226,40 @@ impl GvisorRuntime {
     ) -> Result<(PathBuf, PathBuf, tokio::net::UnixListener), PlatformError> {
         let dir = self.cfg.state_dir.join("agents").join(&agent.uid);
         let run = dir.join("run");
-        let rootfs = dir.join("rootfs");
-        for d in [&run, &rootfs] {
-            std::fs::create_dir_all(d).map_err(driver)?;
-        }
-        // The sandbox's `/`: the agent user must be able to walk it.
-        std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o755))
-            .map_err(driver)?;
+        let rootfs = match &spec.image {
+            Some(i) => i.rootfs.clone(),
+            None => {
+                let r = dir.join("rootfs");
+                std::fs::create_dir_all(&r).map_err(driver)?;
+                // The sandbox's `/`: the agent user must be able to walk it.
+                std::fs::set_permissions(&r, std::fs::Permissions::from_mode(0o755))
+                    .map_err(driver)?;
+                r
+            }
+        };
+        std::fs::create_dir_all(&run).map_err(driver)?;
         std::fs::copy(&self.cfg.exec_path, run.join("basera-exec")).map_err(driver)?;
         own_workspace(workspace).map_err(driver)?;
+        let cgroups_path = match &self.cgroups {
+            Some(c) => {
+                let leaf = c
+                    .create(&format!("agent-{}", agent.uid), &spec.resources)
+                    .map_err(driver)?;
+                c.oci_path(&leaf)
+            }
+            // Asked for and unavailable: refuse rather than run unbounded.
+            None if self.cfg.cgroups && spec.resources != Default::default() => {
+                return Err(driver(
+                    "this agent requests resource limits but the host delegates no cgroup to basera",
+                ));
+            }
+            None => {
+                if spec.resources != Default::default() {
+                    tracing::warn!(agent = %agent.name, "resources are not enforced: set gvisor.cgroups = true");
+                }
+                None
+            }
+        };
         let init = Request {
             version: wire::VERSION,
             mode: Mode::Sandbox(SandboxInit {
@@ -235,6 +282,10 @@ impl GvisorRuntime {
             &run,
             spec.egress_socket.as_deref(),
             &effective,
+            spec::Host {
+                cgroups_path: cgroups_path.as_deref(),
+                image_root: spec.image.is_some(),
+            },
         );
         std::fs::write(
             dir.join("config.json"),
@@ -269,6 +320,11 @@ impl GvisorRuntime {
             "--network=none".into(),
             "--host-uds=open".into(),
         ];
+        // An image root is shared and read-only; this agent's writes go to its own directory on
+        // local disk, which a checkpoint refers to and restore reopens.
+        if let Some(i) = &spec.image {
+            args.push(format!("--overlay2=root:dir={}", i.overlay.display()));
+        }
         match image {
             None => args.extend([
                 "run".into(),
@@ -349,6 +405,7 @@ impl Isolator for GvisorRuntime {
             interpreter: true,
             egress: true,
             freeze: true,
+            images: true,
             checkpoint: Checkpoint::Memory,
             unavailable: self.unavailable.clone(),
         }
@@ -517,6 +574,13 @@ impl Isolator for GvisorRuntime {
         // Also for an agent with no live sandbox (suspended, then deleted): its bundle and the
         // ids of its checkpointed interpreters.
         let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("agents").join(&worker.0));
+        if let Some(c) = self.cgroups.clone() {
+            let leaf = c.dir(&format!("agent-{}", worker.0));
+            if leaf.exists() {
+                // Removal retries for up to a second while runsc's processes exit.
+                let _ = tokio::task::spawn_blocking(move || c.remove(&leaf)).await;
+            }
+        }
         if let Ok(mut p) = self.parked.lock() {
             p.remove(&worker.0);
         }
@@ -525,6 +589,17 @@ impl Isolator for GvisorRuntime {
 
     async fn stats(&self, _worker: &WorkerId) -> Result<SandboxStats, PlatformError> {
         Ok(SandboxStats::default())
+    }
+
+    fn exited(&self, worker: &WorkerId) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.worker(worker).ok().map(|w| w.control.closed())
+    }
+
+    fn exit_reason(&self, worker: &WorkerId) -> &'static str {
+        match &self.cgroups {
+            Some(c) if oom_killed(&c.dir(&format!("agent-{}", worker.0))) => "OOMKilled",
+            _ => "exited",
+        }
     }
 
     async fn freeze(&self, worker: &WorkerId) -> Result<(), PlatformError> {
@@ -553,14 +628,15 @@ impl Isolator for GvisorRuntime {
             .iter()
             .map(|(ctx, k)| (ctx.clone(), k.id))
             .collect();
+        let parked = Parked {
+            kernels,
+            next_id: w.control.next_id(),
+        };
+        if let Ok(json) = serde_json::to_vec(&parked) {
+            std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
+        }
         if let Ok(mut p) = self.parked.lock() {
-            p.insert(
-                worker.0.clone(),
-                Parked {
-                    kernels,
-                    next_id: w.control.next_id(),
-                },
-            );
+            p.insert(worker.0.clone(), parked);
         }
         let _ = self
             .run_runsc(&["delete", "-force", &w.cid], "delete")
@@ -578,6 +654,15 @@ impl Isolator for GvisorRuntime {
         spec: &SandboxSpec,
         dir: &Path,
     ) -> Result<WorkerId, PlatformError> {
+        // After a daemon restart only the checkpoint knows its interpreters.
+        if let Ok(mut p) = self.parked.lock()
+            && !p.contains_key(&agent.uid)
+            && let Some(saved) = std::fs::read(dir.join(PARKED_FILE))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Parked>(&b).ok())
+        {
+            p.insert(agent.uid.clone(), saved);
+        }
         let (w, _) = self.launch(agent, workspace, spec, Some(dir)).await?;
         // Interpreters live on inside the restored sandbox; route their replies again.
         let parked = self

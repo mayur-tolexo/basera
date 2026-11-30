@@ -25,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::net::unix::pipe;
 use tokio::process::Child;
 
-pub use cgroup::Cgroups;
+pub use cgroup::{Cgroups, oom_killed};
 
 /// Inside the sandbox the agent sees these host directories read-only and nothing else.
 pub const DEFAULT_RO_BINDS: &[&str] =
@@ -89,7 +89,7 @@ fn dev_null() -> std::io::Result<OwnedFd> {
 
 pub struct LightRuntime {
     cfg: LightConfig,
-    cgroups: Option<Cgroups>,
+    cgroups: Option<Arc<Cgroups>>,
     unavailable: Option<String>,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
 }
@@ -134,7 +134,7 @@ impl LightRuntime {
     pub fn new(cfg: LightConfig) -> Self {
         let unavailable = availability(&cfg);
         let cgroups = match (cfg.cgroups, &unavailable) {
-            (true, None) => match Cgroups::take_over() {
+            (true, None) => match Cgroups::shared() {
                 Ok(c) => Some(c),
                 Err(e) => {
                     tracing::warn!(reason = %e, "no cgroup delegation; Light agents get no resource limits");
@@ -266,6 +266,7 @@ impl Isolator for LightRuntime {
             interpreter: true,
             egress: true,
             freeze: true,
+            images: false,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: self.unavailable.clone(),
         }
@@ -560,6 +561,17 @@ impl Isolator for LightRuntime {
             c.remove(dir);
         }
         Ok(())
+    }
+
+    fn exited(&self, worker: &WorkerId) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.worker(worker).ok().map(|w| w.control.closed())
+    }
+
+    fn exit_reason(&self, worker: &WorkerId) -> &'static str {
+        match self.worker(worker).ok().and_then(|w| w.cgroup.clone()) {
+            Some(dir) if oom_killed(&dir) => "OOMKilled",
+            _ => "exited",
+        }
     }
 
     async fn freeze(&self, worker: &WorkerId) -> Result<(), PlatformError> {

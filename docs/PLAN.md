@@ -16,6 +16,8 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | M6 gVisor tier | `gvisor` runtime: tenant boundary, policy as mounts, zygote in the sandbox, suspend by checkpoint and resume by restore (memory kept) | Done |
 | M7 Multi-tenant | Done: bearer tokens, a TCP API with TLS, per-tenant quotas. Next: Cedar authorization for tenants and tool calls (cedar-for-agents, RFC-0002); encrypted checkpoints; agentgateway integration (MCP over HTTP, egress chaining with agent identity, trusted endpoints) | In progress |
 | M8a Kubernetes, one node | Helm chart: a StatefulSet with a volume, Light or gVisor, an admin token Secret, API and metrics Services, ServiceMonitor | Done |
+| M7b Runtime hardening | Configurable journal durability; per-sandbox cgroups on gVisor; OCI images (BYOI) with a confined unpacker and offline cache; sandbox-death detection, `restartPolicy`, checkpoint on clean stop; release artifacts for both image variants and the Helm chart | Done |
+| M7c Storage and extensions | `SnapshotStore` (local, S3) so checkpoints outlive a node; a janitor for orphans, image cache size and checkpoint retention; lifecycle webhooks (`pre-start`, `post-checkpoint`, `pre-restore`) | Next |
 | M8b Kubernetes, many nodes | A node agent per node (DaemonSet) running gVisor agents, a router across nodes, Postgres for resources and journal, object storage for checkpoints; Basera kinds served as CRDs | Planned |
 | M9 Snapshots and fork | Named snapshots, fork an agent from a snapshot and a journal position, journal blobs and retention | Planned |
 | M10 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |

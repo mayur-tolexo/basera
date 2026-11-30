@@ -56,6 +56,14 @@ run --privileged -e BASERA_TEST_IGNORE_CGROUPS=1 "$image" bash -c '
   mkdir -p /opt/gvisor && tar --zstd -xf /tmp/gvisor.tar.zstd -C /opt/gvisor && cp -r /opt/gvisor/* /usr/local/bin/
   cargo test -q -p basera-exec --test gvisor -- --test-threads 1'
 
+echo "== gVisor tier with per-sandbox cgroups: private cgroup namespace, limits enforced"
+run --privileged --cgroupns=private -e BASERA_TEST_GVISOR_CGROUPS=1 "$image" bash -c '
+  url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+  curl -fsSL -o /tmp/gvisor.tar.zstd "$url/gvisor.tar.zstd" || { echo "SKIP: cannot download runsc"; exit 0; }
+  apt-get update -qq >/dev/null && apt-get install -y -qq zstd >/dev/null
+  mkdir -p /opt/gvisor && tar --zstd -xf /tmp/gvisor.tar.zstd -C /opt/gvisor && cp -r /opt/gvisor/* /usr/local/bin/
+  cargo test -q -p basera-exec --test gvisor -- --test-threads 1 --nocapture 2>&1 | grep -E "test result|SKIP|panicked|limit|FAILED"'
+
 echo "== doctor: default container (Docker seccomp profile, no extra caps)"
 run "$image" target/linux/debug/basera doctor
 echo "== doctor: privileged container, as root"

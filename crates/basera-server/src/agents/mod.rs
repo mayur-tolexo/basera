@@ -42,6 +42,23 @@ pub struct AgentsConfig {
     pub default_idle: Duration,
     /// How long a frozen agent keeps its memory before a full suspend.
     pub default_suspend_after: Duration,
+    pub journal_sync: JournalSync,
+    /// Where `spec.image` may come from, and how big it may be.
+    pub images: basera_image::ImagePolicy,
+}
+
+/// When a tool call's journal entries must be on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JournalSync {
+    /// Before the call answers: nothing a caller saw can be lost.
+    #[default]
+    Always,
+    /// In the background, batched over this window: calls don't wait for the disk, and a crash
+    /// can lose about that much journal.
+    Interval(Duration),
+    /// Tool calls aren't journalled at all; phase changes still are. For a platform in front
+    /// that keeps its own audit trail.
+    Off,
 }
 
 impl std::fmt::Debug for AgentsConfig {
@@ -70,6 +87,7 @@ pub struct Live {
     idle: Duration,
     suspend_after: Duration,
     can_freeze: bool,
+    restart: basera_api::RestartPolicy,
     /// Whether the sandbox is frozen, and since when. Locked to freeze or thaw, so a call
     /// never runs in a frozen sandbox.
     park: tokio::sync::Mutex<Option<Instant>>,
@@ -150,7 +168,8 @@ enum Write {
 }
 
 struct Entry {
-    write: Write,
+    /// `None` is a flush: acknowledged once everything queued before it is durable.
+    write: Option<Write>,
     /// Signalled once the write is durable; `None` for writes nobody waits on.
     done: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -162,90 +181,104 @@ struct Entry {
 #[derive(Clone)]
 struct Journal {
     tx: tokio::sync::mpsc::Sender<Entry>,
+    sync: JournalSync,
 }
 
 const JOURNAL_BATCH: usize = 256;
 
 impl Journal {
-    fn start(store: Arc<Store>) -> Self {
+    fn start(store: Arc<Store>, sync: JournalSync) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Entry>(4096);
-        tokio::spawn(async move {
+        spawn_critical("journal", async move {
             while let Some(first) = rx.recv().await {
-                let mut batch = vec![first];
-                while batch.len() < JOURNAL_BATCH {
+                // Nobody waits in interval mode, so gathering a window costs no caller anything;
+                // whatever queued meanwhile is then written in full, so the delay stays one window.
+                let interval = matches!(sync, JournalSync::Interval(_));
+                if let JournalSync::Interval(window) = sync
+                    && first.write.is_some()
+                {
+                    tokio::time::sleep(window).await;
+                }
+                let mut pending = vec![first];
+                while interval || pending.len() < JOURNAL_BATCH {
                     match rx.try_recv() {
-                        Ok(e) => batch.push(e),
+                        Ok(e) => pending.push(e),
                         Err(_) => break,
                     }
                 }
-                let store = store.clone();
-                let (writes, acks): (Vec<_>, Vec<_>) =
-                    batch.into_iter().map(|e| (e.write, e.done)).unzip();
-                crate::metrics::get()
-                    .journal_batch
-                    .observe(writes.len() as f64);
-                let committing = Instant::now();
-                let r = tokio::task::spawn_blocking(move || {
-                    let items: Vec<BatchItem<'_>> = writes
-                        .iter()
-                        .map(|w| match w {
-                            Write::Event {
-                                tenant,
-                                name,
-                                uid,
-                                event_type,
-                                principal,
-                                payload,
-                            } => BatchItem::Event(NewEvent {
-                                key: Key {
+                let mut rest = pending.into_iter().peekable();
+                while rest.peek().is_some() {
+                    let batch: Vec<Entry> = rest.by_ref().take(JOURNAL_BATCH).collect();
+                    let store = store.clone();
+                    let (writes, acks): (Vec<_>, Vec<_>) =
+                        batch.into_iter().map(|e| (e.write, e.done)).unzip();
+                    let writes: Vec<Write> = writes.into_iter().flatten().collect();
+                    crate::metrics::get()
+                        .journal_batch
+                        .observe(writes.len() as f64);
+                    let committing = Instant::now();
+                    let r = tokio::task::spawn_blocking(move || {
+                        let items: Vec<BatchItem<'_>> = writes
+                            .iter()
+                            .map(|w| match w {
+                                Write::Event {
                                     tenant,
-                                    group: GROUP,
-                                    kind: AGENT,
                                     name,
-                                },
-                                uid,
-                                event_type,
-                                principal,
-                                payload,
-                            }),
-                            Write::Status {
-                                tenant,
-                                name,
-                                status,
-                            } => BatchItem::Status {
-                                key: Key {
+                                    uid,
+                                    event_type,
+                                    principal,
+                                    payload,
+                                } => BatchItem::Event(NewEvent {
+                                    key: Key {
+                                        tenant,
+                                        group: GROUP,
+                                        kind: AGENT,
+                                        name,
+                                    },
+                                    uid,
+                                    event_type,
+                                    principal,
+                                    payload,
+                                }),
+                                Write::Status {
                                     tenant,
-                                    group: GROUP,
-                                    kind: AGENT,
                                     name,
+                                    status,
+                                } => BatchItem::Status {
+                                    key: Key {
+                                        tenant,
+                                        group: GROUP,
+                                        kind: AGENT,
+                                        name,
+                                    },
+                                    status: status.clone(),
+                                    principal: CONTROLLER,
+                                    check: check_phase,
                                 },
-                                status: status.clone(),
-                                principal: CONTROLLER,
-                                check: check_phase,
-                            },
-                        })
-                        .collect();
-                    store.commit_batch(items)
-                })
-                .await;
-                crate::metrics::get()
-                    .journal_commit
-                    .observe(committing.elapsed().as_secs_f64());
-                match r {
-                    Ok(Ok(results)) => {
-                        for e in results.into_iter().filter_map(|r| r.err()) {
-                            tracing::warn!(error = %e, "status update refused");
+                            })
+                            .collect();
+                        store.commit_batch(items)
+                    })
+                    .await;
+                    crate::metrics::get()
+                        .journal_commit
+                        .observe(committing.elapsed().as_secs_f64());
+                    match r {
+                        Ok(Ok(results)) => {
+                            for e in results.into_iter().filter_map(|r| r.err()) {
+                                tracing::warn!(error = %e, "status update refused");
+                            }
                         }
+                        Ok(Err(e)) => tracing::warn!(error = %e, "journal commit failed"),
+                        Err(e) => tracing::warn!(error = %e, "journal task failed"),
                     }
-                    Ok(Err(e)) => tracing::warn!(error = %e, "journal commit failed"),
-                    Err(e) => tracing::warn!(error = %e, "journal task failed"),
-                }
-                for a in acks.into_iter().flatten() {
-                    let _ = a.send(());
+                    for a in acks.into_iter().flatten() {
+                        let _ = a.send(());
+                    }
                 }
             }
         });
-        Self { tx }
+        Self { tx, sync }
     }
 
     async fn submit(&self, write: Write, wait: bool) {
@@ -253,12 +286,28 @@ impl Journal {
         if self
             .tx
             .send(Entry {
-                write,
+                write: Some(write),
                 done: wait.then_some(done),
             })
             .await
             .is_ok()
             && wait
+        {
+            let _ = rx.await;
+        }
+    }
+
+    /// Returns once everything queued so far is durable.
+    async fn flush(&self) {
+        let (done, rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .send(Entry {
+                write: None,
+                done: Some(done),
+            })
+            .await
+            .is_ok()
         {
             let _ = rx.await;
         }
@@ -281,7 +330,11 @@ impl Journal {
             principal: principal.to_owned(),
             payload,
         };
-        self.submit(write, true).await;
+        match self.sync {
+            JournalSync::Off => {}
+            JournalSync::Always => self.submit(write, true).await,
+            JournalSync::Interval(_) => self.submit(write, false).await,
+        }
     }
 
     /// Queues a phase change. With `wait`, returns once it is durable.
@@ -334,6 +387,9 @@ fn reason_label(message: Option<&str>) -> &'static str {
         Some("frozen too long") => "frozen_too_long",
         Some("the daemon restarted") => "restart",
         Some("thaw failed") => "thaw_failed",
+        Some("daemon stopping") => "shutdown",
+        Some("sandbox exited: OOMKilled") => "oom_killed",
+        Some(m) if m.starts_with("sandbox exited") => "crashed",
         Some(_) => "error",
     }
 }
@@ -354,6 +410,58 @@ pub struct AgentManager {
     /// (tenant, name) → uid of running agents, so a call to one skips the database.
     by_name: Mutex<HashMap<(String, String), String>>,
     starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    images: basera_image::ImageStore,
+    /// Itself, so a sandbox's death watcher can outlive the call that started it.
+    me: std::sync::Weak<AgentManager>,
+    /// Restarts after a sandbox died: (count, when), for backoff.
+    restarts: Mutex<HashMap<String, (u32, Instant)>>,
+    /// Agents held `Failed` by `restartPolicy: Never`, with the generation that failed.
+    held: Mutex<HashMap<String, Option<i64>>>,
+    /// Restarts for `restartPolicy: Always`, carried out by the background loop.
+    restart_tx: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+    restart_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<(String, String)>>>,
+}
+
+/// Runs a task the daemon can't work without. If it ever panics the process exits, so the
+/// service manager restarts the daemon instead of leaving it half alive.
+fn spawn_critical(
+    name: &'static str,
+    task: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let handle = tokio::spawn(task);
+    tokio::spawn(async move {
+        if let Err(e) = handle.await
+            && e.is_panic()
+        {
+            tracing::error!(
+                task = name,
+                "a critical task panicked; exiting so the daemon is restarted"
+            );
+            std::process::exit(70);
+        }
+    });
+}
+
+/// Restart backoff after the `n`th death in a row: 1 s doubling to 5 min, like a kubelet.
+fn backoff(n: u32) -> Duration {
+    Duration::from_secs(1u64 << n.min(9)).min(Duration::from_secs(300))
+}
+
+#[cfg(test)]
+pub(crate) fn backoff_for_tests(n: u32) -> Duration {
+    backoff(n)
+}
+
+fn running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 impl std::fmt::Debug for AgentManager {
@@ -403,6 +511,13 @@ pub fn parse_memory(s: &str) -> Option<u64> {
 
 /// `30s`, `10m`, `1h`, or plain seconds.
 pub fn parse_duration(s: &str) -> Option<Duration> {
+    // A platform in front that pauses agents itself turns Basera's own timers off.
+    if s == "off" || s == "never" {
+        return Some(Duration::MAX);
+    }
+    if let Some(ms) = s.strip_suffix("ms") {
+        return ms.parse::<u64>().ok().map(Duration::from_millis);
+    }
     let (n, mult) = match s.chars().last()? {
         's' => (&s[..s.len() - 1], 1),
         'm' => (&s[..s.len() - 1], 60),
@@ -435,10 +550,84 @@ fn limits(class: Option<&Resources>, agent: Option<&Resources>) -> Result<Resour
     })
 }
 
+/// Managers of this process, so shutdown can flush their journals.
+fn managers() -> &'static Mutex<Vec<std::sync::Weak<AgentManager>>> {
+    static M: std::sync::OnceLock<Mutex<Vec<std::sync::Weak<AgentManager>>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Mutex::default)
+}
+
+/// Makes every queued journal entry durable; called once the server stops taking requests.
+pub async fn flush_all() {
+    for m in all_managers() {
+        m.journal.flush().await;
+    }
+}
+
+fn all_managers() -> Vec<Arc<AgentManager>> {
+    managers()
+        .lock()
+        .map(|m| m.iter().filter_map(std::sync::Weak::upgrade).collect())
+        .unwrap_or_default()
+}
+
+/// A clean stop: running agents whose runtime keeps memory across a checkpoint are suspended
+/// (in parallel, within `grace`), so they come back after the restart with their processes and
+/// memory; then the journal is flushed. Agents on other runtimes keep their files as always.
+pub async fn shutdown_all(grace: Duration) {
+    for m in all_managers() {
+        let keep: Vec<String> = m
+            .live
+            .lock()
+            .map(|l| {
+                l.values()
+                    .filter(|a| {
+                        a.runtime.capabilities().checkpoint == basera_core::Checkpoint::Memory
+                    })
+                    .map(|a| a.uid.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !keep.is_empty() {
+            tracing::info!(
+                agents = keep.len(),
+                "checkpointing running agents before stopping"
+            );
+            let all = futures_util::future::join_all(
+                keep.iter().map(|uid| m.suspend(uid, "daemon stopping")),
+            );
+            if tokio::time::timeout(grace, all).await.is_err() {
+                tracing::warn!("checkpoints did not finish within the grace period");
+            }
+        }
+        m.journal.flush().await;
+    }
+}
+
 impl AgentManager {
     pub fn new(store: Arc<Store>, cfg: AgentsConfig) -> Arc<Self> {
-        Arc::new(Self {
-            journal: Journal::start(store.clone()),
+        let m = Self::build(store, cfg);
+        if let Ok(mut all) = managers().lock() {
+            all.retain(|w| w.strong_count() > 0);
+            all.push(Arc::downgrade(&m));
+        }
+        m
+    }
+
+    fn build(store: Arc<Store>, cfg: AgentsConfig) -> Arc<Self> {
+        let (restart_tx, restart_rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            restarts: Mutex::default(),
+            held: Mutex::default(),
+            restart_tx,
+            restart_rx: Mutex::new(Some(restart_rx)),
+            journal: Journal::start(store.clone(), cfg.journal_sync),
+            images: basera_image::ImageStore::new(
+                cfg.state_dir.join("images"),
+                cfg.images.clone(),
+                running_as_root(),
+            ),
             store,
             cfg,
             live: Mutex::default(),
@@ -618,6 +807,20 @@ impl AgentManager {
                 format!("agent {name} is suspended by its owner; set spec.state to Running"),
             ));
         }
+        if let Ok(mut h) = self.held.lock()
+            && let Some(failed_at) = h.get(&uid).copied()
+        {
+            if failed_at == agent.metadata.generation {
+                return Err(ApiErr::new(
+                    StatusCode::CONFLICT,
+                    "agent_failed",
+                    format!(
+                        "agent {name}'s sandbox died and its class's restartPolicy is Never; update the agent to start it again"
+                    ),
+                ));
+            }
+            h.remove(&uid);
+        }
         if let Some(l) = self.get_live(&uid) {
             return self.awake(l).await;
         }
@@ -720,8 +923,44 @@ impl AgentManager {
             .or(class.suspend_after.as_deref())
             .and_then(parse_duration)
             .unwrap_or(self.cfg.default_suspend_after);
+        let restart = class.restart_policy.unwrap_or_default();
 
-        let mut env = class.env.clone();
+        let image_ref = spec.image.as_deref().or(class.image.as_deref());
+        let image = match image_ref {
+            Some(_) if !caps.images => {
+                return Err(ApiErr::invalid(
+                    format!(
+                        "runtime {} can't run images; use the gvisor runtime",
+                        class.runtime_class
+                    ),
+                    vec![],
+                ));
+            }
+            // An image's writable root adds nothing beyond the private scratch space /tmp already
+            // is, so it needs exactly that: a policy that narrowed /tmp can't be escaped this way.
+            Some(_)
+                if !effective.fs.as_ref().is_none_or(|g| {
+                    g.iter().any(|g| {
+                        g.path == std::path::Path::new("/tmp")
+                            && g.access.contains(
+                                basera_policy::Access::WRITE | basera_policy::Access::EXECUTE,
+                            )
+                    })
+                }) =>
+            {
+                return Err(ApiErr::forbidden(
+                    "policy_denied",
+                    "spec.image needs a policy that allows writing and executing in /tmp",
+                ));
+            }
+            Some(r) => Some(self.images.ensure(r).await.map_err(|e| {
+                ApiErr::new(StatusCode::BAD_GATEWAY, "image_pull_failed", e.to_string())
+            })?),
+            None => None,
+        };
+        // The image's environment comes first so the class and the gateway can override it.
+        let mut env = image.as_ref().map(|i| i.env.clone()).unwrap_or_default();
+        env.extend(class.env.iter().cloned());
         let gateway = if caps.egress {
             let net = effective.net.clone();
             let policy: egress::Policy = Arc::new(move |host: &str, port: u16| {
@@ -804,6 +1043,17 @@ impl AgentManager {
             resources,
             min_landlock_abi: min_abi,
             egress_socket: gateway.as_ref().map(|g| g.socket.clone()),
+            image: match &image {
+                Some(i) => {
+                    let overlay = self.cfg.state_dir.join("overlays").join(tenant).join(&uid);
+                    std::fs::create_dir_all(&overlay).map_err(ApiErr::internal)?;
+                    Some(basera_platform::SandboxImage {
+                        rootfs: i.rootfs.clone(),
+                        overlay,
+                    })
+                }
+                None => None,
+            },
         };
         // A suspended agent with a checkpoint comes back with its processes and memory; if that
         // fails it starts fresh over the same files.
@@ -842,6 +1092,7 @@ impl AgentManager {
                             idle,
                             suspend_after,
                             caps.freeze,
+                            restart,
                         )
                         .await;
                 }
@@ -900,6 +1151,7 @@ impl AgentManager {
             idle,
             suspend_after,
             caps.freeze,
+            restart,
         )
         .await
     }
@@ -921,6 +1173,7 @@ impl AgentManager {
         idle: Duration,
         suspend_after: Duration,
         can_freeze: bool,
+        restart: basera_api::RestartPolicy,
     ) -> Result<Arc<Live>, ApiErr> {
         let live = Arc::new(Live {
             uid: uid.to_owned(),
@@ -937,6 +1190,7 @@ impl AgentManager {
             idle,
             suspend_after,
             can_freeze,
+            restart,
             park: tokio::sync::Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             inflight: AtomicUsize::new(0),
@@ -951,7 +1205,90 @@ impl AgentManager {
         }
         self.set_phase(tenant, name, Phase::Running, Some(worker.0), None)
             .await;
+        if let (Some(rx), Some(me)) = (live.runtime.exited(&live.worker), self.me.upgrade()) {
+            let watched = live.clone();
+            tokio::spawn(async move { me.watch_exit(watched, rx).await });
+        }
         Ok(live)
+    }
+
+    /// Reacts to a sandbox dying under a running agent: it is dropped, the agent marked
+    /// `Failed` with the reason, and restarted as its class's `restartPolicy` says. A sandbox
+    /// that went away because Basera suspended or deleted it is no longer live, so is ignored.
+    async fn watch_exit(
+        self: Arc<Self>,
+        live: Arc<Live>,
+        mut rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        if rx.wait_for(|gone| *gone).await.is_err() {
+            return;
+        }
+        // Held while cleaning up: a new sandbox for this agent reuses its worker id, so a start
+        // racing this stop() must wait for it.
+        let gate = match self.starting.lock() {
+            Ok(mut s) => s.entry(live.uid.clone()).or_default().clone(),
+            Err(_) => return,
+        };
+        let held = gate.lock().await;
+        let current = self
+            .get_live(&live.uid)
+            .is_some_and(|l| Arc::ptr_eq(&l, &live));
+        if !current {
+            return;
+        }
+        self.forget(&live.uid);
+        let reason = live.runtime.exit_reason(&live.worker);
+        let _ = live.runtime.stop(&live.worker).await;
+        let message = format!("sandbox exited: {reason}");
+        tracing::warn!(agent = %live.name, tenant = %live.tenant, reason, "sandbox died");
+        self.journal
+            .append(
+                &live.tenant,
+                &live.name,
+                &live.uid,
+                "sandbox_exited",
+                CONTROLLER,
+                json!({"reason": reason, "restartPolicy": live.restart}),
+            )
+            .await;
+        self.set_phase(&live.tenant, &live.name, Phase::Failed, None, Some(message))
+            .await;
+        drop(held);
+        match live.restart {
+            basera_api::RestartPolicy::OnDemand => {}
+            basera_api::RestartPolicy::Never => {
+                let generation = self
+                    .get(&live.tenant, AGENT, &live.name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|a| a.metadata.generation);
+                if let Ok(mut h) = self.held.lock() {
+                    h.insert(live.uid.clone(), generation);
+                }
+            }
+            basera_api::RestartPolicy::Always => {
+                let n = {
+                    let mut r = match self.restarts.lock() {
+                        Ok(r) => r,
+                        Err(_) => return,
+                    };
+                    let e = r.entry(live.uid.clone()).or_insert((0, Instant::now()));
+                    // A sandbox that ran ten minutes before dying starts the backoff over.
+                    if e.1.elapsed() > Duration::from_secs(600) {
+                        e.0 = 0;
+                    }
+                    let n = e.0;
+                    e.0 += 1;
+                    e.1 = Instant::now();
+                    n
+                };
+                tokio::time::sleep(backoff(n)).await;
+                let _ = self
+                    .restart_tx
+                    .send((live.tenant.clone(), live.name.clone()));
+            }
+        }
     }
 
     async fn set_phase(
@@ -1077,6 +1414,7 @@ impl AgentManager {
         for rt in self.cfg.runtimes.values() {
             let _ = rt.stop(&WorkerId(uid.to_owned())).await;
         }
+        let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("overlays").join(tenant).join(uid));
         let ws = self.cfg.state_dir.join("workspaces").join(tenant).join(uid);
         if ws.exists()
             && let Err(e) = std::fs::remove_dir_all(&ws)
@@ -1129,8 +1467,18 @@ impl AgentManager {
 
     /// Parks idle agents and reacts to deletions and owner suspends.
     pub fn run_background(self: &Arc<Self>) {
+        if let Some(mut rx) = self.restart_rx.lock().ok().and_then(|mut r| r.take()) {
+            let me = self.clone();
+            spawn_critical("restarts", async move {
+                while let Some((tenant, name)) = rx.recv().await {
+                    if let Err(e) = me.live(&tenant, &name).await {
+                        tracing::warn!(agent = %name, error = %e.1.message, "restart failed");
+                    }
+                }
+            });
+        }
         let me = self.clone();
-        tokio::spawn(async move {
+        spawn_critical("reaper", async move {
             let mut tick = tokio::time::interval(me.cfg.reap_every);
             loop {
                 tick.tick().await;

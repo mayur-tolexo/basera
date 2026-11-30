@@ -352,6 +352,34 @@ as Light. The differences:
 | Suspend | Processes stop, files kept | Checkpoint: processes and memory kept on disk |
 | Resume | New sandbox, about 7 ms | Restore, about 36 ms, memory intact |
 
+## 7c. Images, limits and sandbox death
+
+```mermaid
+flowchart LR
+    REG[("registry<br/>allowlisted")]:::star -->|"manifest · layers<br/>digest-checked · size-capped"| IMG["basera-image<br/>confined unpack"]:::cp
+    IMG -->|"images/digest/rootfs<br/>read-only, shared"| SB["gVisor sandbox<br/>uid 1000"]:::dp
+    OV[("overlay dir<br/>per agent · local disk")]:::store -->|"--overlay2=root:dir"| SB
+    CG["cgroup leaf<br/>cpu · memory · pids"]:::dp --- SB
+    SB -->|"control channel closes"| W["death watcher"]:::cp
+    W -->|"sandbox_exited<br/>OOMKilled · exited"| J[("journal")]:::store
+    W -->|"restartPolicy<br/>OnDemand · Always · Never"| M["agent manager"]:::cp
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **Images** (ADR-034) are pulled once per node for the host's platform, unpacked with every path
+  resolved inside the image root, and cached by digest. A reference pulled before starts without
+  the registry. An image agent writes outside `/workspace` only to its own overlay.
+- **Limits** (ADR-033): with `gvisor.cgroups`, each sandbox is placed in its own cgroup leaf, so
+  the kernel enforces CPU, memory and pids for the Sentry and everything under it.
+- **Death** (ADR-035): a sandbox whose pid 1 disappears is dropped and the agent marked `Failed`
+  with the reason; `restartPolicy` decides whether it starts again on the next call, at once with
+  backoff, or only after the agent is updated. A clean daemon stop checkpoints running gVisor
+  agents first, so they resume with their memory.
+
 ## 8. Policy layers
 
 ```mermaid

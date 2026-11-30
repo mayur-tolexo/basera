@@ -17,6 +17,7 @@ fn runtime(state: &std::path::Path) -> Option<GvisorRuntime> {
         platform: None,
         // Inside a container runsc can't manage the cgroup it was started in.
         ignore_cgroups: std::env::var_os("BASERA_TEST_IGNORE_CGROUPS").is_some(),
+        cgroups: std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_some(),
     });
     match rt.capabilities().unavailable {
         Some(why) => {
@@ -50,6 +51,7 @@ fn spec(tenant: Option<Vec<FsRule>>) -> SandboxSpec {
         resources: Default::default(),
         min_landlock_abi: 0,
         egress_socket: None,
+        image: None,
     }
 }
 
@@ -260,4 +262,108 @@ async fn checkpoint_and_restore_keep_memory() {
         "MEASURE gvisor pause_resume_ms={pause_ms:.1} checkpoint_ms={ck_ms:.1} restore_ms={rs_ms:.1}"
     );
     rt.stop(&w2).await.unwrap();
+}
+
+#[tokio::test]
+async fn resource_limits_hold_for_the_whole_sandbox() {
+    if std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_none() {
+        eprintln!("SKIP: set BASERA_TEST_GVISOR_CGROUPS=1 where the daemon's cgroup is delegated");
+        return;
+    }
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let mut s = spec(None);
+    s.resources = basera_platform::ResourceLimits {
+        cpu_millis: Some(500),
+        memory_bytes: Some(128 << 20),
+        pids: Some(256),
+    };
+    let w = rt.create(&agent("limits"), ws.path(), &s).await.unwrap();
+    let small = sh(
+        &rt,
+        &w,
+        "python3 -c 'b = bytearray(32 << 20); print(len(b))'",
+    )
+    .await;
+    assert_eq!(small.exit_code, 0, "{small:?}");
+    // Over the limit: the allocation fails or the sandbox is killed, either way not a success.
+    let big = rt
+        .exec(
+            &w,
+            &ExecSpec {
+                program: "python3".into(),
+                args: vec!["-c".into(), "b = bytearray(400 << 20); b[::4096] = b'x' * len(b[::4096]); print('allocated')".into()],
+                env: vec![],
+                cwd: None,
+            },
+            ExecLimits::default(),
+            Default::default(),
+        )
+        .await;
+    match &big {
+        Ok(o) => assert!(o.exit_code != 0 && !o.stdout.contains("allocated"), "{o:?}"),
+        Err(e) => eprintln!("sandbox killed over its limit, as expected: {e}"),
+    }
+    rt.stop(&w).await.unwrap();
+}
+
+#[tokio::test]
+async fn oci_images_are_the_root_with_writes_on_local_disk() {
+    // Test builds link basera-exec against glibc, so the image needs it; release builds are static.
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let store = basera_image::ImageStore::new(
+        state.path().join("images"),
+        basera_image::ImagePolicy::default(),
+        true,
+    );
+    let image = match store.ensure("docker.io/library/debian:bookworm-slim").await {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("SKIP: cannot pull debian: {e}");
+            return;
+        }
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let overlay = state.path().join("overlay");
+    std::fs::create_dir_all(&overlay).unwrap();
+    let mut s = spec(None);
+    s.image = Some(basera_platform::SandboxImage {
+        rootfs: image.rootfs.clone(),
+        overlay: overlay.clone(),
+    });
+    let w = rt.create(&agent("img"), ws.path(), &s).await.unwrap();
+    let out = sh(
+        &rt,
+        &w,
+        "cat /etc/debian_version; id -u; touch /tmp/t && echo tmp-ok",
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    assert!(out.stdout.starts_with("12."), "{out:?}");
+    assert!(
+        out.stdout.contains("1000\n") && out.stdout.contains("tmp-ok"),
+        "{out:?}"
+    );
+    let shadow = sh(&rt, &w, "cat /etc/shadow").await;
+    assert_ne!(
+        shadow.exit_code, 0,
+        "the agent user read the image's /etc/shadow"
+    );
+    // Writes outside the workspace persist across commands, and land in this agent's overlay
+    // (runsc keeps its filestore there, unlinked), never in the shared image.
+    let w1 = sh(&rt, &w, "echo kept > /var/tmp/note").await;
+    assert_eq!(w1.exit_code, 0, "{w1:?}");
+    let r = sh(&rt, &w, "cat /var/tmp/note").await;
+    assert_eq!(r.stdout, "kept\n", "{r:?}");
+    assert!(
+        !image.rootfs.join("var/tmp/note").exists(),
+        "wrote into the shared image"
+    );
+    rt.stop(&w).await.unwrap();
 }

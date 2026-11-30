@@ -128,4 +128,7 @@ jobs:
               if m.get('reason') == 'compiler-artifact' and m.get('executable') and m['target']['name'] == 'gvisor': print(m['executable'])")
           sudo "$bin" --nocapture --test-threads 1
       - name: end to end as root, with the gVisor tier
-        run: sudo env E2E_HOME=/tmp/root-e2e E2E_GVISOR=1 BASERA_LIGHT__ALLOW_ROOT=true PATH="$PATH" scripts/e2e.sh target/debug
+        # interval journal here, always (the default) in the linux job: both modes run end to end.
+        # A transient scope with Delegate=yes gives the daemon its own cgroup to hand out
+        # per-sandbox limits from, as basera-gvisor.service does.
+        run: sudo systemd-run --scope --quiet -p Delegate=yes env E2E_HOME=/tmp/root-e2e E2E_GVISOR=1 BASERA_LIGHT__ALLOW_ROOT=true BASERA_GVISOR__CGROUPS=true BASERA_AGENTS__JOURNAL_SYNC=interval PATH="$PATH" scripts/e2e.sh target/debug

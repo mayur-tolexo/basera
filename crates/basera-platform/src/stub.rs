@@ -42,6 +42,7 @@ impl Isolator for StubIsolator {
             interpreter: false,
             egress: false,
             freeze: false,
+            images: false,
             checkpoint: Checkpoint::None,
             unavailable: Some(planned("sandboxes").into()),
         }

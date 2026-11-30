@@ -16,6 +16,8 @@ pub type Events = mpsc::UnboundedReceiver<FromInit>;
 
 pub struct FramedControl {
     writer: tokio::sync::Mutex<OwnedWriteHalf>,
+    /// True once the sandbox's pid 1 has gone (crashed, killed or checkpointed).
+    closed: tokio::sync::watch::Sender<bool>,
     pending: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<FromInit>>>>,
     next: AtomicU64,
 }
@@ -42,6 +44,8 @@ impl FramedControl {
         let (mut reader, writer) = stream.into_split();
         let pending: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<FromInit>>>> = Arc::default();
         let routes = pending.clone();
+        let (closed, _) = tokio::sync::watch::channel(false);
+        let gone = closed.clone();
         tokio::spawn(async move {
             loop {
                 let mut len = [0u8; 4];
@@ -74,12 +78,18 @@ impl FramedControl {
             if let Ok(mut p) = routes.lock() {
                 p.clear();
             }
+            gone.send_replace(true);
         });
         Ok(Arc::new(Self {
             writer: tokio::sync::Mutex::new(writer),
+            closed,
             pending,
             next: AtomicU64::new(next_id),
         }))
+    }
+
+    pub fn closed(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.closed.subscribe()
     }
 
     pub fn next_id(&self) -> u64 {

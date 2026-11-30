@@ -14,6 +14,10 @@
 #   --from PATH        install from a local directory of binaries or a release tarball
 #   --no-service       don't install or start the systemd user service
 #   --no-apparmor      don't install the AppArmor profile
+#   --gvisor           also install gVisor (runsc, checksum-verified) and run Basera as the
+#                      system service basera-gvisor, as root: a tenant boundary, per-sandbox
+#                      limits, and suspend that keeps memory. Needs sudo; binaries go to
+#                      /usr/local/bin unless --prefix says otherwise.
 #
 # BASERA_DOWNLOAD_BASE overrides where release assets are downloaded from.
 set -eu
@@ -24,11 +28,14 @@ prefix="${HOME}/.local/bin"
 from=""
 service=1
 apparmor=1
+gvisor=0
+prefix_set=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="$2"; shift 2 ;;
-    --prefix) prefix="$2"; shift 2 ;;
+    --prefix) prefix="$2"; prefix_set=1; shift 2 ;;
+    --gvisor) gvisor=1; shift ;;
     --from) from="$2"; shift 2 ;;
     --no-service) service=0; shift ;;
     --no-apparmor) apparmor=0; shift ;;
@@ -38,6 +45,7 @@ while [ $# -gt 0 ]; do
 done
 
 say() { printf '  %s\n' "$*"; }
+[ "$gvisor" -eq 1 ] && [ "$prefix_set" -eq 0 ] && prefix=/usr/local/bin
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 as_root() {
   if [ "$(id -u)" -eq 0 ]; then "$@"
@@ -85,10 +93,12 @@ else
 fi
 
 # 2. Install them. basera-exec must sit next to baserad and basera: that's where they look.
-mkdir -p "$prefix"
+# A system prefix (the gVisor service's /usr/local/bin) needs root.
+put() { if [ -w "$prefix" ] || mkdir -p "$prefix" 2>/dev/null && [ -w "$prefix" ]; then "$@"; else as_root "$@"; fi; }
+put mkdir -p "$prefix"
 for b in basera baserad basera-exec; do
   [ -f "$src/$b" ] || die "missing $src/$b"
-  install -m 0755 "$src/$b" "$prefix/$b.new" && mv -f "$prefix/$b.new" "$prefix/$b"
+  put install -m 0755 "$src/$b" "$prefix/$b.new" && put mv -f "$prefix/$b.new" "$prefix/$b"
 done
 bindir=$(cd "$prefix" && pwd -P)
 say "installed basera, baserad and basera-exec to $bindir"
@@ -112,8 +122,32 @@ if [ "$apparmor" -eq 1 ] && [ "$restricted" = "1" ]; then
   fi
 fi
 
-# 4. systemd user service, so the daemon runs in the background with a delegated cgroup.
+# 4. gVisor: runsc, then a root system service in place of the user service.
 started=0
+if [ "$gvisor" -eq 1 ]; then
+  as_root true || die "--gvisor needs root or sudo"
+  url="https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)"
+  curl -fsSL -o "$work/runsc" "$url/runsc" || die "could not download runsc"
+  curl -fsSL -o "$work/runsc.sha512" "$url/runsc.sha512" || die "could not download runsc's checksum"
+  (cd "$work" && sha512sum -c runsc.sha512 >/dev/null) || die "runsc checksum mismatch"
+  as_root install -m 0755 "$work/runsc" /usr/local/bin/runsc
+  say "installed gVisor $(/usr/local/bin/runsc --version 2>/dev/null | head -1)"
+  if [ "$service" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
+    unit_src="$share/dist/systemd/basera-gvisor.service"
+    [ -f "$unit_src" ] || unit_src="$(dirname "$0")/../dist/systemd/basera-gvisor.service"
+    sed "s|@BINDIR@|$bindir|g" "$unit_src" >"$work/basera-gvisor.service"
+    as_root install -m 0644 "$work/basera-gvisor.service" /etc/systemd/system/basera-gvisor.service
+    as_root systemctl daemon-reload
+    if as_root systemctl enable --now basera-gvisor.service >/dev/null 2>&1; then
+      started=1
+      say "started the basera-gvisor system service (systemctl status basera-gvisor)"
+      say "the CLI talks to it as root: sudo basera exec demo -- uname -a"
+    fi
+  fi
+  service=0
+fi
+
+# 5. systemd user service, so the daemon runs in the background with a delegated cgroup.
 if [ "$service" -eq 1 ] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   unit_src="$share/dist/systemd/basera.service"
   [ -f "$unit_src" ] || unit_src="$(dirname "$0")/../dist/systemd/basera.service"
