@@ -230,16 +230,16 @@ async fn update_and_delete_follow_the_row_not_a_stale_route() {
 
 #[tokio::test]
 async fn an_agent_on_a_lost_chunk_can_still_be_deleted() {
-    let Some(h) =
-        common::harness_with_ttl(&[("c1", 8), ("c2", 8)], Duration::from_millis(500)).await
-    else {
+    let Some(h) = common::harness(&[("c1", 8), ("c2", 8)]).await else {
         return;
     };
-    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+    let created = h
+        .put("acme", "a", json!({"spec": {"state": "Running"}}))
         .await;
+    assert_eq!(created.status(), 201);
     let dead = h.where_is("acme", "a").await;
-    h.chunk(&dead).stop();
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    // The verdict lands at once: no lease timing to race on a slow runner.
+    h.lose(&dead).await;
     h.router.refresh_chunks().await.unwrap();
     assert_eq!(h.delete("acme", "a").await.status(), 200);
     assert_eq!(h.store_agents("acme").await, 0, "the name is free again");

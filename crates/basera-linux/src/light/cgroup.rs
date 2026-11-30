@@ -83,7 +83,7 @@ impl Cgroups {
             .collect::<Vec<_>>()
             .join(" ");
         // In a pod, an exec probe can join our cgroup between the move and the write (EBUSY).
-        retry_busy(20, Duration::from_millis(50), || {
+        retry_busy(10, Duration::from_millis(20), || {
             move_aside()?;
             if enable.is_empty() {
                 return Ok(());
