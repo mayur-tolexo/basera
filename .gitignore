@@ -13,3 +13,4 @@ docs/schema/sandbox-mcp-schema.json
 /dist/bin/
 deploy/compose/secrets/
 deploy/compose/hooks/
+__pycache__/

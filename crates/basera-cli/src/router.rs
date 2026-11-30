@@ -136,8 +136,14 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
         memory_bytes: basera_core::quantity::parse_memory(&a.default_memory)
             .context("--default-memory")? as i64,
     };
-    let store = Arc::new(PgStore::connect(&dsn).await.context("cluster store")?);
-    store.migrate().await.context("cluster store migration")?;
+    // Postgres often starts after the router (one Helm release, one compose file): wait for it.
+    let store = retry_until(Duration::from_secs(120), Duration::from_secs(2), || async {
+        let s = PgStore::connect(&dsn).await.context("cluster store")?;
+        s.migrate().await.context("cluster store migration")?;
+        Ok(s)
+    })
+    .await
+    .map(Arc::new)?;
     for p in &pools {
         store
             .put_pool(p)
@@ -223,6 +229,25 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Runs `f` until it succeeds or `patience` has passed, then returns its last error.
+async fn retry_until<T, F, Fut>(patience: Duration, delay: Duration, mut f: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        match f().await {
+            Ok(v) => return Ok(v),
+            Err(e) if std::time::Instant::now() + delay < deadline => {
+                eprintln!("basera router: waiting for the cluster store: {e:#}");
+                tokio::time::sleep(delay).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -233,5 +258,34 @@ mod tests {
         let (a, s) = s3_credentials("access_key = AK\nsecret_key = \"SK\"\n").unwrap();
         assert_eq!((a.as_str(), s.as_str()), ("AK", "SK"));
         assert!(s3_credentials("access_key = AK\n").is_err());
+    }
+
+    #[tokio::test]
+    async fn retries_until_the_store_answers() {
+        let mut tries = 0;
+        let r = retry_until(Duration::from_secs(5), Duration::ZERO, || {
+            tries += 1;
+            let ok = tries >= 3;
+            async move {
+                if ok {
+                    Ok(tries)
+                } else {
+                    Err(anyhow::anyhow!("down"))
+                }
+            }
+        })
+        .await;
+        assert_eq!(r.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn gives_up_with_the_last_error() {
+        let r: anyhow::Result<()> = retry_until(
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            || async { Err(anyhow::anyhow!("still down")) },
+        )
+        .await;
+        assert_eq!(r.unwrap_err().to_string(), "still down");
     }
 }

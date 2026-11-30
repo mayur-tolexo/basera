@@ -111,8 +111,12 @@ check   "allowed host (python)" "200"     "$basera" exec net -- python3 -c 'impo
 refuses "other host denied"     "$basera" exec net -- curl -sSf -o /dev/null https://example.com
 refuses "metadata denied"       "$basera" exec net -- curl -sSf -o /dev/null http://169.254.169.254/
 refuses "default agent offline" "$basera" exec demo -- curl -sSf -o /dev/null https://pypi.org/simple/pip/
-# With an interval journal the entry lands within one window of the call.
-for _ in $(seq 20); do "$basera" events net 2>/dev/null | grep -q net_denied && break; sleep 0.1; done
+# With an interval journal the entries land a window after the call; a busy runner adds more.
+for _ in $(seq 100); do
+  out=$("$basera" events net 2>/dev/null)
+  grep -q net_denied <<<"$out" && grep -q net_allowed <<<"$out" && break
+  sleep 0.1
+done
 check   "decisions journalled"  "net_denied" "$basera" events net
 check   "allowed journalled"    "net_allowed" "$basera" events net
 
