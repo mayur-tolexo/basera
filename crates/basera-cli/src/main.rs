@@ -243,6 +243,31 @@ pub struct RouterArgs {
     pub s3_credentials_file: Option<PathBuf>,
     #[arg(long, env = "BASERA_ROUTER_S3_PATH_STYLE")]
     pub s3_path_style: bool,
+    /// Where lifecycle events go, as `<name>=<url>`: POSTed in order, at least once. The name
+    /// keeps the delivery cursor, so keep it stable. Repeatable.
+    #[arg(
+        long = "event-webhook",
+        env = "BASERA_ROUTER_EVENT_WEBHOOKS",
+        value_delimiter = ' '
+    )]
+    pub event_webhooks: Vec<String>,
+    /// A secret that signs every webhook body (`X-Basera-Signature: sha256=<hmac>`).
+    #[arg(long, env = "BASERA_ROUTER_EVENT_WEBHOOK_SECRET_FILE")]
+    pub event_webhook_secret_file: Option<PathBuf>,
+    /// Serve the gateway tool protocol here, like a daemon's `[gateway]`. It checks no
+    /// credentials: let only the gateway reach it.
+    #[arg(long, env = "BASERA_ROUTER_GATEWAY_LISTEN")]
+    pub gateway_listen: Option<String>,
+    /// The tenant gateway agents live in.
+    #[arg(long, default_value = "gateway", env = "BASERA_ROUTER_GATEWAY_TENANT")]
+    pub gateway_tenant: String,
+    /// The header naming the agent.
+    #[arg(
+        long,
+        default_value = "x-sandbox-id",
+        env = "BASERA_ROUTER_GATEWAY_AGENT_HEADER"
+    )]
+    pub gateway_agent_header: String,
     /// Where the router serves the Basera API.
     #[arg(long, default_value = "0.0.0.0:7878", env = "BASERA_ROUTER_LISTEN")]
     pub listen: String,

@@ -124,6 +124,22 @@ fn pool_row(r: &Row) -> Result<PoolRow, StoreError> {
     })
 }
 
+fn event_row(r: &Row) -> Result<Event, StoreError> {
+    Ok(Event {
+        id: r.try_get("id").map_err(db)?,
+        at: r.try_get("at").map_err(db)?,
+        tenant: r.try_get("tenant").map_err(db)?,
+        name: r.try_get("name").map_err(db)?,
+        uid: r.try_get("uid").map_err(db)?,
+        epoch: r.try_get("epoch").map_err(db)?,
+        kind: r.try_get("kind").map_err(db)?,
+        phase: r.try_get("phase").map_err(db)?,
+        chunk: r.try_get("chunk_id").map_err(db)?,
+        pool: r.try_get("pool_id").map_err(db)?,
+        reason: r.try_get("reason").map_err(db)?,
+    })
+}
+
 fn token_row(r: &Row) -> Result<TokenRow, StoreError> {
     Ok(TokenRow {
         id: r.try_get("id").map_err(db)?,
@@ -184,7 +200,7 @@ impl PgStore {
     pub async fn reset_for_tests(&self) -> Result<(), StoreError> {
         let c = self.client().await?;
         c.batch_execute(
-            "truncate agents, chunks, shared_objects, tokens, tenants;
+            "truncate agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors;
              delete from pools where id <> 'default';
              insert into pools (id, tenancy) values ('default', 'shared')
                on conflict (id) do update set tenancy = 'shared', tenant = null, tiers = '{}'",
@@ -336,9 +352,49 @@ impl ClusterStore for PgStore {
             .collect()
     }
 
+    async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "select * from agents where phase = 'Running' and chunk_id is not null
+             order by tenant, name",
+            &[],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(agent_row)
+        .collect()
+    }
+
     async fn place(&self, a: &NewAgent, chunk_id: &str) -> Result<Placed, StoreError> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
+        // A look without locks first: a create refused for room then writes nothing, not even
+        // an event id. The locks below keep delete's order (agent row, then chunk row).
+        let fits: bool = tx
+            .query_one(
+                "select exists (select 1 from chunks
+                   where id = $1 and pool = $4 and state = 'active' and lease_until > now()
+                     and res_cpu_millis + $2 <= (cap_cpu_millis * cpu_overcommit)::bigint
+                     and res_memory_bytes + $3 <= cap_memory_bytes)",
+                &[&chunk_id, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if !fits {
+            let existing = tx
+                .query_opt(
+                    "select * from agents where tenant = $1 and name = $2",
+                    &[&a.tenant, &a.name],
+                )
+                .await
+                .map_err(db)?;
+            return Ok(match existing {
+                Some(row) => Placed::Exists(agent_row(&row)?),
+                None => Placed::NoRoom,
+            });
+        }
         let inserted = tx
             .query_opt(
                 "insert into agents (tenant, name, uid, spec, phase, chunk_id, cpu_millis, memory_bytes, pool_id)
@@ -372,6 +428,7 @@ impl ClusterStore for PgStore {
             .await
             .map_err(db)?;
         if reserved.is_none() {
+            // Filled up since the look: rolled back.
             return Ok(Placed::NoRoom);
         }
         tx.commit().await.map_err(db)?;
@@ -977,6 +1034,153 @@ impl ClusterStore for PgStore {
             _client: client,
             held,
         })))
+    }
+
+    async fn events_after(
+        &self,
+        after: i64,
+        tenant: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<Event>, StoreError> {
+        let c = self.client().await?;
+        let rows = match tenant {
+            Some(t) => {
+                let st = c
+                    .prepare_cached(
+                        "select * from outbox where tenant = $1 and id > $2 order by id limit $3",
+                    )
+                    .await
+                    .map_err(db)?;
+                c.query(&st, &[&t, &after, &limit]).await
+            }
+            None => {
+                let st = c
+                    .prepare_cached("select * from outbox where id > $1 order by id limit $2")
+                    .await
+                    .map_err(db)?;
+                c.query(&st, &[&after, &limit]).await
+            }
+        }
+        .map_err(db)?;
+        rows.iter().map(event_row).collect()
+    }
+
+    async fn event_ids_after(&self, after: i64, limit: i64) -> Result<EventIds, StoreError> {
+        let c = self.client().await?;
+        let st = c
+            .prepare_cached("select id, at from outbox where id > $1 order by id limit $2")
+            .await
+            .map_err(db)?;
+        let ids = c
+            .query(&st, &[&after, &limit])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let now = c
+            .query_one("select clock_timestamp()", &[])
+            .await
+            .map_err(db)?
+            .try_get(0)
+            .map_err(db)?;
+        Ok((ids, now))
+    }
+
+    async fn max_event_id(&self) -> Result<i64, StoreError> {
+        let c = self.client().await?;
+        // With nothing kept, ids already handed out are still never reused. One of them may
+        // belong to a transaction still open: wait for every transaction open now to end.
+        let row = c
+            .query_one(
+                "select coalesce(max(id), pg_sequence_last_value('outbox_id_seq'), 0),
+                        count(*) = 0,
+                        array(select pid from pg_stat_activity
+                              where datname = current_database() and pid <> pg_backend_pid()
+                                and backend_xid is not null),
+                        array(select xact_start from pg_stat_activity
+                              where datname = current_database() and pid <> pg_backend_pid()
+                                and backend_xid is not null)
+                 from outbox",
+                &[],
+            )
+            .await
+            .map_err(db)?;
+        let id: i64 = row.try_get(0).map_err(db)?;
+        let kept: bool = !row.try_get::<_, bool>(1).map_err(db)?;
+        if kept {
+            return Ok(id);
+        }
+        let pids: Vec<i32> = row.try_get(2).map_err(db)?;
+        let starts: Vec<chrono::DateTime<chrono::Utc>> = row.try_get(3).map_err(db)?;
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(15) {
+            let open: i64 = c
+                .query_one(
+                    "select count(*) from pg_stat_activity a
+                       join unnest($1::int[], $2::timestamptz[]) t(pid, at) on a.pid = t.pid
+                      where a.xact_start = t.at",
+                    &[&pids, &starts],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            if open == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(id)
+    }
+
+    async fn oldest_event_id(&self) -> Result<Option<i64>, StoreError> {
+        let c = self.client().await?;
+        let r = c
+            .query_one("select min(id) from outbox", &[])
+            .await
+            .map_err(db)?;
+        r.try_get(0).map_err(db)
+    }
+
+    async fn sink_cursor(&self, sink: &str) -> Result<i64, StoreError> {
+        let c = self.client().await?;
+        let r = c
+            .query_opt("select last_id from sink_cursors where sink = $1", &[&sink])
+            .await
+            .map_err(db)?;
+        Ok(match r {
+            Some(r) => r.try_get(0).map_err(db)?,
+            None => 0,
+        })
+    }
+
+    async fn set_sink_cursor(&self, sink: &str, id: i64) -> Result<(), StoreError> {
+        let c = self.client().await?;
+        c.execute(
+            "insert into sink_cursors (sink, last_id) values ($1, $2)
+             on conflict (sink) do update set last_id = greatest(sink_cursors.last_id, excluded.last_id)",
+            &[&sink, &id],
+        )
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn prune_events(
+        &self,
+        older_than: Duration,
+        sinks: &[String],
+    ) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        // An event a sink hasn't had yet stays, however old.
+        c.execute(
+            "delete from outbox where at < now() - make_interval(secs => $1)
+               and id <= coalesce((select min(coalesce(c.last_id, 0)) from unnest($2::text[]) s(name)
+                                   left join sink_cursors c on c.sink = s.name), 9223372036854775807)",
+            &[&older_than.as_secs_f64(), &sinks],
+        )
+        .await
+        .map_err(db)
     }
 
     async fn listen_agents(&self) -> Result<tokio::sync::mpsc::Receiver<String>, StoreError> {

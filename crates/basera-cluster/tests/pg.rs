@@ -929,3 +929,144 @@ async fn an_abandoned_upload_unblocks_moves() {
             .snapshot_pending
     );
 }
+
+async fn kinds(s: &PgStore, tenant: &str) -> Vec<String> {
+    s.events_after(0, Some(tenant), 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| format!("{}:{}", e.name, e.kind))
+        .collect()
+}
+
+#[tokio::test]
+async fn every_lifecycle_change_writes_one_event() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("c2", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    // A spec edit and a snapshot record are not lifecycle changes.
+    s.update_spec("acme", "a", &serde_json::json!({"x": 1}), a.need)
+        .await
+        .unwrap();
+    snapshot(&s, &a, 1, "local:1").await;
+    let a = s
+        .set_phase("acme", "a", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap()
+        .unwrap();
+    snapshot(&s, &a, 2, "local:2").await;
+    let v = s.agent("acme", "a").await.unwrap().unwrap().version;
+    s.wake_move("acme", "a", v, "c2").await.unwrap().unwrap();
+    s.delete_agent("acme", "a").await.unwrap();
+    assert_eq!(
+        kinds(&s, "acme").await,
+        vec![
+            "a:created",
+            "a:running",
+            "a:suspended",
+            "a:starting",
+            "a:deleted"
+        ]
+    );
+    let all = s.events_after(0, Some("acme"), 1000).await.unwrap();
+    assert_eq!(all[3].epoch, 2, "the move's event carries the new epoch");
+    assert_eq!(all[3].chunk.as_deref(), Some("c2"));
+    assert!(all.windows(2).all(|w| w[0].id < w[1].id));
+}
+
+#[tokio::test]
+async fn a_lost_chunk_reports_moves_and_failures() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let saved = running(&s, "acme", "saved", "c1", 1).await;
+    running(&s, "acme", "gone", "c1", 1).await;
+    snapshot(&s, &saved, 1, "local:1").await;
+    expire(&s, "c1").await;
+    s.mark_chunk_lost("c1", NOW).await.unwrap();
+    let evs = s.events_after(0, Some("acme"), 1000).await.unwrap();
+    let last: Vec<_> = evs.iter().rev().take(2).collect();
+    assert!(
+        last.iter()
+            .any(|e| e.name == "saved" && e.kind == "suspended" && e.chunk.is_none())
+    );
+    assert!(last.iter().any(|e| e.name == "gone"
+        && e.kind == "failed"
+        && e.reason.as_deref() == Some("chunk lost, no snapshot")));
+}
+
+#[tokio::test]
+async fn events_are_per_tenant_and_paged() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    running(&s, "globex", "b", "c1", 1).await;
+    assert_eq!(kinds(&s, "acme").await, vec!["a:created", "a:running"]);
+    let all = s.events_after(0, None, 1000).await.unwrap();
+    assert_eq!(all.len(), 4);
+    let page = s.events_after(all[1].id, None, 2).await.unwrap();
+    assert_eq!(
+        page.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![all[2].id, all[3].id]
+    );
+    assert_eq!(s.max_event_id().await.unwrap(), all[3].id);
+}
+
+#[tokio::test]
+async fn sink_cursors_round_trip_and_pruning_keeps_undelivered() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    let all = s.events_after(0, None, 1000).await.unwrap();
+    assert_eq!(s.sink_cursor("hook").await.unwrap(), 0);
+    s.set_sink_cursor("hook", all[0].id).await.unwrap();
+    assert_eq!(s.sink_cursor("hook").await.unwrap(), all[0].id);
+    // Old enough to prune, but "hook" hasn't had the second one yet.
+    let pruned = s
+        .prune_events(Duration::ZERO, &["hook".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(pruned, 1);
+    let left = s.events_after(0, None, 1000).await.unwrap();
+    assert_eq!(
+        left.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![all[1].id]
+    );
+    assert_eq!(s.oldest_event_id().await.unwrap(), Some(all[1].id));
+}
+
+#[tokio::test]
+async fn a_refused_placement_leaves_no_event_gap() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("small", 1), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("big", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let before = s.max_event_id().await.unwrap();
+    assert_eq!(
+        s.place(&agent("acme", "a", 4), "small").await.unwrap(),
+        Placed::NoRoom
+    );
+    assert!(matches!(
+        s.place(&agent("acme", "a", 4), "big").await.unwrap(),
+        Placed::Created(_)
+    ));
+    let evs = s.events_after(before, None, 10).await.unwrap();
+    assert_eq!(
+        evs[0].id,
+        before + 1,
+        "no id was used by the refused placement"
+    );
+}

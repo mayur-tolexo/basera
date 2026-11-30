@@ -51,6 +51,14 @@ cluster:
     local:
       claimName: ""     # a volume the routers serve snapshots from (ReadWriteMany for 2+ routers)
 
+  # Lifecycle events (created, running, suspended, moved, deleted, ...), POSTed in order and at
+  # least once to each webhook; receivers drop duplicates by event id. Names keep delivery
+  # cursors, so keep them stable.
+  events:
+    webhooks: []          # - {name: audit, url: https://audit.example.com/basera}
+    # A Secret with key "secret" that signs every body (X-Basera-Signature: sha256=<hmac>).
+    secretName: ""
+
 # The chunks of a pool (mode: pool, or the quickstart pool of mode: cluster).
 chunk:
   replicas: 2

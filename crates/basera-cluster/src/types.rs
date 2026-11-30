@@ -256,3 +256,69 @@ pub enum StoreError {
     #[error("cluster store: {0}")]
     Other(String),
 }
+
+/// A lifecycle change of an agent, from the outbox. `id` is unique, increasing and stable across
+/// redeliveries: the idempotency key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+    pub tenant: String,
+    pub name: String,
+    pub uid: String,
+    pub epoch: i64,
+    /// `created`, `starting`, `running`, `paused`, `suspended`, `failed`, `moved` or `deleted`.
+    pub kind: String,
+    pub phase: Option<String>,
+    pub chunk: Option<String>,
+    pub pool: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// Event ids with their insert times, and the store's clock when they were read.
+pub type EventIds = (Vec<(i64, DateTime<Utc>)>, DateTime<Utc>);
+
+/// The highest id up to which every event can be read without skipping one still being
+/// committed: ids are taken before commit, so a lower one may appear after a higher one. A
+/// missing id counts as rolled back once an event after it is older than `grace`.
+pub fn settled_frontier(
+    after: i64,
+    seen: &[(i64, DateTime<Utc>)],
+    now: DateTime<Utc>,
+    grace: chrono::Duration,
+) -> i64 {
+    let mut frontier = after;
+    for (id, at) in seen {
+        if *id != frontier + 1 && now - *at < grace {
+            break;
+        }
+        frontier = *id;
+    }
+    frontier
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_frontier_stops_at_a_fresh_gap_and_skips_an_old_one() {
+        let now = Utc::now();
+        let fresh = now - chrono::Duration::milliseconds(100);
+        let old = now - chrono::Duration::seconds(60);
+        let g = chrono::Duration::seconds(10);
+        assert_eq!(settled_frontier(5, &[], now, g), 5);
+        assert_eq!(settled_frontier(5, &[(6, fresh), (7, fresh)], now, g), 7);
+        // 8 is missing and 9 is fresh: 8 may still commit.
+        assert_eq!(
+            settled_frontier(5, &[(6, fresh), (7, fresh), (9, fresh)], now, g),
+            7
+        );
+        // 8 is missing but 9 is old: 8 rolled back.
+        assert_eq!(
+            settled_frontier(5, &[(6, old), (7, old), (9, old), (10, fresh)], now, g),
+            10
+        );
+    }
+}

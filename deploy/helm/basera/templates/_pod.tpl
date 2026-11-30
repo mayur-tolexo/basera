@@ -45,7 +45,7 @@ containers:
       {{- if .Values.metrics.enabled }}
       - {name: BASERA_METRICS__LISTEN, value: "0.0.0.0:{{ .Values.metrics.port }}"}
       {{- end }}
-      {{- if .Values.gateway.enabled }}
+      {{- if and .Values.gateway.enabled (not $chunk) }}
       - {name: BASERA_GATEWAY__LISTEN, value: "0.0.0.0:{{ .Values.gateway.port }}"}
       - {name: BASERA_GATEWAY__TENANT, value: {{ .Values.gateway.tenant | quote }}}
       - {name: BASERA_GATEWAY__AGENT_HEADER, value: {{ .Values.gateway.agentHeader | quote }}}
@@ -67,7 +67,7 @@ containers:
       {{- if .Values.metrics.enabled }}
       - {name: metrics, containerPort: {{ .Values.metrics.port }}}
       {{- end }}
-      {{- if .Values.gateway.enabled }}
+      {{- if and .Values.gateway.enabled (not $chunk) }}
       - {name: gateway, containerPort: {{ .Values.gateway.port }}}
       {{- end }}
     readinessProbe:

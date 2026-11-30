@@ -24,6 +24,10 @@ pub struct RouterConfig {
     pub controller_every: Duration,
     /// How long an agent may stay Starting before the controller settles it.
     pub stale_start_after: Duration,
+    /// Where lifecycle events are delivered, at least once and in order.
+    pub event_sinks: Vec<Arc<dyn crate::events::EventSink>>,
+    /// How long delivered events are kept for streams and the route feed.
+    pub event_retention: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -82,6 +86,8 @@ struct Inner {
     tiers: RwLock<HashMap<String, String>>,
     secrets: RwLock<HashMap<String, String>>,
     leading: std::sync::atomic::AtomicBool,
+    /// Every event up to this id can be read without skipping one still being committed.
+    frontier: tokio::sync::watch::Sender<i64>,
 }
 
 #[derive(Clone)]
@@ -134,8 +140,14 @@ impl Router {
             tiers: RwLock::default(),
             secrets: RwLock::default(),
             leading: std::sync::atomic::AtomicBool::new(false),
+            // -1 until the first read of the outbox.
+            frontier: tokio::sync::watch::Sender::new(-1),
         }));
         Ok(r)
+    }
+
+    pub(crate) fn frontier(&self) -> &tokio::sync::watch::Sender<i64> {
+        &self.0.frontier
     }
 
     pub(crate) fn leading_flag(&self) -> &std::sync::atomic::AtomicBool {
@@ -157,6 +169,7 @@ impl Router {
     /// Rereads chunks every `refresh`, and drops routes as the store announces agent changes.
     pub fn spawn_background(&self) {
         self.spawn_controller();
+        self.spawn_events();
         let r = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(r.0.cfg.refresh);

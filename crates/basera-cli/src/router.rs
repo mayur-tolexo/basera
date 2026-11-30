@@ -101,6 +101,21 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
         .map(|p| basera_router::pools::parse_pool_flag(p).map_err(anyhow::Error::msg))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let snapshots = snapshots(&a, &secret)?;
+    let hook_secret = a
+        .event_webhook_secret_file
+        .as_deref()
+        .map(read)
+        .transpose()?;
+    let mut sinks: Vec<Arc<dyn basera_router::events::EventSink>> = Vec::new();
+    for w in a.event_webhooks.iter().filter(|w| !w.is_empty()) {
+        let (name, url) = w
+            .split_once('=')
+            .with_context(|| format!("--event-webhook {w:?}: use <name>=<url>"))?;
+        sinks.push(Arc::new(
+            basera_router::events::WebhookSink::new(name, url, hook_secret.clone())
+                .map_err(anyhow::Error::msg)?,
+        ));
+    }
     let need = Need {
         cpu_millis: basera_core::quantity::parse_cpu(&a.default_cpu).context("--default-cpu")?
             as i64,
@@ -134,6 +149,8 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             lost_after: Duration::from_secs(a.lost_after),
             controller_every: Duration::from_secs(2),
             stale_start_after: Duration::from_secs(600),
+            event_sinks: sinks,
+            event_retention: Duration::from_secs(7 * 86400),
         },
     )
     .await?;
@@ -142,6 +159,24 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&a.listen)
         .await
         .with_context(|| format!("listen on {}", a.listen))?;
+    if let Some(addr) = &a.gateway_listen {
+        let app = basera_router::gateway::gateway(
+            router.clone(),
+            basera_router::gateway::GatewayConfig {
+                tenant: a.gateway_tenant.clone(),
+                agent_header: a.gateway_agent_header.to_ascii_lowercase(),
+            },
+        );
+        let l = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("gateway listener on {addr}"))?;
+        eprintln!("basera router: serving gateway tool calls on {addr}");
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(l, app).await {
+                eprintln!("basera router: gateway listener stopped: {e}");
+            }
+        });
+    }
     eprintln!("basera router: serving the API on {}", a.listen);
     axum::serve(listener, basera_router::api(router))
         .with_graceful_shutdown(baserad::server::shutdown_signal())

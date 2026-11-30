@@ -33,9 +33,6 @@ struct Gateway {
     cfg: Arc<GatewayConfig>,
 }
 
-/// Protocol versions accepted in `X-Protocol-Version`; a missing header is accepted too.
-const VERSIONS: std::ops::RangeInclusive<u32> = 1..=3;
-
 pub fn router(mgr: Arc<AgentManager>, cfg: GatewayConfig) -> Router {
     Router::new()
         .route("/v1/tools/call", post(call))
@@ -64,34 +61,16 @@ fn refuse(status: StatusCode, reason: &str, message: impl Into<String>) -> Respo
 
 /// Basera's error, in the daemon protocol's reason codes.
 fn reason(e: ApiErr) -> Response {
-    let r = match e.0 {
-        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => "permission_denied",
-        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => "invalid_argument",
-        StatusCode::NOT_FOUND => "not_found",
-        StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => "failed_precondition",
-        StatusCode::TOO_MANY_REQUESTS => "resource_exhausted",
-        StatusCode::GATEWAY_TIMEOUT => "deadline_exceeded",
-        StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY => "unavailable",
-        _ => "internal",
-    };
-    let status = match r {
-        "permission_denied" => StatusCode::FORBIDDEN,
-        "invalid_argument" => StatusCode::BAD_REQUEST,
-        "not_found" => StatusCode::NOT_FOUND,
-        "failed_precondition" => StatusCode::PRECONDITION_FAILED,
-        "resource_exhausted" => StatusCode::TOO_MANY_REQUESTS,
-        "deadline_exceeded" => StatusCode::GATEWAY_TIMEOUT,
-        "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    refuse(status, r, e.1.message)
+    let (status, r) = basera_core::gateway::reason(e.0.as_u16());
+    refuse(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        r,
+        e.1.message,
+    )
 }
 
 fn version_ok(h: &HeaderMap) -> bool {
-    match h.get("x-protocol-version").and_then(|v| v.to_str().ok()) {
-        None => true,
-        Some(v) => v.trim().parse::<u32>().is_ok_and(|n| VERSIONS.contains(&n)),
-    }
+    basera_core::gateway::version_ok(h.get("x-protocol-version").and_then(|v| v.to_str().ok()))
 }
 
 async fn call(State(g): State<Gateway>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -119,7 +98,7 @@ async fn call(State(g): State<Gateway>, headers: HeaderMap, body: axum::body::By
         Err(e) => return refuse(StatusCode::BAD_REQUEST, "invalid_argument", e.to_string()),
     };
     // `fs.read` → `fs_read`; the argument names are already the same.
-    let tool = req.tool.replace('.', "_");
+    let tool = basera_core::gateway::tool_name(&req.tool);
     let mut args = if req.args.is_null() {
         json!({})
     } else {

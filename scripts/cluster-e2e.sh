@@ -19,6 +19,9 @@ echo "postgres://postgres:basera@postgres:5432/basera" > "$secrets/dsn"
 printf 'e2e-%s' "$(openssl rand -hex 24)" > "$secrets/router-key"
 printf 'bsr_e2eadmin_%s' "$(openssl rand -hex 24)" > "$secrets/admin-token"
 printf 'access_key = basera\nsecret_key = basera-secret-key\n' > "$secrets/s3-credentials"
+printf 'hook-%s' "$(openssl rand -hex 16)" > "$secrets/hook-secret"
+hooks="$root/deploy/compose/hooks"
+rm -rf "$hooks" && mkdir -p "$hooks" && chmod 777 "$hooks"
 token=$(cat "$secrets/admin-token")
 # A pool's secret is derived from the router key, as `basera pool-secret` prints it.
 pool_secret() { printf 'basera pool v1:%s' "$1" | openssl dgst -sha256 -hmac "$(cat "$secrets/router-key")" -r | cut -d' ' -f1; }
@@ -122,6 +125,35 @@ direct() { # secret tenant
 # Chunks hold no cluster credentials.
 "${compose[@]}" exec -T org-b-1 sh -c 'env; ls /etc/basera' | grep -qiE 'postgres|s3-credentials|router-key' \
   && fail "a chunk can see cluster credentials"
+
+echo "== lifecycle events reach the webhook, signed and in order"
+for _ in $(seq 1 30); do
+  [ -s "$hooks/events.ndjson" ] && jq -s '[.[].body | fromjson | .events[]] | map(select(.name == "a1")) | length' "$hooks/events.ndjson" | grep -qv '^[0-3]$' && break
+  sleep 1
+done
+kinds=$(jq -rs '[.[].body | fromjson | .events[]] | map(select(.tenant == "default" and .name == "a1")) | map(.kind) | join(",")' "$hooks/events.ndjson")
+case "$kinds" in created,running,suspended,starting,running*) ;; *) fail "a1's events: $kinds" ;; esac
+ids=$(jq -s '[.[].body | fromjson | .events[].id]' "$hooks/events.ndjson")
+[ "$(echo "$ids" | jq '. == (. | sort) and (. | length) == (. | unique | length)')" = true ] || fail "events out of order or repeated: $ids"
+line=$(head -1 "$hooks/events.ndjson")
+want=$(printf '%s' "$(echo "$line" | jq -j .body)" | openssl dgst -sha256 -hmac "$(cat "$secrets/hook-secret")" -r | cut -d' ' -f1)
+[ "$(echo "$line" | jq -r .sig)" = "sha256=$want" ] || fail "webhook signature does not verify"
+[ "$(api GET "/cluster/v1/events?after=0")" = 200 ] && body | jq -e '.events | length > 0' >/dev/null || fail "event stream: $(body)"
+
+echo "== the route feed lists running agents with their chunk"
+feed=$(curl -sN --max-time 3 -H "authorization: Bearer $token" "$url/cluster/v1/routes" || true)
+echo "$feed" | head -1 | jq -e --arg c "$(chunk_of a2)" \
+  '.type == "sync" and any(.routes[]; .name == "a2" and (.endpoint | startswith($c)))' >/dev/null \
+  || fail "route feed: $(echo "$feed" | head -c 300)"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $org_b" "$url/cluster/v1/routes")" = 403 ] \
+  || fail "a tenant token read the route feed"
+
+echo "== the gateway protocol through the router"
+# Gateway agents live in the router's --gateway-tenant (here the owner tenant, which has classes).
+[ "$(api PUT "$agents/g1" -d "$(agent g1 Running)")" = 201 ] || fail "gateway agent create: $(body)"
+out=$(curl -sS -X POST -H 'x-sandbox-id: g1' -H 'content-type: application/json' http://127.0.0.1:44772/v1/tools/call \
+      -d '{"tool":"exec","args":{"program":"echo","args":["via-gateway"]}}')
+echo "$out" | jq -e '.result.stdout == "via-gateway\n"' >/dev/null || fail "gateway call: $out"
 
 echo "== measure: router against the chunk directly"
 c=$(chunk_of a2)

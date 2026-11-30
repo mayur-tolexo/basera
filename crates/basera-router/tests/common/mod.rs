@@ -41,6 +41,8 @@ pub fn config() -> RouterConfig {
         router_key: SECRET.into(),
         snapshots: Some(snapshot_store()),
         stale_start_after: Duration::from_secs(2),
+        event_sinks: vec![],
+        event_retention: Duration::from_secs(7 * 86400),
         refresh: Duration::from_secs(60),
         default_need: Need {
             cpu_millis: 250,
@@ -262,9 +264,11 @@ impl StandIn {
 }
 
 fn who_at(f: &Fake, h: &HeaderMap) -> Result<String, Response> {
-    if h.get(basera_core::cluster::SECRET)
-        .and_then(|v| v.to_str().ok())
-        != Some(f.secret.as_str())
+    let given = h
+        .get(basera_core::cluster::SECRET)
+        .and_then(|v| v.to_str().ok());
+    if given != Some(f.secret.as_str())
+        && given != Some(basera_core::cluster::edge_secret(&f.secret).as_str())
     {
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
@@ -620,6 +624,35 @@ impl ClusterStore for ToggleStore {
     ) -> Result<Option<AgentRow>, StoreError> {
         fwd!(self, self.inner.want_snapshot(f, p))
     }
+    async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError> {
+        fwd!(self, self.inner.running_agents())
+    }
+    async fn events_after(
+        &self,
+        a: i64,
+        t: Option<&str>,
+        l: i64,
+    ) -> Result<Vec<Event>, StoreError> {
+        fwd!(self, self.inner.events_after(a, t, l))
+    }
+    async fn event_ids_after(&self, a: i64, l: i64) -> Result<EventIds, StoreError> {
+        fwd!(self, self.inner.event_ids_after(a, l))
+    }
+    async fn max_event_id(&self) -> Result<i64, StoreError> {
+        fwd!(self, self.inner.max_event_id())
+    }
+    async fn oldest_event_id(&self) -> Result<Option<i64>, StoreError> {
+        fwd!(self, self.inner.oldest_event_id())
+    }
+    async fn sink_cursor(&self, s: &str) -> Result<i64, StoreError> {
+        fwd!(self, self.inner.sink_cursor(s))
+    }
+    async fn set_sink_cursor(&self, s: &str, id: i64) -> Result<(), StoreError> {
+        fwd!(self, self.inner.set_sink_cursor(s, id))
+    }
+    async fn prune_events(&self, o: Duration, s: &[String]) -> Result<u64, StoreError> {
+        fwd!(self, self.inner.prune_events(o, s))
+    }
     async fn abandon_snapshot(&self, f: &SnapshotFence, p: &str) -> Result<bool, StoreError> {
         fwd!(self, self.inner.abandon_snapshot(f, p))
     }
@@ -705,6 +738,24 @@ pub async fn harness_pools(
     pools: &[PoolRow],
     ttl: Duration,
 ) -> Option<Harness> {
+    harness_full(chunks, pools, ttl, |_| {}).await
+}
+
+/// A harness whose router config `tune` adjusts.
+pub async fn harness_cfg(
+    chunks: &[(&str, u64)],
+    tune: impl FnOnce(&mut RouterConfig),
+) -> Option<Harness> {
+    let chunks: Vec<_> = chunks.iter().map(|(id, g)| (*id, *g, "default")).collect();
+    harness_full(&chunks, &[], Duration::from_secs(30), tune).await
+}
+
+pub async fn harness_full(
+    chunks: &[(&str, u64, &str)],
+    pools: &[PoolRow],
+    ttl: Duration,
+    tune: impl FnOnce(&mut RouterConfig),
+) -> Option<Harness> {
     std::env::var("BASERA_TEST_PG").ok()?;
     let lock = DB.lock().await;
     let store = store().await?;
@@ -732,7 +783,9 @@ pub async fn harness_pools(
         inner: store.clone(),
         down: down.clone(),
     });
-    let router = Router::new(toggle, config()).await.unwrap();
+    let mut cfg = config();
+    tune(&mut cfg);
+    let router = Router::new(toggle, cfg).await.unwrap();
     router.spawn_background();
     router.refresh_chunks().await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;

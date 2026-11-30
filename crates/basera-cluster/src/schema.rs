@@ -88,4 +88,48 @@ update agents a set pool_id = coalesce((select c.pool from chunks c where c.id =
 alter table agents alter column pool_id set not null;
 create index agents_starting on agents (phase_since) where phase = 'Starting';
 "#,
+    // Every lifecycle change becomes an event in the same transaction; the id is the cluster's
+    // change version. `at` is the insert's wall clock, which readers use to tell a rolled-back
+    // id from one still in flight.
+    r#"
+create table outbox (
+  id bigserial primary key,
+  at timestamptz not null default clock_timestamp(),
+  tenant text not null,
+  name text not null,
+  uid text not null,
+  epoch bigint not null,
+  kind text not null,
+  phase text,
+  chunk_id text,
+  pool_id text,
+  reason text
+);
+create index outbox_tenant on outbox (tenant, id);
+create table sink_cursors (sink text primary key, last_id bigint not null default 0);
+create function basera_agent_event() returns trigger language plpgsql as $$
+declare k text;
+begin
+  if tg_op = 'DELETE' then
+    insert into outbox (tenant, name, uid, epoch, kind, phase, chunk_id, pool_id, reason)
+      values (old.tenant, old.name, old.uid, old.epoch, 'deleted', old.phase, old.chunk_id,
+              old.pool_id, old.failure_reason);
+    return null;
+  elsif tg_op = 'INSERT' then
+    k := 'created';
+  elsif new.phase is distinct from old.phase then
+    k := lower(new.phase);
+  elsif new.epoch is distinct from old.epoch or new.chunk_id is distinct from old.chunk_id then
+    k := 'moved';
+  else
+    return null;
+  end if;
+  insert into outbox (tenant, name, uid, epoch, kind, phase, chunk_id, pool_id, reason)
+    values (new.tenant, new.name, new.uid, new.epoch, k, new.phase, new.chunk_id, new.pool_id,
+            new.failure_reason);
+  return null;
+end $$;
+create trigger agents_events after insert or update or delete on agents
+  for each row execute function basera_agent_event();
+"#,
 ];

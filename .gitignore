@@ -12,3 +12,4 @@ poc/wasm-tier0/assets/
 docs/schema/sandbox-mcp-schema.json
 /dist/bin/
 deploy/compose/secrets/
+deploy/compose/hooks/

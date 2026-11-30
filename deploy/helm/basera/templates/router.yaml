@@ -32,6 +32,17 @@ spec:
             {{- range .Values.cluster.pools }}
             - --pool={{ . }}
             {{- end }}
+            {{- range .Values.cluster.events.webhooks }}
+            - --event-webhook={{ .name }}={{ .url }}
+            {{- end }}
+            {{- if .Values.cluster.events.secretName }}
+            - --event-webhook-secret-file=/etc/basera/events/secret
+            {{- end }}
+            {{- if .Values.gateway.enabled }}
+            - --gateway-listen=0.0.0.0:{{ .Values.gateway.port }}
+            - --gateway-tenant={{ .Values.gateway.tenant }}
+            - --gateway-agent-header={{ .Values.gateway.agentHeader }}
+            {{- end }}
             {{- if .Values.cluster.quickstartPool.enabled }}
             - --pool=shared:{{ .Values.cluster.quickstartPool.name }}
             {{- end }}
@@ -53,6 +64,9 @@ spec:
             {{- end }}
           ports:
             - {name: api, containerPort: {{ .Values.api.port }}}
+            {{- if .Values.gateway.enabled }}
+            - {name: gateway, containerPort: {{ .Values.gateway.port }}}
+            {{- end }}
           readinessProbe:
             httpGet: {path: /healthz, port: api}
             periodSeconds: 5
@@ -70,6 +84,9 @@ spec:
             - {name: store, mountPath: /etc/basera/store, readOnly: true}
             - {name: router-key, mountPath: /etc/basera/router-key, readOnly: true}
             - {name: admin-token, mountPath: /etc/basera/admin, readOnly: true}
+            {{- if .Values.cluster.events.secretName }}
+            - {name: events, mountPath: /etc/basera/events, readOnly: true}
+            {{- end }}
             {{- if eq .Values.cluster.snapshots.kind "s3" }}
             - {name: snapshot-credentials, mountPath: /etc/basera/snapshots, readOnly: true}
             {{- else if eq .Values.cluster.snapshots.kind "local" }}
@@ -82,6 +99,10 @@ spec:
           secret: {secretName: {{ include "basera.routerKeySecret" . }}}
         - name: admin-token
           secret: {secretName: {{ include "basera.adminSecret" . }}}
+        {{- if .Values.cluster.events.secretName }}
+        - name: events
+          secret: {secretName: {{ .Values.cluster.events.secretName }}}
+        {{- end }}
         {{- if eq .Values.cluster.snapshots.kind "s3" }}
         - name: snapshot-credentials
           secret: {secretName: {{ required "cluster.snapshots.s3.credentialsSecretName" .Values.cluster.snapshots.s3.credentialsSecretName }}}
