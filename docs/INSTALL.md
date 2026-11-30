@@ -416,6 +416,7 @@ Each release (`.github/workflows/release.yml`, triggered by a `v*` tag) publishe
 | `install.sh` | The installer, pinned to the release |
 | `ghcr.io/mayur-tolexo/basera:VERSION` and `:latest` | The multi-arch image (amd64, arm64), Light tier |
 | `ghcr.io/mayur-tolexo/basera:VERSION-gvisor` and `:gvisor` | The same with `runsc`, for the gVisor tier |
+| `ghcr.io/mayur-tolexo/basera:dev-SHA` and `:dev` (`-gvisor` too) | A branch, from a manual `release` run with `push_dev` (`gh workflow run release.yml --ref <branch> -f push_dev=true`) |
 | `oci://ghcr.io/mayur-tolexo/charts/basera` (`VERSION`) and `basera-VERSION.tgz` | The Helm chart |
 | `basera-dashboard.json` | The Grafana dashboard |
 | `SHA256SUMS` | Checksums of every release asset |
