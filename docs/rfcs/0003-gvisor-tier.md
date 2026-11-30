@@ -86,8 +86,8 @@ stderr as frames.
 
 | Change | Why |
 |---|---|
-| `Isolator::checkpoint(worker, dir)` and `Isolator::restore(agent, workspace, spec, dir)`, with defaults returning `Unsupported` | Suspend and resume that keep memory. `capabilities().checkpoint = Checkpoint::Full` advertises them. |
-| The manager suspends with `checkpoint` and resumes with `restore` when the runtime advertises `Full`, falling back to stop and create | Light keeps today's behaviour |
+| `Isolator::checkpoint(worker, dir)` and `Isolator::restore(agent, workspace, spec, dir)`, with defaults returning `Unsupported` | Suspend and resume that keep memory. `capabilities().checkpoint = Checkpoint::Memory` advertises them. |
+| The manager suspends with `checkpoint` and resumes with `restore` when the runtime advertises `Memory`, falling back to stop and create | Light keeps today's behaviour |
 | `RuntimeCapabilities.isolation = TenantBoundary` for gvisor | Lifts the single-tenant guard for agents on this runtime |
 
 ## Alternatives considered
@@ -101,8 +101,8 @@ stderr as frames.
 
 ## Open questions
 
-1. The Sentry costs memory per sandbox (to be measured by `basera bench` on this runtime). It sets
-   how many gVisor agents fit per host.
+1. The Sentry costs memory per sandbox. It sets how many gVisor agents fit per host. *Measured:*
+   about 21 MiB on arm64 and 10.5–17 MiB elsewhere (PERFORMANCE.md).
 2. Checkpoint images are as large as the agent's memory. Should old ones be compressed or
    evicted, and when?
 3. Restore needs a matching `runsc` version. Upgrades must drain or re-create checkpoints.

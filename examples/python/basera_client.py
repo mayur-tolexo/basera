@@ -63,8 +63,12 @@ class Basera:
             raise BaseraError(resp.status, parsed)
         return parsed
 
+    # Built-in kinds; a custom kind's plural is the one its ResourceDefinition names.
+    PLURALS = {"Agent": "agents", "AgentClass": "agentclasses", "RuntimeClass": "runtimeclasses",
+               "Policy": "policies", "Quota": "quotas"}
+
     def apply(self, obj):
-        plural = obj["kind"].lower() + "s"
+        plural = self.PLURALS[obj["kind"]]
         return self.request("PUT", f"{GROUP}/{plural}/{obj['metadata']['name']}", obj)
 
     def agent(self, name, cls="default", **spec):

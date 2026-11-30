@@ -1,5 +1,7 @@
 # Tier 0 (Wasm + V8) PoC — findings
 
+> Tier 0 was dropped (ADR-020). This file is kept as the record of the experiment.
+
 Measured 2026-11-29 on an Apple M4 Pro (12 cores, 24 GB), macOS 26.2, Rust 1.100.1,
 Wasmtime 51.0.0, wasmtime-wasi 51.0.0, CPython 3.15.2 (wasi-sdk 33, WASIp1),
 CPython 3.16.0a2 (WASIp3), v8 crate 152.2.0. Every number below came from a run; nothing is
@@ -138,7 +140,7 @@ So the honest Tier 0 suspend in Phase 1 is "drop the instance, keep the workspac
 Tier 0 is real and fast, and it gives the strongest default-deny of any tier: no ambient
 filesystem, network or environment, and exact per-call policy decisions.
 - **Strengths:** cold start in milliseconds, about 1–3 MB per extra instance, kills within about
-  2 ms of a deadline.
+  3 ms of a deadline.
 - **Fit:** "run this snippet / this tool call" workloads.
 - **Not a fit:** a general agent sandbox. No subprocesses, no HTTPS from Python, no pip, no
   threads, and the gaps can't be configured away.

@@ -17,7 +17,7 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | M7 Multi-tenant | Done: bearer tokens, a TCP API with TLS, per-tenant quotas. Next: Cedar authorization for tenants and tool calls (cedar-for-agents, RFC-0002); encrypted checkpoints; agentgateway integration (MCP over HTTP, egress chaining with agent identity, trusted endpoints) | In progress |
 | M8a Kubernetes, one node | Helm chart: a StatefulSet with a volume, Light or gVisor, an admin token Secret, API and metrics Services, ServiceMonitor | Done |
 | M7b Runtime hardening | Configurable journal durability; per-sandbox cgroups on gVisor; OCI images (BYOI) with a confined unpacker and offline cache; sandbox-death detection, `restartPolicy`, checkpoint on clean stop; release artifacts for both image variants and the Helm chart | Done |
-| M7c Storage and extensions | `SnapshotStore` (local, S3) so checkpoints outlive a node; a janitor for orphans, image cache size and checkpoint retention; lifecycle webhooks (`pre-start`, `post-checkpoint`, `pre-restore`) | Next |
+| M7c Storage and extensions | Done (cluster mode): `SnapshotStore`, local and S3, with superseded snapshots deleted on record (ADR-038). Next: snapshots for a single daemon; a janitor for orphans, image cache size and checkpoint retention; lifecycle webhooks (`pre-start`, `post-checkpoint`, `pre-restore`) | In progress |
 | M8b Kubernetes, many nodes | [RFC-0004](rfcs/0004-cluster-mode.md). Done: chunks, a stateless router, Postgres cluster store, leases, Helm `mode: cluster` (ADR-037); snapshots in object storage, waking agents on any chunk, a controller for lost chunks (ADR-038); pools and credential-free chunks (ADR-039); lifecycle events, the route feed and the gateway at routers (ADR-040); authenticator, admission and placement plugins (ADR-041); pool sizing with warm headroom, scalers and capacity metrics (ADR-042). Next: timed checkpoints of running agents once runtimes can checkpoint without stopping | In progress |
 | M9 Snapshots and fork | Named snapshots, fork an agent from a snapshot and a journal position, journal blobs and retention | Planned |
 | M10 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |
@@ -34,8 +34,12 @@ running anything.
 | `basera-store` | SQLite resources and the append-only journal. |
 | `basera-policy` | Policy layer validation and intersection, and the `basera-exec` request format. |
 | `basera-platform` | Driver traits, capabilities, the shared Python interpreter protocol, host-report types. |
-| `basera-linux` | Linux host probes and the Light runtime. |
+| `basera-linux` | Linux host probes, the Light runtime and the gVisor runtime. |
+| `basera-image` | OCI image pull and unpack. |
 | `basera-exec` | The policy helper binary. Synchronous, no network. |
-| `basera-server` | The resource API, the agent manager and the tool endpoints. |
+| `basera-server` | The resource API, the agent manager, the tool endpoints, the gateway listener and the chunk side of cluster mode. |
+| `basera-cluster` | The Postgres cluster store and chunk leases. |
+| `basera-router` | The cluster router: placement, forwarding, the controller, plugins and the pool scaler. |
+| `basera-snapshot` | Snapshot stores (local, S3) and the snapshot tar format. |
 | `baserad` | The daemon: configuration, bootstrap defaults, the private socket. |
-| `basera-cli` | The `basera` binary, including `up` and `mcp`. |
+| `basera-cli` | The `basera` binary, including `up`, `mcp`, `bench` and `router`. |

@@ -11,7 +11,7 @@ The command line and the daemon's configuration. The [README](../README.md) show
 | `basera exec AGENT [-e K=V] [-w DIR] [--timeout S] -- CMD...` | Run a command, stream its output, exit with its code. Creates the agent on first use. |
 | `basera python AGENT [-c CODE \| FILE] [--context NAME]` | Run Python in the agent's persistent interpreter |
 | `basera cp SRC DST` | Copy files in or out: `app.py demo:app.py` or `demo:out.csv .` |
-| `basera start AGENT -- CMD...`, `ps`, `logs [-f]`, `kill [-s N]` | Background processes |
+| `basera start AGENT -- CMD...`, `ps AGENT`, `logs AGENT PROCESS [-f]`, `kill AGENT PROCESS [-s N]` | Background processes |
 | `basera tool AGENT TOOL [JSON]` | Call any tool directly |
 | `basera mcp [--agent NAME]` | Serve the tools over MCP on stdio |
 | `basera new AGENT [--class C]` | Create an agent |
@@ -21,6 +21,9 @@ The command line and the daemon's configuration. The [README](../README.md) show
 | `basera token create NAME --tenant T` | Issue an API token (`list`, `revoke`) |
 | `basera --url URL --token T ...` | Any command against a remote daemon |
 | `basera api-resources` | The kinds the daemon serves |
+| `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, throughput and density |
+| `basera router --store-dsn-file F --cluster-secret-file F [--pool ...]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)) |
+| `basera pool-secret POOL --cluster-secret-file F` | Print a pool's secret for its chunks |
 
 ## Configuration
 
@@ -35,17 +38,20 @@ log_level = "info"            # RUST_LOG overrides per module
 log_format = "text"           # or json
 
 [host]
-owner_tenant = "me"           # the only tenant allowed on the Light tier
+# owner_tenant = "me"         # the only tenant allowed on the Light tier; unset refuses Light (basera up sets your user name)
 
 [light]
 cgroups = true                # use a delegated cgroup v2 subtree for per-agent limits
 allow_without_cgroup = false  # run agents without limits when no cgroup is delegated
 # exec_path = "/usr/libexec/basera-exec"   # defaults to the one next to baserad
+allow_root = false            # let a root daemon run Light agents (as the host's root)
 
 [api]
 # listen = "0.0.0.0:7878"     # network API, bearer tokens required
 # tls_cert = "/etc/basera/tls.crt"
 # tls_key = "/etc/basera/tls.key"
+# allow_plaintext = false     # plaintext on a non-loopback address (behind a mesh that encrypts)
+# admin_token_file = "/etc/basera/admin-token"   # register this token as an admin at start
 
 [metrics]
 # listen = "0.0.0.0:9464"     # also serve /metrics over TCP for Prometheus
@@ -60,12 +66,33 @@ journal_sync = "always"       # or "interval": calls don't wait for the disk (se
 journal_interval = "5ms"      # with interval: how much journal a crash can lose
 
 [gvisor]
-runsc = "/usr/local/bin/runsc"
+runsc = "runsc"               # looked up on PATH
 cgroups = false               # true: each sandbox gets its own cgroup, so resources are enforced
+# platform = "kvm"            # runsc --platform; systrap when unset
 # ignore_cgroups = true       # only where runsc can't manage cgroups at all
 
 [images]                      # spec.image (gVisor tier)
 registries = ["docker.io", "ghcr.io", "quay.io", "registry.k8s.io", "public.ecr.aws", "mcr.microsoft.com", "gcr.io"]
+
+[gateway]                     # a trusted gateway's tool protocol (ADR-036); off unless listen is set
+# listen = "0.0.0.0:44772"
+tenant = "gateway"            # the tenant gateway agents live in
+agent_header = "x-sandbox-id" # the header naming the agent
+
+[cluster]                     # makes this daemon a chunk of a cluster (RFC-0004)
+# router = "http://basera-router:7878"
+# chunk_id = "chunk-1"        # defaults to the host name
+pool = "default"
+# endpoint = "10.0.0.5:7878"  # where routers reach this chunk
+# labels = { accel = "gpu" }  # for placement selectors
+# tenant = "org-a"            # a dedicated pool's tenant; others are refused
+# secret_file = "/etc/basera/pool-secret"   # from basera pool-secret
+# capacity_dir = "/etc/basera/capacity"     # downward API: cpu_millicores, memory_bytes
+# cpu = "4"                   # what agents may hold; unset admits every agent
+# memory = "16Gi"
+cpu_overcommit = "1"          # CPU may exceed cpu by this factor; memory never does
+default_cpu = "250m"          # what an agent without resources counts as
+default_memory = "256Mi"
 ```
 
 **Journal durability.** With `always`, a tool call answers once its journal entries are on disk.

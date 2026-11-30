@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed; revised 2026-11-30 (pools and tenancy, no cluster credentials on chunks) |
+| Status | Implemented (ADR-037 to ADR-042). Not built yet: timed checkpoints, `createOnCall`, `basera cluster import`, router/chunk protocol versions, pool-secret rotation, gRPC adapters |
 | Builds on | RFC-0001 (core model), RFC-0003 (gVisor tier), ADR-035 (restarts), ADR-036 (gateway listener) |
 | Milestone | M8b |
 
@@ -27,12 +27,12 @@ and without adding cost to a tool call.
   routers hold the database and object-storage credentials.
 - **Postgres holds the cluster's state.** Agents (with their chunk and epoch), chunks (with
   their leases) and an outbox live in Postgres, written only on lifecycle changes. A tool call never reads or writes it.
-- **Snapshots make agents movable.** Agents are checkpointed to object storage on suspend and,
-  optionally, on a timer. When a chunk is lost, its agents are restored elsewhere from their last
+- **Snapshots make agents movable.** Agents are checkpointed to object storage on suspend
+  (timed checkpoints are planned). When a chunk is lost, its agents are restored elsewhere from their last
   snapshot, fenced by an epoch so an agent never runs in two places.
 - **Every seam is a plug point.** Authentication, routing feeds, admission, placement, storage,
-  snapshots, events and capacity each have a trait, built-in implementations, and an
-  out-of-process adapter. None of them runs on the tool-call path.
+  snapshots, events and capacity each have built-in implementations and, where it makes sense,
+  an HTTP webhook. None of them runs on the tool-call path except a cached authenticator.
 
 A single machine keeps working exactly as it does today, with SQLite and no other dependency.
 
@@ -74,15 +74,15 @@ single-node mode.
 | F1 | One endpoint serves the agent API, MCP and the gateway protocol for every agent in the cluster. |
 | F2 | A call to a running agent reaches its chunk. |
 | F3 | A call to a paused or suspended agent wakes it and is then answered, if its class allows waking. |
-| F4 | A call to an agent that does not exist creates it from a template, if its class allows it. Otherwise 404. |
+| F4 | A call to an agent that does not exist creates it from a template, if its class allows it (planned: `createOnCall`). Today it returns 404. |
 | F5 | Create, pause, resume and delete work through the same endpoint. |
 | F6 | An agent is placed on a chunk with room, and never on one without it. |
 | F7 | When a chunk is lost, its agents become suspended at their last durable snapshot and wake elsewhere on the next call. A failed agent keeps the reason (`chunk lost, no snapshot`) in its row and list. |
 | F8 | An agent never runs on two chunks at once. |
 | F9 | Chunks register themselves, so any orchestrator can supply them. |
-| F10 | Lifecycle events are delivered to external systems at least once, with an idempotency key. |
+| F10 | Lifecycle events are delivered to external systems at least once, in order, with the event id as the idempotency key. |
 | F11 | A tenant's agents are placed, moved and restored only on chunks of a pool the tenant may use: its dedicated pool if it has one, else a shared pool its tier allows, else the create is refused. |
-| F12 | A chunk refuses every call for a tenant its pool does not hold, whoever sends it. |
+| F12 | A dedicated pool's chunk refuses every call for another tenant, whoever sends it (403 `tenant_not_in_pool`). A shared pool's chunk serves the tenant the router names. |
 | F13 | A chunk holds no database or object-storage credentials, only its pool's secret. |
 
 ### Non-functional
@@ -92,9 +92,9 @@ single-node mode.
 | N1 | Added latency on a tool call to a running agent | 0 ms when an edge routes from the route feed; ≤ 1 ms p95 through `basera-router` |
 | N2 | Store round trips per tool call | 0 |
 | N3 | Create, chunk already warm | ≤ 60 ms p95 (one transaction + the measured 33–36 ms start) |
-| N4 | Wake from a local snapshot | ≤ 80 ms p95 (one transaction + the measured 50–59 ms resume) |
-| N5 | Lost chunk detected | ≤ 10 s |
-| N6 | Store writes per lifecycle operation | 1 transaction |
+| N4 | Wake from a snapshot | ≤ 80 ms p95 plus the download (one transaction + the measured 50–59 ms resume) |
+| N5 | Lost chunk detected | ≈ 22 s: lease TTL (10 s) + `--lost-after` (10 s) + controller tick (2 s) |
+| N6 | Store writes per lifecycle operation | 1–2 transactions (create: place, then Running) |
 | N7 | Wake throughput | ≥ 1,000 per second per cluster |
 | N8 | Agents per cluster | ≥ 1 million records; running agents bounded by chunk capacity |
 | N9 | A failing plugin | never fails or slows a tool call; lifecycle behaviour follows its declared fail mode |
@@ -120,8 +120,8 @@ flowchart LR
     C -->|"no edge"| R
     R -->|"forward"| K
     R -->|"1 txn per lifecycle op"| P
-    P -->|"NOTIFY route changes"| R
-    P -->|"route feed"| E
+    P -->|"NOTIFY evicts cached routes"| R
+    R -->|"route feed<br/>/cluster/v1/routes"| E
     K -->|"lease every 2 s<br/>via the router"| R
     K -->|"presigned upload"| S
     CT --> P
@@ -140,7 +140,7 @@ flowchart LR
 | Pool | A set of chunks of one size and one tenancy (`shared`, or `dedicated` to one tenant). On Kubernetes, a Deployment in a namespace: the tenant's for a dedicated pool | A row in Postgres; its secret is derived from the router key, never stored | The tenant boundary and the unit of capacity |
 | Chunk | A Basera daemon. On Kubernetes, a pod in its pool | Its agents' workspaces and local snapshots on local disk; its pool's secret | Runs agents of the tenants its pool holds, admits them against its size, renews its lease through a router, uploads snapshots to presigned URLs |
 | `basera-router` | Stateless, any number of replicas, in the control-plane namespace | Caches only; holds the database DSN, object-storage credentials and the router key every pool's secret derives from | Authenticates (unless an edge did), places within pools, wakes, creates, forwards, serves lifecycle calls, and serves the chunk-facing API (leases, snapshot records, presigned URLs) |
-| Controller | Inside the routers, one leader at a time (Postgres advisory lock) | None | Declares lost chunks, re-places their agents, keeps headroom per pool, drains idle chunks, delivers the outbox |
+| Controller | Inside the routers, one leader at a time (Postgres advisory lock) | None | Declares lost chunks and suspends or fails their agents, settles agents stuck starting, keeps headroom per pool by removing empty chunks, delivers and prunes the outbox |
 | Postgres | External, or bundled for quickstarts; reachable only from routers | Pools, chunks (with leases), agents, outbox | The cluster's source of truth |
 | Object storage | External (S3-compatible) or a local directory; credentials only in routers | Snapshots under `tenants/<tenant>/<agent>/` | Durable agent state |
 
@@ -157,9 +157,9 @@ flowchart LR
     SH["pool shared-free · shared<br/>namespace basera-shared<br/>chunks hold secret S"]:::dp
 
     C --> R
-    R -->|"org-a only<br/>signed with A"| A
-    R -->|"org-b only<br/>signed with B"| B
-    R -->|"shared-tier tenants<br/>signed with S"| SH
+    R -->|"org-a only<br/>presents secret A"| A
+    R -->|"org-b only<br/>presents secret B"| B
+    R -->|"shared-tier tenants<br/>presents secret S"| SH
     R --> P
     R -->|"presigns one key"| S
     A -->|"upload with URL"| S
@@ -175,8 +175,8 @@ flowchart LR
 | Tenant has | Its agents go to | No room |
 |---|---|---|
 | A dedicated pool | Only that pool's chunks | 507 for that tenant; never another pool |
-| No dedicated pool, and a tier that allows sharing | A shared pool's chunks | 507 |
-| Neither | Nowhere | 403 `no_capacity_assigned` |
+| No dedicated pool | A shared pool that lists its tier, or lists no tiers | 507 |
+| No pool admits it | Nowhere | 403 `no_capacity_assigned` |
 
 Moves (wake, resume elsewhere, a lost chunk) stay inside the pool the agent was placed in.
 
@@ -205,29 +205,37 @@ make that exposure one tenant's; credentials off chunks keep it from becoming th
 | State | Owner | Written |
 |---|---|---|
 | Machine resources | Kubernetes (chunk requests) or the operator | When chunks scale |
-| Pools, their tenancy and size | The operator or platform (Helm, or a `ChunkPool`) | When a tenant is onboarded or resized |
+| Pools, their tenancy and size | The operator or platform (Helm, `--pool`, or `/cluster/v1/pools`) | When a tenant is onboarded or resized |
 | A tenant's hard limit | The tenant namespace's ResourceQuota on its dedicated pool's pods; a quota object for shared pools | On change |
 | A chunk's size | The chunk, from the downward API or config | At chunk start |
-| Room inside a chunk | The chunk's admission (local, atomic), mirrored to `chunks.allocated` | On agent start and stop |
+| Room inside a chunk | Reserved in `chunks.res_*` by placement, recomputed from the agent rows on each lease renewal; the chunk's own admission is the final guard | On placement and every lease |
 | Agent spec, phase, chunk, epoch | Postgres | Lifecycle changes only |
-| Agent → chunk for routing | Caches in routers and edges | Pushed by NOTIFY, repaired on a miss |
+| Agent → chunk for routing | Caches in routers; edges follow the route feed | NOTIFY evicts a router's entry and the next call re-reads the row; repaired on a 421 |
 | Chunk liveness | `chunks.lease_until` | Every 2 s |
-| Durable agent state | Object storage, `tenants/<tenant>/<agent>/<epoch>-<seq>.tar`, written through a presigned URL | Suspend, and every `checkpointEvery` if set |
+| Durable agent state | Object storage, `tenants/<tenant>/<agent>/<epoch>-<seq>.tar`, written through a presigned URL | Suspend (timed checkpoints are planned) |
 
-### Data model (sketch)
+### Data model
+
+The schema as built (`crates/basera-cluster/src/schema.rs`), abridged:
 
 ```sql
-pools       (id, tenancy 'shared'|'dedicated', tenant null, chunk_size jsonb,
-             min_chunks, max_chunks, headroom, tiers text[])          -- tiers allowed on a shared pool
-agents      (tenant, name, uid, pool_id, spec jsonb, phase, chunk_id null, epoch bigint,
-             snapshot_ref null, snapshot_epoch, snapshot_seq, failure_reason null,
-             version bigint, primary key (tenant, name))
-chunks      (id, pool_id, labels jsonb, endpoint, capacity jsonb, allocated jsonb,
-             state, lease_until timestamptz)
-outbox      (id bigserial, tenant, agent, kind, epoch, payload jsonb, created_at)
+pools        (id, tenancy 'shared'|'dedicated', tenant null, tiers text[], created_at)
+pool_scaling (pool_id, min_chunks, max_chunks, headroom, scaler jsonb, source 'flag'|'api')
+tenants      (id, tier)
+chunks       (id, pool, endpoint, labels jsonb, cap_cpu_millis, cap_memory_bytes, cpu_overcommit,
+              res_cpu_millis, res_memory_bytes, state, lease_until, lost_at, draining_since)
+agents       (tenant, name, uid, pool_id, spec jsonb, phase, phase_since, chunk_id null, epoch,
+              cpu_millis, memory_bytes, snapshot_ref, snapshot_epoch, snapshot_seq,
+              snapshot_wanted, snapshot_pending, failure_reason, version,
+              primary key (tenant, name))
+outbox       (id bigserial, at, tenant, name, uid, epoch, kind, phase, chunk_id, pool_id, reason)
+sink_cursors (sink, last_id)
+tokens, shared_objects                         -- API tokens; classes, policies and quotas
 ```
 
-An assignment is `agents.chunk_id` plus `epoch`; there is no separate join table in v1.
+A trigger on `agents` writes the outbox row in the same transaction as the change, and another
+sends `NOTIFY basera_agents`. An assignment is `agents.chunk_id` plus `epoch`; there is no
+separate join table.
 
 ### Flows
 
@@ -236,24 +244,18 @@ the chunk answers `421 agent_not_here` (the cache was stale), the router drops t
 the agent's row once, and retries. No store access otherwise.
 
 **Create.** The router resolves the tenant's pool (placement by pool, above) and picks a chunk of
-that pool from its in-memory capacity view. It then runs one
-statement that inserts the agent, reserves the chunk's room only if it still fits, and writes an
-outbox row. The chunk starts the agent. If the chunk refuses (507), the router releases the
-reservation in the same retry transaction and tries the next candidate.
-
-```sql
-with c as (update chunks set allocated = allocated + $need
-           where id = $chunk and state = 'active' and lease_until > now()
-             and fits(allocated + $need, capacity) returning id)
-insert into agents (...) select ... from c;      -- plus the outbox row in the same transaction
-```
+that pool from its capacity view. One transaction inserts the agent and reserves the chunk's room
+with a conditional `UPDATE` that succeeds only if it still fits; the outbox row comes from the
+trigger. The transaction commits, then the router asks the chunk to start the agent and records
+`Running` in a second transaction. If the chunk refuses (507) or cannot be reached, the router
+deletes the row and tries the next candidate.
 
 **Wake.** One router wins the transition with a compare-and-set on the agent row
 (`phase = 'Suspended' and version = $v` becomes `Starting`, `epoch = epoch + 1`, `chunk = $chunk`,
 the chunk chosen within the agent's pool). Other routers that receive calls for the same agent
-wait for it instead of waking it again. The chunk restores from its local snapshot when it has
-one (no download), else from a presigned GET the router issues for the exact snapshot key the
-row records, so a chunk never chooses which snapshot it reads. Requests are held, single-flight,
+poll its row (every 50 ms, up to 30 s, then 504 `wake_timeout`) instead of waking it again. The
+chunk restores from a presigned GET the router issues for the exact snapshot the row records, so
+a chunk never chooses which snapshot it reads. Requests are held, single-flight,
 and forwarded once the agent runs. A failed wake puts the agent back to Suspended with no chunk,
 keeping its snapshot, so the next call wakes it again.
 
@@ -264,15 +266,18 @@ chunk packs the snapshot without following any symlink (the workspace is tenant-
 asks a router, as its pool, for an upload URL. The router checks that the chunk's pool holds the
 agent at this uid and epoch and presigns a PUT for exactly
 `tenants/<tenant>/<agent>/<epoch>-<seq>.tar`. The chunk uploads and reports; the router records
-the reference only if uid, epoch and a newer-or-equal sequence still match. A synchronous mode
-waits for the upload, per class.
+the reference only if uid, epoch and a newer-or-equal sequence still match. A move that finds an
+upload still pending waits up to 10 s, then answers 503 `snapshot_pending`.
 
-**Chunk lost.** The controller finds a lease older than 10 s and marks the chunk lost. In one
+**Chunk lost.** Chunks renew every 2 s with a 10 s lease. The controller, every 2 s, marks a
+chunk lost once its lease ended more than `--lost-after` (default 10 s) ago, about 22 s after
+the last renewal. In one
 transaction per batch, every agent on it gets `epoch + 1` and `phase = Suspended` at its last
 durable snapshot. Agents without one become `Failed` with a reason. They wake elsewhere on the
 next call.
 
-**Fencing.** A chunk stops serving an agent when its own lease has lapsed. It also writes
+**Fencing.** A chunk stops serving its agents 6 s after its last successful renewal (the TTL
+less two intervals), well before it can be declared lost. It also writes
 snapshots under the epoch it was given, and the router records a snapshot only for the agent's
 current uid and epoch. A partitioned chunk therefore cannot overwrite the state of an agent that
 has moved, and cannot serve it once its lease is gone. A chunk renews its lease through a router
@@ -280,38 +285,42 @@ has moved, and cannot serve it once its lease is gone. A chunk renews its lease 
 any other copy.
 
 **Capacity.** Chunks join their pool by registering a lease with its secret, so any orchestrator
-can add them. On Kubernetes, a `ChunkPool` (one per pool, in the pool's namespace) owns a
-Deployment and has a scale subresource. Either an HPA or KEDA
-scales it on `basera_cluster_free_*`, or the controller keeps `headroom` empty chunks per pool
-itself. Creates are then served by warm chunks and never wait for a pod to be scheduled. The
-controller drains idle chunks by suspending their agents before scaling down.
+can add them. With pool scaling on (`--pool-scale`, Helm `scaling`, or
+`PUT /cluster/v1/pools/{id}/scaling`), the controller keeps `headroom` empty chunks per pool
+between `min_chunks` and `max_chunks`. On Kubernetes it changes the chunk Deployment's `/scale`
+by a delta from the live count; elsewhere it POSTs a signed `ScaleRequest` webhook. It removes
+only chunks with no agents: it drains them under a row lock, marks their pods
+`pod-deletion-cost: -1000`, and undrains any that are still there after 300 s. Routers also
+export `basera_cluster_free_cpu_millis` and `basera_cluster_free_memory_bytes` per pool for KEDA
+or an HPA. Creates are then served by warm chunks and never wait for a pod to be scheduled.
 
 ## Extension points
 
-Every seam has a Rust trait, built-in implementations, and, where it makes sense, an
-out-of-process adapter (gRPC over a Unix socket or HTTP), so no adopter needs to fork Basera or
-write Rust.
+Every seam has built-in implementations and, where it makes sense, an HTTP webhook, so no adopter
+needs to fork Basera or write Rust. gRPC adapters are not built.
 
 | # | Seam | Interface | Built in | Out of process | Runs on |
 |---|---|---|---|---|---|
-| 1 | Authenticator | `Authenticator` | Basera tokens; trusted gateway header; OIDC/JWT | HTTP verify webhook, cached by token hash | Every call, from cache |
-| 2 | Route feed | `GET /routes?watch` (versioned stream of agent → endpoint) | Consumed by `basera-router` | Any edge: an Envoy `ext_authz` or `ext_proc` service, a custom proxy | Background |
-| 3 | Admission | `Admission` | Per-tenant quotas | HTTP webhook with timeout, fail mode and cache TTL | Lifecycle only |
-| 4 | Wake and create policy | AgentClass fields `wakeOnCall`, `createOnCall`, `checkpointEvery`, `suspendDurability` | Wake on; create off; no timer; async | Configuration | Lifecycle only |
-| 5 | Placement | `Placer`: filter, then score | Pool filter (always first, not pluggable away); power of two choices; spread; pack; label selectors; snapshot locality | gRPC scorer, opt-in | Lifecycle only |
-| 6 | Cluster store | `ClusterStore` | SQLite (one node); Postgres (cluster) | None: it is the consistency core | Lifecycle only |
-| 7 | Snapshot store | `SnapshotStore`: presign put and get, delete, by tenant, agent, epoch and sequence; runs in routers | Local directory (shared volume); S3-compatible | gRPC plugin over a Unix socket | Background and wake |
-| 8 | Event sinks | `EventSink`, at least once, idempotency key `agent/epoch/kind` | Journal and watch stream; HTTP webhook | Any webhook or watcher | Background |
-| 9 | Capacity and tenancy | Pools; chunk self-registration with the pool secret; `ChunkPool` | Kubernetes `ChunkPool` (shared or dedicated, in a namespace) with scale subresource; headroom per pool | Any orchestrator that starts a daemon with its pool's secret | Background |
-| 10 | Isolator | `Isolator` (exists) | Light, gVisor | In repository | — |
-| 11 | Tools | Tool registry (exists) | 14 tools | MCP and API | — |
-| 12 | Custom kinds | `ResourceDefinition` and controllers (exists) | Watch streams | Any language | — |
+| 1 | Authenticator | `Authenticator` | Basera tokens; trusted gateway header; OIDC/JWT | HTTP verify webhook (`TokenReview`), cached by token hash | Every call, from cache |
+| 2 | Route feed | `GET /cluster/v1/routes[?since=N]`, admin only: NDJSON `sync`, `upsert`, `delete`, `keepalive` | — | Any edge: an Envoy `ext_authz` or `ext_proc` service, a custom proxy | Background |
+| 3 | Admission | `Admission` (`create`, `start`) | Cluster `Quota` (`maxAgents`, `maxRunning`) | HTTP webhook (`AdmissionReview`) with timeout, fail mode and cache TTL | Lifecycle only |
+| 4 | Wake and create policy | AgentClass `wakeOnCall` (built); `createOnCall`, `checkpointEvery`, `suspendDurability` (planned) | Wake on | Configuration | Lifecycle only |
+| 5 | Placement | `place::place(strategy, …)` after the pool filter | Pool filter (always first); `spread` (power of two choices); `pack`; `placement.selector` on the agent or its class | — | Lifecycle only |
+| 6 | Cluster store | `ClusterStore` | Postgres; a single node keeps its SQLite store | None: it is the consistency core | Lifecycle only |
+| 7 | Snapshot store | `SnapshotStore`: put, get, delete, presign put and get; runs in routers | Local directory (shared volume); S3-compatible | — | Background and wake |
+| 8 | Event sinks | `EventSink` (`name`, `deliver(&[Event])`), at least once, in order, idempotency key = event id | `GET /cluster/v1/events` NDJSON stream; HTTP webhook | Any webhook or watcher | Background |
+| 9 | Capacity and tenancy | Pools; chunk self-registration with the pool secret; pool scaling | Kubernetes Deployment `/scale`; headroom per pool | Signed `ScaleRequest` webhook; any orchestrator that starts a daemon with its pool's secret | Background |
+| 10 | Isolator | `Isolator` | Light, gVisor | In repository | — |
+| 11 | Tools | Tool registry | 14 tools | MCP and API | — |
+| 12 | Custom kinds | `ResourceDefinition` and controllers | Watch streams | Any language | — |
 
 Rules for every seam:
 - **Nothing pluggable runs per tool call** except the authenticator, and it answers from a
   cache.
-- **Every hook declares its timeout, fail mode (open or closed) and cache TTL.**
-- **Every protocol is versioned,** and Basera refuses a version it does not know.
+- **Every authenticator and admission hook declares its timeout, fail mode (open or closed)
+  and cache TTL.** Event and scale webhooks retry with backoff instead.
+- **Plugin protocols are versioned** (`apiVersion: basera.dev/v1`). Event webhook bodies carry
+  no version yet.
 - **Built-ins are compiled in with static dispatch;** a plugin costs a call only where it is
   configured.
 
@@ -323,23 +332,23 @@ work is off every request path.
 | Path | Steps | Store calls | Plugin calls |
 |---|---|---|---|
 | Tool call, running agent | auth (cache) → route (memory) → chunk | 0 | 0 |
-| Create | auth → admission (cache) → place (memory) → 1 txn → chunk start | 1 | 0 when cached |
-| Wake, local snapshot | auth → admission (cache) → 1 CAS txn → local restore | 1 | 0 when cached |
+| Create | auth → admission → place (memory) → 1 txn → chunk start → 1 txn | 2, plus quota reads | 0 when cached |
+| Wake | auth → admission → 1 CAS txn → presigned restore | 1, plus quota reads | 0 when cached |
 | Suspend | chunk checkpoint → 1 txn; upload in background | 1 | 0 |
 
 How each overhead is removed:
 
 | Overhead | Removed by |
 |---|---|
-| A router hop per call | Edges route running agents straight to the chunk from the route feed. Without an edge, one hop over pooled HTTP/2 connections, streaming in both directions with no buffering |
-| A store lookup per call | Routes live in memory, pushed by `LISTEN/NOTIFY`. A stale entry is caught by the chunk (421) and repaired once |
+| A router hop per call | Edges route running agents straight to the chunk from the route feed. Without an edge, one hop over pooled HTTP/1.1 connections; bodies up to 1 MiB are buffered so a 421 can be retried, larger ones stream |
+| A store lookup per call | Routes live in memory. `LISTEN/NOTIFY` evicts a changed entry; a stale one is caught by the chunk (421) and repaired once |
 | Remote authentication per call | Tokens verify locally. External authenticators are cached by token hash with a TTL |
 | Locks during placement | Placement reads an in-memory capacity view. The store confirms with a conditional `UPDATE`, and the chunk's admission is the final guard |
-| Several writes per lifecycle change | One transaction: agent row, chunk room and outbox row together, as prepared statements on pooled connections |
+| Several writes per lifecycle change | One transaction per step: agent row and chunk room together, the outbox row from a trigger, on pooled connections |
 | Waiting for events, audit and billing | The outbox row commits with the change and is delivered in the background |
-| Waiting for uploads | Suspend answers after the local checkpoint. Wake restores locally when the snapshot is still on that chunk. The presign round trip to a router happens in the background |
+| Waiting for uploads | Suspend answers after the local checkpoint. The upload and its presign round trip happen in the background |
 | Waiting for a pod | Warm headroom chunks. Image layers and per-template base snapshots are cached on the chunk |
-| Duplicate wakes | A compare-and-set on the agent row elects one waker. The rest wait for NOTIFY |
+| Duplicate wakes | A compare-and-set on the agent row elects one waker. The rest poll the row until it runs |
 | Journal fsyncs inside a chunk | `journal_sync = "interval"` or `"off"` per installation (ADR-036). The cluster store already records lifecycle changes |
 | Heartbeat load | One request to a router and one `UPDATE` per chunk every 2 s: 1,000 chunks is 500 small writes per second (calculated) |
 
@@ -350,9 +359,9 @@ How each overhead is removed:
 | Tool call through `basera-router` | + 0.3–1 ms | One in-cluster hop on a pooled connection (estimate) |
 | Tool call through an edge using the route feed | + 0 ms over the edge's own cost | No extra hop |
 | Create on a warm chunk | 35–40 ms | 1–2 ms transaction on local NVMe (estimate) + 33–36 ms start (measured) |
-| Wake from a local snapshot | 52–62 ms | 1–2 ms transaction + 50–59 ms resume (measured) |
+| Wake from a snapshot | 52–62 ms + download | 1–2 ms transaction + 50–59 ms resume (measured) |
 | Wake from object storage | + download time | About 1 s per 100 MB at 1 Gb/s (calculated) |
-| Lost chunk to agents placeable | ≤ 10 s | Lease TTL |
+| Lost chunk to agents placeable | ≈ 22 s | Lease TTL + `--lost-after` + controller tick |
 
 ## Alternatives considered
 
@@ -372,8 +381,7 @@ How each overhead is removed:
 
 Agent Substrate makes similar choices (worker pods sized from the downward API, Postgres for
 actors and workers, power-of-two-choices placement, snapshots in object storage). This design
-adds lease-based loss detection, timed checkpoints for running agents, epoch fencing, and a route
-feed so an edge can skip the router.
+adds lease-based loss detection, epoch fencing, and a route feed so an edge can skip the router.
 
 ## Compatibility and migration
 
@@ -382,11 +390,11 @@ feed so an edge can skip the router.
   daemon. Token management through the router uses the cluster store.
 - **The gateway protocol is unchanged.** The router serves it, and so do edges using the route
   feed.
-- **Moving a single node into a cluster.** `basera cluster import` registers the node's agents in
-  the store and its daemon as a chunk. Agents stay where they are.
-- **Rolling upgrades.** Routers and chunks state the protocol version they speak. A chunk refuses
-  work from a router newer than it understands, and the router places elsewhere. The store schema
-  migrates forward only, and each release reads the previous release's rows.
+- **Moving a single node into a cluster** (planned). `basera cluster import` would register the
+  node's agents in the store and its daemon as a chunk.
+- **Rolling upgrades.** The store schema migrates forward only, and each release reads the
+  previous release's rows. Router and chunk protocol versions are planned; today both sides must
+  run compatible releases.
 - **Helm.** `mode: single` renders as today. `mode: cluster` installs the control plane (routers,
   Postgres or an external DSN). A pool is installed separately, into its namespace, with its
   tenancy; a quickstart installs one shared pool next to the control plane.
@@ -399,7 +407,7 @@ feed so an edge can skip the router.
 1. **Postgres write volume at the top end.** Leases (500/s per 1,000 chunks) plus lifecycle
    writes (N7: 1,000 wakes/s) is about 1,500 small transactions per second (calculated): within
    one Postgres on NVMe, to be measured before v1.
-2. **Timed checkpoints cost I/O.** A 1 GiB agent checkpointed every 5 minutes writes about
+2. **Timed checkpoints, when built, cost I/O.** A 1 GiB agent checkpointed every 5 minutes writes about
    3.4 MB/s (calculated). The default stays off. Classes opt in.
 3. **Idle cost of dedicated pools.** A pool keeps at least `min_chunks` warm. With 1,000 tenants
    and a 2 GiB minimum chunk that is 2 TB reserved before any work (calculated), against roughly
@@ -407,8 +415,9 @@ feed so an edge can skip the router.
    `min_chunks: 0` (scale to zero) trades a pod start on the next call for no idle cost, per pool.
 4. **Routers hold every credential.** Routers run no tenant code and are the only holders of the
    database and object-storage credentials, so they must be deployed apart from chunks
-   (separate namespace and nodes, NetworkPolicy). Pool secrets rotate by adding the new hash
-   before restarting the pool's chunks.
+   (separate namespace and nodes, NetworkPolicy). A chunk accepts exactly one pool secret, so
+   rotating one means restarting the pool's chunks with the new secret; overlapping secrets
+   are planned.
 5. **Fairness inside a shared pool.** cgroups bound each agent; tenants in a shared pool share a
    daemon by the operator's choice.
 6. **Wake when the snapshot's runtime version is gone.** Placement must prefer chunks that can
@@ -416,42 +425,58 @@ feed so an edge can skip the router.
 7. **Route feed scale.** One stream per edge replica, carrying only changes. A full resync after
    reconnect is about 100 bytes per running agent (estimate).
 
-## Appendix A: plugin contracts (sketch)
+## Appendix A: plugin contracts
+
+The traits as built:
 
 ```rust
 #[async_trait]
-pub trait Admission: Send + Sync {
-    /// Lifecycle only. `Ok(Decision::Deny { reason })` is a normal answer, not an error.
-    async fn admit(&self, req: &AdmissionRequest) -> Result<Decision, PluginError>;
+pub trait Authenticator: Send + Sync {
+    /// `Ok(None)`: not a token this authenticator handles; the next one is asked.
+    async fn authenticate(&self, token: &str) -> Result<Option<Authenticated>, AuthFailure>;
 }
 
-pub trait Placer: Send + Sync {
-    /// Candidate chunks that can host the agent, best first. In memory, no I/O.
-    fn place(&self, agent: &PlacementRequest, chunks: &[ChunkView]) -> Vec<ChunkId>;
+#[async_trait]
+pub trait Admission: Send + Sync {
+    /// The actions it judges (`Create`, `Start`); others pass without a call.
+    fn actions(&self) -> &[Action];
+    async fn admit(&self, req: &AdmissionRequest) -> Result<Decision, PluginError>;
 }
 
 #[async_trait]
 pub trait SnapshotStore: Send + Sync {
-    async fn put(&self, key: &SnapshotKey, from: &Path) -> Result<SnapshotRef, PluginError>;
-    async fn get(&self, r: &SnapshotRef, into: &Path) -> Result<(), PluginError>;
-    async fn delete(&self, r: &SnapshotRef) -> Result<(), PluginError>;
+    async fn put(&self, key: &SnapshotKey, file: &Path) -> Result<SnapshotRef, SnapshotError>;
+    async fn get(&self, r: &SnapshotRef, into: &Path) -> Result<(), SnapshotError>;
+    async fn delete(&self, r: &SnapshotRef) -> Result<(), SnapshotError>;
+    fn presign_put(&self, key: &SnapshotKey, ttl: Duration) -> Result<String, SnapshotError>;
+    fn presign_get(&self, r: &SnapshotRef, ttl: Duration) -> Result<String, SnapshotError>;
 }
 
 #[async_trait]
 pub trait EventSink: Send + Sync {
-    /// At least once; `event.key` (agent/epoch/kind) is the idempotency key.
-    async fn deliver(&self, event: &LifecycleEvent) -> Result<(), PluginError>;
+    /// Names its delivery cursor; stable across restarts.
+    fn name(&self) -> &str;
+    /// In order, at least once; receivers drop duplicates by event id.
+    async fn deliver(&self, events: &[Event]) -> Result<(), String>;
 }
 ```
 
-HTTP and gRPC adapters wrap each trait with `timeout`, `failMode` and `cacheTTL` from
-configuration:
+Webhooks are configured in the router's `--plugins` file. Each hook must set `url`, `timeout`,
+`fail_mode` and `cache_ttl`:
 
 ```toml
-[[cluster.admission]]
-url = "https://billing.example.internal/admit"
+[placement]
+strategy = "spread"                    # or "pack"
+
+[[auth.oidc]]
+issuer = "https://idp.example.com"
+audience = "basera"
+jwks_url = "https://idp.example.com/.well-known/jwks.json"
+
+[[admission.webhook]]
+url = "https://billing.example.com/admit"
 timeout = "200ms"
 fail_mode = "closed"
 cache_ttl = "30s"
-actions = ["create", "wake"]
+actions = ["create", "start"]
 ```

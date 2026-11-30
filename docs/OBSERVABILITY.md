@@ -39,14 +39,28 @@ journal.
 | `checkpoint_duration_seconds` | histogram | `runtime` | Time to checkpoint on suspend (gVisor) |
 | `agents` | gauge | `phase` | Agents by phase, counted at scrape time |
 | `live_agents` | gauge | `runtime` | Agents with a sandbox (running or frozen) |
-| `agent_transitions_total` | counter | `to`, `reason` | Phase changes; `reason` is `idle`, `owner`, `frozen_too_long`, `restart`, `thaw`, `shutdown`, `oom_killed`, `crashed`, `error` or empty |
+| `agent_transitions_total` | counter | `to`, `reason` | Phase changes; `reason` is `idle`, `owner`, `frozen_too_long`, `restart`, `thaw`, `thaw_failed`, `shutdown`, `oom_killed`, `crashed`, `error` or empty |
 | `egress_decisions_total` | counter | `allowed` | Egress gateway decisions |
-| `policy_denials_total` | counter | `layer` | Denials Basera observed: `platform`, `tenant`, `agent`, `workspace` or `sandbox` |
+| `policy_denials_total` | counter | `layer` | Denials Basera observed: `platform`, `tenant`, `agent`, `workspace`, `sandbox`, or `policy` when no single layer is to blame |
 | `journal_batch_size` | histogram | | Writes per group commit; above 1 means calls are sharing fsyncs |
 | `journal_commit_duration_seconds` | histogram | | One group commit, fsync included |
 | `http_requests_total` | counter | `method`, `route`, `status` | API requests; `route` is the route template |
 | `http_request_duration_seconds` | histogram | `runtime` (the route) | API latency by route |
 | `process_resident_memory_bytes` | gauge | | Daemon RSS |
+
+### Cluster routers
+
+In cluster mode each router serves capacity gauges on `--metrics-listen` (Helm: a separate
+`<release>-metrics` Service, since the `pool` label can name a tenant). Use them for dashboards,
+or for KEDA or an HPA if Basera doesn't size the pools itself.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `cluster_chunks` | gauge | `pool` | Live chunks taking placements |
+| `cluster_empty_chunks` | gauge | `pool` | Live chunks with no agents |
+| `cluster_free_cpu_millis` | gauge | `pool` | Unreserved CPU across the pool's chunks |
+| `cluster_free_memory_bytes` | gauge | `pool` | Unreserved memory across the pool's chunks |
+| `cluster_leader` | gauge | | 1 on the router acting as controller |
 
 From the command line:
 

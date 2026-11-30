@@ -18,12 +18,15 @@ The MCP tool surface is the hosted sandbox service's generated catalogue (protoc
 including `interpreter_run`). It is not vendored here until publishing it is approved. Developers
 keep a copy at the git-ignored path `docs/schema/sandbox-mcp-schema.json`, and tests read it from
 `BASERA_MCP_CATALOG`. It is never edited by hand. Updates are a re-copy.
+*Since then:* the 14 tools are compiled in (`basera_api::tools::catalog()`), kept identical to the
+hosted catalogue (protocol v1–3); no external file is read.
 
 ## ADR-004 Tier 0 stays a trait slot (2026-11-29)
 The PoC (`poc/FINDINGS.md`) measured Python-on-WASI cold start at 12 ms and confirmed strong default
 deny. It also found no subprocesses, no `ssl`, no pip, and no snapshot of stock CPython. Tier 0
 therefore can't serve the full tool surface. It isn't built in Phase 1. When it is built, it
 advertises only `fs_*` and `interpreter_run`.
+*Superseded by ADR-020.*
 
 ## ADR-005 Linux test environment (2026-11-29, assumption)
 This repo is developed on macOS. Linux-only tests run in a privileged container on Docker Desktop's
@@ -33,12 +36,16 @@ Production hosts are never used for tests.
 
 ## ADR-006 Privilege model (2026-11-29, assumption)
 Hosts that enable the gVisor tier run `baserad` as root, because netns, veth, cgroups and runsc
-checkpoint need it. Each helper runs under its own Landlock ruleset. Light-only hosts run
+checkpoint need it. Each helper runs under its own Landlock ruleset.
+*As built:* runsc checkpoint/restore and cgroups need root; sandboxes use `--network=none`, so
+there is no veth. runsc is not separately Landlock-confined: the Sentry is the tenant boundary.
+The egress gateway runs inside the daemon (ADR-023). Light-only hosts run
 unprivileged and use user namespaces and a delegated cgroup subtree where the host provides them.
 
 ## ADR-007 Templates are local (2026-11-29, assumption)
 `AgentClass.spec.rootfs` names a local OCI image layout or an unpacked directory. Pulling from a
 registry is out of scope for Phase 1.
+*Superseded by ADR-034:* the field is `spec.image`, pulled from a registry.
 
 ## ADR-008 Configuration (2026-11-29)
 TOML file plus `BASERA_`-prefixed environment variables, with `__` separating nested keys (for
@@ -68,6 +75,7 @@ Until authentication lands in M5, every request on the daemon's socket acts as p
 `local:<uid>`, with tenant `host.owner_tenant` and platform-admin rights. The socket is mode `0600`
 in a `0700` directory, so only the daemon's own user can connect. If `owner_tenant` is unset,
 tenant-scoped requests are refused with `no_tenant`. The daemon serves no TCP until M5.
+*Since then:* tokens and the TCP API landed in M7 (ADR-029); the socket still acts as the owner.
 
 ## ADR-014 Durable journal writes on macOS (2026-11-29)
 On macOS the store sets `fullfsync` and `checkpoint_fullfsync`. Without them, `synchronous=FULL`
@@ -367,8 +375,9 @@ variable.
   entry, then commits everything queued, in 256-entry transactions back to back, so the delay
   stays one window under any load. Phase changes still wait, as do flushes. A clean stop flushes
   everything; a crash loses at most the window.
-- **Default stays `always`.** The Helm chart and the benchmark use `interval`. With it, `exec`
-  went from 14.3 to 2.2 ms and file calls from 11–16 to 0.4 ms on that node.
+- **Default stays `always`**, in the Helm chart and the CI benchmark too. With `interval` set,
+  `exec` went from 14.3 to 2.2 ms and file calls from 11–16 to 0.4 ms on that node, in the run
+  recorded here; PERFORMANCE.md's 32-core table is a later run (2.8 ms and 0.06 ms).
 
 ## ADR-033 Per-sandbox cgroups for the gVisor tier, opt-in (2026-11-30)
 - **Mechanism.** Each gVisor sandbox gets a leaf under the daemon's cgroup with `cpu.max`,

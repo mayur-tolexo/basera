@@ -113,10 +113,11 @@ These are different things, so this is not a like-for-like race.
 - It runs more agents per node, at a fraction of the memory.
 
 **What it doesn't support.**
-- Basera Light doesn't restore process memory. A woken agent has its files but restarts its
-  processes.
-- It isn't a boundary between tenants. Basera's gVisor tier (M7) will be the like-for-like
-  comparison, and it will pay gVisor's startup cost.
+- Basera Light doesn't restore process memory after a suspend. Within `suspendAfter` (default
+  1h) an idle agent is frozen, not suspended, and thaws with its memory (ADR-026); after that, a
+  woken agent has its files but restarts its processes.
+- It isn't a boundary between tenants. Basera's gVisor tier (M6, below) is the like-for-like
+  comparison: 36 ms to a new agent, 36 ms to restore one with its memory.
 - These are Basera's measurements next to Agent Substrate's published claims. Neither was run on
   the other's hardware.
 
@@ -172,8 +173,7 @@ NVMe), with per-sandbox cgroups (1 CPU, 2 GiB, 4096 pids) and `journal_sync = "i
 | New sandbox, first command | 33 ms |
 | `exec` on a running sandbox | 2.8 ms |
 | `fs_read` / `fs_write` 4 KiB | 0.06 ms |
-| Warm interpreter call | 0.1 ms |
-| Thaw a frozen sandbox | 0.17 ms |
+| Warm interpreter call | 0.1 ms (no fsync per call with `interval`) |
 | Resume a suspended sandbox, memory restored | 59 ms |
 | Throughput | 2,212 `exec`/s, 14,722 `fs_read`/s |
 | 100 sandboxes started concurrently | 0.33 s |
@@ -213,7 +213,8 @@ connections.
 Waking an agent on another chunk after its own chunk was lost took **77 ms** from the call to
 its answer: the compare-and-set that claims it, creating it on the new chunk, downloading and
 unpacking its snapshot from S3-compatible storage (a small Light-tier workspace), resuming it,
-and running the call.
+and running the call: under 100 ms for a small workspace. A larger snapshot takes longer to
+download and unpack.
 
 A tool call through the router is a token check and a route lookup in memory, then one forwarded
 request: no Postgres access. Create, suspend, resume and delete each add one Postgres
@@ -236,5 +237,6 @@ idle wait.
   programs, which cost what they cost anywhere.
 - **Resource limits were off.** With a delegated cgroup, creating an agent also creates its cgroup
   leaf, which adds a little to `cold_start`.
-- **Durability is not traded away.** Every `tool_call` is fsync'd before the tool runs. Turning
-  fsync off would be faster and not durable (ADR-014).
+- **Durability is not traded away.** Every `tool_call` is fsync'd before the tool runs, the
+  default `journal_sync = "always"` (ADR-032). The 32-core server section uses `interval`, which
+  answers first and may lose up to one window on a crash.
