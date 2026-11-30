@@ -574,7 +574,7 @@ install cluster mode (§15).
 Routers place agents on chunks and forward their calls; chunks are Basera daemons of a fixed
 size, grouped into pools (the tenant boundary); Postgres holds what the cluster knows; object
 storage holds suspended agents' snapshots, so they can wake on any chunk of their pool
-([RFC-0004](rfcs/0004-cluster-mode.md), ADR-037 to ADR-042). Only routers hold
+([RFC-0004](rfcs/0004-cluster-mode.md), ADR-037 to ADR-043). Only routers hold
 credentials; a chunk holds its pool's secret.
 
 ```mermaid
@@ -604,5 +604,5 @@ flowchart LR
 |---|---|
 | `basera-cluster` | `ClusterStore` and its Postgres implementation (with the lifecycle outbox); `ChunkLease` over `Renew`; `RouterClient`, a chunk's client for the router; leadership |
 | `basera-snapshot` | `SnapshotStore` (local, S3-compatible) with presigned URLs; no-follow pack, safe unpack |
-| `basera-router` | Pools and their secrets, chunk view, route cache, placement by pool, forwarding, shared kinds, tokens, the chunk-facing API, waking agents on any chunk, the controller, lifecycle events and their delivery, the route feed, the gateway protocol, plugins (OIDC, verify and admission webhooks, `spread`/`pack` placement), pool scaling and its capacity metrics |
+| `basera-router` | Pools and their secrets, chunk view, route cache, placement by pool, forwarding, shared kinds, tokens, the chunk-facing API, waking agents on any chunk, the controller, lifecycle events and their delivery, the route feed, the gateway protocol, plugins (OIDC, verify and admission webhooks, `spread`/`pack` placement, `pack` by default for scaled pools), pool scaling (releasing sleeping agents, waiting briefly for room) and its capacity metrics |
 | `basera-server` | `ClusterTrust`: the router-named principal on chunks, a dedicated pool's tenant pin, 421 for agents a chunk doesn't hold, fencing; restoring from a presigned URL |

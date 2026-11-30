@@ -166,6 +166,13 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     /// Stops placements on an active chunk with no agents, before it is removed; false when it
     /// holds an agent (or isn't active).
     async fn drain_chunk(&self, id: &str) -> Result<bool, StoreError>;
+    /// Chunks whose every agent is suspended with a current, durable snapshot, and how many
+    /// agents each holds: a scale-down can release them.
+    async fn releasable_chunks(&self)
+    -> Result<std::collections::HashMap<String, i64>, StoreError>;
+    /// Drains an active chunk whose agents can all be released, unlinking them so they wake on
+    /// any chunk; false when one holds room, lacks a current snapshot or is busy.
+    async fn drain_chunk_releasing(&self, id: &str) -> Result<bool, StoreError>;
     /// Puts a draining chunk back into service at once (its removal failed).
     async fn undrain(&self, id: &str) -> Result<(), StoreError>;
     /// Draining chunks still renewing after `older_than`: the scaler didn't remove them, so they

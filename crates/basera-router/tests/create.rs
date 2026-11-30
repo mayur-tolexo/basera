@@ -119,7 +119,7 @@ async fn unauthenticated_is_401() {
 #[tokio::test]
 async fn pack_puts_agents_on_one_chunk_until_it_is_full() {
     let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| {
-        c.plugins.placement = basera_router::place::Strategy::Pack;
+        c.plugins.placement = Some(basera_router::place::Strategy::Pack);
     })
     .await
     else {

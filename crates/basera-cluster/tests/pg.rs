@@ -1229,3 +1229,115 @@ async fn renewal_keeps_a_reservation_committed_while_it_waited() {
     r.unwrap();
     assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 1 << 30);
 }
+
+#[tokio::test]
+async fn a_chunk_of_snapshotted_suspended_agents_drains_and_lets_them_go() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    running(&s, "acme", "b", "c1", 1).await;
+    let before = suspended(&s, "acme", "a", 1).await;
+    suspended(&s, "acme", "b", 1).await;
+    assert_eq!(
+        s.releasable_chunks().await.unwrap().get("c1").copied(),
+        Some(2)
+    );
+    assert!(s.drain_chunk_releasing("c1").await.unwrap());
+    let a = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(a.chunk_id, None, "free to wake on any chunk");
+    assert_eq!(a.phase, Phase::Suspended);
+    assert_eq!(
+        a.epoch,
+        before.epoch + 1,
+        "the old chunk's copy is fenced off"
+    );
+    assert_eq!(a.snapshot_ref, before.snapshot_ref);
+    let cs = s.chunks().await.unwrap();
+    assert_eq!(cs[0].state, "draining");
+    assert_eq!(s.chunk_agent_counts().await.unwrap().get("c1"), None);
+    assert!(kinds(&s, "acme").await.contains(&"a:moved".to_string()));
+}
+
+#[tokio::test]
+async fn release_refuses_agents_that_hold_room_or_lack_a_current_snapshot() {
+    let Some(s) = store().await else { return };
+    for c in ["run", "paused", "nosnap", "pending", "stale", "mixed"] {
+        s.renew_chunk(&reg(c, 8), Duration::from_secs(10))
+            .await
+            .unwrap();
+    }
+    running(&s, "acme", "run", "run", 1).await;
+    running(&s, "acme", "paused", "paused", 1).await;
+    s.set_phase("acme", "paused", &[Phase::Running], Phase::Paused, false)
+        .await
+        .unwrap()
+        .unwrap();
+    running(&s, "acme", "nosnap", "nosnap", 1).await;
+    s.set_phase("acme", "nosnap", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap()
+        .unwrap();
+    running(&s, "acme", "pending", "pending", 1).await;
+    let p = s
+        .set_phase("acme", "pending", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap()
+        .unwrap();
+    s.want_snapshot(&fence(&p, 1), &p.pool).await.unwrap();
+    // Its snapshot is from before it last ran: the newer upload hasn't started yet.
+    running(&s, "acme", "stale", "stale", 1).await;
+    suspended(&s, "acme", "stale", 1).await;
+    assert!(s.reserve_again("acme", "stale").await.unwrap());
+    s.set_phase("acme", "stale", &[Phase::Starting], Phase::Running, false)
+        .await
+        .unwrap()
+        .unwrap();
+    s.set_phase("acme", "stale", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap()
+        .unwrap();
+    running(&s, "acme", "m1", "mixed", 1).await;
+    running(&s, "acme", "m2", "mixed", 1).await;
+    suspended(&s, "acme", "m1", 1).await;
+    let releasable = s.releasable_chunks().await.unwrap();
+    for c in ["run", "paused", "nosnap", "pending", "stale", "mixed"] {
+        assert!(!releasable.contains_key(c), "{c} listed");
+        assert!(!s.drain_chunk_releasing(c).await.unwrap(), "{c} drained");
+    }
+    assert!(
+        s.chunks()
+            .await
+            .unwrap()
+            .iter()
+            .all(|c| c.state == "active")
+    );
+    assert_eq!(
+        s.agent("acme", "stale")
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk_id
+            .as_deref(),
+        Some("stale")
+    );
+}
+
+#[tokio::test]
+async fn a_wake_between_selection_and_drain_wins() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    suspended(&s, "acme", "a", 1).await;
+    assert!(s.releasable_chunks().await.unwrap().contains_key("c1"));
+    // The scaler chose c1; the agent wakes where it is before the drain runs.
+    assert!(s.reserve_again("acme", "a").await.unwrap());
+    assert!(!s.drain_chunk_releasing("c1").await.unwrap());
+    let a = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(a.chunk_id.as_deref(), Some("c1"));
+    assert_eq!(a.phase, Phase::Starting);
+    assert_eq!(s.chunks().await.unwrap()[0].state, "active");
+}

@@ -33,6 +33,7 @@ spec:
             - --listen=0.0.0.0:{{ .Values.api.port }}
             - --default-cpu={{ .Values.cluster.defaultCpu }}
             - --default-memory={{ .Values.cluster.defaultMemory }}
+            - --capacity-wait={{ .Values.cluster.router.capacityWait }}
             {{- range .Values.cluster.pools }}
             - --pool={{ . }}
             {{- end }}

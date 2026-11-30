@@ -298,3 +298,287 @@ async fn pool_scaling_is_set_by_platform_admins() {
         "scaler": {"kind": "webhook", "url": "https://x"}});
     assert_eq!(put("admin", bad).await.status(), 400);
 }
+
+fn fixed(pool: &str, n: i32, url: String) -> PoolScaling {
+    PoolScaling {
+        pool: pool.into(),
+        min_chunks: n,
+        max_chunks: n,
+        headroom: 0,
+        scaler: Scaler::Webhook { url },
+    }
+}
+
+#[tokio::test]
+async fn a_scaled_pool_packs_unless_told_otherwise() {
+    let (url, _) = recorder("/scale").await;
+    let Some(h) = common::harness(&[("c1", 8), ("c2", 8), ("c3", 8)]).await else {
+        return;
+    };
+    h.store
+        .put_scaling(&fixed("default", 3, url))
+        .await
+        .unwrap();
+    h.router.refresh_chunks().await.unwrap();
+    let mut on = std::collections::HashSet::new();
+    for i in 0..3 {
+        let name = format!("p{i}");
+        let r = h
+            .put(
+                "acme",
+                &name,
+                json!({"spec": {"state": "Running", "resources": {"memory": "1Gi"}}}),
+            )
+            .await;
+        assert_eq!(r.status(), 201);
+        on.insert(h.where_is("acme", &name).await);
+    }
+    assert_eq!(on.len(), 1, "packed onto one chunk: {on:?}");
+}
+
+#[tokio::test]
+async fn an_explicit_spread_still_spreads_a_scaled_pool() {
+    let (url, _) = recorder("/scale").await;
+    let Some(h) = common::harness_cfg(&[("c1", 8), ("c2", 8), ("c3", 8)], |c| {
+        c.plugins.placement = Some(basera_router::place::Strategy::Spread);
+    })
+    .await
+    else {
+        return;
+    };
+    h.store
+        .put_scaling(&fixed("default", 3, url))
+        .await
+        .unwrap();
+    h.router.refresh_chunks().await.unwrap();
+    for name in ["s0", "s1"] {
+        let r = h
+            .put(
+                "acme",
+                name,
+                json!({"spec": {"state": "Running", "resources": {"memory": "1Gi"}}}),
+            )
+            .await;
+        assert_eq!(r.status(), 201);
+    }
+    assert_ne!(
+        h.where_is("acme", "s0").await,
+        h.where_is("acme", "s1").await
+    );
+}
+
+fn mem(state: &str) -> Value {
+    json!({"spec": {"state": state, "resources": {"memory": "2Gi"}}})
+}
+
+/// Headroom 0 is only allowed with max = min.
+fn scaling(headroom: i32, url: String) -> PoolScaling {
+    PoolScaling {
+        pool: "default".into(),
+        min_chunks: 1,
+        max_chunks: if headroom == 0 { 1 } else { 5 },
+        headroom,
+        scaler: Scaler::Webhook { url },
+    }
+}
+
+/// Placement is deterministic while the pool has no scaling row yet.
+async fn packed(
+    chunks: &[(&str, u64)],
+    tune: impl FnOnce(&mut basera_router::RouterConfig),
+) -> Option<common::Harness> {
+    common::harness_cfg(chunks, |c| {
+        c.plugins.placement = Some(basera_router::place::Strategy::Pack);
+        tune(c);
+    })
+    .await
+}
+
+/// `a` on c1, asleep with a current snapshot; `b` running on c2.
+async fn one_asleep_one_busy(h: &common::Harness) {
+    assert_eq!(h.put("acme", "a", mem("Running")).await.status(), 201);
+    assert_eq!(h.put("acme", "b", mem("Running")).await.status(), 201);
+    assert_eq!(h.where_is("acme", "a").await, "c1");
+    assert_eq!(h.where_is("acme", "b").await, "c2");
+    assert_eq!(h.put("acme", "a", mem("Suspended")).await.status(), 200);
+    common::record(&h.store, "acme", "a", 1).await;
+}
+
+#[tokio::test]
+async fn scale_down_releases_suspended_agents_and_they_wake_elsewhere() {
+    let (url, seen) = recorder("/scale").await;
+    let Some(h) = packed(&[("c1", 2), ("c2", 4)], |_| {}).await else {
+        return;
+    };
+    one_asleep_one_busy(&h).await;
+    h.store.put_scaling(&scaling(0, url)).await.unwrap();
+    wait_for(&seen, |s| !s.is_empty()).await;
+    let (_, _, _, body) = seen.lock().unwrap()[0].clone();
+    assert_eq!(body["remove"], json!(["c1"]));
+    assert_eq!(body["replicas"], 1);
+    let a = h.store.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(a.chunk_id, None, "released");
+    // Its next call wakes it on a chunk with room, from its snapshot.
+    let r = h.call("acme", "a", "exec").await;
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    assert_eq!(h.where_is("acme", "a").await, "c2");
+}
+
+#[tokio::test]
+async fn scale_down_takes_empty_chunks_before_releasing_any() {
+    let (url, seen) = recorder("/scale").await;
+    let Some(h) = packed(&[("c1", 2), ("c2", 4), ("c3", 8)], |_| {}).await else {
+        return;
+    };
+    one_asleep_one_busy(&h).await;
+    // Two spare (c3 empty, c1 releasable), headroom one: only the empty one goes.
+    h.store.put_scaling(&scaling(1, url)).await.unwrap();
+    wait_for(&seen, |s| !s.is_empty()).await;
+    let (_, _, _, body) = seen.lock().unwrap()[0].clone();
+    assert_eq!(body["remove"], json!(["c3"]));
+    assert_eq!(
+        h.store
+            .agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk_id
+            .as_deref(),
+        Some("c1")
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_released_without_a_snapshot_store() {
+    let (url, seen) = recorder("/scale").await;
+    let Some(h) = packed(&[("c1", 2), ("c2", 4)], |c| c.snapshots = None).await else {
+        return;
+    };
+    one_asleep_one_busy(&h).await;
+    h.store.put_scaling(&scaling(0, url)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    assert_eq!(
+        h.store
+            .agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk_id
+            .as_deref(),
+        Some("c1")
+    );
+}
+
+fn growing(max: i32, url: String) -> PoolScaling {
+    PoolScaling {
+        pool: "default".into(),
+        min_chunks: 1,
+        max_chunks: max,
+        headroom: if max == 1 { 0 } else { 1 },
+        scaler: Scaler::Webhook { url },
+    }
+}
+
+/// A chunk joins after `after`, known to the store only: the router must find it itself.
+async fn joins_later(h: &common::Harness, id: &str, gib: u64, after: Duration) -> common::StandIn {
+    tokio::time::sleep(after).await;
+    let s = common::stand_in(id, gib).await;
+    common::register_at(
+        &h.store,
+        id,
+        &s.endpoint,
+        gib as i64,
+        Duration::from_secs(30),
+    )
+    .await;
+    s
+}
+
+#[tokio::test]
+async fn a_create_waits_for_a_growing_pool() {
+    let (url, _) = recorder("/scale").await;
+    let Some(h) = packed(&[("c1", 2)], |c| c.capacity_wait = Duration::from_secs(5)).await else {
+        return;
+    };
+    assert_eq!(h.put("acme", "a", mem("Running")).await.status(), 201);
+    h.store.put_scaling(&growing(3, url)).await.unwrap();
+    h.router.refresh_chunks().await.unwrap();
+    let t = std::time::Instant::now();
+    let (r, _c2) = tokio::join!(
+        h.put("acme", "b", mem("Running")),
+        joins_later(&h, "c2", 4, Duration::from_millis(600))
+    );
+    assert_eq!(r.status(), 201, "{:?}", r.text().await);
+    assert!(t.elapsed() >= Duration::from_millis(600));
+    assert_eq!(h.where_is("acme", "b").await, "c2");
+}
+
+#[tokio::test]
+async fn a_create_gives_up_after_the_wait() {
+    let (url, _) = recorder("/scale").await;
+    let Some(h) = packed(&[("c1", 2)], |c| {
+        c.capacity_wait = Duration::from_millis(700)
+    })
+    .await
+    else {
+        return;
+    };
+    assert_eq!(h.put("acme", "a", mem("Running")).await.status(), 201);
+    h.store.put_scaling(&growing(3, url)).await.unwrap();
+    h.router.refresh_chunks().await.unwrap();
+    let t = std::time::Instant::now();
+    let r = h.put("acme", "b", mem("Running")).await;
+    assert_eq!(r.status(), 507);
+    assert!(
+        t.elapsed() >= Duration::from_millis(700),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn no_wait_when_the_pool_cannot_grow() {
+    let (url, _) = recorder("/scale").await;
+    let Some(h) = packed(&[("c1", 2)], |c| c.capacity_wait = Duration::from_secs(5)).await else {
+        return;
+    };
+    assert_eq!(h.put("acme", "a", mem("Running")).await.status(), 201);
+    // Not scaled at all.
+    let t = std::time::Instant::now();
+    assert_eq!(h.put("acme", "b", mem("Running")).await.status(), 507);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    // Scaled, but already at max.
+    h.store.put_scaling(&growing(1, url)).await.unwrap();
+    h.router.refresh_chunks().await.unwrap();
+    let t = std::time::Instant::now();
+    assert_eq!(h.put("acme", "c", mem("Running")).await.status(), 507);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn a_wake_waits_for_room_too() {
+    let (url, _) = recorder("/scale").await;
+    let Some(h) = packed(&[("c1", 2), ("c2", 2)], |c| {
+        c.capacity_wait = Duration::from_secs(5)
+    })
+    .await
+    else {
+        return;
+    };
+    one_asleep_one_busy(&h).await;
+    // c1 is lost: `a` has no chunk, and the only other one is full.
+    h.lose("c1").await;
+    h.store.put_scaling(&growing(4, url)).await.unwrap();
+    h.router.refresh_chunks().await.unwrap();
+    let (r, _c3) = tokio::join!(
+        h.call("acme", "a", "exec"),
+        joins_later(&h, "c3", 4, Duration::from_millis(600))
+    );
+    assert_eq!(r.status(), 200, "{:?}", r.text().await);
+    assert_eq!(h.where_is("acme", "a").await, "c3");
+}

@@ -301,91 +301,98 @@ async fn create(
         need,
         selector,
     };
-    let list = crate::place::place(
-        r.config().plugins.placement,
-        &placement,
-        &r.chunks(),
-        chrono::Utc::now(),
-        &mut |n| next(&mut rng) % n,
-    );
-    for chunk_id in list {
-        let Some(chunk) = r.chunk(&chunk_id) else {
-            continue;
-        };
-        agent.pool = chunk.pool.clone();
-        match r.store().place(&agent, &chunk_id).await {
-            Err(e) => return store_error(e),
-            Ok(Placed::NoRoom) => continue,
-            Ok(Placed::Exists(_)) => {
-                // Another router created it first, or it was suspended off a lost chunk: this
-                // request is an update of that agent.
-                return update(r, p, name, v, need, headers).await;
-            }
-            Ok(Placed::Created(row)) => {
-                r.add_pending(&chunk_id, need);
-                let resp = match forward::send(
-                    r,
-                    (&chunk).into(),
-                    p,
-                    Method::PUT,
-                    path,
-                    headers,
-                    reqwest::Body::from(
-                        serde_json::to_vec(&crate::wake::with_placement(v, &row))
-                            .unwrap_or_default(),
-                    ),
-                )
-                .await
-                {
-                    Ok(resp) => resp,
-                    Err(e) if e.is_connect() => {
-                        let _ = r.store().delete_agent(&p.tenant, name).await;
-                        tracing::warn!(chunk = %chunk_id, error = %e, "chunk unreachable on create");
+    // A scaled pool below its max is growing: wait a little for its next chunk.
+    let deadline = std::time::Instant::now() + r.config().capacity_wait;
+    loop {
+        let list = crate::place::place(
+            &|p: &str| r.strategy_for(p),
+            &placement,
+            &r.chunks(),
+            chrono::Utc::now(),
+            &mut |n| next(&mut rng) % n,
+        );
+        for chunk_id in list {
+            let Some(chunk) = r.chunk(&chunk_id) else {
+                continue;
+            };
+            agent.pool = chunk.pool.clone();
+            match r.store().place(&agent, &chunk_id).await {
+                Err(e) => return store_error(e),
+                Ok(Placed::NoRoom) => continue,
+                Ok(Placed::Exists(_)) => {
+                    // Another router created it first, or it was suspended off a lost chunk: this
+                    // request is an update of that agent.
+                    return update(r, p, name, v, need, headers).await;
+                }
+                Ok(Placed::Created(row)) => {
+                    r.add_pending(&chunk_id, need);
+                    let resp = match forward::send(
+                        r,
+                        (&chunk).into(),
+                        p,
+                        Method::PUT,
+                        path,
+                        headers,
+                        reqwest::Body::from(
+                            serde_json::to_vec(&crate::wake::with_placement(v, &row))
+                                .unwrap_or_default(),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(resp) => resp,
+                        Err(e) if e.is_connect() => {
+                            let _ = r.store().delete_agent(&p.tenant, name).await;
+                            tracing::warn!(chunk = %chunk_id, error = %e, "chunk unreachable on create");
+                            continue;
+                        }
+                        Err(e) => {
+                            // The chunk may have the agent: keep the row so a retry updates it there.
+                            tracing::warn!(chunk = %chunk_id, error = %e, "create outcome unknown");
+                            let mut resp = error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "outcome_unknown",
+                                format!("agent {name} may have been created; retry the request"),
+                            );
+                            resp.headers_mut()
+                                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                            return resp;
+                        }
+                    };
+                    let status = resp.status();
+                    if status.is_success() {
+                        let to = phase_after(v);
+                        let release = to == Phase::Suspended;
+                        if let Err(e) = r
+                            .store()
+                            .set_phase(&p.tenant, name, &[Phase::Starting], to, release)
+                            .await
+                        {
+                            tracing::warn!(error = %e, "could not record the new agent's phase");
+                        }
+                        r.remember(
+                            &p.tenant,
+                            name,
+                            AgentRoute {
+                                chunk_id: chunk_id.clone(),
+                                pool: chunk.pool.clone(),
+                                endpoint: chunk.endpoint.clone(),
+                                phase: to,
+                                epoch: row.epoch,
+                            },
+                        );
+                        return with_status(resp, StatusCode::CREATED);
+                    }
+                    let _ = r.store().delete_agent(&p.tenant, name).await;
+                    if status == StatusCode::INSUFFICIENT_STORAGE {
                         continue;
                     }
-                    Err(e) => {
-                        // The chunk may have the agent: keep the row so a retry updates it there.
-                        tracing::warn!(chunk = %chunk_id, error = %e, "create outcome unknown");
-                        let mut resp = error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "outcome_unknown",
-                            format!("agent {name} may have been created; retry the request"),
-                        );
-                        resp.headers_mut()
-                            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-                        return resp;
-                    }
-                };
-                let status = resp.status();
-                if status.is_success() {
-                    let to = phase_after(v);
-                    let release = to == Phase::Suspended;
-                    if let Err(e) = r
-                        .store()
-                        .set_phase(&p.tenant, name, &[Phase::Starting], to, release)
-                        .await
-                    {
-                        tracing::warn!(error = %e, "could not record the new agent's phase");
-                    }
-                    r.remember(
-                        &p.tenant,
-                        name,
-                        AgentRoute {
-                            chunk_id: chunk_id.clone(),
-                            pool: chunk.pool.clone(),
-                            endpoint: chunk.endpoint.clone(),
-                            phase: to,
-                            epoch: row.epoch,
-                        },
-                    );
-                    return with_status(resp, StatusCode::CREATED);
+                    return resp;
                 }
-                let _ = r.store().delete_agent(&p.tenant, name).await;
-                if status == StatusCode::INSUFFICIENT_STORAGE {
-                    continue;
-                }
-                return resp;
             }
+        }
+        if !r.may_grow(&placement.pools) || !r.wait_for_room(deadline).await {
+            break;
         }
     }
     error(
