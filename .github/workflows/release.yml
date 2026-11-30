@@ -5,11 +5,17 @@ name: release
 #   - the binaries (tarballs), install.sh and the Grafana dashboard, as a GitHub release;
 #   - multi-arch images on ghcr.io: VERSION and latest (Light), VERSION-gvisor and gvisor;
 #   - the Helm chart, attached to the release and as an OCI chart on ghcr.io/<owner>/charts.
-# A manual run builds and tests everything without publishing.
+# A manual run builds and tests everything without publishing, or, with push_dev, also pushes
+# the images as dev-<sha> and dev (and -gvisor) for trying a branch on a cluster.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      push_dev:
+        description: Also push the images to ghcr.io as dev-<sha> and dev
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -68,7 +74,7 @@ jobs:
       - run: chmod +x dist/bin/*/*
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: startsWith(github.ref, 'refs/tags/v') || inputs.push_dev
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -81,7 +87,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "tags=$image:${GITHUB_REF_NAME#v}$suffix,$image:$latest" >>"$GITHUB_OUTPUT"
           else
-            echo "tags=$image:dev$suffix" >>"$GITHUB_OUTPUT"
+            echo "tags=$image:dev-${GITHUB_SHA::7}$suffix,$image:dev$suffix" >>"$GITHUB_OUTPUT"
           fi
       - uses: docker/build-push-action@v7
         with:
@@ -91,7 +97,7 @@ jobs:
             BIN_STAGE=prebuilt
             GVISOR=${{ matrix.variant == 'gvisor' }}
           tags: ${{ steps.tags.outputs.tags }}
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          push: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.push_dev }}
 
   chart:
     runs-on: ubuntu-24.04

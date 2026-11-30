@@ -36,8 +36,14 @@ async fn stale_route_is_repaired_once() {
 
 #[tokio::test]
 async fn dead_chunk_gets_nothing_new_and_fails_fast() {
-    let Some(h) =
-        common::harness_with_ttl(&[("c1", 8), ("c2", 8)], Duration::from_millis(500)).await
+    // Keep the controller out: losing the chunk would fail the agent (409), not 503.
+    let Some(h) = common::harness_full(
+        &[("c1", 8, "default"), ("c2", 8, "default")],
+        &[],
+        Duration::from_millis(500),
+        |c| c.lost_after = Duration::from_secs(60),
+    )
+    .await
     else {
         return;
     };
