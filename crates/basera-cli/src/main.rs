@@ -18,26 +18,97 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Write;
 use std::path::PathBuf;
 
+/// The top-level help, grouped by what you want to do. `grouped_help_lists_every_command` keeps
+/// it in step with the commands below.
+const HELP_TEMPLATE: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+Getting started:
+  up             Start a local daemon (state in ~/.basera)
+  doctor         Check what this host supports
+
+Run code in an agent:
+  exec           Run a command and stream its output
+  run            Copy a local script in and run it (python, node, bash, perl, C, ...)
+  python         Run Python in the agent's persistent interpreter
+  start          Start a background process
+  ps             List background processes
+  logs           Show a background process's output
+  kill           Signal a background process
+  cp             Copy files in or out of an agent
+  tool           Call any agent tool with JSON input
+
+Manage agents:
+  new            Create an agent
+  ls             List agents and their phases
+  status         Show one agent: phase, class, resources, recent events
+  suspend        Suspend an agent (files kept; memory too on gVisor)
+  resume         Resume an agent and wait until it answers
+  rm             Delete agents
+  events         Show an agent's journal: everything it did
+
+Any resource (YAML, like kubectl):
+  apply          Create or update objects from a YAML file
+  get            List or show objects of any kind
+  delete         Delete one object
+  api-resources  List the kinds the daemon serves
+
+Integrations:
+  mcp            Serve an agent's tools over MCP (Claude Code, Cursor, ...)
+
+Operate:
+  token          Create, list and revoke API tokens
+  metrics        Print the daemon's Prometheus metrics
+  bench          Measure this host end to end
+
+Cluster mode:
+  router         Run a cluster router
+  pool-secret    Print a pool's secret for its chunks
+
+Run `basera <command> --help` for a command's options and examples.
+
+Options:
+{options}{after-help}";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "basera",
     version,
     about = "Run AI agents in isolated, suspendable sandboxes",
-    after_help = "Start here:\n  basera up                          start a local daemon\n  basera exec demo -- uname -a       run a command in agent \"demo\" (created on first use)\n  claude mcp add basera -- basera mcp    give Claude Code a sandbox"
+    help_template = HELP_TEMPLATE,
+    after_help = "Start here:
+  basera up                                    start a local daemon
+  basera exec demo -- python3 -c 'print(42)'   run a command in agent \"demo\" (created on first use)
+  basera run demo analyze.py                   copy a script in and run it
+  basera ls                                    see your agents
+  claude mcp add basera -- basera mcp          give Claude Code a sandbox"
 )]
 struct Cli {
     /// The daemon's control socket. Defaults to /run/basera/basera.sock when it exists,
     /// otherwise ~/.basera/run/basera.sock (where `basera up` listens).
-    #[arg(long, global = true, env = "BASERA_SOCKET")]
+    #[arg(
+        long,
+        global = true,
+        env = "BASERA_SOCKET",
+        help_heading = "Connection"
+    )]
     socket: Option<PathBuf>,
-    /// A remote daemon's API, e.g. https://basera.example.com:7878, instead of the socket.
-    #[arg(long, global = true, env = "BASERA_URL")]
+    /// A remote daemon's or router's API, e.g. https://basera.example.com:7878, instead of the
+    /// socket.
+    #[arg(long, global = true, env = "BASERA_URL", help_heading = "Connection")]
     url: Option<String>,
     /// Bearer token for --url (from `basera token create`).
-    #[arg(long, global = true, env = "BASERA_TOKEN", hide_env_values = true)]
+    #[arg(
+        long,
+        global = true,
+        env = "BASERA_TOKEN",
+        hide_env_values = true,
+        help_heading = "Connection"
+    )]
     token: Option<String>,
     /// Extra CA certificate (PEM) to trust for --url, e.g. a self-signed daemon certificate.
-    #[arg(long, global = true, env = "BASERA_CA")]
+    #[arg(long, global = true, env = "BASERA_CA", help_heading = "Connection")]
     ca: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -53,6 +124,15 @@ pub enum Output {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Start a local daemon in the foreground with per-user defaults (state in ~/.basera).
+    #[command(
+        long_about = "Start a local daemon in the foreground with per-user defaults: state in \
+~/.basera, the API on ~/.basera/run/basera.sock, Light sandboxes owned by your user. Leave it \
+running and use the other commands from another terminal.",
+        after_help = "Examples:
+  basera up
+  basera up --tenant alice
+  basera up --allow-without-cgroup     # no cgroup delegation: run Light agents without limits"
+    )]
     Up {
         /// Tenant that owns this machine's agents; defaults to your user name.
         #[arg(long)]
@@ -62,23 +142,45 @@ pub enum Command {
         allow_without_cgroup: bool,
     },
     /// Run a cluster router: places agents on chunks and forwards their calls.
+    #[command(after_help = "Examples:
+  basera router --store-dsn-file /etc/basera/dsn --cluster-secret-file /etc/basera/key
+  basera router --store-dsn-file dsn --cluster-secret-file key --pool shared:default \\
+      --pool-scale 'default=kubernetes:basera/basera-chunk,min=1,max=10,headroom=1'
+
+The Helm chart (mode=cluster) runs this for you; see docs/INSTALL.md.")]
     Router(Box<RouterArgs>),
     /// Print a pool's secret, derived from the router key: give it to that pool's chunks.
+    #[command(after_help = "Example:
+  basera pool-secret org-a --cluster-secret-file router.key > org-a.secret")]
     PoolSecret {
         /// File holding the router key (the routers' `--cluster-secret-file`).
         #[arg(long, env = "BASERA_ROUTER_CLUSTER_SECRET_FILE")]
         cluster_secret_file: PathBuf,
+        /// The pool's id.
         pool: String,
     },
     /// Report what this host supports: kernel, Landlock ABI, seccomp, cgroups, namespaces, runsc, KVM.
+    #[command(after_help = "Examples:
+  basera doctor
+  basera doctor --json")]
     Doctor {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Run a program in an agent and stream its output; exits with the program's exit code.
-    /// The agent is created from the `default` class if it does not exist.
+    /// Run a command in an agent and stream its output; exits with the command's exit code.
+    #[command(
+        long_about = "Run a command in an agent and stream its output; `basera` exits with the \
+command's exit code. Any program the sandbox has works: python3, node, bash, gcc, git, ... The \
+agent is created from the `default` class if it does not exist. Put the command after `--`.",
+        after_help = "Examples:
+  basera exec demo -- python3 -c 'print(6 * 7)'
+  basera exec demo -- node -e 'console.log(process.version)'
+  basera exec demo -w src -e DEBUG=1 -- make test
+  basera exec demo --timeout 10 -- sh -c 'echo $HOSTNAME; ls -la'"
+    )]
     Exec {
+        /// The agent; created from the `default` class on first use.
         agent: String,
         /// Extra environment, KEY=VALUE (repeatable).
         #[arg(short, long = "env")]
@@ -86,69 +188,235 @@ pub enum Command {
         /// Working directory, relative to /workspace or absolute inside it.
         #[arg(short = 'w', long)]
         cwd: Option<String>,
-        /// Kill the program after this many seconds.
+        /// Kill the command after this many seconds.
         #[arg(long, default_value_t = 300)]
         timeout: u64,
-        /// The program and its arguments.
+        /// The program and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Run Python in an agent's persistent interpreter: `-c CODE`, a file, or stdin.
-    Python {
+    /// Copy a local script into an agent and run it, picking the interpreter from its extension.
+    #[command(
+        long_about = "Copy a local file into the agent's /workspace and run it, picking the \
+interpreter from its extension:
+
+  .py python3   .js .mjs .cjs node   .ts node (needs Node 22.6+)   .sh bash
+  .pl perl      .rb ruby   .php php   .go go run   .lua lua   .c cc   .cpp c++
+
+The official image has python3, node 20, bash, perl and gcc/g++. Other languages need an image \
+or host that has them (see `spec.image`), or name the program with --with. Arguments after `--` \
+go to the script; `basera` exits with its exit code.",
+        after_help = "Examples:
+  basera run demo analyze.py
+  basera run demo build.sh -- --release
+  basera run demo server.js -e PORT=8000
+  basera run demo job --with 'python3 -u'"
+    )]
+    Run {
+        /// The agent; created from the `default` class on first use.
         agent: String,
-        #[arg(short = 'c')]
+        /// The local file to copy in and run.
+        file: PathBuf,
+        /// Program to run the file with, instead of choosing by extension (e.g. `python3 -u`).
+        #[arg(long = "with", value_name = "PROGRAM")]
+        with: Option<String>,
+        /// Extra environment, KEY=VALUE (repeatable).
+        #[arg(short, long = "env")]
+        env: Vec<String>,
+        /// Kill the script after this many seconds.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// Arguments for the script, after `--`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Run Python in the agent's persistent interpreter; variables and imports survive between calls.
+    #[command(
+        long_about = "Run Python in the agent's persistent interpreter: variables, imports and \
+open files survive between calls, like a notebook. Give the code with -c, as a file, or on stdin. \
+Use --context for separate sessions in one agent. Other languages run through `basera exec` or \
+`basera run`.",
+        after_help = "Examples:
+  basera python demo -c 'import pandas as pd; df = pd.DataFrame({\"x\": [1, 2, 3]})'
+  basera python demo -c 'df.x.sum()'          # 6: df is still there
+  basera python demo notebook_cell.py
+  echo 'print(1 + 1)' | basera python demo
+  basera python demo --context scratch -c 'x = 1'"
+    )]
+    Python {
+        /// The agent; created from the `default` class on first use.
+        agent: String,
+        /// Code to run.
+        #[arg(short = 'c', value_name = "CODE")]
         code: Option<String>,
+        /// A local Python file to run (stdin when neither -c nor a file is given).
         file: Option<PathBuf>,
         /// Interpreter context; each keeps its own variables.
         #[arg(long, default_value = "default")]
         context: String,
     },
-    /// Copy files between this machine and an agent: `basera cp app.py demo:app.py` or
-    /// `basera cp demo:out/report.csv .`
-    Cp { source: String, destination: String },
+    /// Copy a file between this machine and an agent's /workspace.
+    #[command(after_help = "Examples:
+  basera cp app.py demo:app.py          # into the agent
+  basera cp data.csv demo:inputs/       # into a directory, keeping the name
+  basera cp demo:out/report.csv .       # out of the agent")]
+    Cp {
+        /// Where to copy from: a local path, or AGENT:PATH.
+        source: String,
+        /// Where to copy to: a local path, or AGENT:PATH.
+        destination: String,
+    },
     /// List an agent's background processes.
-    Ps { agent: String },
-    /// Start a background process in an agent.
-    Start {
+    #[command(after_help = "Example:
+  basera ps demo")]
+    Ps {
+        /// The agent.
         agent: String,
+    },
+    /// Start a background process in an agent and print its id.
+    #[command(after_help = "Examples:
+  basera start demo -- python3 -m http.server 8000
+  basera start demo -- sh -c 'while true; do date; sleep 5; done'")]
+    Start {
+        /// The agent; created from the `default` class on first use.
+        agent: String,
+        /// The program and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
     /// Show a background process's output.
+    #[command(after_help = "Examples:
+  basera logs demo p-1
+  basera logs demo p-1 -f       # keep following until it exits")]
     Logs {
+        /// The agent.
         agent: String,
+        /// The process id, from `basera start` or `basera ps`.
         process: String,
+        /// Keep following the output until the process exits.
         #[arg(short, long)]
         follow: bool,
     },
     /// Signal a background process (TERM by default).
+    #[command(after_help = "Examples:
+  basera kill demo p-1
+  basera kill demo p-1 -s 9")]
     Kill {
+        /// The agent.
         agent: String,
+        /// The process id, from `basera start` or `basera ps`.
         process: String,
+        /// Signal number.
         #[arg(short, long, default_value_t = 15)]
         signal: i32,
     },
-    /// Call any agent tool with JSON input, e.g. `basera tool demo fs_list '{"recursive":true}'`.
+    /// Call any agent tool with JSON input and print its JSON output.
+    #[command(
+        long_about = "Call any agent tool with JSON input and print its JSON output. The 14 tools: \
+exec, fs_read, fs_write, fs_list, fs_stat, fs_exists, fs_remove, fs_move, process_start, \
+process_get, process_list, process_logs, process_kill, interpreter_run.",
+        after_help = "Examples:
+  basera tool demo fs_list '{\"recursive\": true}'
+  basera tool demo fs_stat '{\"path\": \"app.py\"}'
+  basera tool demo exec '{\"program\": \"uname\", \"args\": [\"-a\"]}'"
+    )]
     Tool {
+        /// The agent; created from the `default` class on first use.
         agent: String,
+        /// The tool's name.
         tool: String,
+        /// The tool's input as JSON.
         #[arg(default_value = "{}")]
         input: String,
     },
-    /// Create an agent.
+    /// Create an agent (commands that run code also create one on first use).
+    #[command(after_help = "Examples:
+  basera new demo
+  basera new researcher --class gvisor-default
+
+For a policy, resources or an image, write an Agent in YAML and `basera apply -f` it.")]
     New {
+        /// The agent's name.
         agent: String,
+        /// The AgentClass to create it from.
         #[arg(long, default_value = "default")]
         class: String,
     },
-    /// Serve the agent tools over MCP on stdin/stdout, for Claude Code, Cursor and other clients.
+    /// List agents: name, phase, class and age.
+    #[command(
+        visible_alias = "agents",
+        after_help = "Examples:
+  basera ls
+  basera ls -o json"
+    )]
+    Ls {
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = Output::Table)]
+        output: Output,
+    },
+    /// Show one agent: phase, class, resources, timers and its latest journal entries.
+    #[command(after_help = "Examples:
+  basera status demo
+  basera status demo -o yaml")]
+    Status {
+        /// The agent.
+        agent: String,
+        /// Output format; json and yaml print the whole object.
+        #[arg(short, long, value_enum, default_value_t = Output::Table)]
+        output: Output,
+    },
+    /// Suspend an agent: its processes stop and its files stay (memory too, on gVisor).
+    #[command(
+        long_about = "Suspend an agent: set its desired state to Suspended. Its processes stop \
+and its files stay; on gVisor its memory is checkpointed too. Calls are refused until \
+`basera resume`. Idle agents also suspend on their own after `suspendAfter`.",
+        after_help = "Examples:
+  basera suspend demo
+  basera suspend demo --no-wait"
+    )]
+    Suspend {
+        /// The agent.
+        agent: String,
+        /// Return as soon as the change is accepted instead of waiting for Suspended.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Resume an agent and wait until it answers.
+    #[command(after_help = "Examples:
+  basera resume demo")]
+    Resume {
+        /// The agent.
+        agent: String,
+    },
+    /// Delete agents and their workspaces.
+    #[command(after_help = "Examples:
+  basera rm demo
+  basera rm job-1 job-2 job-3")]
+    Rm {
+        /// The agents to delete.
+        #[arg(required = true)]
+        agents: Vec<String>,
+    },
+    /// Serve an agent's tools over MCP on stdin/stdout, for Claude Code, Cursor and other clients.
+    #[command(after_help = "Examples:
+  claude mcp add basera -- basera mcp --agent my-project
+  claude mcp add basera -- docker exec -i basera basera mcp --agent my-project")]
     Mcp {
         /// Agent the tools act on; created from the `default` class if missing.
         #[arg(long, default_value = "agent")]
         agent: String,
     },
     /// Measure this host end to end: cold start, exec, file tools, interpreter, resume,
-    /// throughput and density. Run it on the daemon's host; it creates and deletes bench-* agents.
+    /// throughput and density.
+    #[command(
+        long_about = "Measure this host end to end: cold start, exec, file tools, interpreter, \
+resume, throughput and density. Run it on the daemon's host; it creates and deletes bench-* \
+agents and takes about 30 seconds.",
+        after_help = "Examples:
+  basera bench
+  basera bench --runtime gvisor
+  basera bench --json > bench.json"
+    )]
     Bench {
         /// RuntimeClass to measure: light, or gvisor (needs a root daemon with runsc).
         #[arg(long, default_value = "light")]
@@ -165,37 +433,72 @@ pub enum Command {
         /// Seconds the throughput measurement runs.
         #[arg(long, default_value_t = 5)]
         seconds: u64,
+        /// Print the results as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Manage API tokens for remote callers (platform admins).
+    /// Create, list and revoke API tokens for remote callers (platform admins).
+    #[command(after_help = "Examples:
+  basera token create ci --tenant acme --ttl 30d
+  basera token list
+  basera token revoke tok_123")]
     Token {
         #[command(subcommand)]
         action: TokenAction,
     },
     /// Print the daemon's Prometheus metrics (the same text `GET /metrics` serves).
+    #[command(after_help = "Examples:
+  basera metrics
+  basera metrics tool_call")]
     Metrics {
         /// Only lines whose metric name contains this text.
         filter: Option<String>,
     },
     /// List the kinds the daemon serves.
+    #[command(after_help = "Example:
+  basera api-resources")]
     ApiResources,
     /// Create or update objects from a YAML file (`-` for stdin); documents are separated by `---`.
+    #[command(after_help = "Examples:
+  basera apply -f researcher.yaml
+  cat agents.yaml | basera apply -f -")]
     Apply {
+        /// The YAML file, or `-` for stdin.
         #[arg(short, long)]
         filename: PathBuf,
     },
-    /// Show objects of a kind (plural, kind, or plural.group).
+    /// List or show objects of any kind (plural, kind, or plural.group).
+    #[command(after_help = "Examples:
+  basera get agents
+  basera get agentclasses default -o yaml
+  basera get notebooks.example.com")]
     Get {
+        /// The kind: plural, kind, or plural.group.
         resource: String,
+        /// One object's name; every object when omitted.
         name: Option<String>,
+        /// Output format.
         #[arg(short, long, value_enum, default_value_t = Output::Table)]
         output: Output,
     },
-    /// Delete one object.
-    Delete { resource: String, name: String },
-    /// Show an object's journal. Defaults to agents.
+    /// Delete one object of any kind.
+    #[command(after_help = "Examples:
+  basera delete agentclass old-class
+  basera delete policy strict")]
+    Delete {
+        /// The kind: plural, kind, or plural.group.
+        resource: String,
+        /// The object's name.
+        name: String,
+    },
+    /// Show an object's journal: every tool call, file write, process and denial. Defaults to agents.
+    #[command(after_help = "Examples:
+  basera events demo
+  basera events demo -f                 # keep streaming
+  basera events demo --since 120
+  basera events default --resource agentclasses")]
     Events {
+        /// The object's name.
         name: String,
         /// Kind of the object, if not an agent.
         #[arg(long, default_value = "agents")]
@@ -230,17 +533,22 @@ pub struct RouterArgs {
     /// The directory of a `local` snapshot store.
     #[arg(long, env = "BASERA_ROUTER_SNAPSHOTS_DIR")]
     pub snapshots_dir: Option<PathBuf>,
+    /// The S3-compatible endpoint, e.g. https://s3.us-east-1.amazonaws.com.
     #[arg(long, env = "BASERA_ROUTER_S3_ENDPOINT")]
     pub s3_endpoint: Option<String>,
+    /// The bucket's region.
     #[arg(long, default_value = "us-east-1", env = "BASERA_ROUTER_S3_REGION")]
     pub s3_region: String,
+    /// The bucket snapshots go to.
     #[arg(long, env = "BASERA_ROUTER_S3_BUCKET")]
     pub s3_bucket: Option<String>,
+    /// A key prefix inside the bucket.
     #[arg(long, default_value = "", env = "BASERA_ROUTER_S3_PREFIX")]
     pub s3_prefix: String,
     /// `access_key = ...` and `secret_key = ...` lines.
     #[arg(long, env = "BASERA_ROUTER_S3_CREDENTIALS_FILE")]
     pub s3_credentials_file: Option<PathBuf>,
+    /// Address the bucket as a path (MinIO and most self-hosted stores) instead of a host.
     #[arg(long, env = "BASERA_ROUTER_S3_PATH_STYLE")]
     pub s3_path_style: bool,
     /// Where lifecycle events go, as `<name>=<url>`: POSTed in order, at least once. The name
@@ -292,9 +600,10 @@ pub struct RouterArgs {
     /// Seconds between reads of the chunk list.
     #[arg(long, default_value_t = 2)]
     pub refresh: u64,
-    /// What an agent without resources is placed as.
+    /// What an agent without resources is placed as (CPU).
     #[arg(long, default_value = "250m")]
     pub default_cpu: String,
+    /// What an agent without resources is placed as (memory).
     #[arg(long, default_value = "256Mi")]
     pub default_memory: String,
     /// A token to register as a platform admin, as `api.admin_token_file` does on a daemon.
@@ -316,6 +625,7 @@ pub struct RouterArgs {
 pub enum TokenAction {
     /// Create a token; it is printed once and never shown again.
     Create {
+        /// A name to recognise the token by.
         name: String,
         /// Tenant the token acts as.
         #[arg(long)]
@@ -327,8 +637,11 @@ pub enum TokenAction {
         #[arg(long)]
         ttl: Option<String>,
     },
+    /// List tokens (never the secrets).
     List,
+    /// Revoke a token by id.
     Revoke {
+        /// The token's id, from `basera token list`.
         id: String,
     },
 }
@@ -439,6 +752,23 @@ async fn dispatch(
         } => agent::kill(&client, &agent, &process, signal)
             .await
             .map(|_| 0),
+        Command::Run {
+            agent,
+            file,
+            with,
+            env,
+            timeout,
+            args,
+        } => agent::run(&client, &agent, &file, with.as_deref(), env, timeout, args).await,
+        Command::Ls { output } => agent::ls(&client, output).await.map(|_| 0),
+        Command::Status { agent, output } => {
+            agent::status(&client, &agent, output).await.map(|_| 0)
+        }
+        Command::Suspend { agent, no_wait } => {
+            agent::suspend(&client, &agent, !no_wait).await.map(|_| 0)
+        }
+        Command::Resume { agent } => agent::resume(&client, &agent).await.map(|_| 0),
+        Command::Rm { agents } => agent::rm(&client, &agents).await.map(|_| 0),
         Command::Tool { agent, tool, input } => {
             agent::tool(&client, &agent, &tool, &input).await.map(|_| 0)
         }
@@ -528,6 +858,61 @@ mod tests {
             s.lines()
                 .any(|l| l.starts_with("landlock") && l.contains("ok") && l.ends_with("ABI 7"))
         );
+    }
+
+    /// Commands named in the grouped help: the first word of each indented line between the
+    /// usage and the closing hint.
+    fn grouped_commands() -> Vec<String> {
+        let body = HELP_TEMPLATE
+            .split("{usage}")
+            .nth(1)
+            .and_then(|s| s.split("Run `basera <command> --help`").next())
+            .unwrap();
+        body.lines()
+            .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+            .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+            .collect()
+    }
+
+    #[test]
+    fn grouped_help_lists_every_command() {
+        use clap::CommandFactory;
+        let listed = grouped_commands();
+        let real: Vec<String> = Cli::command()
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+            .map(|c| c.get_name().to_owned())
+            .collect();
+        for name in &real {
+            let n = listed.iter().filter(|l| *l == name).count();
+            assert_eq!(n, 1, "`{name}` listed {n} times in the grouped help");
+        }
+        for name in &listed {
+            assert!(
+                real.contains(name),
+                "grouped help names `{name}`, which is not a command"
+            );
+        }
+    }
+
+    #[test]
+    fn every_argument_is_described() {
+        use clap::CommandFactory;
+        fn walk(c: &clap::Command, path: &str) {
+            for a in c.get_arguments() {
+                let id = a.get_id().as_str();
+                if id == "help" || id == "version" {
+                    continue;
+                }
+                assert!(a.get_help().is_some(), "{path} {id} has no description");
+            }
+            for s in c.get_subcommands() {
+                if s.get_name() != "help" {
+                    walk(s, &format!("{path} {}", s.get_name()));
+                }
+            }
+        }
+        walk(&Cli::command(), "basera");
     }
 
     #[test]

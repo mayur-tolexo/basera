@@ -318,9 +318,346 @@ pub async fn tool(client: &Client, agent: &str, tool: &str, input: &str) -> Resu
     Ok(())
 }
 
+const RUN_EXTENSIONS: &str = ".py .js .mjs .cjs .ts .sh .pl .rb .php .go .lua .c .cpp";
+
+/// The command that runs `file` (a path in the workspace) with `args`: `--with` when given,
+/// otherwise an interpreter chosen by the file's extension.
+fn command_for(file: &str, with: Option<&str>, args: &[String]) -> Result<Vec<String>> {
+    let mut cmd: Vec<String> = match with {
+        Some(w) => {
+            let prefix: Vec<String> = w.split_whitespace().map(str::to_owned).collect();
+            if prefix.is_empty() {
+                bail!("--with needs a program, e.g. --with python3");
+            }
+            prefix
+        }
+        None => {
+            let ext = Path::new(file)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            // Compiled languages build next to the source; `$0` is the file, `$@` its arguments.
+            let compile = |cc: &str| {
+                vec![
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    format!(r#"{cc} -O2 -o "$0.bin" "$0" && exec "./$0.bin" "$@""#),
+                ]
+            };
+            let prog: &[&str] = match ext.as_str() {
+                "py" => &["python3"],
+                "js" | "mjs" | "cjs" => &["node"],
+                "ts" | "mts" => &["node", "--experimental-strip-types"],
+                "sh" | "bash" => &["bash"],
+                "pl" => &["perl"],
+                "rb" => &["ruby"],
+                "php" => &["php"],
+                "lua" => &["lua"],
+                "go" => &["go", "run"],
+                "c" => return Ok([compile("cc"), vec![file.to_owned()], args.to_vec()].concat()),
+                "cpp" | "cc" | "cxx" => {
+                    return Ok([compile("c++"), vec![file.to_owned()], args.to_vec()].concat());
+                }
+                _ => bail!(
+                    "no interpreter for {file:?}: name one with --with (e.g. --with python3), or use \
+                     one of {RUN_EXTENSIONS}"
+                ),
+            };
+            prog.iter().map(|p| p.to_string()).collect()
+        }
+    };
+    cmd.push(file.to_owned());
+    cmd.extend(args.iter().cloned());
+    Ok(cmd)
+}
+
+async fn upload(client: &Client, agent: &str, local: &Path, remote: &str) -> Result<()> {
+    let data = std::fs::read(local).with_context(|| format!("read {}", local.display()))?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    call(
+        client,
+        agent,
+        "fs_write",
+        &json!({"path": remote, "content": b64.encode(&data), "encoding": "base64"}),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn run(
+    client: &Client,
+    agent: &str,
+    file: &Path,
+    with: Option<&str>,
+    env: Vec<String>,
+    timeout: u64,
+    args: Vec<String>,
+) -> Result<i32> {
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("{} is not a file name", file.display()))?
+        .to_owned();
+    // Check the interpreter before copying anything in.
+    let command = command_for(&name, with, &args)?;
+    ensure(client, agent).await?;
+    upload(client, agent, file, &name).await?;
+    exec(client, agent, env, None, timeout, command).await
+}
+
+/// How long ago `at` (RFC 3339) was, the way kubectl prints ages.
+fn age(at: String, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Ok(t) = chrono::DateTime::parse_from_rfc3339(&at) else {
+        return "-".into();
+    };
+    let s = (now - t.with_timezone(&chrono::Utc)).num_seconds().max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h{}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d{}h", s / 86400, s % 86400 / 3600),
+    }
+}
+
+fn print_doc(v: &Value, output: crate::Output) -> Result<()> {
+    match output {
+        crate::Output::Yaml => print!("{}", yaml_serde::to_string(v)?),
+        _ => println!("{}", serde_json::to_string_pretty(v)?),
+    }
+    Ok(())
+}
+
+pub async fn ls(client: &Client, output: crate::Output) -> Result<()> {
+    let items = crate::commands::all_pages(client, |t| match t {
+        Some(t) => format!("{AGENTS}?continue={t}"),
+        None => AGENTS.to_owned(),
+    })
+    .await?;
+    if !matches!(output, crate::Output::Table) {
+        return print_doc(&Value::Array(items), output);
+    }
+    if items.is_empty() {
+        println!("no agents yet: `basera exec demo -- echo hi` creates one");
+        return Ok(());
+    }
+    let now = chrono::Utc::now();
+    println!(
+        "{:<32} {:<11} {:<10} {:<16} AGE",
+        "NAME", "PHASE", "STATE", "CLASS"
+    );
+    for a in &items {
+        println!(
+            "{:<32} {:<11} {:<10} {:<16} {}",
+            a["metadata"]["name"].as_str().unwrap_or("?"),
+            a["status"]["phase"].as_str().unwrap_or("-"),
+            a["spec"]["state"].as_str().unwrap_or("Running"),
+            a["spec"]["class"].as_str().unwrap_or("-"),
+            age(
+                a["metadata"]["createdAt"].as_str().unwrap_or("").to_owned(),
+                now
+            )
+        );
+    }
+    Ok(())
+}
+
+pub async fn status(client: &Client, agent: &str, output: crate::Output) -> Result<()> {
+    let (_, a) = client
+        .json(Method::GET, &format!("{AGENTS}/{agent}"), None)
+        .await?;
+    if !matches!(output, crate::Output::Table) {
+        return print_doc(&a, output);
+    }
+    let spec = &a["spec"];
+    let st = &a["status"];
+    let s = |v: &Value| v.as_str().map(str::to_owned);
+    let row = |k: &str, v: Option<String>| {
+        if let Some(v) = v.filter(|v| !v.is_empty()) {
+            println!("{:<14} {v}", format!("{k}:"));
+        }
+    };
+    row("Name", s(&a["metadata"]["name"]));
+    row("Tenant", s(&a["metadata"]["tenant"]));
+    row("Phase", s(&st["phase"]));
+    row("Message", s(&st["message"]));
+    row("State", s(&spec["state"]).or(Some("Running".into())));
+    row("Class", s(&spec["class"]));
+    row("Image", s(&spec["image"]));
+    if let Some(r) = spec["resources"].as_object() {
+        let parts: Vec<String> = r
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{k}={}",
+                    v.as_str().map(str::to_owned).unwrap_or(v.to_string())
+                )
+            })
+            .collect();
+        row("Resources", Some(parts.join(" ")));
+    }
+    row("Idle timeout", s(&spec["idleTimeout"]));
+    row("Suspend after", s(&spec["suspendAfter"]));
+    // Cluster mode names the chunk; a single daemon names the sandbox's worker.
+    row("Chunk", s(&st["chunk"]));
+    row("Worker", s(&st["worker"]));
+    row("Snapshot", s(&st["snapshot"]));
+    row(
+        "Age",
+        s(&a["metadata"]["createdAt"]).map(|t| age(t, chrono::Utc::now())),
+    );
+    let events = crate::commands::all_pages(client, |t| {
+        format!("{AGENTS}/{agent}/events?since={}", t.unwrap_or("0"))
+    })
+    .await
+    .unwrap_or_default();
+    if !events.is_empty() {
+        println!(
+            "\nRecent events ({} in all; `basera events {agent}` for the rest):",
+            events.len()
+        );
+        crate::commands::print_header();
+        for e in events.iter().skip(events.len().saturating_sub(5)) {
+            if let Ok(e) = serde_json::from_value(e.clone()) {
+                crate::commands::print_event(&e);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn set_state(client: &Client, agent: &str, state: &str) -> Result<Value> {
+    let path = format!("{AGENTS}/{agent}");
+    let (_, mut a) = client.json(Method::GET, &path, None).await?;
+    a["spec"]["state"] = json!(state);
+    let (_, a) = client.json(Method::PUT, &path, Some(&a)).await?;
+    Ok(a)
+}
+
+pub async fn suspend(client: &Client, agent: &str, wait: bool) -> Result<()> {
+    let started = std::time::Instant::now();
+    set_state(client, agent, "Suspended").await?;
+    if !wait {
+        println!("agent/{agent} suspending");
+        return Ok(());
+    }
+    let path = format!("{AGENTS}/{agent}");
+    let deadline = started + std::time::Duration::from_secs(120);
+    loop {
+        let (_, a) = client.json(Method::GET, &path, None).await?;
+        let phase = a["status"]["phase"].as_str().unwrap_or("").to_owned();
+        if phase == "Suspended" {
+            println!(
+                "agent/{agent} suspended in {} ms",
+                started.elapsed().as_millis()
+            );
+            return Ok(());
+        }
+        // Only a live sandbox has anything to stop; one never started stays Created.
+        if phase == "Created" {
+            println!("agent/{agent} suspended (it was not running)");
+            return Ok(());
+        }
+        if phase == "Failed" {
+            bail!(
+                "agent/{agent} failed while suspending: {}",
+                a["status"]["message"].as_str().unwrap_or("no message")
+            );
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("agent/{agent} is still {phase} after 120 s");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+pub async fn resume(client: &Client, agent: &str) -> Result<()> {
+    let started = std::time::Instant::now();
+    set_state(client, agent, "Running").await?;
+    // Agents wake on their next call: make one, so it is ready when this returns.
+    call(client, agent, "exec", &json!({"program": "true"})).await?;
+    println!(
+        "agent/{agent} resumed in {} ms",
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+pub async fn rm(client: &Client, agents: &[String]) -> Result<()> {
+    let mut failed = 0;
+    for agent in agents {
+        match client
+            .json(Method::DELETE, &format!("{AGENTS}/{agent}"), None)
+            .await
+        {
+            Ok(_) => println!("agent/{agent} deleted"),
+            Err(e) => {
+                eprintln!("basera: agent/{agent}: {e:#}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} of {} agents not deleted", agents.len());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn argv(file: &str, with: Option<&str>, args: &[&str]) -> Result<Vec<String>> {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        command_for(file, with, &args)
+    }
+
+    #[test]
+    fn interpreter_by_extension() {
+        assert_eq!(argv("a.py", None, &[]).unwrap(), ["python3", "a.py"]);
+        assert_eq!(argv("a.mjs", None, &["x"]).unwrap(), ["node", "a.mjs", "x"]);
+        assert_eq!(
+            argv("a.ts", None, &[]).unwrap(),
+            ["node", "--experimental-strip-types", "a.ts"]
+        );
+        assert_eq!(
+            argv("build.sh", None, &["-v"]).unwrap(),
+            ["bash", "build.sh", "-v"]
+        );
+        assert_eq!(argv("x.pl", None, &[]).unwrap(), ["perl", "x.pl"]);
+        assert_eq!(argv("x.go", None, &[]).unwrap(), ["go", "run", "x.go"]);
+        assert_eq!(argv("X.PY", None, &[]).unwrap(), ["python3", "X.PY"]);
+        // C compiles next to the source, then runs with the script's arguments.
+        let c = argv("app.c", None, &["1"]).unwrap();
+        assert_eq!(c[0], "sh");
+        assert!(c[2].starts_with("cc "));
+        assert_eq!(&c[3..], ["app.c", "1"]);
+    }
+
+    #[test]
+    fn with_overrides_and_unknown_extensions_fail_clearly() {
+        assert_eq!(
+            argv("main.ts", Some("npx tsx"), &["a"]).unwrap(),
+            ["npx", "tsx", "main.ts", "a"]
+        );
+        assert_eq!(
+            argv("tool", Some("python3 -u"), &[]).unwrap(),
+            ["python3", "-u", "tool"]
+        );
+        let e = argv("data.xyz", None, &[]).unwrap_err().to_string();
+        assert!(e.contains("--with") && e.contains(".py"), "{e}");
+        assert!(argv("Makefile", None, &[]).is_err());
+    }
+
+    #[test]
+    fn ages_read_like_kubectl() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z").unwrap();
+        let at = |s: &str| age("2026-11-30T".to_owned() + s, now.into());
+        assert_eq!(at("11:59:30Z"), "30s");
+        assert_eq!(at("11:15:00Z"), "45m");
+        assert_eq!(age("2026-11-28T09:00:00Z".into(), now.into()), "2d3h");
+        assert_eq!(age("not a time".into(), now.into()), "-");
+    }
 
     #[test]
     fn remote_paths() {

@@ -4,23 +4,61 @@ The command line and the daemon's configuration. The [README](../README.md) show
 
 ## Command line
 
+`basera --help` lists the commands by group, and `basera <command> --help` shows each one's
+options with examples. `--socket`, `--url`, `--token` and `--ca` (the Connection options) work
+with every command; `basera --url URL --token T ...` runs any command against a remote daemon or
+router.
+
+**Getting started**
+
 | Command | Does |
 |---|---|
-| `basera up` | Start a per-user daemon in the foreground |
+| `basera up [--tenant T]` | Start a per-user daemon in the foreground (state in ~/.basera) |
 | `basera doctor [--json]` | Report kernel, Landlock, seccomp, cgroups, namespaces, runsc and KVM support |
-| `basera exec AGENT [-e K=V] [-w DIR] [--timeout S] -- CMD...` | Run a command, stream its output, exit with its code. Creates the agent on first use. |
-| `basera python AGENT [-c CODE \| FILE] [--context NAME]` | Run Python in the agent's persistent interpreter |
+
+**Run code in an agent** (the agent is created from the `default` class on first use)
+
+| Command | Does |
+|---|---|
+| `basera exec AGENT [-e K=V] [-w DIR] [--timeout S] -- CMD...` | Run any command, stream its output, exit with its code |
+| `basera run AGENT FILE [--with PROG] [-e K=V] [-- ARGS...]` | Copy a local script into /workspace and run it, choosing the interpreter by extension (`.py` `.js` `.ts` `.sh` `.pl` `.rb` `.php` `.go` `.lua` `.c` `.cpp`) |
+| `basera python AGENT [-c CODE \| FILE] [--context NAME]` | Run Python in the agent's persistent interpreter: variables and imports survive between calls |
+| `basera start AGENT -- CMD...` | Start a background process; prints its id |
+| `basera ps AGENT`, `logs AGENT PROCESS [-f]`, `kill AGENT PROCESS [-s N]` | List, follow and signal background processes |
 | `basera cp SRC DST` | Copy files in or out: `app.py demo:app.py` or `demo:out.csv .` |
-| `basera start AGENT -- CMD...`, `ps AGENT`, `logs AGENT PROCESS [-f]`, `kill AGENT PROCESS [-s N]` | Background processes |
-| `basera tool AGENT TOOL [JSON]` | Call any tool directly |
-| `basera mcp [--agent NAME]` | Serve the tools over MCP on stdio |
+| `basera tool AGENT TOOL [JSON]` | Call any of the 14 tools directly |
+
+The official image has `python3`, `node` 20, `bash`, `perl` and `gcc`/`g++`; other languages need an
+image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
+
+**Manage agents**
+
+| Command | Does |
+|---|---|
 | `basera new AGENT [--class C]` | Create an agent |
-| `basera apply -f FILE`, `get KIND [NAME] [-o yaml\|json]`, `delete KIND NAME` | Manage any resource, including your own kinds |
-| `basera events NAME [--resource KIND] [-f]` | An object's journal |
-| `basera metrics [FILTER]` | The daemon's Prometheus metrics |
-| `basera token create NAME --tenant T` | Issue an API token (`list`, `revoke`) |
-| `basera --url URL --token T ...` | Any command against a remote daemon |
+| `basera ls [-o json\|yaml]` (also `agents`) | List agents: name, phase, desired state, class, age |
+| `basera status AGENT [-o json\|yaml]` | One agent: phase, class, resources, timers, chunk, latest journal entries |
+| `basera suspend AGENT [--no-wait]` | Stop its processes, keep its files (and memory on gVisor); calls are refused until resumed |
+| `basera resume AGENT` | Set it running and wait until it answers; prints how long that took |
+| `basera rm AGENT...` | Delete agents and their workspaces |
+| `basera events NAME [--resource KIND] [--since N] [-f]` | An object's journal: every tool call, file write, process and denial |
+
+**Any resource**
+
+| Command | Does |
+|---|---|
+| `basera apply -f FILE` | Create or update objects from YAML (`-` for stdin) |
+| `basera get KIND [NAME] [-o yaml\|json]` | List or show objects of any kind, including your own |
+| `basera delete KIND NAME` | Delete one object |
 | `basera api-resources` | The kinds the daemon serves |
+
+**Integrations, operating, cluster mode**
+
+| Command | Does |
+|---|---|
+| `basera mcp [--agent NAME]` | Serve an agent's tools over MCP on stdio |
+| `basera token create NAME --tenant T [--admin] [--ttl 30d]` | Issue an API token (`list`, `revoke ID`) |
+| `basera metrics [FILTER]` | The daemon's Prometheus metrics |
 | `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, throughput and density |
 | `basera router --store-dsn-file F --cluster-secret-file F [--pool ...] [--capacity-wait S]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)); `--capacity-wait` (20 s, 0 off) is how long a placement with no room waits for a growing pool |
 | `basera pool-secret POOL --cluster-secret-file F` | Print a pool's secret for its chunks |

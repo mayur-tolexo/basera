@@ -203,7 +203,7 @@ async fn delete(client: &Client, resource: &str, name: &str) -> Result<()> {
 }
 
 /// Fetches every page; `page_uri` builds the URI for a page from the previous `continue` token.
-async fn all_pages(
+pub(crate) async fn all_pages(
     client: &Client,
     page_uri: impl Fn(Option<&str>) -> String,
 ) -> Result<Vec<Value>> {
@@ -221,14 +221,14 @@ async fn all_pages(
     }
 }
 
-fn print_header() {
+pub(crate) fn print_header() {
     println!(
         "{:>5}  {:<24}  {:<13} {:<12} DETAIL",
         "SEQ", "AT", "TYPE", "PRINCIPAL"
     );
 }
 
-fn print_event(e: &JournalEvent) {
+pub(crate) fn print_event(e: &JournalEvent) {
     let p = &e.payload;
     let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     let detail = match e.event_type.as_str() {
