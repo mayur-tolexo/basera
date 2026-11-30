@@ -1,6 +1,6 @@
 //! What a router keeps in memory: the chunks, where agents live, and verified tokens.
 
-use basera_cluster::{ChunkCapacity, ClusterStore, Need, Phase, PoolRow, StoreError};
+use basera_cluster::{ChunkCapacity, ClusterStore, Need, Phase, PoolRow, PoolScaling, StoreError};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -36,6 +36,9 @@ pub struct RouterConfig {
     pub kube: Option<Arc<crate::scale::KubeApi>>,
     /// Signs scale webhook requests (`X-Basera-Signature`).
     pub scale_secret: Option<String>,
+    /// How long a placement with no room waits for a scaled pool below its max to grow; zero
+    /// answers 507 at once.
+    pub capacity_wait: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -93,9 +96,12 @@ struct Inner {
     /// last verified (an outage serves it only for so long).
     tokens: RwLock<HashMap<String, (Principal, Instant, Instant)>>,
     pools: RwLock<Vec<PoolRow>>,
+    scalings: RwLock<HashMap<String, PoolScaling>>,
     tiers: RwLock<HashMap<String, String>>,
     secrets: RwLock<HashMap<String, String>>,
     leading: std::sync::atomic::AtomicBool,
+    /// When a placement waiting for room last reread the chunks.
+    waited_refresh: tokio::sync::Mutex<Option<Instant>>,
     /// Every event up to this id can be read without skipping one still being committed.
     frontier: tokio::sync::watch::Sender<i64>,
 }
@@ -112,6 +118,9 @@ impl std::fmt::Debug for Router {
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
+
+/// How often a placement waiting for room looks again.
+const WAIT_STEP: Duration = Duration::from_millis(250);
 
 /// Verified tokens kept at most; expired ones go first.
 const MAX_CACHED_TOKENS: usize = 50_000;
@@ -152,9 +161,11 @@ impl Router {
             routes: RwLock::default(),
             tokens: RwLock::default(),
             pools: RwLock::default(),
+            scalings: RwLock::default(),
             tiers: RwLock::default(),
             secrets: RwLock::default(),
             leading: std::sync::atomic::AtomicBool::new(false),
+            waited_refresh: tokio::sync::Mutex::new(None),
             // -1 until the first read of the outbox.
             frontier: tokio::sync::watch::Sender::new(-1),
         }));
@@ -227,9 +238,18 @@ impl Router {
         });
     }
 
-    /// Rereads chunks, pools and tenant tiers. A chunk of a pool nobody created is ignored.
+    /// Rereads chunks, pools, their scaling and tenant tiers. A chunk of a pool nobody created is
+    /// ignored.
     pub async fn refresh_chunks(&self) -> Result<(), StoreError> {
         let pools = self.0.store.pools().await?;
+        let scalings: HashMap<String, PoolScaling> = self
+            .0
+            .store
+            .scalings()
+            .await?
+            .into_iter()
+            .map(|s| (s.pool.clone(), s))
+            .collect();
         let tiers: HashMap<String, String> = self
             .0
             .store
@@ -264,6 +284,9 @@ impl Router {
         }
         if let Ok(mut p) = self.0.pools.write() {
             *p = pools;
+        }
+        if let Ok(mut s) = self.0.scalings.write() {
+            *s = scalings;
         }
         if let Ok(mut t) = self.0.tiers.write() {
             *t = tiers;
@@ -315,6 +338,59 @@ impl Router {
             .ok()
             .and_then(|t| t.get(tenant).cloned());
         crate::pools::pools_for(&pools, tier.as_deref(), tenant)
+    }
+
+    /// How `pool` is sized, when it is.
+    pub fn scaling(&self, pool: &str) -> Option<PoolScaling> {
+        self.0.scalings.read().ok()?.get(pool).cloned()
+    }
+
+    /// The configured strategy, else `pack` for a scaled pool (so empty chunks can go) and
+    /// `spread` for the rest.
+    pub fn strategy_for(&self, pool: &str) -> crate::place::Strategy {
+        self.0
+            .cfg
+            .plugins
+            .placement
+            .unwrap_or(if self.scaling(pool).is_some() {
+                crate::place::Strategy::Pack
+            } else {
+                crate::place::Strategy::Spread
+            })
+    }
+
+    /// Whether one of `pools` is scaled and has room to grow, so a placement with no room may
+    /// wait for a new chunk.
+    pub fn may_grow(&self, pools: &[String]) -> bool {
+        let now = Utc::now();
+        let chunks = self.chunks();
+        pools.iter().any(|p| {
+            self.scaling(p).is_some_and(|s| {
+                let live = chunks
+                    .iter()
+                    .filter(|c| &c.pool == p && c.live(now))
+                    .count();
+                (live as i32) < s.max_chunks
+            })
+        })
+    }
+
+    /// Waits a moment for room, rereading the chunks at most every `WAIT_STEP` however many
+    /// placements wait; false once `deadline` has passed.
+    pub async fn wait_for_room(&self, deadline: Instant) -> bool {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(WAIT_STEP.min(deadline - now)).await;
+        let mut last = self.0.waited_refresh.lock().await;
+        if last.is_none_or(|t| t.elapsed() >= WAIT_STEP) {
+            if let Err(e) = self.refresh_chunks().await {
+                tracing::warn!(error = %e, "could not read chunks while waiting for room");
+            }
+            *last = Some(Instant::now());
+        }
+        true
     }
 
     pub fn chunk(&self, id: &str) -> Option<ChunkView> {

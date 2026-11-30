@@ -22,6 +22,9 @@ where id = $1";
 const LEADER_LOCK: i64 = 4243;
 
 const HOLDING: &str = "('Starting', 'Running', 'Paused')";
+/// An agent a scale-down may unlink from its chunk: asleep, with its latest state stored.
+const RELEASABLE: &str = "phase = 'Suspended' and snapshot_ref is not null and not snapshot_pending
+                          and snapshot_current and snapshot_epoch = epoch";
 
 /// The cluster store on Postgres.
 #[derive(Clone)]
@@ -783,6 +786,7 @@ impl ClusterStore for PgStore {
         }
         tx.execute(
             "update agents set snapshot_ref = $3, snapshot_epoch = $4, snapshot_seq = $5,
+               snapshot_current = true,
                snapshot_pending = snapshot_pending and coalesce(snapshot_wanted, 0) > $5
              where tenant = $1 and name = $2",
             &[&f.tenant, &f.name, &snapshot, &f.epoch, &f.seq],
@@ -1348,6 +1352,72 @@ impl ClusterStore for PgStore {
         if busy {
             return Ok(false);
         }
+        tx.execute(
+            "update chunks set state = 'draining', draining_since = now() where id = $1",
+            &[&id],
+        )
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(true)
+    }
+
+    async fn releasable_chunks(
+        &self,
+    ) -> Result<std::collections::HashMap<String, i64>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            &format!(
+                "select chunk_id, count(*) from agents where chunk_id is not null
+                 group by chunk_id having bool_and({RELEASABLE})"
+            ),
+            &[],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?)))
+        .collect()
+    }
+
+    async fn drain_chunk_releasing(&self, id: &str) -> Result<bool, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let active = tx
+            .query_opt(
+                "select 1 from chunks where id = $1 and state = 'active' for update",
+                &[&id],
+            )
+            .await
+            .map_err(db)?;
+        if active.is_none() {
+            return Ok(false);
+        }
+        // A resume locks its agent before the chunk: skip, never wait, so the two can't deadlock.
+        let total: i64 = tx
+            .query_one("select count(*) from agents where chunk_id = $1", &[&id])
+            .await
+            .map_err(db)?
+            .get(0);
+        let locked = tx
+            .query(
+                &format!(
+                    "select {RELEASABLE} from agents where chunk_id = $1 for update skip locked"
+                ),
+                &[&id],
+            )
+            .await
+            .map_err(db)?;
+        if locked.len() as i64 != total || locked.iter().any(|r| !r.get::<_, bool>(0)) {
+            return Ok(false);
+        }
+        tx.execute(
+            "update agents set chunk_id = null, epoch = epoch + 1, version = version + 1
+             where chunk_id = $1",
+            &[&id],
+        )
+        .await
+        .map_err(db)?;
         tx.execute(
             "update chunks set state = 'draining', draining_since = now() where id = $1",
             &[&id],

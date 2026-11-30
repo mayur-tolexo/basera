@@ -603,6 +603,28 @@ variable.
   `basera_cluster_empty_chunks` and `basera_cluster_free_{cpu_millis,memory_bytes}`, so an HPA or
   KEDA can scale pools when the controller doesn't. They name pools (a dedicated pool carries its
   tenant's name), so Helm serves them on their own Service, not the API's.
-- **Not yet.** Draining chunks that still hold idle agents (suspend, wait for their snapshots,
-  then remove), and a `ChunkPool` custom resource.
+- **Not yet.** Draining chunks that still hold idle agents (since done: ADR-043), and a
+  `ChunkPool` custom resource.
 
+## ADR-043 Scaled pools pack, release sleeping agents, and wait briefly for room (2026-11-30)
+- **Pack by default where pools scale.** `[placement] strategy` is optional. Unset, a pool with
+  a scaling row packs (fullest chunk that fits first) and any other pool spreads. With `spread`,
+  each new empty headroom chunk is the least loaded and takes the next agent, so the controller
+  adds another: at a steady pace a simulated 50 agents ended on the pool's max of 12 chunks with
+  `spread` and on 7 with `pack`. An explicit setting still wins; pools with different strategies
+  are tried in the tenant's pool order.
+- **Scale-down releases sleeping agents.** A chunk whose every agent is Suspended with a current
+  snapshot counts as spare, after the truly empty chunks (fewest agents first). Removing it
+  unlinks those agents (no chunk, epoch + 1) in the drain's transaction, so each wakes from its
+  snapshot on any chunk with room at its next call. "Current" is a new `snapshot_current` flag:
+  set when a snapshot is recorded, cleared by a trigger whenever the agent enters Starting,
+  Running or Paused, so a snapshot from before the agent last ran never counts (uploads start
+  after the suspend, and the router may record `Suspended` before or after them). The drain
+  locks the chunk, then the agent rows with `SKIP LOCKED`: a resume locks its agent first, so a
+  busy row means a wake is under way and the drain backs off rather than deadlock. Without a
+  snapshot store nothing is released. Running and frozen agents still keep their chunk.
+- **Placements wait for room.** When no chunk has room but a candidate pool is scaled and below
+  its max, a create or a wake retries placement every 250 ms for up to `--capacity-wait`
+  (default 20 s, 0 off; Helm `cluster.router.capacityWait`) before answering 507. Waiting
+  placements share one reread of the chunks per step; no lock is held while waiting, and a
+  caller that hangs up ends its wait.

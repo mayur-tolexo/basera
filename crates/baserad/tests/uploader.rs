@@ -84,6 +84,7 @@ async fn router_with(
             scale_every: Duration::from_secs(60),
             kube: None,
             scale_secret: None,
+            capacity_wait: Duration::from_secs(0),
         },
     )
     .await

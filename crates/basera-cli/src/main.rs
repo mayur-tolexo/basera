@@ -306,6 +306,10 @@ pub struct RouterArgs {
     /// Seconds after its lease runs out before a chunk is declared lost.
     #[arg(long, default_value_t = 10)]
     pub lost_after: u64,
+    /// Seconds a create or wake with no room waits for a scaled pool below its max to grow; 0
+    /// answers 507 at once.
+    #[arg(long, env = "BASERA_ROUTER_CAPACITY_WAIT", default_value_t = 20)]
+    pub capacity_wait: u64,
 }
 
 #[derive(Debug, Subcommand)]

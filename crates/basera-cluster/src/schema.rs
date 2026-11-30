@@ -146,4 +146,18 @@ create table pool_scaling (
 );
 alter table chunks add column draining_since timestamptz;
 "#,
+    // Whether an agent's snapshot holds its latest state: set when one is recorded, cleared when
+    // it runs again. Only then may scale-down release the agent from its chunk.
+    r#"
+alter table agents add column snapshot_current boolean not null default false;
+create function basera_snapshot_staleness() returns trigger language plpgsql as $$
+begin
+  if new.phase in ('Starting', 'Running', 'Paused') and new.phase is distinct from old.phase then
+    new.snapshot_current := false;
+  end if;
+  return new;
+end $$;
+create trigger agents_snapshot_staleness before update on agents
+  for each row execute function basera_snapshot_staleness();
+"#,
 ];

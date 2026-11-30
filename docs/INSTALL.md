@@ -390,8 +390,8 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   routing and waking as API calls; that tenant needs a pool and the AgentClasses its agents
   use. Like a daemon's gateway listener it checks no credentials.
 
-- **Plugins** (`cluster.plugins`, a TOML file). `[placement] strategy = "pack"` fills chunks
-  one at a time instead of spreading agents; agents and classes can set
+- **Plugins** (`cluster.plugins`, a TOML file). `[placement] strategy` is `pack` (fill chunks
+  one at a time) or `spread`; unset, scaled pools pack and others spread. Agents and classes can set
   `placement.selector` to land only on chunks with those labels. `[[auth.oidc]]` accepts JWTs
   from your identity provider (`issuer`, `audience`, `jwks_url`, `tenant_claim`, and
   `admin_claim`/`admin_value` for platform admins); `[[auth.webhook]]` asks your service to
@@ -401,8 +401,12 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
 
 - **Pool sizing.** `cluster.quickstartPool.scaling` (or `pool.scaling` on a pool install plus an
   entry in the control plane's `cluster.poolScaling`) keeps `headroom` empty chunks warm between
-  `min` and `max`: creates land on a warm chunk instead of waiting for a pod, and surplus empty
-  chunks are removed. Only chunks with no agents are ever removed. Without it, scale the chunk
+  `min` and `max`: creates land on a warm chunk instead of waiting for a pod, and surplus chunks
+  are removed. Empty chunks go first; with `cluster.snapshots` set, so can chunks whose agents
+  are all suspended with a current snapshot (they wake on another chunk at their next call).
+  Running and frozen (idle under `suspendAfter`) agents keep their chunk. A create or wake that
+  finds no room while the pool is below `max` waits up to `cluster.router.capacityWait` (20 s)
+  for the next chunk before answering 507. Without scaling, scale the chunk
   Deployment yourself or with an HPA or KEDA on the routers' metrics
   (`basera_cluster_free_memory_bytes{pool=...}` and friends, on `metrics.port`).
 

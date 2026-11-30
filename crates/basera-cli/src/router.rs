@@ -184,6 +184,7 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
                 .as_deref()
                 .map(read)
                 .transpose()?,
+            capacity_wait: Duration::from_secs(a.capacity_wait),
         },
     )
     .await?;

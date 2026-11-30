@@ -22,7 +22,7 @@ The command line and the daemon's configuration. The [README](../README.md) show
 | `basera --url URL --token T ...` | Any command against a remote daemon |
 | `basera api-resources` | The kinds the daemon serves |
 | `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, throughput and density |
-| `basera router --store-dsn-file F --cluster-secret-file F [--pool ...]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)) |
+| `basera router --store-dsn-file F --cluster-secret-file F [--pool ...] [--capacity-wait S]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)); `--capacity-wait` (20 s, 0 off) is how long a placement with no room waits for a growing pool |
 | `basera pool-secret POOL --cluster-secret-file F` | Print a pool's secret for its chunks |
 
 ## Configuration

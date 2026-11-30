@@ -140,7 +140,7 @@ flowchart LR
 | Pool | A set of chunks of one size and one tenancy (`shared`, or `dedicated` to one tenant). On Kubernetes, a Deployment in a namespace: the tenant's for a dedicated pool | A row in Postgres; its secret is derived from the router key, never stored | The tenant boundary and the unit of capacity |
 | Chunk | A Basera daemon. On Kubernetes, a pod in its pool | Its agents' workspaces and local snapshots on local disk; its pool's secret | Runs agents of the tenants its pool holds, admits them against its size, renews its lease through a router, uploads snapshots to presigned URLs |
 | `basera-router` | Stateless, any number of replicas, in the control-plane namespace | Caches only; holds the database DSN, object-storage credentials and the router key every pool's secret derives from | Authenticates (unless an edge did), places within pools, wakes, creates, forwards, serves lifecycle calls, and serves the chunk-facing API (leases, snapshot records, presigned URLs) |
-| Controller | Inside the routers, one leader at a time (Postgres advisory lock) | None | Declares lost chunks and suspends or fails their agents, settles agents stuck starting, keeps headroom per pool by removing empty chunks, delivers and prunes the outbox |
+| Controller | Inside the routers, one leader at a time (Postgres advisory lock) | None | Declares lost chunks and suspends or fails their agents, settles agents stuck starting, keeps headroom per pool by removing empty chunks or releasing sleeping ones, delivers and prunes the outbox |
 | Postgres | External, or bundled for quickstarts; reachable only from routers | Pools, chunks (with leases), agents, outbox | The cluster's source of truth |
 | Object storage | External (S3-compatible) or a local directory; credentials only in routers | Snapshots under `tenants/<tenant>/<agent>/` | Durable agent state |
 
@@ -289,10 +289,13 @@ can add them. With pool scaling on (`--pool-scale`, Helm `scaling`, or
 `PUT /cluster/v1/pools/{id}/scaling`), the controller keeps `headroom` empty chunks per pool
 between `min_chunks` and `max_chunks`. On Kubernetes it changes the chunk Deployment's `/scale`
 by a delta from the live count; elsewhere it POSTs a signed `ScaleRequest` webhook. It removes
-only chunks with no agents: it drains them under a row lock, marks their pods
-`pod-deletion-cost: -1000`, and undrains any that are still there after 300 s. Routers also
-export `basera_cluster_free_cpu_millis` and `basera_cluster_free_memory_bytes` per pool for KEDA
-or an HPA. Creates are then served by warm chunks and never wait for a pod to be scheduled.
+chunks with no agents first, then (with a snapshot store) chunks whose agents all sleep with a
+current snapshot, which it releases to wake on any chunk (ADR-043). It drains each under a row
+lock, marks their pods `pod-deletion-cost: -1000`, and undrains any that are still there after
+300 s. Scaled pools pack by default so chunks empty out. Routers also export
+`basera_cluster_free_cpu_millis` and `basera_cluster_free_memory_bytes` per pool for KEDA or an
+HPA. Creates are served by warm chunks; one that finds no room while its pool is growing waits up
+to `--capacity-wait` for the next chunk instead of failing at once.
 
 ## Extension points
 
@@ -305,7 +308,7 @@ needs to fork Basera or write Rust. gRPC adapters are not built.
 | 2 | Route feed | `GET /cluster/v1/routes[?since=N]`, admin only: NDJSON `sync`, `upsert`, `delete`, `keepalive` | — | Any edge: an Envoy `ext_authz` or `ext_proc` service, a custom proxy | Background |
 | 3 | Admission | `Admission` (`create`, `start`) | Cluster `Quota` (`maxAgents`, `maxRunning`) | HTTP webhook (`AdmissionReview`) with timeout, fail mode and cache TTL | Lifecycle only |
 | 4 | Wake and create policy | AgentClass `wakeOnCall` (built); `createOnCall`, `checkpointEvery`, `suspendDurability` (planned) | Wake on | Configuration | Lifecycle only |
-| 5 | Placement | `place::place(strategy, …)` after the pool filter | Pool filter (always first); `spread` (power of two choices); `pack`; `placement.selector` on the agent or its class | — | Lifecycle only |
+| 5 | Placement | `place::place(strategy, …)` after the pool filter | Pool filter (always first); `spread` (power of two choices); `pack` (the default for scaled pools); `placement.selector` on the agent or its class | — | Lifecycle only |
 | 6 | Cluster store | `ClusterStore` | Postgres; a single node keeps its SQLite store | None: it is the consistency core | Lifecycle only |
 | 7 | Snapshot store | `SnapshotStore`: put, get, delete, presign put and get; runs in routers | Local directory (shared volume); S3-compatible | — | Background and wake |
 | 8 | Event sinks | `EventSink` (`name`, `deliver(&[Event])`), at least once, in order, idempotency key = event id | `GET /cluster/v1/events` NDJSON stream; HTTP webhook | Any webhook or watcher | Background |
@@ -466,7 +469,7 @@ Webhooks are configured in the router's `--plugins` file. Each hook must set `ur
 
 ```toml
 [placement]
-strategy = "spread"                    # or "pack"
+strategy = "pack"                      # or "spread"; unset: pack where pools scale
 
 [[auth.oidc]]
 issuer = "https://idp.example.com"

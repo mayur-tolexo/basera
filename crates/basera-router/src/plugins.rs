@@ -77,7 +77,8 @@ pub struct Plugins {
     pub admission: Vec<Arc<dyn Admission>>,
     /// Tried in order for tokens that aren't Basera's own.
     pub auth: Vec<Arc<dyn Authenticator>>,
-    pub placement: crate::place::Strategy,
+    /// Unset: `pack` for pools that scale, `spread` for the rest.
+    pub placement: Option<crate::place::Strategy>,
 }
 
 /// Answers reused for `ttl`, keyed by the whole question.
@@ -681,7 +682,7 @@ struct AdmissionFile {
 #[serde(deny_unknown_fields)]
 struct PlacementFile {
     #[serde(default)]
-    strategy: crate::place::Strategy,
+    strategy: Option<crate::place::Strategy>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -743,6 +744,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn placement_strategy_is_optional() {
+        assert_eq!(Plugins::load("").unwrap().placement, None);
+        assert_eq!(
+            Plugins::load("[placement]\nstrategy = \"spread\"")
+                .unwrap()
+                .placement,
+            Some(crate::place::Strategy::Spread)
+        );
+    }
+
+    #[test]
     fn a_plugins_file_loads_every_kind() {
         let p = Plugins::load(
             r#"
@@ -771,7 +783,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(p.placement, crate::place::Strategy::Pack);
+        assert_eq!(p.placement, Some(crate::place::Strategy::Pack));
         assert_eq!(p.auth.len(), 2);
         assert_eq!(p.admission.len(), 1);
         assert_eq!(p.admission[0].actions(), &[Action::Create]);

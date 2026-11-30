@@ -55,6 +55,7 @@ pub fn config() -> RouterConfig {
         token_cache_ttl: Duration::from_millis(50),
         lost_after: Duration::from_millis(300),
         controller_every: Duration::from_millis(100),
+        capacity_wait: Duration::ZERO,
     }
 }
 
@@ -659,6 +660,12 @@ impl ClusterStore for ToggleStore {
     }
     async fn drain_chunk(&self, id: &str) -> Result<bool, StoreError> {
         fwd!(self, self.inner.drain_chunk(id))
+    }
+    async fn releasable_chunks(&self) -> Result<HashMap<String, i64>, StoreError> {
+        fwd!(self, self.inner.releasable_chunks())
+    }
+    async fn drain_chunk_releasing(&self, id: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.drain_chunk_releasing(id))
     }
     async fn undrain_stale(&self, o: Duration) -> Result<u64, StoreError> {
         fwd!(self, self.inner.undrain_stale(o))

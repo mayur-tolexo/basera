@@ -66,52 +66,57 @@ pub(crate) async fn move_and_start(
         need,
         selector: crate::place::selector_of(&spec, class.as_ref()),
     };
-    let list = crate::place::place(
-        r.config().plugins.placement,
-        &placement,
-        &r.chunks(),
-        chrono::Utc::now(),
-        &mut |n| crate::api::next(&mut seed) % n,
-    );
-    if list.is_empty() {
-        return Err(error(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "insufficient_capacity",
-            format!("no chunk has room to wake agent {name}"),
-        ));
-    }
-    let row = wait_for_snapshot(r, p, row).await?;
-    if row.snapshot_ref.is_none() {
-        return Err(error(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "insufficient_capacity",
-            format!("agent {name} has no room on its chunk and no snapshot to move with"),
-        ));
-    }
-    for chunk_id in list {
-        let Some(chunk) = r.chunk(&chunk_id) else {
-            continue;
-        };
-        match r
-            .store()
-            .wake_move(&p.tenant, &name, row.version, &chunk_id)
-            .await
-        {
-            Err(e) => return Err(store_error(e)),
-            Ok(Some(moved)) => {
-                r.add_pending(&chunk_id, need);
-                return start_on(r, p, &chunk, moved, desired, headers).await;
+    // A scaled pool below its max is growing: wait a little for its next chunk.
+    let deadline = std::time::Instant::now() + r.config().capacity_wait;
+    let mut row = row;
+    let mut checked = false;
+    loop {
+        let list = crate::place::place(
+            &|p: &str| r.strategy_for(p),
+            &placement,
+            &r.chunks(),
+            chrono::Utc::now(),
+            &mut |n| crate::api::next(&mut seed) % n,
+        );
+        if !list.is_empty() && !checked {
+            row = wait_for_snapshot(r, p, row).await?;
+            if row.snapshot_ref.is_none() {
+                return Err(error(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "insufficient_capacity",
+                    format!("agent {name} has no room on its chunk and no snapshot to move with"),
+                ));
             }
-            Ok(None) => {
-                // Another router won, or this chunk had no room after all.
-                match r.store().agent(&p.tenant, &name).await {
-                    Ok(Some(now)) if now.version != row.version => {
-                        return wait_for_other(r, p, &name, desired, headers).await;
+            checked = true;
+        }
+        for chunk_id in list {
+            let Some(chunk) = r.chunk(&chunk_id) else {
+                continue;
+            };
+            match r
+                .store()
+                .wake_move(&p.tenant, &name, row.version, &chunk_id)
+                .await
+            {
+                Err(e) => return Err(store_error(e)),
+                Ok(Some(moved)) => {
+                    r.add_pending(&chunk_id, need);
+                    return start_on(r, p, &chunk, moved, desired, headers).await;
+                }
+                Ok(None) => {
+                    // Another router won, or this chunk had no room after all.
+                    match r.store().agent(&p.tenant, &name).await {
+                        Ok(Some(now)) if now.version != row.version => {
+                            return wait_for_other(r, p, &name, desired, headers).await;
+                        }
+                        Ok(_) => continue,
+                        Err(e) => return Err(store_error(e)),
                     }
-                    Ok(_) => continue,
-                    Err(e) => return Err(store_error(e)),
                 }
             }
+        }
+        if !r.may_grow(&placement.pools) || !r.wait_for_room(deadline).await {
+            break;
         }
     }
     Err(error(

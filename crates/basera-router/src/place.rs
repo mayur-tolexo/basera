@@ -1,6 +1,7 @@
 //! Which chunk an agent goes to: the tenant's pools first (never optional), then the agent's
-//! label selector, then a strategy: `spread` (power of two choices, the default) or `pack`
-//! (fullest chunk that fits first, so others stay empty and can be scaled away).
+//! label selector, then a strategy: `spread` (power of two choices) or `pack` (fullest chunk
+//! that fits first, so others stay empty and can be scaled away). Unless set, a scaled pool packs
+//! and any other pool spreads.
 
 use basera_cluster::Need;
 use chrono::{DateTime, Utc};
@@ -80,9 +81,10 @@ fn matches(c: &ChunkView, selector: &std::collections::BTreeMap<String, String>)
         .all(|(k, v)| c.labels[k.as_str()].as_str() == Some(v.as_str()))
 }
 
-/// Chunk ids to try, best first.
+/// Chunk ids to try, best first. `strategy` names each pool's strategy; pools that differ are
+/// tried in the request's pool order.
 pub fn place(
-    strategy: Strategy,
+    strategy: &dyn Fn(&str) -> Strategy,
     req: &PlacementRequest,
     chunks: &[ChunkView],
     now: DateTime<Utc>,
@@ -93,15 +95,37 @@ pub fn place(
         .filter(|c| req.pools.contains(&c.pool) && matches(c, &req.selector))
         .cloned()
         .collect();
+    let first = req.pools.first().map(|p| strategy(p)).unwrap_or_default();
+    if req.pools.iter().all(|p| strategy(p) == first) {
+        return order(first, &eligible, &req.pools, &req.need, now, pick);
+    }
+    req.pools
+        .iter()
+        .flat_map(|p| {
+            let one = std::slice::from_ref(p);
+            order(strategy(p), &eligible, one, &req.need, now, pick)
+        })
+        .collect()
+}
+
+fn order(
+    strategy: Strategy,
+    eligible: &[ChunkView],
+    pools: &[String],
+    need: &Need,
+    now: DateTime<Utc>,
+    pick: &mut impl FnMut(usize) -> usize,
+) -> Vec<String> {
     match strategy {
-        Strategy::Spread => candidates(&eligible, &req.pools, &req.need, now, pick),
+        Strategy::Spread => candidates(eligible, pools, need, now, pick),
         Strategy::Pack => {
             let mut fit: Vec<&ChunkView> = eligible
                 .iter()
+                .filter(|c| pools.contains(&c.pool))
                 .filter(|c| c.lease_until > now)
                 .filter(|c| {
                     let (cpu, mem) = free(c);
-                    cpu >= req.need.cpu_millis && mem >= req.need.memory_bytes
+                    cpu >= need.cpu_millis && mem >= need.memory_bytes
                 })
                 .collect();
             fit.sort_by(|x, y| load(y).total_cmp(&load(x)).then_with(|| x.id.cmp(&y.id)));
@@ -177,6 +201,10 @@ mod tests {
         }
     }
 
+    fn all(s: Strategy) -> impl Fn(&str) -> Strategy {
+        move |_| s
+    }
+
     #[test]
     fn pack_fills_the_fullest_chunk_that_fits() {
         let cs = vec![
@@ -184,10 +212,49 @@ mod tests {
             chunk("half", 16, 8, true),
             chunk("nearly", 16, 15, true),
         ];
-        let got = place(Strategy::Pack, &req(1, &[]), &cs, Utc::now(), &mut |_| 0);
+        let got = place(
+            &all(Strategy::Pack),
+            &req(1, &[]),
+            &cs,
+            Utc::now(),
+            &mut |_| 0,
+        );
         assert_eq!(got, vec!["nearly", "half", "empty"]);
-        let got = place(Strategy::Pack, &req(4, &[]), &cs, Utc::now(), &mut |_| 0);
+        let got = place(
+            &all(Strategy::Pack),
+            &req(4, &[]),
+            &cs,
+            Utc::now(),
+            &mut |_| 0,
+        );
         assert_eq!(got, vec!["half", "empty"]);
+    }
+
+    #[test]
+    fn each_pool_is_ordered_by_its_own_strategy() {
+        let mut q1 = chunk("q-empty", 16, 0, true);
+        q1.pool = "q".into();
+        let mut q2 = chunk("q-half", 16, 8, true);
+        q2.pool = "q".into();
+        let cs = vec![
+            chunk("p-empty", 16, 0, true),
+            chunk("p-half", 16, 8, true),
+            q1,
+            q2,
+        ];
+        let mut r = req(1, &[]);
+        r.pools = vec!["p".into(), "q".into()];
+        // p packs (fullest first), q spreads (least loaded first), in the tenant's pool order.
+        let s = |pool: &str| {
+            if pool == "p" {
+                Strategy::Pack
+            } else {
+                Strategy::Spread
+            }
+        };
+        let mut seq = [0usize, 0].into_iter();
+        let got = place(&s, &r, &cs, Utc::now(), &mut |_| seq.next().unwrap_or(0));
+        assert_eq!(got, vec!["p-half", "p-empty", "q-empty", "q-half"]);
     }
 
     #[test]
@@ -200,10 +267,25 @@ mod tests {
         let cs = vec![chunk("cpu", 16, 0, true), gpu, other_pool];
         for s in [Strategy::Spread, Strategy::Pack] {
             assert_eq!(
-                place(s, &req(1, &[("accel", "gpu")]), &cs, Utc::now(), &mut |_| 0),
+                place(
+                    &all(s),
+                    &req(1, &[("accel", "gpu")]),
+                    &cs,
+                    Utc::now(),
+                    &mut |_| 0
+                ),
                 vec!["gpu"]
             );
-            assert!(place(s, &req(1, &[("accel", "tpu")]), &cs, Utc::now(), &mut |_| 0).is_empty());
+            assert!(
+                place(
+                    &all(s),
+                    &req(1, &[("accel", "tpu")]),
+                    &cs,
+                    Utc::now(),
+                    &mut |_| 0
+                )
+                .is_empty()
+            );
         }
     }
 

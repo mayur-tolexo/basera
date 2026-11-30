@@ -23,6 +23,9 @@ cluster:
     replicas: 2
     resources:
       requests: {cpu: 100m, memory: 64Mi}
+    # Seconds a create or wake with no room waits for a scaled pool below its max to add a chunk,
+    # instead of answering 507 at once. 0 turns it off.
+    capacityWait: 20
   # Pools the routers create at start: "shared:<id>[:<tier>,...]" or "dedicated:<id>:<tenant>".
   # Pools can also be managed at runtime through /cluster/v1/pools.
   pools: []

@@ -1,8 +1,9 @@
-//! Pool sizing: the controller keeps each scaled pool at `headroom` empty chunks, between its
-//! min and max, by asking a scaler for a number of chunks. It only ever removes chunks with no
-//! agents, drained first so nothing lands on them while they go.
+//! Pool sizing: the controller keeps each scaled pool at `headroom` spare chunks, between its
+//! min and max, by asking a scaler for a number of chunks. It removes only chunks with no agents
+//! or (with a snapshot store) whose agents all sleep with a current snapshot, which it releases to
+//! wake elsewhere; empty ones go first, each drained so nothing lands on it while it goes.
 
-use crate::state::Router;
+use crate::state::{ChunkView, Router};
 use basera_cluster::{PoolScaling, Scaler};
 use serde_json::json;
 use std::time::Duration;
@@ -256,6 +257,12 @@ impl Router {
             .chunk_agent_counts()
             .await
             .map_err(|e| e.to_string())?;
+        // Released agents wake from their snapshot: without a store there is none to wake from.
+        let releasable = if self.config().snapshots.is_some() {
+            store.releasable_chunks().await.map_err(|e| e.to_string())?
+        } else {
+            Default::default()
+        };
         let now = chrono::Utc::now();
         for s in scalings {
             let chunks: Vec<_> = self
@@ -263,20 +270,38 @@ impl Router {
                 .into_iter()
                 .filter(|c| c.pool == s.pool && c.live(now))
                 .collect();
+            let idle = |c: &&ChunkView| c.reserved.memory_bytes + c.pending.memory_bytes == 0;
             let mut empty: Vec<String> = chunks
                 .iter()
                 .filter(|c| held.get(&c.id).copied().unwrap_or(0) == 0)
-                .filter(|c| c.reserved.memory_bytes + c.pending.memory_bytes == 0)
+                .filter(idle)
                 .map(|c| c.id.clone())
                 .collect();
             empty.sort();
-            let Some(mut plan) = desired(&s, chunks.len(), &empty) else {
+            // Then chunks whose agents all sleep with a current snapshot, fewest agents first.
+            let mut asleep: Vec<(i64, String)> = chunks
+                .iter()
+                .filter(idle)
+                .filter_map(|c| releasable.get(&c.id).map(|n| (*n, c.id.clone())))
+                .collect();
+            asleep.sort();
+            let spare: Vec<String> = empty
+                .iter()
+                .cloned()
+                .chain(asleep.into_iter().map(|(_, id)| id))
+                .collect();
+            let Some(mut plan) = desired(&s, chunks.len(), &spare) else {
                 continue;
             };
-            // Only chunks still empty under the drain's lock go.
+            // Only chunks still empty (or still releasable) under the drain's lock go.
             let mut drained = Vec::new();
             for id in &plan.remove {
-                match store.drain_chunk(id).await {
+                let drain = if empty.contains(id) {
+                    store.drain_chunk(id).await
+                } else {
+                    store.drain_chunk_releasing(id).await
+                };
+                match drain {
                     Ok(true) => drained.push(id.clone()),
                     Ok(false) => {}
                     Err(e) => tracing::warn!(chunk = %id, error = %e, "could not drain"),
