@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["poc"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/mayur-tolexo/basera"
@@ -21,6 +21,7 @@ basera-policy = { path = "crates/basera-policy" }
 basera-cluster = { path = "crates/basera-cluster" }
 basera-router = { path = "crates/basera-router" }
 basera-snapshot = { path = "crates/basera-snapshot" }
+basera-image = { path = "crates/basera-image" }
 
 anyhow = "1"
 async-trait = "0.1"
