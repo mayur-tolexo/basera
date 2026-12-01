@@ -270,7 +270,16 @@ pub async fn put_one(
     ) {
         let store = s.store.clone();
         let (info2, tenant2, name2) = (info.clone(), tenant.clone(), o.name.clone());
-        let old = blocking(move || Ok(store.get(store_key(&info2, &tenant2, &name2))?)).await?;
+        let src = obj.spec["from"]["agent"].as_str().map(str::to_owned);
+        let old = blocking(move || {
+            let old = store.get(store_key(&info2, &tenant2, &name2))?;
+            // A new fork may leave out the values it copies from its source, which reads hide.
+            match (old, src) {
+                (None, Some(src)) => Ok(store.get(store_key(&info2, &tenant2, &src))?),
+                (old, _) => Ok(old),
+            }
+        })
+        .await?;
         basera_api::secrets::keep_stored(&info.kind, &mut obj.spec, old.as_ref().map(|o| &o.spec))
             .map_err(|e| ApiErr::invalid(format!("invalid {}", info.kind), vec![e]))?;
         old_spec = old.map(|o| o.spec).unwrap_or_default();
@@ -304,6 +313,34 @@ pub async fn put_one(
         check_agent_quota(&s.store, &tenant, &o.name).await?;
         crate::ports::normalize_spec(&tenant, &o.name, &mut obj.spec)?;
     }
+    // A fork's snapshot is fetched before the agent exists, so a missing one creates nothing.
+    // A router places forks itself, so a chunk ignores `from`.
+    let mut fork = None;
+    if info.builtin == Some(Builtin::Agent)
+        && !p.cluster
+        && let Some(from) = obj.spec.get("from").filter(|f| !f.is_null())
+    {
+        let from: basera_api::ForkFrom = serde_json::from_value(from.clone())
+            .map_err(|e| ApiErr::invalid(format!("spec.from: {e}"), vec![]))?;
+        let (store, t, n, i) = (
+            s.store.clone(),
+            tenant.clone(),
+            o.name.clone(),
+            info.clone(),
+        );
+        let exists = blocking(move || Ok(store.get(store_key(&i, &t, &n))?.is_some())).await?;
+        if !exists {
+            let mgr = s.agents.clone().ok_or_else(|| {
+                ApiErr::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "runtime_unavailable",
+                    "this daemon runs no sandboxes",
+                )
+            })?;
+            let src = mgr.fetch_fork_source(&tenant, &o.name, &from).await?;
+            fork = Some((mgr, src));
+        }
+    }
 
     let mut new_kind = None;
     let initial_status = match info.builtin {
@@ -326,7 +363,8 @@ pub async fn put_one(
     let store = s.store.clone();
     let principal = p.name.clone();
     let info2 = info.clone();
-    let (saved, outcome) = blocking(move || {
+    let (t2, n2) = (tenant.clone(), o.name.clone());
+    let (mut saved, outcome) = blocking(move || {
         Ok(store.apply(Apply {
             key: store_key(&info2, &tenant, &o.name),
             api_version: &api_version,
@@ -340,6 +378,24 @@ pub async fn put_one(
     .await?;
     if let Some(k) = new_kind {
         s.registry.register(k).map_err(ApiErr::internal)?;
+    }
+    if let Some((mgr, src)) = fork
+        && outcome == Outcome::Created
+    {
+        let uid = saved.metadata.uid.clone().unwrap_or_default();
+        let store = s.store.clone();
+        let info2 = info.clone();
+        if let Err(e) = mgr.start_fork(&t2, &n2, &uid, src, &p.name).await {
+            let principal = p.name.clone();
+            let _ = blocking(move || {
+                Ok(store.delete(store_key(&info2, &t2, &n2), None, &principal)?)
+            })
+            .await;
+            return Err(e);
+        }
+        saved = blocking(move || Ok(store.get(store_key(&info2, &t2, &n2))?))
+            .await?
+            .unwrap_or(saved);
     }
     if info.builtin == Some(Builtin::Agent) {
         journal_ports(&s, &p, &saved, &old_spec).await;
@@ -894,6 +950,18 @@ pub async fn restore_snapshots(
         .map(Json)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotBody {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackBody {
+    snapshot: String,
+}
+
 // ---- exec, attach and file transfer (see crate::streams) ----
 
 #[derive(Debug, Deserialize)]
@@ -1023,4 +1091,74 @@ pub async fn port_proxy(
     let t = port_target(&s, &p, &o).await?;
     let pq = crate::ports::rest_of(&req, 8);
     crate::ports::proxy(t, o.port, req, &pq).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SnapshotPath {
+    group: String,
+    version: String,
+    plural: String,
+    name: String,
+    snapshot: String,
+}
+
+/// The agent manager and tenant for a snapshot call on agent `o`.
+fn snapshot_call(
+    s: &AppState,
+    p: &Principal,
+    group: &str,
+    version: &str,
+    plural: &str,
+) -> Result<(Arc<crate::agents::AgentManager>, String), ApiErr> {
+    let mgr = agents_of(s, group, version, plural)?;
+    let info = kind(s, group, version, plural)?;
+    Ok((mgr, tenant_for(p, &info)?))
+}
+
+/// `POST agents/{name}/snapshots`: save the agent under a name.
+pub async fn create_snapshot(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ObjectPath>,
+    Json(b): Json<SnapshotBody>,
+) -> Result<Response, ApiErr> {
+    let (mgr, tenant) = snapshot_call(&s, &p, &o.group, &o.version, &o.plural)?;
+    let info = mgr.create_snapshot(&tenant, &o.name, &b.name).await?;
+    Ok((StatusCode::CREATED, Json(info)).into_response())
+}
+
+/// `GET agents/{name}/snapshots`: the agent's snapshots, oldest first.
+pub async fn list_snapshots(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ObjectPath>,
+) -> Result<Json<Value>, ApiErr> {
+    let (mgr, tenant) = snapshot_call(&s, &p, &o.group, &o.version, &o.plural)?;
+    let items = mgr.snapshots(&tenant, &o.name).await?;
+    Ok(Json(json!({ "items": items })))
+}
+
+/// `DELETE agents/{name}/snapshots/{snapshot}`.
+pub async fn delete_snapshot(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<SnapshotPath>,
+) -> Result<Json<Value>, ApiErr> {
+    let (mgr, tenant) = snapshot_call(&s, &p, &o.group, &o.version, &o.plural)?;
+    mgr.delete_snapshot(&tenant, &o.name, &o.snapshot, &p.name)
+        .await?;
+    Ok(Json(json!({ "deleted": o.snapshot })))
+}
+
+/// `POST agents/{name}/rollback`: put the agent back to one of its snapshots.
+pub async fn rollback(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ObjectPath>,
+    Json(b): Json<RollbackBody>,
+) -> Result<Json<Value>, ApiErr> {
+    let (mgr, tenant) = snapshot_call(&s, &p, &o.group, &o.version, &o.plural)?;
+    mgr.rollback(&tenant, &o.name, &b.snapshot, &p.name)
+        .await
+        .map(Json)
 }

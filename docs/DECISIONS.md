@@ -860,3 +860,68 @@ opening the sandbox's network.
 - **Light.** `[light] trace = true` reports what pid 1 starts and its exits, read off the control
   socket it already speaks. Programs those start, and connects, would need ptrace or eBPF: a
   non-goal for a tier whose point is running without privileges.
+## ADR-049 Named snapshots, rollback and fork (2026-12-01)
+- **Decision.** Implements M9's named snapshots and fork from a snapshot: `POST
+  agents/<name>/snapshots {name}` answers `{snapshot, size, memory, created_at}`, `GET` lists
+  them oldest first, `DELETE .../snapshots/<snapshot>` removes one, `POST agents/<name>/rollback
+  {snapshot}` restores one in place, and an Agent created with `spec.from: {agent, snapshot}`
+  starts from one under a new uid. `from` without a snapshot forks the source as it is now,
+  through a snapshot named `fork-<new agent>` that is deleted once the fork has it; it skips
+  `spec.snapshots.keep`, and the fork runs to its end even if the caller hangs up, so it is
+  always deleted. `from` is
+  read only when the agent is created. CLI: `basera snapshot`,
+  `basera snapshots ls|rm`, `basera rollback`, `basera fork`.
+- **Storage.** Named snapshots are tars in the cluster's format (record, workspace, checkpoint) in
+  the snapshot store under `named/<tenant>/<agent uid>/<snapshot>.tar`, apart from suspend
+  snapshots, so no suspend overwrites one and a recreated agent with the same name never sees
+  them. They stay until deleted or until `spec.snapshots.keep` newer ones exist. A single daemon
+  keeps each one's size and age as an object of an internal kind (`AgentSnapshot`) that no API
+  serves, so listing never reads the store; a router keeps them in Postgres (`named_snapshots`).
+  Without a store every call answers 501 `snapshots_unavailable`.
+- **Taking one.** One snapshot or rollback per agent at a time (409 `snapshot_in_progress`), and
+  names are unique per agent (409 `snapshot_exists`). The agent's start gate is held while its
+  files are read. A running Light agent is frozen while it is packed (read as it runs where the
+  runtime can't freeze). gVisor can't checkpoint without stopping the sandbox, so a running
+  gVisor agent is checkpointed, packed with its files while stopped, so files and memory match,
+  and restored in place under the same worker id; it pauses for the checkpoint, the packing and
+  the restore. Each in-place restore bumps a sandbox generation, so the watcher of the stopped
+  sandbox doesn't record a death, and a suspend or delete arriving meanwhile waits for the restore
+  (both take the agent's park lock), so no sandbox outlives its agent. That wait runs in its own
+  task, so other agents' events and the idle reaper never wait on it; the reaper skips an agent
+  whose park lock is held. A start that waited on the gate reads the agent again, so it never
+  starts a deleted agent or misses a checkpoint a fork or rollback just installed. A restore that fails leaves
+  the agent Suspended with that checkpoint, as a suspend would, and saves its durable copy. A suspended agent is packed as it lies, memory included when it
+  has a checkpoint. A full disk is 507 `insufficient_storage`.
+- **Rollback.** A running agent is stopped (background processes end, as on a suspend), the
+  snapshot's workspace and checkpoint replace its own, and it is started again from them, so its
+  memory comes back on gVisor; a stopped agent stays stopped and its durable copy is saved again.
+  A snapshot that can't be unpacked changes nothing on a stopped agent. The agent keeps its
+  name, uid and journal, which records `rolled_back`.
+- **Fork.** The snapshot is fetched before the agent exists, so a missing one creates nothing.
+  The new agent begins Suspended with the snapshot installed under its uid (journal: `forked`),
+  holding its start gate while it is installed, so its first call is a resume: restore from the checkpoint on gVisor, a fresh sandbox over the
+  files on Light. On gVisor this restores a checkpoint under another container id and other host
+  paths; a restore that fails starts the fork fresh over its files.
+- **Cluster mode.** Routers do the bookkeeping and chunks the work, through presigned URLs. A
+  router wakes the agent if the cluster suspended it (one its owner suspended and scale-down
+  released is refused, 409 `agent_suspended`, rather than woken running), claims the name in
+  Postgres at the uid and epoch it routes by, presigns a PUT for exactly that key and asks the
+  agent's chunk to capture and upload (`POST /cluster/v1/agents/<name>/snapshots`). The snapshot
+  is recorded only if the agent is still at that uid and epoch; otherwise its claim and object
+  are removed (409 `fenced`). Once claimed, the work finishes even if the caller hangs up. Each
+  claim carries a random token: only that token records or releases it, so a router that outlived
+  its claim never finishes or drops the claim that replaced it, nor deletes that claim's object.
+  A claim older than the upload URL's lifetime plus a minute (16 minutes) is a dead router's,
+  and is dropped with its object.
+  Rollback hands the chunk a presigned GET (`/cluster/v1/agents/<name>/rollback`). A fork is
+  placed like a new agent on any chunk with room, created asleep, restored from a presigned GET
+  (the existing restore call, with `forked_from` for its journal) and then given the caller's
+  state. Chunks ignore `spec.from`; moves carry it along harmlessly. Like any new agent, a fork
+  has no suspend snapshot until it first suspends, so a chunk lost before then leaves it Failed
+  (fork it again).
+- **Deleting.** Deleting an agent forgets its snapshots' records at once. A single daemon leaves
+  their objects to the janitor, which prunes `named/` like suspend snapshots when
+  `prune_snapshots` is set; a cluster, which has no janitor, deletes them with the agent.
+- **Not yet.** Forking at a journal position (needs replay, M10), journal blobs and their
+  retention. After `basera snapshots restore` rebuilds a lost database, named snapshots stay in
+  the store but are not listed again. Snapshot writes have no tenant quota.

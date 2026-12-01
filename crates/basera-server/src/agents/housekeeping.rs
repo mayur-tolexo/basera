@@ -27,6 +27,7 @@ pub fn snapshot_key(tenant: &str, uid: &str) -> SnapshotKey {
         name: uid.to_owned(),
         epoch: 0,
         seq: 0,
+        named: None,
     }
 }
 
@@ -171,6 +172,42 @@ fn per_tenant(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// Packs `record`, the workspace and a checkpoint into the snapshot tar `out`; returns its size.
+pub(super) async fn pack_with_record(
+    record: Vec<u8>,
+    workspace: PathBuf,
+    checkpoint: Option<PathBuf>,
+    out: PathBuf,
+) -> Result<std::io::Result<u64>, tokio::task::JoinError> {
+    let record_dir = out.with_extension("record");
+    let rec_dir = record_dir.clone();
+    let packed = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir_all(&rec_dir)?;
+        std::fs::write(rec_dir.join(MANIFEST_FILE), record)?;
+        // The record first, so a reader stops at the front of the tar.
+        let mut parts = vec![
+            (RECORD_PART, rec_dir.as_path()),
+            ("workspace", workspace.as_path()),
+        ];
+        if let Some(c) = &checkpoint {
+            parts.push(("checkpoint", c.as_path()));
+        }
+        // An I/O error keeps its kind, so a full disk can be told apart.
+        let packed = basera_snapshot::pack(&parts, &out).map_err(|e| match e {
+            SnapshotError::Io(io) => io,
+            other => std::io::Error::other(other),
+        });
+        let _ = std::fs::remove_dir_all(&rec_dir);
+        packed
+    })
+    .await;
+    let _ = std::fs::remove_dir_all(&record_dir);
+    packed
+}
+
 fn older_than(path: &Path, grace: Duration) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
@@ -212,7 +249,12 @@ impl AgentManager {
     }
 
     /// The record of agent `name`, as JSON; an error when the agent is gone or was replaced.
-    async fn record(&self, tenant: &str, name: &str, uid: &str) -> Result<Vec<u8>, ApiErr> {
+    pub(super) async fn record(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+    ) -> Result<Vec<u8>, ApiErr> {
         let agent = self
             .get(tenant, AGENT, name)
             .await?
@@ -271,30 +313,8 @@ impl AgentManager {
                 return skipped();
             }
         };
-        let record_dir = tar.with_extension("record");
-        let out = tar.clone();
-        let rec_dir = record_dir.clone();
-        let packed = tokio::task::spawn_blocking(move || {
-            if let Some(parent) = out.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::create_dir_all(&rec_dir)?;
-            std::fs::write(rec_dir.join(MANIFEST_FILE), record)?;
-            // The record first, so a reader stops at the front of the tar.
-            let mut parts = vec![
-                (RECORD_PART, rec_dir.as_path()),
-                ("workspace", workspace.as_path()),
-            ];
-            if checkpoint.is_dir() {
-                parts.push(("checkpoint", checkpoint.as_path()));
-            }
-            let packed = basera_snapshot::pack(&parts, &out).map_err(std::io::Error::other);
-            let _ = std::fs::remove_dir_all(&rec_dir);
-            packed?;
-            std::fs::metadata(&out).map(|m| m.len())
-        })
-        .await;
-        let _ = std::fs::remove_dir_all(&record_dir);
+        let checkpoint = checkpoint.is_dir().then_some(checkpoint);
+        let packed = pack_with_record(record, workspace, checkpoint, tar.clone()).await;
         let result = match packed {
             Ok(Ok(_)) if self.snaps.runs(uid) != runs || self.get_live(uid).is_some() => {
                 // It ran while being packed: the copy may be torn. Its next suspend saves again.
@@ -591,22 +611,28 @@ impl AgentManager {
         let Some(store) = self.snapshot_store() else {
             return;
         };
-        let refs = match store.list("tenants/").await {
-            Ok(Some(r)) => r,
-            Ok(None) => {
-                tracing::info!("janitor: this snapshot store can't list; not pruning snapshots");
-                return;
+        let mut refs = Vec::new();
+        for prefix in ["tenants/", basera_snapshot::NAMED_PREFIX] {
+            match store.list(prefix).await {
+                Ok(Some(r)) => refs.extend(r),
+                Ok(None) => {
+                    tracing::info!(
+                        "janitor: this snapshot store can't list; not pruning snapshots"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "janitor: could not list snapshots");
+                    return;
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "janitor: could not list snapshots");
-                return;
-            }
-        };
+        }
         let Some((known, _)) = self.known_agents().await else {
             return;
         };
         for r in refs {
-            // `.../tenants/<tenant>/<uid>/0-0.tar`: the uid is the second to last segment.
+            // `.../tenants/<tenant>/<uid>/0-0.tar` or `.../named/<tenant>/<uid>/<name>.tar`: the
+            // uid is the second to last segment.
             let mut parts = r.0.rsplit('/');
             let (Some(_file), Some(uid)) = (parts.next(), parts.next()) else {
                 continue;

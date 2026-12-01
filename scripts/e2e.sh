@@ -36,6 +36,8 @@ if command -v openssl >/dev/null 2>&1 \
   export BASERA_API__TLS_CERT="$HOME/tls.crt" BASERA_API__TLS_KEY="$HOME/tls.key"
   api_url=https://localhost:17878
 fi
+# Named snapshots, rollback and fork need a snapshot store.
+export BASERA_SNAPSHOTS__KIND=local BASERA_SNAPSHOTS__DIR="$HOME/snapshots"
 BASERA_API__LISTEN=127.0.0.1:17878 "$basera" up --allow-without-cgroup >"$HOME/up.log" 2>&1 &
 daemon=$!
 trap 'kill $daemon 2>/dev/null || true' EXIT
@@ -82,6 +84,22 @@ if journal=$("$basera" events envy 2>&1) && [[ "$journal" != *hello-env* && "$jo
 else
   echo "  FAIL  env values kept out of the journal"; fail=$((fail + 1))
 fi
+
+echo "== named snapshots, rollback, fork"
+"$basera" exec snap -- sh -c 'echo v1 > notes.txt' >/dev/null
+check   "snapshot"              "saved: files"  "$basera" snapshot snap s1
+"$basera" exec snap -- sh -c 'echo v2 > notes.txt; echo extra > later.txt' >/dev/null
+check   "listed"                "s1"            "$basera" snapshots ls snap
+check   "rollback"              "rolled back to s1" "$basera" rollback snap s1
+check   "files rolled back"     "v1"            "$basera" exec snap -- cat notes.txt
+check   "newer files gone"      "absent"        "$basera" exec snap -- sh -c 'test -e later.txt && echo present || echo absent'
+check   "rollback journalled"   "rolled_back"   "$basera" events snap
+check   "fork"                  "forked from snap/s1" "$basera" fork snap snap-copy --snapshot s1
+check   "fork has the files"    "v1"            "$basera" exec snap-copy -- cat notes.txt
+"$basera" exec snap-copy -- sh -c 'echo fork > notes.txt' >/dev/null
+check   "fork is separate"      "v1"            "$basera" exec snap -- cat notes.txt
+refuses "same name twice"       "$basera" snapshot snap s1
+check   "snapshot deleted"      "deleted"       "$basera" snapshots rm snap s1
 
 echo "== background processes"
 pid=$("$basera" start demo -- python3 -m http.server 8000 --bind 127.0.0.1)
@@ -244,6 +262,14 @@ YAML
   "$basera" ports gva expose 8000 --slug gv-site >/dev/null
   for _ in $(seq 100); do curl -sf --unix-socket "$BASERA_SOCKET" -H 'Host: gv-site.preview.localhost' http://basera/ >/dev/null 2>&1 && break; sleep 0.1; done
   check   "port in gVisor"          "Directory listing" curl -sS --unix-socket "$BASERA_SOCKET" -H 'Host: gv-site.preview.localhost' http://basera/
+  "$basera" python gva -c 'forked = "copied with memory"' >/dev/null
+  check   "snapshot with memory"    "files+memory" "$basera" snapshot gva warm
+  check   "fork"                    "forked from gva/warm" "$basera" fork gva gva-fork --snapshot warm
+  check   "fork keeps memory"       "copied with memory" "$basera" python gva-fork -c 'print(forked)'
+  check   "source keeps memory"     "copied with memory" "$basera" python gva -c 'print(forked)'
+  "$basera" python gva -c 'forked = "changed"' >/dev/null
+  check   "rollback with memory"    "files+memory" "$basera" rollback gva warm
+  check   "memory rolled back"      "copied with memory" "$basera" python gva -c 'print(forked)'
   check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
 

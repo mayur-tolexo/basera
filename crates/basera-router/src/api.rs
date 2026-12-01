@@ -80,6 +80,18 @@ pub fn api(r: Router) -> axum::Router {
         )
         .route(&format!("{AGENTS}/{{name}}/stats"), get(agent_stats))
         .route(
+            &format!("{AGENTS}/{{name}}/snapshots"),
+            get(crate::named::list).post(crate::named::create),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/snapshots/{{snapshot}}"),
+            axum::routing::delete(crate::named::delete),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/rollback"),
+            post(crate::named::rollback),
+        )
+        .route(
             &format!("{AGENTS}/{{name}}/tools/{{tool}}"),
             post(agent_call),
         )
@@ -292,10 +304,19 @@ async fn put_agent(
     };
     // Env values a write leaves out are the stored ones; the row carries them to any chunk.
     if v["spec"]["env"].is_array() {
-        let stored = match r.store().agent(&p.tenant, &name).await {
+        let mut stored = match r.store().agent(&p.tenant, &name).await {
             Ok(row) => row.map(|row| row.spec),
             Err(e) => return store_error(e),
         };
+        // A new fork may leave out the values it copies from its source, which reads hide.
+        if stored.is_none()
+            && let Some(src) = v["spec"]["from"]["agent"].as_str()
+        {
+            stored = match r.store().agent(&p.tenant, src).await {
+                Ok(row) => row.map(|row| row.spec),
+                Err(e) => return store_error(e),
+            };
+        }
         if let Some(spec) = v.get_mut("spec")
             && let Err(e) = basera_api::secrets::keep_stored("Agent", spec, stored.as_ref())
         {
@@ -350,6 +371,61 @@ async fn create(
     if let Err(resp) = r.admit(&req).await {
         return resp;
     }
+    let Some(from) = v["spec"].get("from").filter(|f| !f.is_null()).cloned() else {
+        return place_new(r, p, name, v, need, selector, path, headers, None).await;
+    };
+    // A fork runs to its end even if the caller hangs up, so a snapshot it took is always
+    // deleted.
+    let (r, p, name, v, path, headers) = (
+        r.clone(),
+        p.clone(),
+        name.to_owned(),
+        v.clone(),
+        path.to_owned(),
+        headers.clone(),
+    );
+    let job = async move {
+        // Its snapshot is found before anything is placed, so a missing one leaves nothing.
+        let fork = match crate::named::plan_fork(&r, &p, &name, &from).await {
+            Ok(plan) => plan,
+            Err(resp) => return resp,
+        };
+        let resp = place_new(
+            &r,
+            &p,
+            &name,
+            &v,
+            need,
+            selector,
+            &path,
+            &headers,
+            Some(&fork),
+        )
+        .await;
+        if let Some((uid, s)) = &fork.temporary {
+            crate::named::drop_temporary(&r, &p.tenant, uid, s).await;
+        }
+        resp
+    };
+    tokio::spawn(job)
+        .await
+        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))
+}
+
+/// Places a new agent on a chunk with room and creates it there; a fork is created asleep,
+/// given its snapshot, then set to the caller's state.
+#[allow(clippy::too_many_arguments)]
+async fn place_new(
+    r: &Router,
+    p: &Principal,
+    name: &str,
+    v: &Value,
+    need: Need,
+    selector: std::collections::BTreeMap<String, String>,
+    path: &str,
+    headers: &HeaderMap,
+    fork: Option<&crate::named::ForkPlan>,
+) -> Response {
     let pools = r.pools_for(&p.tenant);
     if pools.is_empty() {
         return error(
@@ -397,6 +473,11 @@ async fn create(
                 }
                 Ok(Placed::Created(row)) => {
                     r.add_pending(&chunk_id, need);
+                    // A fork is created asleep, given its snapshot, then woken.
+                    let mut first = crate::wake::with_placement(v, &row);
+                    if fork.is_some() {
+                        first["spec"]["state"] = json!("Suspended");
+                    }
                     let resp = match forward::send(
                         r,
                         (&chunk).into(),
@@ -404,10 +485,7 @@ async fn create(
                         Method::PUT,
                         path,
                         headers,
-                        reqwest::Body::from(
-                            serde_json::to_vec(&crate::wake::with_placement(v, &row))
-                                .unwrap_or_default(),
-                        ),
+                        reqwest::Body::from(serde_json::to_vec(&first).unwrap_or_default()),
                     )
                     .await
                     {
@@ -429,6 +507,12 @@ async fn create(
                                 .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
                             return resp;
                         }
+                    };
+                    let resp = match fork {
+                        Some(plan) if resp.status().is_success() => {
+                            fork_onto(r, p, &chunk, name, v, &row, plan, headers, resp).await
+                        }
+                        _ => resp,
                     };
                     let status = resp.status();
                     if status.is_success() {
@@ -791,6 +875,66 @@ async fn resize_by_moving(
     }
 }
 
+/// The rest of a fork once the chunk holds it asleep (`created`): restore the snapshot, then
+/// apply the caller's own state. A failed step removes it from the chunk again.
+#[allow(clippy::too_many_arguments)]
+async fn fork_onto(
+    r: &Router,
+    p: &Principal,
+    chunk: &crate::state::ChunkView,
+    name: &str,
+    v: &Value,
+    row: &basera_cluster::AgentRow,
+    plan: &crate::named::ForkPlan,
+    headers: &HeaderMap,
+    created: Response,
+) -> Response {
+    let mut headers = headers.clone();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    let send = |method: Method, path: String, body: Value| {
+        let headers = headers.clone();
+        async move {
+            let body = reqwest::Body::from(serde_json::to_vec(&body).unwrap_or_default());
+            match forward::send(r, chunk.into(), p, method, &path, &headers, body).await {
+                Ok(resp) if resp.status().is_success() => Ok(resp),
+                Ok(resp) => Err(resp),
+                Err(e) => Err(chunk_unavailable(&chunk.endpoint, e)),
+            }
+        }
+    };
+    let restore = json!({"snapshot": plan.snapshot_ref, "url": plan.url, "forked_from": plan.from});
+    let mut done = send(
+        Method::POST,
+        format!("/cluster/v1/agents/{name}/restore"),
+        restore,
+    )
+    .await
+    .map(|_| created);
+    if done.is_ok() && phase_after(v) != Phase::Suspended {
+        let body = crate::wake::with_placement(v, row);
+        done = send(Method::PUT, format!("{AGENTS}/{name}"), body).await;
+    }
+    match done {
+        Ok(resp) => resp,
+        Err(resp) => {
+            let _ = forward::send(
+                r,
+                chunk.into(),
+                p,
+                Method::DELETE,
+                &format!("{AGENTS}/{name}"),
+                &HeaderMap::new(),
+                reqwest::Body::from(""),
+            )
+            .await;
+            resp
+        }
+    }
+}
+
 fn with_status(resp: Response, status: StatusCode) -> Response {
     let (mut parts, body) = resp.into_parts();
     parts.status = status;
@@ -798,7 +942,11 @@ fn with_status(resp: Response, status: StatusCode) -> Response {
 }
 
 /// Where `name` lives, failing fast when its chunk's lease has lapsed.
-async fn live_route(r: &Router, p: &Principal, name: &str) -> Result<AgentRoute, Box<Response>> {
+pub(crate) async fn live_route(
+    r: &Router,
+    p: &Principal,
+    name: &str,
+) -> Result<AgentRoute, Box<Response>> {
     let route = match r.route(&p.tenant, name).await {
         Ok(Some(route)) => route,
         Ok(None) => {
@@ -1059,6 +1207,7 @@ async fn delete_agent(
     if let Err(e) = r.store().delete_agent(&p.tenant, &name).await {
         return store_error(e);
     }
+    crate::named::forget(&r, &p.tenant, &row.uid).await;
     if let (Some(snap), Some(store)) = (row.snapshot_ref.clone(), r.config().snapshots.clone()) {
         tokio::spawn(async move {
             let gone = basera_snapshot::SnapshotRef(snap);
@@ -1158,7 +1307,11 @@ async fn discovery(
 /// A call for an agent with no chunk: one the cluster suspended when its chunk was lost. It
 /// wakes on a chunk with room, unless its class says `wakeOnCall: false`.
 #[allow(clippy::result_large_err)]
-async fn wake_for_call(r: &Router, p: &Principal, name: &str) -> Result<AgentRoute, Response> {
+pub(crate) async fn wake_for_call(
+    r: &Router,
+    p: &Principal,
+    name: &str,
+) -> Result<AgentRoute, Response> {
     let row = match r.store().agent(&p.tenant, name).await {
         Ok(Some(row)) => row,
         Ok(None) => {

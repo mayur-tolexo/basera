@@ -550,6 +550,12 @@ flowchart LR
   of the agent's workspace and checkpoint to the store, and a start whose files are gone fetches
   them first. The janitor runs every `janitor.interval`, removing what belongs to no agent, stale
   checkpoints and old images, re-reading the agents before every removal.
+- **Named snapshots** (ADR-049) use the same store under `named/`. A snapshot holds the start gate
+  of its agent, freezes a running Light agent (or checkpoints and restores a gVisor one in place)
+  while it packs, then uploads; each snapshot's size and age are kept in `basera.db` as objects of
+  an internal kind no API serves. A rollback stops a running agent, installs the snapshot's
+  workspace and checkpoint and starts it again; a fork installs them under the new agent's uid and
+  leaves it Suspended, so its first call resumes from them.
 - **On a host that can't run the Light tier** (macOS, Windows, or Linux without user namespaces),
   the `light` RuntimeClass reports why in `status.capabilities.unavailable`, and agent calls return
   `503 runtime_unavailable` with that reason.
@@ -626,7 +632,7 @@ flowchart LR
     A["pool org-a · dedicated<br/>chunks hold secret A"]:::dp
     S["pool shared<br/>chunks hold secret S"]:::dp
     P[("Postgres<br/>pools · chunks · agents · tokens")]:::store
-    O[("object storage<br/>tenants/tenant/agent/…")]:::star
+    O[("object storage<br/>tenants/… · named/…")]:::star
 
     C -->|"Basera API"| R
     R -->|"org-a only<br/>presents secret A"| A
@@ -647,4 +653,4 @@ flowchart LR
 | `basera-cluster` | `ClusterStore` and its Postgres implementation (with the lifecycle outbox); `ChunkLease` over `Renew`; `RouterClient`, a chunk's client for the router; leadership |
 | `basera-snapshot` | `SnapshotStore` (local, S3-compatible) with presigned URLs; no-follow pack, safe unpack |
 | `basera-router` | Pools and their secrets, chunk view, route cache, placement by pool, forwarding, shared kinds, tokens, the chunk-facing API, waking agents on any chunk, the controller, lifecycle events and their delivery, the route feed, the gateway protocol, plugins (OIDC, verify and admission webhooks, `spread`/`pack` placement, `pack` by default for scaled pools), pool scaling (releasing sleeping agents, waiting briefly for room) and its capacity metrics |
-| `basera-server` | `ClusterTrust`: the router-named principal on chunks, a dedicated pool's tenant pin, 421 for agents a chunk doesn't hold, fencing; restoring from a presigned URL |
+| `basera-server` | `ClusterTrust`: the router-named principal on chunks, a dedicated pool's tenant pin, 421 for agents a chunk doesn't hold, fencing; restoring from a presigned URL; taking a named snapshot to one and rolling back from one |

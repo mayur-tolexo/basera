@@ -7,6 +7,7 @@ mod controller;
 pub mod events;
 pub mod forward;
 pub mod gateway;
+mod named;
 pub mod place;
 pub mod plugins;
 pub mod pools;

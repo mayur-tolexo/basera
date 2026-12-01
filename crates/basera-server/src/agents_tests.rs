@@ -41,6 +41,8 @@ struct Fake {
     ports: Mutex<HashMap<u16, std::net::SocketAddr>>,
     /// Trace events the next sandbox reports.
     trace: Mutex<Vec<TraceEvent>>,
+    /// How long each checkpoint takes.
+    checkpoint_delay: Mutex<Duration>,
 }
 
 impl Fake {
@@ -251,8 +253,14 @@ impl Isolator for Fake {
         Ok(())
     }
     async fn checkpoint(&self, w: &WorkerId, dir: &std::path::Path) -> Result<(), PlatformError> {
+        let delay = *self.checkpoint_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("memory"), &w.0)?;
+        // As with runsc, the checkpointed sandbox is gone.
+        if let Some(tx) = self.deaths.lock().unwrap().get(&w.0) {
+            tx.send_replace(true);
+        }
         Ok(())
     }
     async fn restore(
@@ -1917,6 +1925,7 @@ async fn janitor_prunes_snapshots_with_no_agent_only_when_asked() {
         name: "no-such-uid".into(),
         epoch: 0,
         seq: 0,
+        named: None,
     };
     store.put(&ghost, &tar).await.unwrap();
     let r = e.mgr.janitor_pass(&janitor()).await;
@@ -3686,4 +3695,652 @@ async fn a_runtime_trace_lands_in_the_journal() {
     assert!(kept.iter().all(|a| a.as_str().unwrap().len() <= 256));
     assert_eq!(seen[1]["payload"]["dst"], "93.184.216.34:443");
     assert_eq!(seen[2]["payload"]["exit_code"], 7);
+}
+
+// ---- Named snapshots, rollback and fork. ----
+
+async fn snapshot(e: &Env, name: &str, snap: &str) -> (StatusCode, Value) {
+    call(
+        e,
+        "POST",
+        &format!("{A}/{name}/snapshots"),
+        Some(json!({"name": snap})),
+    )
+    .await
+}
+
+async fn read(e: &Env, name: &str, path: &str) -> String {
+    let (code, out) = tool(e, name, "fs_read", json!({"path": path})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    out["content"].as_str().unwrap().to_owned()
+}
+
+async fn write(e: &Env, name: &str, path: &str, content: &str) {
+    let (code, out) = tool(
+        e,
+        name,
+        "fs_write",
+        json!({"path": path, "content": content}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+}
+
+#[tokio::test]
+async fn a_named_snapshot_rolls_back_in_place_and_forks_a_new_agent() {
+    let (e, store, _dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let started = std::time::Instant::now();
+    let (code, snap) = snapshot(&e, "a", "s1").await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a small workspace snapshots in under 1 s"
+    );
+    assert_eq!(snap["snapshot"], "s1");
+    assert_eq!(snap["memory"], false);
+    assert!(snap["size"].as_u64().unwrap() > 0);
+    assert!(snap["created_at"].is_string());
+    let uid = uid_of(&e, "a").await;
+    assert_eq!(
+        store
+            .list(&format!("named/me/{uid}/"))
+            .await
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    let (_, list) = call(&e, "GET", &format!("{A}/a/snapshots"), None).await;
+    assert_eq!(list["items"][0]["snapshot"], "s1");
+
+    write(&e, "a", "notes.txt", "v2").await;
+    write(&e, "a", "later.txt", "gone after rollback").await;
+    let (code, out) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/rollback"),
+        Some(json!({"snapshot": "s1"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["phase"], "Running");
+    assert_eq!(uid_of(&e, "a").await, uid, "the agent keeps its identity");
+    assert_eq!(phase(&e, "a").await, "Running");
+    assert_eq!(read(&e, "a", "notes.txt").await, "v1");
+    let (code, _) = tool(&e, "a", "fs_read", json!({"path": "later.txt"})).await;
+    assert_ne!(
+        code,
+        StatusCode::OK,
+        "files written after the snapshot are gone"
+    );
+    let journal = journal_types(&e, "a").await;
+    assert!(
+        journal.contains(&"snapshot_created".to_string()),
+        "{journal:?}"
+    );
+    assert!(journal.contains(&"rolled_back".to_string()), "{journal:?}");
+
+    agent(
+        &e,
+        "b",
+        json!({"class": "default", "from": {"agent": "a", "snapshot": "s1"}}),
+    )
+    .await;
+    assert_eq!(phase(&e, "b").await, "Suspended");
+    assert_ne!(uid_of(&e, "b").await, uid);
+    assert_eq!(read(&e, "b", "notes.txt").await, "v1");
+    assert!(journal_types(&e, "b").await.contains(&"forked".to_string()));
+    // The fork is its own agent: its writes never reach the source.
+    write(&e, "b", "notes.txt", "fork").await;
+    assert_eq!(read(&e, "a", "notes.txt").await, "v1");
+
+    let (code, _) = call(&e, "DELETE", &format!("{A}/a/snapshots/s1"), None).await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, list) = call(&e, "GET", &format!("{A}/a/snapshots"), None).await;
+    assert_eq!(list["items"], json!([]));
+    assert!(
+        store
+            .list(&format!("named/me/{uid}/"))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn named_snapshots_refuse_what_they_cannot_do() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, out) = snapshot(&e, "a", "s1").await;
+    assert_eq!(code, StatusCode::NOT_IMPLEMENTED, "no store: {out}");
+    assert_eq!(out["code"], "snapshots_unavailable");
+
+    let (e, _store, _dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, _) = snapshot(&e, "nobody", "s1").await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _) = snapshot(&e, "a", "Bad_Name").await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(snapshot(&e, "a", "s1").await.0, StatusCode::CREATED);
+    let (code, out) = snapshot(&e, "a", "s1").await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["code"], "snapshot_exists");
+    let (code, _) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/rollback"),
+        Some(json!({"snapshot": "nope"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _) = call(&e, "DELETE", &format!("{A}/a/snapshots/nope"), None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    // A fork from a snapshot that doesn't exist creates nothing.
+    let (code, _) = put(&e, &format!("{A}/b"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "b"}, "spec": {"class": "default", "from": {"agent": "a", "snapshot": "nope"}}})).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert_eq!(
+        call(&e, "GET", &format!("{A}/b"), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn on_a_checkpointing_runtime_snapshots_keep_memory_and_the_agent_runs_on() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let (code, snap) = snapshot(&e, "a", "warm").await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    assert_eq!(snap["memory"], true);
+    assert_eq!(
+        *e.fake.restored.lock().unwrap(),
+        vec!["a".to_string()],
+        "restored in place"
+    );
+    // The checkpoint stopped the old sandbox; that is no death.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(phase(&e, "a").await, "Running");
+    assert!(
+        !journal_types(&e, "a")
+            .await
+            .contains(&"sandbox_exited".to_string())
+    );
+    assert_eq!(read(&e, "a", "notes.txt").await, "v1");
+    // A death after the snapshot is still seen.
+    let uid = uid_of(&e, "a").await;
+    e.fake.kill(&uid, false);
+    wait_phase(&e, "a", "Failed").await;
+
+    // The fork resumes from that memory on its first call.
+    agent(
+        &e,
+        "b",
+        json!({"class": "default", "from": {"agent": "a", "snapshot": "warm"}}),
+    )
+    .await;
+    assert_eq!(read(&e, "b", "notes.txt").await, "v1");
+    assert!(e.fake.restored.lock().unwrap().contains(&"b".to_string()));
+
+    // Rolling back a running agent restores its memory too.
+    write(&e, "b", "notes.txt", "v2").await;
+    assert_eq!(snapshot(&e, "b", "b1").await.0, StatusCode::CREATED);
+    e.fake.restored.lock().unwrap().clear();
+    let (code, out) = call(
+        &e,
+        "POST",
+        &format!("{A}/b/rollback"),
+        Some(json!({"snapshot": "b1"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["memory"], true);
+    assert_eq!(*e.fake.restored.lock().unwrap(), vec!["b".to_string()]);
+}
+
+#[tokio::test]
+async fn a_frozen_light_agent_is_snapshotted_and_thawed() {
+    let fake = Fake {
+        can_freeze: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "f", "x").await;
+    assert_eq!(snapshot(&e, "a", "s").await.0, StatusCode::CREATED);
+    assert!(
+        e.fake.frozen.lock().unwrap().is_empty(),
+        "thawed after the snapshot"
+    );
+    assert_eq!(phase(&e, "a").await, "Running");
+}
+
+#[tokio::test]
+async fn a_suspended_agent_snapshots_its_checkpoint_and_rollback_leaves_it_suspended() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "f", "one").await;
+    suspend_and_save(&e, "a").await;
+    let (_, snap) = snapshot(&e, "a", "asleep").await;
+    assert_eq!(snap["memory"], true);
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "f", "two").await;
+    suspend_and_save(&e, "a").await;
+    let (code, out) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/rollback"),
+        Some(json!({"snapshot": "asleep"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(phase(&e, "a").await, "Suspended");
+    agent(&e, "a", json!({"class": "default"})).await;
+    assert_eq!(read(&e, "a", "f").await, "one");
+}
+
+#[tokio::test]
+async fn snapshots_keep_only_the_newest_when_asked_and_the_janitor_prunes_deleted_agents() {
+    let (e, store, _dir) = env_snapshots(Fake::default()).await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "snapshots": {"keep": 2}}),
+    )
+    .await;
+    write(&e, "a", "f", "x").await;
+    for s in ["s1", "s2", "s3"] {
+        assert_eq!(snapshot(&e, "a", s).await.0, StatusCode::CREATED);
+    }
+    let (_, list) = call(&e, "GET", &format!("{A}/a/snapshots"), None).await;
+    let names: Vec<_> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["snapshot"].clone())
+        .collect();
+    assert_eq!(names, vec![json!("s2"), json!("s3")]);
+    let uid = uid_of(&e, "a").await;
+    assert_eq!(
+        store
+            .list(&format!("named/me/{uid}/"))
+            .await
+            .unwrap()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    call(&e, "DELETE", &format!("{A}/a"), None).await;
+    for _ in 0..80 {
+        if !e.state.path().join("workspaces/me").join(&uid).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let r = e.mgr.janitor_pass(&janitor()).await;
+    assert_eq!(r.removed("snapshot"), 0, "kept unless prune_snapshots");
+    let r = e
+        .mgr
+        .janitor_pass(&crate::agents::JanitorConfig {
+            prune_snapshots: true,
+            ..janitor()
+        })
+        .await;
+    assert_eq!(r.removed("snapshot"), 2);
+    assert!(store.list("named/").await.unwrap().unwrap().is_empty());
+}
+
+#[test]
+fn fork_snapshot_names_fit_a_name() {
+    assert_eq!(crate::agents::fork_snapshot_name("b"), "fork-b");
+    let long = "a".repeat(58) + "-bbbb";
+    let n = crate::agents::fork_snapshot_name(&long);
+    assert!(n.len() <= 63 && !n.ends_with('-'), "{n}");
+}
+
+#[tokio::test]
+async fn a_fork_without_a_snapshot_name_snapshots_its_source_first() {
+    let (e, _store, _dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "f", "now").await;
+    agent(&e, "b", json!({"class": "default", "from": {"agent": "a"}})).await;
+    assert_eq!(read(&e, "b", "f").await, "now");
+    let (_, list) = call(&e, "GET", &format!("{A}/a/snapshots"), None).await;
+    assert_eq!(
+        list["items"],
+        json!([]),
+        "the snapshot taken for the fork is gone"
+    );
+    // So forking under the same name again works.
+    call(&e, "DELETE", &format!("{A}/b"), None).await;
+    for _ in 0..80 {
+        if call(&e, "GET", &format!("{A}/b"), None).await.0 == StatusCode::NOT_FOUND {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    agent(&e, "b", json!({"class": "default", "from": {"agent": "a"}})).await;
+}
+
+/// A bucket of one object behind `/obj`, as presigned PUT and GET URLs reach it; its URL.
+async fn serve_bucket() -> (String, Arc<Mutex<Vec<u8>>>) {
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let (put_to, get_from) = (held.clone(), held.clone());
+    let app = axum::Router::new().route(
+        "/obj",
+        axum::routing::put(move |b: axum::body::Bytes| {
+            let h = put_to.clone();
+            async move {
+                *h.lock().unwrap() = b.to_vec();
+                StatusCode::OK
+            }
+        })
+        .get(move || {
+            let h = get_from.clone();
+            async move { h.lock().unwrap().clone() }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/obj", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (url, held)
+}
+
+fn routed(secret: &str, path: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("x-basera-cluster-secret", secret)
+        .header("x-basera-tenant", "me")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_chunk_snapshots_and_rolls_back_through_presigned_urls() {
+    let e = env_cluster(None, None).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let (url, held) = serve_bucket().await;
+    let secret = "k".repeat(40);
+    let app = cluster_app(&e, &secret, None);
+    let body = json!({"snapshot": "s1", "url": url});
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        routed(&secret, "/cluster/v1/agents/a/snapshots", body.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let out: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(out["memory"], false);
+    assert_eq!(
+        out["size"].as_u64().unwrap(),
+        held.lock().unwrap().len() as u64
+    );
+
+    write(&e, "a", "notes.txt", "v2").await;
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        routed(&secret, "/cluster/v1/agents/a/rollback", body.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(read(&e, "a", "notes.txt").await, "v1");
+
+    // A fork is a restore that names its origin.
+    agent(&e, "b", json!({"class": "default", "state": "Suspended"})).await;
+    let fork = json!({"snapshot": "named/me/u/s1.tar", "url": url, "forked_from": "a/s1"});
+    let resp = tower::ServiceExt::oneshot(
+        app.clone(),
+        routed(&secret, "/cluster/v1/agents/b/restore", fork),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(journal_types(&e, "b").await.contains(&"forked".to_string()));
+
+    // Only a router may ask.
+    let resp =
+        tower::ServiceExt::oneshot(app, routed("wrong", "/cluster/v1/agents/a/snapshots", body))
+            .await
+            .unwrap();
+    assert!(resp.status().is_client_error());
+}
+
+#[tokio::test]
+async fn an_unreadable_snapshot_changes_nothing() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "f", "kept").await;
+    assert_eq!(snapshot(&e, "a", "s").await.0, StatusCode::CREATED);
+    let uid = uid_of(&e, "a").await;
+    std::fs::write(
+        dir.path().join(format!("named/me/{uid}/s.tar")),
+        b"not a tar",
+    )
+    .unwrap();
+    suspend_and_save(&e, "a").await;
+    let before = call(&e, "GET", &format!("{A}/a"), None).await.1["status"]["snapshot"].clone();
+    assert!(before.is_string(), "suspended with its memory");
+    let (code, _) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/rollback"),
+        Some(json!({"snapshot": "s"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    let after = call(&e, "GET", &format!("{A}/a"), None).await.1["status"]["snapshot"].clone();
+    assert_eq!(after, before, "its memory is still the one it resumes from");
+    let fork = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "b"}, "spec": {"class": "default", "from": {"agent": "a", "snapshot": "s"}}});
+    let (code, _) = put(&e, &format!("{A}/b"), fork).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        call(&e, "GET", &format!("{A}/b"), None).await.0,
+        StatusCode::NOT_FOUND,
+        "no half-made fork"
+    );
+    agent(&e, "a", json!({"class": "default"})).await;
+    assert_eq!(read(&e, "a", "f").await, "kept");
+}
+
+#[tokio::test]
+async fn a_fork_keeps_env_values_its_spec_leaves_out() {
+    let (e, _store, _dir) = env_snapshots(Fake::default()).await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "env": [{"name": "TOKEN", "value": "s3cret"}]}),
+    )
+    .await;
+    assert_eq!(snapshot(&e, "a", "s").await.0, StatusCode::CREATED);
+    // As a reader who can't see values copies the spec.
+    agent(&e, "b", json!({"class": "default", "env": [{"name": "TOKEN"}], "from": {"agent": "a", "snapshot": "s"}})).await;
+    let (_, b) = call(&e, "GET", &format!("{A}/b"), None).await;
+    assert_eq!(b["spec"]["env"][0]["value"], "s3cret");
+}
+
+#[tokio::test]
+async fn a_fork_without_a_snapshot_never_evicts_one_under_keep() {
+    let (e, store, _dir) = env_snapshots(Fake::default()).await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "snapshots": {"keep": 1}}),
+    )
+    .await;
+    assert_eq!(snapshot(&e, "a", "s1").await.0, StatusCode::CREATED);
+    agent(&e, "b", json!({"class": "default", "from": {"agent": "a"}})).await;
+    let (_, list) = call(&e, "GET", &format!("{A}/a/snapshots"), None).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["items"][0]["snapshot"], "s1");
+    let uid = uid_of(&e, "a").await;
+    let objects = store
+        .list(&format!("named/me/{uid}/"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        objects.len(),
+        1,
+        "the fork's own snapshot is gone: {objects:?}"
+    );
+}
+
+/// A snapshot store whose downloads take a second.
+#[derive(Debug)]
+struct SlowGet(basera_snapshot::LocalStore);
+
+#[async_trait::async_trait]
+impl basera_snapshot::SnapshotStore for SlowGet {
+    async fn put(
+        &self,
+        key: &basera_snapshot::SnapshotKey,
+        file: &std::path::Path,
+    ) -> Result<basera_snapshot::SnapshotRef, basera_snapshot::SnapshotError> {
+        self.0.put(key, file).await
+    }
+    async fn get(
+        &self,
+        r: &basera_snapshot::SnapshotRef,
+        into: &std::path::Path,
+    ) -> Result<(), basera_snapshot::SnapshotError> {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        self.0.get(r, into).await
+    }
+    async fn delete(
+        &self,
+        r: &basera_snapshot::SnapshotRef,
+    ) -> Result<(), basera_snapshot::SnapshotError> {
+        self.0.delete(r).await
+    }
+    fn ref_for(&self, key: &basera_snapshot::SnapshotKey) -> basera_snapshot::SnapshotRef {
+        self.0.ref_for(key)
+    }
+    fn presign_put(
+        &self,
+        key: &basera_snapshot::SnapshotKey,
+        ttl: Duration,
+    ) -> Result<String, basera_snapshot::SnapshotError> {
+        self.0.presign_put(key, ttl)
+    }
+    fn presign_get(
+        &self,
+        r: &basera_snapshot::SnapshotRef,
+        ttl: Duration,
+    ) -> Result<String, basera_snapshot::SnapshotError> {
+        self.0.presign_get(r, ttl)
+    }
+}
+
+#[tokio::test]
+async fn a_caller_hanging_up_mid_fork_leaves_no_snapshot_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = basera_snapshot::LocalStore::new(dir.path());
+    let e = env_build(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            snapshots: Some(Arc::new(SlowGet(local.clone()))),
+            ..Default::default()
+        },
+    )
+    .await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let uid = uid_of(&e, "a").await;
+    let fork = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "b"}, "spec": {"class": "default", "from": {"agent": "a"}}});
+    let hung =
+        tokio::time::timeout(Duration::from_millis(300), put(&e, &format!("{A}/b"), fork)).await;
+    assert!(hung.is_err(), "the caller gave up first");
+    for _ in 0..100 {
+        let left = local
+            .list(&format!("named/me/{uid}/"))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, list) = call(&e, "GET", &format!("{A}/a/snapshots"), None).await;
+        if left.is_empty() && list["items"] == json!([]) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the fork's snapshot of a outlived its caller");
+}
+
+#[tokio::test]
+async fn deleting_an_agent_mid_snapshot_holds_up_no_other_agent() {
+    let fake = Fake {
+        can_checkpoint: true,
+        checkpoint_delay: Mutex::new(Duration::from_millis(1500)),
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    agent(&e, "b", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "a").await;
+    write(&e, "b", "notes.txt", "b").await;
+    assert_eq!(phase(&e, "b").await, "Running");
+    let started = std::time::Instant::now();
+    let others = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // a's checkpoint is under way; b's own is quick.
+        *e.fake.checkpoint_delay.lock().unwrap() = Duration::ZERO;
+        call(&e, "DELETE", &format!("{A}/a"), None).await;
+        let b = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "b"}, "spec": {"class": "default", "state": "Suspended"}});
+        put(&e, &format!("{A}/b"), b).await;
+        while phase(&e, "b").await != "Suspended" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        started.elapsed()
+    };
+    let (_, b_after) = tokio::join!(snapshot(&e, "a", "s1"), others);
+    assert!(
+        b_after < Duration::from_millis(1200),
+        "b waited on a's snapshot: {b_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_start_waiting_behind_a_snapshot_rereads_the_agent() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let uid = uid_of(&e, "a").await;
+    let gate = e.mgr.start_gate(&uid);
+    let held = gate.lock().await;
+    let mgr = e.mgr.clone();
+    let waiting = tokio::spawn(async move { mgr.live("me", "a").await.map(drop) });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        call(&e, "DELETE", &format!("{A}/a"), None).await.0,
+        StatusCode::OK
+    );
+    drop(held);
+    let got = waiting.await.unwrap();
+    assert_eq!(got.err().map(|e| e.0), Some(StatusCode::NOT_FOUND));
+    assert!(
+        !e.fake.created.lock().unwrap().contains(&"a".to_string()),
+        "no sandbox for a deleted agent"
+    );
 }

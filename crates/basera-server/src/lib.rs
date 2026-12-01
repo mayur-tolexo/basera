@@ -146,6 +146,18 @@ fn api(
             get(handlers::stats),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/snapshots",
+            get(handlers::list_snapshots).post(handlers::create_snapshot),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/snapshots/{snapshot}",
+            axum::routing::delete(handlers::delete_snapshot),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/rollback",
+            axum::routing::post(handlers::rollback),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/tools/{tool}",
             axum::routing::post(handlers::call_tool),
         )
@@ -196,6 +208,14 @@ fn api(
         .route(
             "/cluster/v1/agents/{name}/restore",
             axum::routing::post(cluster_api::restore),
+        )
+        .route(
+            "/cluster/v1/agents/{name}/snapshots",
+            axum::routing::post(cluster_api::snapshot),
+        )
+        .route(
+            "/cluster/v1/agents/{name}/rollback",
+            axum::routing::post(cluster_api::rollback),
         )
         .layer(axum::middleware::from_fn(on_behalf))
         .layer(axum::middleware::from_fn(count_requests))

@@ -15,6 +15,9 @@ pub struct RestoreRequest {
     snapshot: String,
     /// Where to download it: presigned for exactly that snapshot.
     url: String,
+    /// `AGENT/SNAPSHOT` when this restore starts a fork, for its journal.
+    #[serde(default)]
+    forked_from: Option<String>,
 }
 
 /// `POST /cluster/v1/agents/{name}/restore`: give a not-running agent a snapshot's workspace
@@ -46,5 +49,70 @@ pub async fn restore(
     })?;
     tracing::info!(agent = %name, snapshot = %req.snapshot, "restoring");
     mgr.restore(&tenant, &name, &req.url).await?;
+    if let Some(from) = &req.forked_from {
+        mgr.note_fork(&tenant, &name, from, &p.name).await;
+    }
     Ok(Json(json!({"restored": name})))
+}
+
+/// The caller must be a cluster router; returns its tenant and this chunk's agent manager.
+fn routed(
+    s: &AppState,
+    p: &Principal,
+) -> Result<(String, std::sync::Arc<crate::agents::AgentManager>), ApiErr> {
+    if !p.cluster {
+        return Err(ApiErr::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only a cluster router may call this",
+        ));
+    }
+    let tenant = p
+        .tenant
+        .as_ref()
+        .ok_or_else(|| ApiErr::new(StatusCode::FORBIDDEN, "no_tenant", "no tenant named"))?
+        .to_string();
+    let mgr = s.agents.clone().ok_or_else(|| {
+        ApiErr::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "runtime_unavailable",
+            "this daemon runs no sandboxes",
+        )
+    })?;
+    Ok((tenant, mgr))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRequest {
+    snapshot: String,
+    /// Where to upload it: presigned for exactly that snapshot.
+    url: String,
+}
+
+/// `POST /cluster/v1/agents/{name}/snapshots`: capture the agent and upload it for its router,
+/// which records it.
+pub async fn snapshot(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(name): Path<String>,
+    Json(req): Json<SnapshotRequest>,
+) -> Result<Json<Value>, ApiErr> {
+    let (tenant, mgr) = routed(&s, &p)?;
+    crate::agents::check_snapshot_name(&req.snapshot)?;
+    let (size, memory) = mgr.snapshot_to(&tenant, &name, &req.url).await?;
+    Ok(Json(json!({"size": size, "memory": memory})))
+}
+
+/// `POST /cluster/v1/agents/{name}/rollback`: roll the agent back to the snapshot at `url`.
+pub async fn rollback(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(name): Path<String>,
+    Json(req): Json<SnapshotRequest>,
+) -> Result<Json<Value>, ApiErr> {
+    let (tenant, mgr) = routed(&s, &p)?;
+    mgr.rollback_from(&tenant, &name, &req.snapshot, &req.url, &p.name)
+        .await
+        .map(Json)
 }

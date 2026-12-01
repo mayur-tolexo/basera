@@ -108,6 +108,7 @@ fn key(f: &SnapshotFence) -> Result<SnapshotKey, Response> {
         name: f.name.clone(),
         epoch: f.epoch,
         seq,
+        named: None,
     })
 }
 

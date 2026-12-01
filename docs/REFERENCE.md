@@ -48,6 +48,11 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 | `basera rm AGENT...` | Delete agents and their workspaces |
 | `basera events NAME [--resource KIND] [--since N] [-f]` | An object's journal: every tool call, file write, process and denial |
 | `basera ports AGENT [ls \| expose PORT [--slug S] [--public] \| rm PORT]` | Share a server the agent runs: list, add or remove entries of `spec.ports`; `expose` prints `https://<slug>.<preview domain>` ([guide](GUIDE.md#share-a-port-from-an-agent)) |
+| `basera snapshot AGENT NAME` | Save the agent as a named snapshot: its files, and its memory on gVisor ([guide](SNAPSHOTS.md)) |
+| `basera snapshots ls AGENT [-o json\|yaml]`, `snapshots rm AGENT NAME...` | List (name, size, what it keeps, age) or delete an agent's named snapshots |
+| `basera rollback AGENT SNAPSHOT` | Put the agent back to a snapshot in place: same name and uid, files (and memory on gVisor) from the snapshot |
+| `basera fork AGENT NEW [--snapshot S]` | Create NEW with AGENT's spec, starting from snapshot S (from AGENT as it is now when omitted) |
+| `basera snapshots restore [--all \| AGENT...] [--dry-run]` | Recreate agents from `[snapshots]` after losing `basera.db`, as Suspended; never overwrites (admins) |
 
 **Any resource**
 
@@ -64,7 +69,6 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 |---|---|
 | `basera mcp [--agent NAME]` | Serve an agent's tools over MCP on stdio |
 | `basera token create NAME --tenant T [--admin] [--ttl 30d] [--label K=V]...` | Issue an API token (`list`, `revoke ID`); labels go into its callers' audit events |
-| `basera snapshots restore [--all \| AGENT...] [--dry-run]` | Recreate agents from `[snapshots]` after losing `basera.db`, as Suspended; never overwrites (admins) |
 | `basera metrics [FILTER]` | The daemon's Prometheus metrics |
 | `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, throughput and density |
 | `basera router --store-dsn-file F --cluster-secret-file F [--pool ...] [--capacity-wait S] [--preview-domain D]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)); `--capacity-wait` (20 s, 0 off) is how long a placement with no room waits for a growing pool; `--preview-domain` serves shared ports at `<slug>.D` |
@@ -157,7 +161,7 @@ cpu_overcommit = "1"          # CPU may exceed cpu by this factor; memory never 
 default_cpu = "250m"          # what an agent without resources counts as
 default_memory = "256Mi"
 
-[snapshots]                   # a single daemon's durable snapshots (ADR-044); a chunk uses its router's
+[snapshots]                   # a single daemon's durable and named snapshots (ADR-044, ADR-049); a chunk uses its router's
 kind = ""                     # "" (none), "local" or "s3"
 # dir = "/mnt/backup/basera"  # for local: ideally another disk or a shared filesystem
 # s3_endpoint = "https://s3.us-east-1.amazonaws.com"
@@ -171,7 +175,7 @@ s3_path_style = false         # true for MinIO and most self-hosted stores
 interval = "10m"              # "off" disables it
 image_cache_max = "10Gi"      # images beyond this go, least recently used first; never one an agent names
 grace = "10m"                 # images used, and checkpoints written, more recently are left alone
-prune_snapshots = false       # also delete store snapshots whose agent is gone
+prune_snapshots = false       # also delete store snapshots (suspend and named) whose agent is gone
 dry_run = false               # log what would go, remove nothing
 ```
 

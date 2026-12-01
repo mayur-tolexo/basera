@@ -22,14 +22,34 @@ pub struct SnapshotKey {
     pub name: String,
     pub epoch: i64,
     pub seq: u64,
+    /// A snapshot its owner named, kept under `NAMED_PREFIX` apart from suspend snapshots, so no
+    /// suspend can overwrite it; `epoch` and `seq` are then unused.
+    pub named: Option<String>,
 }
 
+/// Where named snapshots live in a store: `named/<tenant>/<agent uid>/<snapshot>.tar`.
+pub const NAMED_PREFIX: &str = "named/";
+
 impl SnapshotKey {
+    /// Agent `uid`'s snapshot `snapshot`.
+    pub fn named(tenant: &str, uid: &str, snapshot: &str) -> Self {
+        Self {
+            tenant: tenant.to_owned(),
+            name: uid.to_owned(),
+            epoch: 0,
+            seq: 0,
+            named: Some(snapshot.to_owned()),
+        }
+    }
+
     pub fn path(&self) -> String {
-        format!(
-            "tenants/{}/{}/{}-{}.tar",
-            self.tenant, self.name, self.epoch, self.seq
-        )
+        match &self.named {
+            Some(s) => format!("{NAMED_PREFIX}{}/{}/{s}.tar", self.tenant, self.name),
+            None => format!(
+                "tenants/{}/{}/{}-{}.tar",
+                self.tenant, self.name, self.epoch, self.seq
+            ),
+        }
     }
 }
 

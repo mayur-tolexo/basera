@@ -7,6 +7,7 @@ fn key(tenant: &str, name: &str) -> SnapshotKey {
         name: name.into(),
         epoch: 0,
         seq: 0,
+        named: None,
     }
 }
 
@@ -49,4 +50,21 @@ async fn a_local_store_lists_what_it_holds_under_a_prefix() {
     assert_eq!(store.list("tenants/me/").await.unwrap().unwrap().len(), 2);
     assert!(store.list("../").await.is_err());
     let _ = SnapshotRef(String::new());
+}
+
+#[tokio::test]
+async fn named_snapshots_live_apart_from_suspend_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LocalStore::new(dir.path());
+    let tar = dir.path().join("x.tar");
+    std::fs::write(&tar, b"x").unwrap();
+    let named = SnapshotKey::named("me", "u1", "before-upgrade");
+    assert_eq!(named.path(), "named/me/u1/before-upgrade.tar");
+    store.put(&key("me", "u1"), &tar).await.unwrap();
+    store.put(&named, &tar).await.unwrap();
+    assert_eq!(store.list("tenants/").await.unwrap().unwrap().len(), 1);
+    assert_eq!(
+        store.list("named/me/u1/").await.unwrap().unwrap(),
+        vec![store.ref_for(&named)]
+    );
 }

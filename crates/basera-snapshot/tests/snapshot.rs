@@ -117,6 +117,7 @@ async fn local_round_trip() {
         name: "a".into(),
         epoch: 3,
         seq: 1,
+        named: None,
     };
     let r = store.put(&key, src.path()).await.unwrap();
     let out = tempfile::tempdir().unwrap();
@@ -167,6 +168,7 @@ async fn s3_round_trip_and_multipart() {
             name: "a".into(),
             epoch,
             seq: 1,
+            named: None,
         };
         let r = store.put(&key, &src).await.unwrap();
         let dst = dir.path().join(format!("out-{epoch}"));
@@ -203,6 +205,7 @@ async fn s3_lists_every_page_under_a_prefix() {
                 name: format!("a{seq}"),
                 epoch: 0,
                 seq: 0,
+                named: None,
             };
             let r = store.put(&k, &src).await.unwrap();
             if tenant == "acme" {
@@ -229,6 +232,7 @@ fn key(seq: u64) -> SnapshotKey {
         name: "a".into(),
         epoch: 3,
         seq,
+        named: None,
     }
 }
 

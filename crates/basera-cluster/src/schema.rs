@@ -214,4 +214,21 @@ create index journal_tenant on journal (tenant, id);
 "#,
     // Labels on a token: its callers' audit events carry them.
     "alter table tokens add column labels jsonb not null default '{}';",
+    // Named snapshots, kept until deleted. A row is 'pending' from the router's claim until the
+    // chunk's upload is recorded at the same uid and epoch.
+    r#"
+create table named_snapshots (
+  tenant text not null,
+  agent_uid text not null,
+  name text not null,
+  snapshot_ref text not null,
+  epoch bigint not null,
+  state text not null default 'pending' check (state in ('pending', 'ready')),
+  size bigint not null default 0,
+  memory boolean not null default false,
+  claim text not null default '',
+  created_at timestamptz not null default now(),
+  primary key (tenant, agent_uid, name)
+);
+"#,
 ];

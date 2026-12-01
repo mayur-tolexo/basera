@@ -400,12 +400,12 @@ pub async fn token(client: &Client, action: crate::TokenAction) -> Result<()> {
 }
 
 /// `basera snapshots restore`; exits 1 when something asked for did not come back.
-pub async fn snapshots(client: &Client, action: crate::SnapshotsAction) -> Result<i32> {
-    let crate::SnapshotsAction::Restore {
-        agents,
-        all,
-        dry_run,
-    } = action;
+pub async fn snapshots(
+    client: &Client,
+    agents: Vec<String>,
+    all: bool,
+    dry_run: bool,
+) -> Result<i32> {
     let body = serde_json::json!({"all": all, "agents": agents, "dry_run": dry_run});
     let (_, v) = client
         .json(Method::POST, "/snapshots/restore", Some(&body))

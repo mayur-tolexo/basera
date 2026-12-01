@@ -206,6 +206,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// (tenant, name, snapshot, bytes downloaded).
+pub type Rollback = (String, String, String, Vec<u8>);
+
 #[derive(Debug, Default)]
 pub struct Fake {
     pub id: String,
@@ -230,9 +233,21 @@ pub struct Fake {
     pub uids: Mutex<HashMap<(String, String), String>>,
     /// Refuse every restore, like a chunk whose download fails.
     pub refuse_restore: AtomicBool,
+    /// Milliseconds each restore takes before answering.
+    pub slow_restore: std::sync::atomic::AtomicU64,
     /// The epoch label of the last PUT per agent.
     pub epochs: Mutex<HashMap<(String, String), String>>,
     pub requests: AtomicUsize,
+    /// The router's base URL, which relative snapshot URLs are on.
+    pub router: Mutex<Option<String>>,
+    /// (tenant, name, snapshot) for every named snapshot this chunk uploaded.
+    pub snapshots: Mutex<Vec<(String, String, String)>>,
+    /// (tenant, name, snapshot, bytes downloaded) for every rollback.
+    pub rollbacks: Mutex<Vec<Rollback>>,
+    /// Answer snapshot requests with 507, like a chunk out of disk.
+    pub refuse_snapshot: AtomicBool,
+    /// (name, spec.state) of every agent PUT, in order.
+    pub puts: Mutex<Vec<(String, String)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +334,10 @@ async fn put_agent(
     }
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     let key = (tenant, name.clone());
+    f.puts.lock().unwrap().push((
+        name.clone(),
+        v["spec"]["state"].as_str().unwrap_or("Running").to_owned(),
+    ));
     if let Some(e) = v["metadata"]["labels"]["basera.dev/epoch"].as_str() {
         f.epochs.lock().unwrap().insert(key.clone(), e.to_owned());
     }
@@ -623,11 +642,95 @@ async fn restore(
     if f.refuse_restore.load(Ordering::SeqCst) {
         return StatusCode::BAD_GATEWAY.into_response();
     }
+    let delay = f.slow_restore.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    }
     let snap = v["snapshot"].as_str().unwrap_or_default().to_owned();
     let url = v["url"].as_str().unwrap_or_default().to_owned();
     f.restores.lock().unwrap().push((tenant, name, snap));
     f.restore_urls.lock().unwrap().push(url);
     StatusCode::OK.into_response()
+}
+
+/// What a stand-in uploads as agent `name`'s named snapshot.
+pub fn snapshot_bytes(name: &str, snapshot: &str) -> Vec<u8> {
+    format!("{name} at {snapshot}").into_bytes()
+}
+
+fn absolute(f: &Fake, url: &str) -> String {
+    match f.router.lock().unwrap().as_deref() {
+        Some(base) if url.starts_with('/') => format!("{base}{url}"),
+        _ => url.to_owned(),
+    }
+}
+
+async fn take_snapshot(
+    State(f): State<Arc<Fake>>,
+    Path(name): Path<String>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !f
+        .agents
+        .lock()
+        .unwrap()
+        .contains_key(&(tenant.clone(), name.clone()))
+    {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    if f.refuse_snapshot.load(Ordering::SeqCst) {
+        return (
+            StatusCode::INSUFFICIENT_STORAGE,
+            axum::Json(serde_json::json!({"code": "insufficient_storage", "message": "full"})),
+        )
+            .into_response();
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let snap = v["snapshot"].as_str().unwrap_or_default().to_owned();
+    let bytes = snapshot_bytes(&name, &snap);
+    let url = absolute(&f, v["url"].as_str().unwrap_or_default());
+    let put = reqwest::Client::new()
+        .put(url)
+        .body(bytes.clone())
+        .send()
+        .await;
+    if !put.is_ok_and(|r| r.status().is_success()) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    f.snapshots.lock().unwrap().push((tenant, name, snap));
+    axum::Json(serde_json::json!({"size": bytes.len(), "memory": false})).into_response()
+}
+
+async fn roll_back(
+    State(f): State<Arc<Fake>>,
+    Path(name): Path<String>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let url = absolute(&f, v["url"].as_str().unwrap_or_default());
+    let Ok(resp) = reqwest::get(url).await else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if !resp.status().is_success() {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    let bytes = resp.bytes().await.unwrap().to_vec();
+    let snap = v["snapshot"].as_str().unwrap_or_default().to_owned();
+    f.rollbacks
+        .lock()
+        .unwrap()
+        .push((tenant, name, snap.clone(), bytes));
+    axum::Json(serde_json::json!({"rolledBack": snap})).into_response()
 }
 
 async fn put_object(
@@ -699,6 +802,8 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
         )
         .route(&format!("{g}/{{name}}/stats"), get(stats))
         .route("/cluster/v1/agents/{name}/restore", post(restore))
+        .route("/cluster/v1/agents/{name}/snapshots", post(take_snapshot))
+        .route("/cluster/v1/agents/{name}/rollback", post(roll_back))
         .route(
             "/apis/{g}/{v}/{plural}/{name}",
             put(put_object).delete(delete_object),
@@ -850,6 +955,51 @@ impl ClusterStore for ToggleStore {
     }
     async fn revoke_token(&self, id: &str) -> Result<bool, StoreError> {
         fwd!(self, self.inner.revoke_token(id))
+    }
+    async fn claim_named(
+        &self,
+        t: &str,
+        n: &str,
+        u: &str,
+        epoch: i64,
+        s: &str,
+        r: &str,
+        stale: Duration,
+    ) -> Result<(NamedClaim, Vec<String>), StoreError> {
+        fwd!(self, self.inner.claim_named(t, n, u, epoch, s, r, stale))
+    }
+    async fn drop_all_named(&self, t: &str, u: &str) -> Result<Vec<String>, StoreError> {
+        fwd!(self, self.inner.drop_all_named(t, u))
+    }
+    async fn finish_named(
+        &self,
+        t: &str,
+        n: &str,
+        u: &str,
+        s: &str,
+        size: i64,
+        memory: bool,
+        claim: &str,
+    ) -> Result<Option<NamedSnapshotRow>, StoreError> {
+        fwd!(
+            self,
+            self.inner.finish_named(t, n, u, s, size, memory, claim)
+        )
+    }
+    async fn release_named(
+        &self,
+        t: &str,
+        u: &str,
+        s: &str,
+        claim: &str,
+    ) -> Result<Option<String>, StoreError> {
+        fwd!(self, self.inner.release_named(t, u, s, claim))
+    }
+    async fn drop_named(&self, t: &str, u: &str, s: &str) -> Result<Option<String>, StoreError> {
+        fwd!(self, self.inner.drop_named(t, u, s))
+    }
+    async fn named_snapshots(&self, t: &str, u: &str) -> Result<Vec<NamedSnapshotRow>, StoreError> {
+        fwd!(self, self.inner.named_snapshots(t, u))
     }
     async fn want_snapshot(
         &self,
@@ -1068,6 +1218,9 @@ pub async fn harness_full(
     router.refresh_chunks().await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     let base = serve(router.clone()).await;
+    for s in &stand_ins {
+        *s.fake.router.lock().unwrap() = Some(base.clone());
+    }
     Some(Harness {
         lock: Some(lock),
         down,

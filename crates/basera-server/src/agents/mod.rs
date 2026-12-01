@@ -10,6 +10,7 @@ mod disk;
 pub mod egress;
 pub mod files;
 mod housekeeping;
+mod named;
 pub mod procs;
 pub mod tools;
 pub mod usage;
@@ -67,6 +68,7 @@ pub use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
 pub use housekeeping::{
     JanitorConfig, JanitorReport, Record, RestoreReport, RestoreRequest, Skipped, snapshot_key,
 };
+pub use named::{ForkSource, check_snapshot_name, fork_snapshot_name};
 
 /// A suspended agent's state on this node, for whoever keeps snapshots.
 #[derive(Debug, Clone)]
@@ -178,6 +180,11 @@ pub struct Live {
     applied: Mutex<Resources>,
     limits: Mutex<ResourceLimits>,
     pub procs: procs::Table,
+    /// What the sandbox was started with, so it can be restored in place.
+    sandbox: SandboxSpec,
+    /// Bumped when the sandbox is checkpointed and restored in place, so the watcher of the
+    /// sandbox it replaced doesn't take that stop for a death.
+    sandbox_gen: std::sync::atomic::AtomicU64,
     /// Stops with the agent: dropping it closes the agent's only way out.
     _gateway: Option<egress::Gateway>,
     idle: Duration,
@@ -586,6 +593,7 @@ pub struct AgentManager {
     snaps: housekeeping::Snapshots,
     /// Activity and usage per agent.
     usage: usage::Usage,
+    named: named::Named,
 }
 
 /// Runs a task the daemon can't work without. If it ever panics the process exits, so the
@@ -873,6 +881,7 @@ impl AgentManager {
             starting: Mutex::default(),
             snaps: housekeeping::Snapshots::default(),
             usage: usage::Usage::default(),
+            named: named::Named::default(),
         })
     }
 
@@ -1176,6 +1185,36 @@ impl AgentManager {
         {
             return self.awake(l).await;
         }
+        loop {
+            let (_, uid, _) = self.startable(tenant, name).await?;
+            if let Some(l) = self.get_live(&uid) {
+                return self.awake(l).await;
+            }
+            let gate = {
+                let mut s = self
+                    .starting
+                    .lock()
+                    .map_err(|_| ApiErr::internal("lock poisoned"))?;
+                s.entry(uid.clone()).or_default().clone()
+            };
+            let _g = gate.lock().await;
+            if let Some(l) = self.get_live(&uid) {
+                return self.awake(l).await;
+            }
+            // Read again: a snapshot, rollback, fork or delete may have changed it meanwhile.
+            let (agent, now, spec) = self.startable(tenant, name).await?;
+            if now == uid {
+                return self.start(tenant, agent, spec).await;
+            }
+        }
+    }
+
+    /// Agent `name` if it may be started: not suspended by its owner, nor failed for good.
+    async fn startable(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<(Object, String, AgentSpec), ApiErr> {
         let agent = self
             .get(tenant, AGENT, name)
             .await?
@@ -1204,21 +1243,7 @@ impl AgentManager {
             }
             h.remove(&uid);
         }
-        if let Some(l) = self.get_live(&uid) {
-            return self.awake(l).await;
-        }
-        let gate = {
-            let mut s = self
-                .starting
-                .lock()
-                .map_err(|_| ApiErr::internal("lock poisoned"))?;
-            s.entry(uid.clone()).or_default().clone()
-        };
-        let _g = gate.lock().await;
-        if let Some(l) = self.get_live(&uid) {
-            return self.awake(l).await;
-        }
-        self.start(tenant, agent, spec).await
+        Ok((agent, uid, spec))
     }
 
     #[tracing::instrument(name = "agent_start", skip(self, agent, spec), fields(agent = %agent.metadata.name))]
@@ -1514,6 +1539,7 @@ impl AgentManager {
                                 gateway: env,
                             },
                             gateway,
+                            sandbox,
                             idle,
                             suspend_after,
                             caps.freeze,
@@ -1580,6 +1606,7 @@ impl AgentManager {
                 gateway: env,
             },
             gateway,
+            sandbox,
             idle,
             suspend_after,
             caps.freeze,
@@ -1642,6 +1669,7 @@ impl AgentManager {
         workspace: PathBuf,
         env: Env,
         gateway: Option<egress::Gateway>,
+        sandbox: SandboxSpec,
         idle: Duration,
         suspend_after: Duration,
         can_freeze: bool,
@@ -1662,6 +1690,8 @@ impl AgentManager {
             applied: Mutex::new(applied),
             limits: Mutex::new(limits),
             procs: procs::Table::default(),
+            sandbox,
+            sandbox_gen: Default::default(),
             _gateway: gateway,
             idle,
             suspend_after,
@@ -1683,15 +1713,21 @@ impl AgentManager {
         }
         self.set_phase(tenant, name, Phase::Running, Some(worker.0), None)
             .await;
+        self.watch(&live);
+        Ok(live)
+    }
+
+    /// Watches the agent's current sandbox for its death.
+    fn watch(&self, live: &Arc<Live>) {
         if let (Some(rx), Some(me)) = (live.runtime.exited(&live.worker), self.me.upgrade()) {
             let watched = live.clone();
-            tokio::spawn(async move { me.watch_exit(watched, rx).await });
+            let generation = live.sandbox_gen.load(Ordering::SeqCst);
+            tokio::spawn(async move { me.watch_exit(watched, rx, generation).await });
         }
         if let (Some(rx), Some(me)) = (live.runtime.take_trace(&live.worker), self.me.upgrade()) {
             let traced = live.clone();
             tokio::spawn(async move { me.journal_trace(traced, rx).await });
         }
-        Ok(live)
     }
 
     /// Writes what the runtime saw the sandbox do into its journal, up to `TRACE_PER_SECOND`
@@ -1744,6 +1780,7 @@ impl AgentManager {
         self: Arc<Self>,
         live: Arc<Live>,
         mut rx: tokio::sync::watch::Receiver<bool>,
+        generation: u64,
     ) {
         if rx.wait_for(|gone| *gone).await.is_err() {
             return;
@@ -1757,7 +1794,8 @@ impl AgentManager {
         let held = gate.lock().await;
         let current = self
             .get_live(&live.uid)
-            .is_some_and(|l| Arc::ptr_eq(&l, &live));
+            .is_some_and(|l| Arc::ptr_eq(&l, &live))
+            && live.sandbox_gen.load(Ordering::SeqCst) == generation;
         if !current {
             return;
         }
@@ -1876,6 +1914,11 @@ impl AgentManager {
     /// Stops a running agent's sandbox and records Running → Suspending → Suspended.
     #[tracing::instrument(name = "agent_suspend", skip(self))]
     pub async fn suspend(&self, uid: &str, reason: &str) {
+        let Some(current) = self.get_live(uid) else {
+            return;
+        };
+        // A named snapshot holds this while it checkpoints and restores the sandbox in place.
+        let _parked = current.park.lock().await;
         let live = self.forget(uid);
         let Some(live) = live else { return };
         self.retire(&live).await;
@@ -2312,6 +2355,12 @@ impl AgentManager {
     /// After deletion: stop the sandbox and remove the workspace, so nothing of the agent is left
     /// for the next one.
     async fn scrub(&self, tenant: &str, uid: &str) {
+        // Waits out a named snapshot restoring the sandbox in place, which would outlive this.
+        let current = self.get_live(uid);
+        let _parked = match &current {
+            Some(l) => Some(l.park.lock().await),
+            None => None,
+        };
         let live = self.forget(uid);
         if let Some(live) = &live {
             self.retire(live).await;
@@ -2345,6 +2394,7 @@ impl AgentManager {
             s.remove(uid);
         }
         self.forget_snapshot(tenant, uid);
+        self.forget_named(tenant, uid).await;
     }
 
     /// Agents that were running when the daemon stopped have lost their sandboxes.
@@ -2409,7 +2459,10 @@ impl AgentManager {
                     .map(|l| l.values().cloned().collect())
                     .unwrap_or_default();
                 for a in agents {
-                    let frozen_since = a.park.try_lock().ok().and_then(|p| *p);
+                    // Held by a named snapshot: its sandbox is busy, not idle.
+                    let Ok(frozen_since) = a.park.try_lock().map(|p| *p) else {
+                        continue;
+                    };
                     match frozen_since {
                         // Frozen long enough: release its memory.
                         Some(since) if since.elapsed() >= a.suspend_after => {
@@ -2463,16 +2516,22 @@ impl AgentManager {
                 if e.group != GROUP || e.kind != AGENT {
                     continue;
                 }
+                // Scrub and suspend wait out a named snapshot of that agent, which must not hold
+                // up the events of every other agent.
                 match e.event_type.as_str() {
                     EVENT_DELETED => {
-                        me.scrub(&e.tenant, &e.uid).await;
-                        me.usage.deleted(&e.uid);
+                        let me = me.clone();
+                        tokio::spawn(async move {
+                            me.scrub(&e.tenant, &e.uid).await;
+                            me.usage.deleted(&e.uid);
+                        });
                     }
                     EVENT_APPLIED
                         if e.payload["spec"]["state"] == "Suspended"
                             && me.get_live(&e.uid).is_some() =>
                     {
-                        me.suspend(&e.uid, "suspended by owner").await
+                        let me = me.clone();
+                        tokio::spawn(async move { me.suspend(&e.uid, "suspended by owner").await });
                     }
                     EVENT_APPLIED if me.get_live(&e.uid).is_some() => me.spec_changed(&e.uid).await,
                     _ => {}
