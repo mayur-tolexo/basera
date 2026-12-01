@@ -212,7 +212,11 @@ impl AgentManager {
         mut slot: Slot,
     ) -> Option<Result<Arc<Live>, ApiErr>> {
         let current = self.layers_for(tenant, spec, class).await.ok();
-        let alive = slot.runtime.stats(&slot.worker).await.is_ok();
+        // From the runtime's exit watch, in memory: a claim in a burst runs no runtime command.
+        let alive = slot
+            .runtime
+            .exited(&slot.worker)
+            .is_none_or(|rx| !*rx.borrow());
         if current.as_ref() != Some(&slot.plan.layers) || !alive {
             self.discard_slot(slot).await;
             return None;
