@@ -1,6 +1,6 @@
 //! Per-agent cgroup v2 leaves under the subtree delegated to the daemon.
 
-use basera_platform::{ResourceLimits, SandboxStats};
+use basera_platform::{Resized, ResourceLimits, SandboxStats};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -135,6 +135,30 @@ impl Cgroups {
             std::fs::write(dir.join("cpu.max"), format!("{} 100000", c * 100))?;
         }
         Ok(dir)
+    }
+
+    /// Rewrites a live leaf's limits; a limit that is no longer set goes back to `max`. Memory
+    /// is left alone unless `memory`.
+    pub fn update(&self, dir: &Path, limits: &ResourceLimits, memory: bool) -> io::Result<Resized> {
+        let has = |c: &str| self.controllers.iter().any(|x| x == c);
+        let mut done = Resized::default();
+        if memory && has("memory") {
+            let v = limits.memory_bytes.map_or("max".into(), |m| m.to_string());
+            std::fs::write(dir.join("memory.max"), v)?;
+            done.memory = true;
+        }
+        if has("pids") {
+            let v = limits.pids.map_or("max".into(), |p| p.to_string());
+            std::fs::write(dir.join("pids.max"), v)?;
+        }
+        if has("cpu") {
+            let v = limits
+                .cpu_millis
+                .map_or("max 100000".into(), |c| format!("{} 100000", c * 100));
+            std::fs::write(dir.join("cpu.max"), v)?;
+            done.cpu = true;
+        }
+        Ok(done)
     }
 
     pub fn remove(&self, dir: &Path) {

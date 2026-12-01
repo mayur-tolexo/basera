@@ -322,7 +322,10 @@ async fn oci_images_are_the_root_with_writes_on_local_disk() {
         basera_image::ImagePolicy::default(),
         true,
     );
-    let image = match store.ensure("docker.io/library/debian:bookworm-slim").await {
+    let image = match store
+        .ensure("docker.io/library/debian:bookworm-slim", None)
+        .await
+    {
         Ok(i) => i,
         Err(e) => {
             eprintln!("SKIP: cannot pull debian: {e}");

@@ -221,6 +221,7 @@ API: [RFC-0001](docs/rfcs/0001-core-model.md), [Architecture](docs/ARCHITECTURE.
 | Document | For |
 |---|---|
 | [Installing](docs/INSTALL.md) | The install script, container image, Kubernetes (single daemon and cluster), AppArmor, cgroups |
+| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent's environment, private images, disk size and resizing |
 | [Reference](docs/REFERENCE.md) | Every CLI command and configuration option |
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
 | [Extending Basera](docs/EXTENDING.md) | API clients, MCP, templates, custom kinds and controllers, tools, drivers |

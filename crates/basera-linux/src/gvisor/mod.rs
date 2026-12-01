@@ -11,8 +11,8 @@ use base64::Engine;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
-    PlatformError, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure, Signal, WorkerId,
-    kernel,
+    PlatformError, Resized, ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats,
+    SetupFailure, Signal, WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, Mode, Request, SandboxInit};
 use control::{Events, FramedControl};
@@ -605,6 +605,22 @@ impl Isolator for GvisorRuntime {
     async fn freeze(&self, worker: &WorkerId) -> Result<(), PlatformError> {
         let w = self.worker(worker)?;
         self.run_runsc(&["pause", &w.cid], "pause").await
+    }
+
+    async fn resize(
+        &self,
+        worker: &WorkerId,
+        limits: &ResourceLimits,
+    ) -> Result<Resized, PlatformError> {
+        let Some(c) = &self.cgroups else {
+            return Ok(Resized::default());
+        };
+        let leaf = c.dir(&format!("agent-{}", worker.0));
+        if !leaf.exists() {
+            return Ok(Resized::default());
+        }
+        // The Sentry sizes the memory it shows the workload at boot: only CPU changes live.
+        c.update(&leaf, limits, false).map_err(driver)
     }
 
     async fn thaw(&self, worker: &WorkerId) -> Result<(), PlatformError> {

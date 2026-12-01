@@ -36,6 +36,7 @@ RUN mkdir -p /out && if [ "$GVISOR" = true ]; then \
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq less procps tini \
+      e2fsprogs mount \
       python3 python3-pip python3-venv \
       nodejs npm \
       gcc g++ make libc6-dev \

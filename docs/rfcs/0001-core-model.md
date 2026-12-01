@@ -5,7 +5,7 @@ Status: accepted for Phase 1 (2026-11-29); partly implemented. Where the code di
 placeholder, see Q1).
 
 **As built, in short.**
-- **Kinds:** Agent, AgentClass, RuntimeClass, Policy, Quota and ResourceDefinition. `Tenant`, `Pool`,
+- **Kinds:** Agent, AgentClass, RuntimeClass, Policy, Quota, RegistryCredential (ADR-046) and ResourceDefinition. `Tenant`, `Pool`,
   `Snapshot` and `ToolSet` were not built (pools are a cluster-mode concept, ADR-039).
 - **Fields:** AgentClass uses `image` (ADR-034), plus `suspendAfter`, `restartPolicy`, `env`,
   `wakeOnCall` and `placement`.

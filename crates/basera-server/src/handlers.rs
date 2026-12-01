@@ -152,6 +152,10 @@ pub async fn list(
     })
     .await?;
     let last = items.last().map(|o| o.metadata.name.clone());
+    let items: Vec<Object> = items
+        .into_iter()
+        .map(|o| reveal(&p, live_status(&s, o)))
+        .collect();
     let mut body = json!({"resourceVersion": head.to_string(), "items": items});
     if more && let Some(last) = last {
         body["continue"] = json!(last);
@@ -182,13 +186,15 @@ pub async fn get_one(
     let name = o.name.clone();
     let found = blocking(move || Ok(store.get(store_key(&info, &tenant, &name))?)).await?;
     let agents = info_is_agent(&s, &o);
-    found.map(Json).ok_or_else(|| {
-        not_here(
-            &p,
-            agents,
-            ApiErr::not_found(format!("{} not found", o.name)),
-        )
-    })
+    found
+        .map(|o| Json(reveal(&p, live_status(&s, o))))
+        .ok_or_else(|| {
+            not_here(
+                &p,
+                agents,
+                ApiErr::not_found(format!("{} not found", o.name)),
+            )
+        })
 }
 
 fn info_is_agent(s: &AppState, o: &ObjectPath) -> bool {
@@ -254,6 +260,21 @@ pub async fn put_one(
             "tenant_mismatch",
             "metadata.tenant is set by the server from your identity",
         ));
+    }
+
+    let mut obj = obj;
+    if matches!(
+        info.builtin,
+        Some(Builtin::Agent) | Some(Builtin::RegistryCredential)
+    ) {
+        let store = s.store.clone();
+        let (info2, tenant2, name2) = (info.clone(), tenant.clone(), o.name.clone());
+        let old = blocking(move || Ok(store.get(store_key(&info2, &tenant2, &name2))?)).await?;
+        basera_api::secrets::keep_stored(&info.kind, &mut obj.spec, old.as_ref().map(|o| &o.spec))
+            .map_err(|e| ApiErr::invalid(format!("invalid {}", info.kind), vec![e]))?;
+    }
+    if info.builtin == Some(Builtin::Agent) {
+        check_env(&obj.spec)?;
     }
 
     let validator = info
@@ -322,7 +343,49 @@ pub async fn put_one(
     } else {
         StatusCode::OK
     };
-    Ok((code, Json(saved)).into_response())
+    Ok((code, Json(reveal(&p, saved))).into_response())
+}
+
+/// A running agent's `status.resources`: what its sandbox has, and what waits for a restart.
+fn live_status(s: &AppState, mut o: Object) -> Object {
+    if o.kind == crate::agents::AGENT
+        && let (Some(m), Some(uid)) = (&s.agents, o.metadata.uid.as_deref())
+        && let Some(r) = m.resource_status(uid, &o.spec)
+        && let (Ok(v), Some(st)) = (serde_json::to_value(r), o.status.as_object_mut())
+    {
+        st.insert("resources".into(), v);
+    }
+    o
+}
+
+/// The object as `p` may read it: secrets only for platform admins.
+pub fn reveal(p: &Principal, mut o: Object) -> Object {
+    if !p.platform_admin && o.api_version.starts_with("basera.dev/") {
+        basera_api::secrets::redact_spec(&o.kind, &mut o.spec);
+    }
+    o
+}
+
+/// Environment names must be usable and appear once.
+fn check_env(spec: &Value) -> Result<(), ApiErr> {
+    let Some(env) = spec.get("env").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut errors = Vec::new();
+    for e in env {
+        let name = e.get("name").and_then(Value::as_str).unwrap_or_default();
+        if !basera_api::secrets::valid_env_name(name) {
+            errors.push(format!("env {name:?} is not a valid variable name"));
+        } else if !seen.insert(name) {
+            errors.push(format!("env {name} is set twice"));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiErr::invalid("invalid env", errors))
+    }
 }
 
 /// `group` and `plural` are pinned by the name; `kind` and `scope` key stored objects, so

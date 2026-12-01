@@ -32,6 +32,9 @@ struct Fake {
     /// One per started sandbox: sending true is the sandbox dying.
     deaths: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     oom: std::sync::atomic::AtomicBool,
+    /// What a live resize applies, and every resize asked for.
+    resizes: Resized,
+    resized: Mutex<Vec<ResourceLimits>>,
 }
 
 impl Fake {
@@ -121,6 +124,10 @@ impl Isolator for Fake {
                     _ = tokio::time::sleep(limits.timeout) => Ok(ExecOutput { timed_out: true, ..Default::default() }),
                 }
             }
+            "env" => Ok(ExecOutput {
+                stdout: spec.env.join("\n"),
+                ..Default::default()
+            }),
             "forbidden" => Ok(ExecOutput {
                 exit_code: 125,
                 setup_failure: Some(SetupFailure {
@@ -188,6 +195,10 @@ impl Isolator for Fake {
             .unwrap()
             .insert(agent.uid.clone(), tokio::sync::watch::channel(false).0);
         Ok(WorkerId(agent.uid.clone()))
+    }
+    async fn resize(&self, _: &WorkerId, l: &ResourceLimits) -> Result<Resized, PlatformError> {
+        self.resized.lock().unwrap().push(*l);
+        Ok(self.resizes)
     }
 }
 
@@ -2041,4 +2052,217 @@ async fn restore_reports_snapshots_without_a_record_and_needs_an_admin() {
     )
     .await;
     assert_eq!(code, StatusCode::FORBIDDEN);
+}
+
+async fn wait_for(mut cond: impl AsyncFnMut() -> bool) {
+    for _ in 0..80 {
+        if cond().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("condition not met in time");
+}
+
+#[tokio::test]
+async fn agent_env_reaches_commands_and_changes_take_effect_for_new_ones() {
+    let e = env().await;
+    put(&e, "/apis/basera.dev/v1alpha1/agentclasses/default", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": "default"},
+        "spec": {"runtimeClass": "fake", "env": ["MODE=class", "SHARED=class"]}})).await;
+    agent(&e, "a", json!({"class": "default", "env": [{"name": "SHARED", "value": "agent"}, {"name": "TOKEN", "value": "t1"}]})).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "env"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let lines: Vec<&str> = out["stdout"].as_str().unwrap().lines().collect();
+    // The agent's own come after the class's, so they win where both set a name.
+    let pos = |v: &str| lines.iter().position(|l| *l == v).unwrap();
+    assert!(pos("SHARED=agent") > pos("SHARED=class"), "{lines:?}");
+    assert!(lines.contains(&"MODE=class") && lines.contains(&"TOKEN=t1"));
+    // The spec's value never reaches the journal (a command that prints it is the caller's).
+    let (_, events) = call(&e, "GET", &format!("{A}/a/events"), None).await;
+    for ev in events["items"].as_array().unwrap() {
+        if ev["type"] == "applied" || ev["type"] == "status" {
+            assert!(!ev.to_string().contains("t1"), "{ev}");
+        }
+    }
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "env": [{"name": "TOKEN", "value": "t2"}]}),
+    )
+    .await;
+    wait_for(async || {
+        let (_, out) = tool(&e, "a", "exec", json!({"program": "env"})).await;
+        out["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "TOKEN=t2")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_live_resize_applies_what_the_runtime_can_and_reports_the_rest() {
+    let cap = crate::agents::Capacity {
+        cpu_millis: 2000,
+        memory_bytes: 2 << 30,
+        cpu_overcommit: 1.0,
+        default_cpu_millis: 500,
+        default_memory_bytes: 256 << 20,
+    };
+    let e = env_full(
+        Fake {
+            resizes: Resized {
+                cpu: true,
+                memory: false,
+            },
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        Some(cap),
+    )
+    .await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "resources": {"cpu": "500m", "memory": "256Mi"}}),
+    )
+    .await;
+    assert_eq!(
+        tool(&e, "a", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::OK
+    );
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "resources": {"cpu": "1", "memory": "512Mi"}}),
+    )
+    .await;
+    wait_for(async || !e.fake.resized.lock().unwrap().is_empty()).await;
+    let (_, a) = call(&e, "GET", &format!("{A}/a"), None).await;
+    assert_eq!(
+        a["status"]["resources"]["applied"],
+        json!({"cpu": "1", "memory": "256Mi"})
+    );
+    assert_eq!(a["status"]["resources"]["pending"], json!(["memory"]));
+    // The node holds the larger of old and new until the next start.
+    let r = e.mgr.capacity("n1");
+    assert_eq!(
+        (r.reserved_cpu_millis, r.reserved_memory_bytes),
+        (1000, 512 << 20)
+    );
+}
+
+#[tokio::test]
+async fn a_resize_the_node_has_no_room_for_waits_for_the_next_start() {
+    let cap = crate::agents::Capacity {
+        cpu_millis: 1000,
+        memory_bytes: 1 << 30,
+        cpu_overcommit: 1.0,
+        default_cpu_millis: 500,
+        default_memory_bytes: 256 << 20,
+    };
+    let e = env_full(
+        Fake {
+            resizes: Resized {
+                cpu: true,
+                memory: true,
+            },
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        Some(cap),
+    )
+    .await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "resources": {"cpu": "500m"}}),
+    )
+    .await;
+    assert_eq!(
+        tool(&e, "a", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::OK
+    );
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "resources": {"cpu": "2"}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(e.fake.resized.lock().unwrap().is_empty());
+    let (_, a) = call(&e, "GET", &format!("{A}/a"), None).await;
+    assert_eq!(a["status"]["resources"]["pending"], json!(["cpu"]));
+    assert_eq!(e.mgr.capacity("n1").reserved_cpu_millis, 500);
+}
+
+#[tokio::test]
+async fn image_pull_secrets_must_exist_and_match_the_registry() {
+    let e = env_with(
+        Fake {
+            can_image: true,
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+    )
+    .await;
+    let image = "r.example.com/team/app:1";
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "image": image, "imagePullSecret": "missing"}),
+    )
+    .await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "true"})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    put(&e, "/apis/basera.dev/v1alpha1/registrycredentials/other", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "RegistryCredential", "metadata": {"name": "other"},
+        "spec": {"registry": "ghcr.io", "username": "u", "password": "p"}})).await;
+    agent(
+        &e,
+        "b",
+        json!({"class": "default", "image": image, "imagePullSecret": "other"}),
+    )
+    .await;
+    let (code, out) = tool(&e, "b", "exec", json!({"program": "true"})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert!(
+        out["message"].as_str().unwrap().contains("is for ghcr.io"),
+        "{out}"
+    );
+    // A matching credential gets as far as the allowlist, which refuses with 403.
+    put(&e, "/apis/basera.dev/v1alpha1/registrycredentials/mine", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "RegistryCredential", "metadata": {"name": "mine"},
+        "spec": {"registry": "r.example.com", "username": "u", "password": "p"}})).await;
+    agent(
+        &e,
+        "c",
+        json!({"class": "default", "image": image, "imagePullSecret": "mine"}),
+    )
+    .await;
+    let (code, out) = tool(&e, "c", "exec", json!({"program": "true"})).await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{out}");
+    assert_eq!(out["code"], "registry_not_allowed");
+}
+
+#[tokio::test]
+async fn disk_sizes_are_refused_where_they_cannot_be_enforced() {
+    #[cfg(target_os = "linux")]
+    if crate::agents::disk_supported() {
+        return;
+    }
+    let e = env().await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "resources": {"disk": "1Gi"}}),
+    )
+    .await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert_eq!(out["code"], "disk_unsupported");
 }

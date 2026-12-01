@@ -24,6 +24,7 @@ pub enum Builtin {
     RuntimeClass,
     Policy,
     Quota,
+    RegistryCredential,
 }
 
 pub struct KindInfo {
@@ -225,6 +226,13 @@ impl Registry {
                 Scope::Tenant,
                 schema_of::<QuotaSpec>(),
                 Builtin::Quota,
+            ),
+            (
+                "RegistryCredential",
+                "registrycredentials",
+                Scope::Tenant,
+                schema_of::<basera_api::RegistryCredentialSpec>(),
+                Builtin::RegistryCredential,
             ),
         ] {
             r.register(builtin(kind, plural, scope, schema, b)?)?;

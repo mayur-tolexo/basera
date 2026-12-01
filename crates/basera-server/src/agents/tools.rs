@@ -379,7 +379,7 @@ async fn dispatch(
                     .unwrap_or(DEFAULT_TIMEOUT),
                 ..Default::default()
             };
-            let spec = exec_spec(i.program, i.args, i.env, i.cwd, &live.env);
+            let spec = exec_spec(i.program, i.args, i.env, i.cwd, &live.env());
             let out = live
                 .runtime
                 .exec(
@@ -688,7 +688,7 @@ async fn start_process(
             .unwrap_or(MAX_LIFETIME),
         ..Default::default()
     };
-    let spec = exec_spec(i.program, i.args, i.env, i.cwd, &live.env);
+    let spec = exec_spec(i.program, i.args, i.env, i.cwd, &live.env());
     let (chunk_tx, mut chunk_rx) = mpsc::channel::<Chunk>(256);
     let logger = proc_.clone();
     tokio::spawn(async move {

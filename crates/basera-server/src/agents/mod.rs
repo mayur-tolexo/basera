@@ -5,6 +5,8 @@
 //! agent is started on demand by the first call that needs it (RFC-0001 F5's "claim a worker"
 //! collapses to "create one").
 
+#[cfg(target_os = "linux")]
+mod disk;
 pub mod egress;
 pub mod files;
 mod housekeeping;
@@ -166,7 +168,12 @@ pub struct Live {
     pub layers: Layers,
     pub effective: Layer,
     pub workspace: PathBuf,
-    pub env: Vec<String>,
+    /// The image's and class's environment, then the agent's own (replaced when its spec
+    /// changes), then the gateway's, which nothing may override.
+    env: Env,
+    /// What the sandbox has now, as written in specs; `spec.resources` can be ahead of it.
+    applied: Mutex<Resources>,
+    limits: Mutex<ResourceLimits>,
     pub procs: procs::Table,
     /// Stops with the agent: dropping it closes the agent's only way out.
     _gateway: Option<egress::Gateway>,
@@ -180,6 +187,21 @@ pub struct Live {
     last_used: Mutex<Instant>,
     inflight: AtomicUsize,
     generations: Mutex<HashMap<String, u64>>,
+}
+
+#[derive(Debug, Default)]
+struct Env {
+    base: Vec<String>,
+    agent: Mutex<Vec<String>>,
+    gateway: Vec<String>,
+}
+
+/// `spec.env` as `KEY=VALUE`, in order.
+fn agent_env(spec: &AgentSpec) -> Vec<String> {
+    spec.env
+        .iter()
+        .filter_map(|e| e.value.as_ref().map(|v| format!("{}={v}", e.name)))
+        .collect()
 }
 
 impl std::fmt::Debug for Live {
@@ -204,6 +226,22 @@ impl Drop for Busy<'_> {
 }
 
 impl Live {
+    /// The environment new commands get.
+    pub fn env(&self) -> Vec<String> {
+        let mut env = self.env.base.clone();
+        if let Ok(a) = self.env.agent.lock() {
+            env.extend(a.iter().cloned());
+        }
+        env.extend(self.env.gateway.iter().cloned());
+        env
+    }
+
+    fn set_agent_env(&self, env: Vec<String>) {
+        if let Ok(mut a) = self.env.agent.lock() {
+            *a = env;
+        }
+    }
+
     fn touch(&self) {
         if let Ok(mut t) = self.last_used.lock() {
             *t = Instant::now();
@@ -441,6 +479,7 @@ impl Journal {
                 worker,
                 snapshot: None,
                 message,
+                resources: None,
             },
             wait,
         )
@@ -610,6 +649,62 @@ fn limits(class: Option<&Resources>, agent: Option<&Resources>) -> Result<Resour
     })
 }
 
+/// The resources an agent runs with: its own, else its class's, field by field.
+fn effective_resources(class: Option<&Resources>, agent: Option<&Resources>) -> Resources {
+    let pick =
+        |f: fn(&Resources) -> Option<&String>| agent.and_then(f).or(class.and_then(f)).cloned();
+    Resources {
+        cpu: pick(|r| r.cpu.as_ref()),
+        memory: pick(|r| r.memory.as_ref()),
+        disk: pick(|r| r.disk.as_ref()),
+    }
+}
+
+/// `disk` in bytes.
+fn disk_bytes(r: &Resources) -> Result<Option<u64>, ApiErr> {
+    r.disk
+        .as_deref()
+        .map(|d| {
+            parse_memory(d)
+                .ok_or_else(|| ApiErr::invalid(format!("cannot parse disk {d:?}"), vec![]))
+        })
+        .transpose()
+}
+
+/// Whether this host can enforce `spec.resources.disk`.
+#[cfg(target_os = "linux")]
+pub fn disk_supported() -> bool {
+    disk::supported()
+}
+
+/// Sets up the workspace's size limit, or refuses where it can't be enforced.
+async fn ensure_disk(workspace: PathBuf, image: PathBuf, bytes: u64) -> Result<(), ApiErr> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(move || disk::ensure(&workspace, &image, bytes))
+            .await
+            .map_err(ApiErr::internal)?
+            .map_err(|e| match e {
+                disk::DiskError::Unsupported(m) => {
+                    ApiErr::new(StatusCode::UNPROCESSABLE_ENTITY, "disk_unsupported", m)
+                }
+                disk::DiskError::Invalid(m) => ApiErr::invalid(m, vec![]),
+                disk::DiskError::Failed(m) => {
+                    ApiErr::new(StatusCode::SERVICE_UNAVAILABLE, "disk_failed", m)
+                }
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (workspace, image, bytes);
+        Err(ApiErr::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "disk_unsupported",
+            "spec.resources.disk needs a Linux host",
+        ))
+    }
+}
+
 /// Managers of this process, so shutdown can flush their journals.
 fn managers() -> &'static Mutex<Vec<std::sync::Weak<AgentManager>>> {
     static M: std::sync::OnceLock<Mutex<Vec<std::sync::Weak<AgentManager>>>> =
@@ -776,13 +871,14 @@ impl AgentManager {
     /// Counts a starting agent against this node's capacity, or refuses it. Checked and
     /// recorded under one lock, so two starts can't both take the last of it.
     fn reserve(&self, uid: &str, r: &ResourceLimits) -> Result<Reservation, ApiErr> {
-        let guard = Reservation {
+        // Made only on success: a refused resize must leave the agent's current hold alone.
+        let guard = || Reservation {
             all: self.reserved.clone(),
             uid: uid.to_owned(),
             kept: false,
         };
         let Some(cap) = self.cfg.capacity else {
-            return Ok(guard);
+            return Ok(guard());
         };
         let cpu = r.cpu_millis.unwrap_or(cap.default_cpu_millis);
         let mem = r.memory_bytes.unwrap_or(cap.default_memory_bytes);
@@ -808,7 +904,7 @@ impl AgentManager {
             ));
         }
         all.insert(uid.to_owned(), (cpu, mem));
-        Ok(guard)
+        Ok(guard())
     }
 
     /// This node's capacity and what its running agents hold.
@@ -1101,14 +1197,31 @@ impl AgentManager {
                     "spec.image needs a policy that allows writing and executing in /tmp",
                 ));
             }
-            Some(r) => Some(self.images.ensure(r).await.map_err(|e| {
-                ApiErr::new(StatusCode::BAD_GATEWAY, "image_pull_failed", e.to_string())
-            })?),
+            Some(r) => {
+                let credential = self.pull_credential(tenant, &spec, r).await?;
+                Some(
+                    self.images
+                        .ensure(r, credential.as_ref())
+                        .await
+                        .map_err(|e| match e {
+                            basera_image::ImageError::Registry(..) => {
+                                ApiErr::forbidden("registry_not_allowed", e.to_string())
+                            }
+                            _ => ApiErr::new(
+                                StatusCode::BAD_GATEWAY,
+                                "image_pull_failed",
+                                e.to_string(),
+                            ),
+                        })?,
+                )
+            }
             None => None,
         };
-        // The image's environment comes first so the class and the gateway can override it.
-        let mut env = image.as_ref().map(|i| i.env.clone()).unwrap_or_default();
-        env.extend(class.env.iter().cloned());
+        // The image's environment comes first so the class, the agent and the gateway can
+        // override it.
+        let mut base_env = image.as_ref().map(|i| i.env.clone()).unwrap_or_default();
+        base_env.extend(class.env.iter().cloned());
+        let mut env: Vec<String> = Vec::new();
         let gateway = if caps.egress {
             let net = effective.net.clone();
             let policy: egress::Policy = Arc::new(move |host: &str, port: u16| {
@@ -1174,6 +1287,10 @@ impl AgentManager {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
         b.create(&workspace).map_err(ApiErr::internal)?;
+        let applied = effective_resources(class.resources.as_ref(), spec.resources.as_ref());
+        if let Some(bytes) = disk_bytes(&applied)? {
+            ensure_disk(workspace.clone(), self.disk_image(tenant, &uid), bytes).await?;
+        }
 
         if matches!(from, Phase::Suspended | Phase::Failed) {
             self.set_phase(tenant, &name, Phase::Resuming, None, None)
@@ -1235,12 +1352,18 @@ impl AgentManager {
                             layers,
                             effective,
                             workspace,
-                            env,
+                            Env {
+                                base: base_env,
+                                agent: Mutex::new(agent_env(&spec)),
+                                gateway: env,
+                            },
                             gateway,
                             idle,
                             suspend_after,
                             caps.freeze,
                             restart,
+                            applied,
+                            resources,
                         )
                         .await;
                 }
@@ -1295,14 +1418,58 @@ impl AgentManager {
             layers,
             effective,
             workspace,
-            env,
+            Env {
+                base: base_env,
+                agent: Mutex::new(agent_env(&spec)),
+                gateway: env,
+            },
             gateway,
             idle,
             suspend_after,
             caps.freeze,
             restart,
+            applied,
+            resources,
         )
         .await
+    }
+
+    /// The credential `spec.imagePullSecret` names, which must be for `image`'s registry.
+    async fn pull_credential(
+        &self,
+        tenant: &str,
+        spec: &AgentSpec,
+        image: &str,
+    ) -> Result<Option<basera_image::Credential>, ApiErr> {
+        let Some(name) = spec.image_pull_secret.as_deref() else {
+            return Ok(None);
+        };
+        let obj = self
+            .get(tenant, "RegistryCredential", name)
+            .await?
+            .ok_or_else(|| {
+                ApiErr::invalid(
+                    format!("registry credential {name:?} does not exist"),
+                    vec![],
+                )
+            })?;
+        let c: basera_api::RegistryCredentialSpec =
+            serde_json::from_value(obj.spec).map_err(ApiErr::internal)?;
+        let registry =
+            basera_image::registry_of(image).map_err(|e| ApiErr::invalid(e.to_string(), vec![]))?;
+        if c.registry != registry {
+            return Err(ApiErr::invalid(
+                format!(
+                    "registry credential {name:?} is for {}, not {registry}",
+                    c.registry
+                ),
+                vec![],
+            ));
+        }
+        Ok(Some(basera_image::Credential::new(
+            &c.username,
+            c.password.as_deref().unwrap_or_default(),
+        )))
     }
 
     /// Registers a started (or restored) sandbox as the running agent.
@@ -1317,12 +1484,14 @@ impl AgentManager {
         layers: Layers,
         effective: Layer,
         workspace: PathBuf,
-        env: Vec<String>,
+        env: Env,
         gateway: Option<egress::Gateway>,
         idle: Duration,
         suspend_after: Duration,
         can_freeze: bool,
         restart: basera_api::RestartPolicy,
+        applied: Resources,
+        limits: ResourceLimits,
     ) -> Result<Arc<Live>, ApiErr> {
         let live = Arc::new(Live {
             uid: uid.to_owned(),
@@ -1334,6 +1503,8 @@ impl AgentManager {
             effective,
             workspace,
             env,
+            applied: Mutex::new(applied),
+            limits: Mutex::new(limits),
             procs: procs::Table::default(),
             _gateway: gateway,
             idle,
@@ -1524,6 +1695,7 @@ impl AgentManager {
             worker: None,
             snapshot,
             message: Some(reason.into()),
+            resources: None,
         };
         crate::metrics::get().transition("Suspended", reason_label(Some(reason)));
         self.journal
@@ -1634,6 +1806,131 @@ impl AgentManager {
         dropped
     }
 
+    fn disk_image(&self, tenant: &str, uid: &str) -> PathBuf {
+        self.cfg
+            .state_dir
+            .join("disks")
+            .join(tenant)
+            .join(format!("{uid}.ext4"))
+    }
+
+    /// Brings a running agent in line with its changed spec: its environment for new commands,
+    /// and the resources its runtime can change live. The rest wait for its next start.
+    async fn spec_changed(&self, uid: &str) {
+        let Some(live) = self.get_live(uid) else {
+            return;
+        };
+        let Ok(Some(obj)) = self.get(&live.tenant, AGENT, &live.name).await else {
+            return;
+        };
+        let Ok(spec) = serde_json::from_value::<AgentSpec>(obj.spec.clone()) else {
+            return;
+        };
+        live.set_agent_env(agent_env(&spec));
+        let Ok((_, class, _)) = self.runtime_for(&live.tenant, &obj).await else {
+            return;
+        };
+        let want = effective_resources(class.resources.as_ref(), spec.resources.as_ref());
+        let have = live.applied.lock().map(|a| a.clone()).unwrap_or_default();
+        if (want.cpu != have.cpu || want.memory != have.memory)
+            && let Err(e) = self.resize_live(&live, &class, &spec, &want).await
+        {
+            tracing::info!(agent = %live.name, error = %e.1.message, "resize waits for the next start");
+        }
+        if want.disk != have.disk
+            && let (Ok(Some(bytes)), Some(_)) = (disk_bytes(&want), have.disk.as_ref())
+        {
+            // A disk only grows in place; anything else waits for the next start.
+            if ensure_disk(
+                live.workspace.clone(),
+                self.disk_image(&live.tenant, &live.uid),
+                bytes,
+            )
+            .await
+            .is_ok()
+                && let Ok(mut a) = live.applied.lock()
+            {
+                a.disk = want.disk.clone();
+            }
+        }
+    }
+
+    async fn resize_live(
+        &self,
+        live: &Arc<Live>,
+        class: &AgentClassSpec,
+        spec: &AgentSpec,
+        want: &Resources,
+    ) -> Result<(), ApiErr> {
+        let new = limits(class.resources.as_ref(), spec.resources.as_ref())?;
+        let old = live.limits.lock().map(|l| *l).unwrap_or_default();
+        // Room is taken before the sandbox grows and given back if it can't.
+        self.reserve(&live.uid, &new)?.keep();
+        let done = match live.runtime.resize(&live.worker, &new).await {
+            Ok(d) => d,
+            Err(e) => {
+                self.reserve(&live.uid, &old)?.keep();
+                return Err(ApiErr::internal(e));
+            }
+        };
+        let kept = ResourceLimits {
+            cpu_millis: if done.cpu {
+                new.cpu_millis
+            } else {
+                old.cpu_millis
+            },
+            memory_bytes: if done.memory {
+                new.memory_bytes
+            } else {
+                old.memory_bytes
+            },
+            pids: new.pids,
+        };
+        if kept != new {
+            // Whatever didn't apply still holds its old room until the next start.
+            let hold = ResourceLimits {
+                cpu_millis: new.cpu_millis.max(kept.cpu_millis),
+                memory_bytes: new.memory_bytes.max(kept.memory_bytes),
+                pids: new.pids,
+            };
+            self.reserve(&live.uid, &hold)?.keep();
+        }
+        if let Ok(mut l) = live.limits.lock() {
+            *l = kept;
+        }
+        if let Ok(mut a) = live.applied.lock() {
+            if done.cpu {
+                a.cpu = want.cpu.clone();
+            }
+            if done.memory {
+                a.memory = want.memory.clone();
+            }
+        }
+        Ok(())
+    }
+
+    /// What a running agent has against what its spec asks for; `None` when not running.
+    pub fn resource_status(&self, uid: &str, spec: &Value) -> Option<basera_api::ResourceStatus> {
+        let live = self.get_live(uid)?;
+        let applied = live.applied.lock().ok()?.clone();
+        let want: Resources = spec
+            .get("resources")
+            .cloned()
+            .and_then(|r| serde_json::from_value(r).ok())
+            .unwrap_or_default();
+        let mut pending = Vec::new();
+        for (name, w, a) in [
+            ("cpu", &want.cpu, &applied.cpu),
+            ("memory", &want.memory, &applied.memory),
+            ("disk", &want.disk, &applied.disk),
+        ] {
+            if w.is_some() && w != a {
+                pending.push(name.to_owned());
+            }
+        }
+        Some(basera_api::ResourceStatus { applied, pending })
+    }
+
     fn workspace_dir(&self, tenant: &str, uid: &str) -> PathBuf {
         self.cfg.state_dir.join("workspaces").join(tenant).join(uid)
     }
@@ -1693,6 +1990,7 @@ impl AgentManager {
             worker: None,
             snapshot: ckpt.exists().then(|| ckpt.to_string_lossy().into_owned()),
             message: Some("restored from a snapshot".into()),
+            resources: None,
         };
         self.journal.status(tenant, name, status, true).await;
         Ok(())
@@ -1801,6 +2099,11 @@ impl AgentManager {
         }
         let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("overlays").join(tenant).join(uid));
         let ws = self.cfg.state_dir.join("workspaces").join(tenant).join(uid);
+        #[cfg(target_os = "linux")]
+        {
+            let (w, img) = (ws.clone(), self.disk_image(tenant, uid));
+            let _ = tokio::task::spawn_blocking(move || disk::remove(&w, &img)).await;
+        }
         if ws.exists()
             && let Err(e) = std::fs::remove_dir_all(&ws)
         {
@@ -1916,6 +2219,7 @@ impl AgentManager {
                     {
                         me.suspend(&e.uid, "suspended by owner").await
                     }
+                    EVENT_APPLIED if me.get_live(&e.uid).is_some() => me.spec_changed(&e.uid).await,
                     _ => {}
                 }
             }

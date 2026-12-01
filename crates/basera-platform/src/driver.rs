@@ -296,6 +296,22 @@ pub trait Isolator: Send + Sync {
             hint: "agents are suspended instead",
         })
     }
+    /// Applies new limits to a running sandbox where the runtime can, and says which took
+    /// effect; the rest wait for the next start.
+    async fn resize(
+        &self,
+        _worker: &WorkerId,
+        _limits: &ResourceLimits,
+    ) -> Result<Resized, PlatformError> {
+        Ok(Resized::default())
+    }
+}
+
+/// Which limits a live resize applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resized {
+    pub cpu: bool,
+    pub memory: bool,
 }
 
 #[async_trait]

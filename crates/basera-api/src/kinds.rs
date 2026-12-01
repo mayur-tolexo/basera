@@ -69,6 +69,37 @@ pub struct AgentSpec {
     /// Where a cluster may place the agent, overriding the class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
+    /// Environment for this agent's commands, after the class's. Values are never journalled
+    /// and are left out of reads by anyone but a platform admin; an entry written without a
+    /// value keeps the value already stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<EnvVar>,
+    /// A `RegistryCredential` in the agent's tenant to pull `image` with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pull_secret: Option<String>,
+}
+
+/// One environment variable of an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvVar {
+    /// A POSIX name: letters, digits and `_`, not starting with a digit.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Credentials for pulling images from one private registry, scoped to a tenant. The password
+/// is never journalled and is left out of reads by anyone but a platform admin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegistryCredentialSpec {
+    /// The registry host as written in image references, e.g. `registry.example.com`.
+    pub registry: String,
+    pub username: String,
+    /// A password or token. Written without one, the stored password is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 /// Where a cluster places agents, within the tenant's pools.
@@ -80,13 +111,26 @@ pub struct Placement {
     pub selector: std::collections::BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Resources {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+    /// The workspace's size, e.g. `10Gi`: writes past it fail with "no space left on device".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<String>,
+}
+
+/// What a running agent has now, which can trail its spec until the next start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResourceStatus {
+    pub applied: Resources,
+    /// Fields of `spec.resources` that take effect at the next start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -99,6 +143,9 @@ pub struct AgentStatus {
     pub snapshot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Filled in on reads of a running agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceStatus>,
 }
 
 /// JSON Schema for `T`, as served to validators and clients.

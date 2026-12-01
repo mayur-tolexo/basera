@@ -67,6 +67,20 @@ check "memory kept"       "still here"        "$basera" python napper -c 'print(
 for _ in $(seq 20); do "$basera" get agents napper -o json | grep -q '"Running"' && break; sleep 0.1; done
 check "running again"     '"Running"'         "$basera" get agents napper -o json
 
+echo "== agent environment"
+printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: envy}\nspec: {class: default, env: [{name: GREETING, value: hello-env}]}\n' >"$HOME/envy.yaml"
+"$basera" apply -f "$HOME/envy.yaml" >/dev/null
+check "env reaches commands" "hello-env"     "$basera" exec envy -- sh -c 'echo $GREETING'
+check "status hides values"  "GREETING (values hidden)" "$basera" status envy
+sed 's/hello-env/changed-env/' "$HOME/envy.yaml" | "$basera" apply -f - >/dev/null
+for _ in $(seq 40); do "$basera" exec envy -- sh -c 'echo $GREETING' 2>/dev/null | grep -q changed-env && break; sleep 0.1; done
+check "a change reaches new commands" "changed-env" "$basera" exec envy -- sh -c 'echo $GREETING'
+if journal=$("$basera" events envy 2>&1) && [[ "$journal" != *hello-env* && "$journal" != *changed-env* ]]; then
+  echo "  ok    env values kept out of the journal"; pass=$((pass + 1))
+else
+  echo "  FAIL  env values kept out of the journal"; fail=$((fail + 1))
+fi
+
 echo "== background processes"
 pid=$("$basera" start demo -- python3 -m http.server 8000 --bind 127.0.0.1)
 sleep 1
@@ -265,6 +279,15 @@ mcp_remote=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"exec","arguments":{"program":"echo","args":["via remote mcp"]}}}' \
   | BASERA_TOKEN="$token" "$basera" "${remote[@]}" mcp --agent demo)
 check   "remote MCP"             "via remote mcp" echo "$mcp_remote"
+# A tenant's token reads env names but never values; writing back what it read keeps them.
+if got=$(BASERA_TOKEN="$token" "$basera" "${remote[@]}" get agents envy -o json 2>&1) \
+   && [[ "$got" == *GREETING* && "$got" != *changed-env* ]]; then
+  echo "  ok    tokens read no env values"; pass=$((pass + 1))
+else
+  echo "  FAIL  tokens read no env values"; echo "        got: ${got//$'\n'/ | }"; fail=$((fail + 1))
+fi
+BASERA_TOKEN="$token" "$basera" "${remote[@]}" suspend envy --no-wait >/dev/null 2>&1 || true
+check   "a rewrite keeps the values" "changed-env" "$basera" get agents envy -o json
 "$basera" token revoke "$("$basera" token list | awk '$2 == "e2e" {print $1}')" >/dev/null
 refuses "revoked token refused"  env BASERA_TOKEN="$token" "$basera" "${remote[@]}" get agents
 

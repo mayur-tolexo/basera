@@ -1341,3 +1341,42 @@ async fn a_wake_between_selection_and_drain_wins() {
     assert_eq!(a.phase, Phase::Starting);
     assert_eq!(s.chunks().await.unwrap()[0].state, "active");
 }
+
+#[tokio::test]
+async fn a_resize_takes_room_on_its_chunk_or_changes_nothing() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 4), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    let need = |gib: i64| Need {
+        cpu_millis: 500,
+        memory_bytes: gib << 30,
+    };
+    let spec = serde_json::json!({"state": "Running", "resources": {"memory": "2Gi"}});
+    assert!(
+        s.resize_in_place("acme", "a", &spec, need(2))
+            .await
+            .unwrap()
+    );
+    assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 2 << 30);
+    let a = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!((a.need, a.spec.clone()), (need(2), spec));
+    // Too big for the chunk: refused, nothing written.
+    let huge = serde_json::json!({"state": "Running", "resources": {"memory": "5Gi"}});
+    assert!(
+        !s.resize_in_place("acme", "a", &huge, need(5))
+            .await
+            .unwrap()
+    );
+    assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 2 << 30);
+    assert_eq!(s.agent("acme", "a").await.unwrap().unwrap().need, need(2));
+    // Shrinking gives room back.
+    let small = serde_json::json!({"state": "Running"});
+    assert!(
+        s.resize_in_place("acme", "a", &small, need(1))
+            .await
+            .unwrap()
+    );
+    assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 1 << 30);
+}

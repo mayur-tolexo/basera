@@ -496,6 +496,9 @@ pub async fn status(client: &Client, agent: &str, output: crate::Output) -> Resu
             .collect();
         row("Resources", Some(parts.join(" ")));
     }
+    row("Applied", applied_summary(st));
+    row("Env", env_summary(spec));
+    row("Pull secret", s(&spec["imagePullSecret"]));
     row("Idle timeout", s(&spec["idleTimeout"]));
     row("Suspend after", s(&spec["suspendAfter"]));
     // Cluster mode names the chunk; a single daemon names the sandbox's worker.
@@ -524,6 +527,35 @@ pub async fn status(client: &Client, agent: &str, output: crate::Output) -> Resu
         }
     }
     Ok(())
+}
+
+/// Env names only: values are secrets, even where the daemon would show them.
+fn env_summary(spec: &Value) -> Option<String> {
+    let names: Vec<&str> = spec["env"]
+        .as_array()?
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    (!names.is_empty()).then(|| format!("{} (values hidden)", names.join(" ")))
+}
+
+/// What a running agent has, when its spec asks for more than applies before a restart.
+fn applied_summary(status: &Value) -> Option<String> {
+    let r = status.get("resources")?;
+    let applied: Vec<String> = r["applied"]
+        .as_object()?
+        .iter()
+        .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+        .collect();
+    let pending: Vec<&str> = r["pending"]
+        .as_array()
+        .map(|p| p.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut out = applied.join(" ");
+    if !pending.is_empty() {
+        out.push_str(&format!(" ({} at the next start)", pending.join(", ")));
+    }
+    Some(out)
 }
 
 async fn set_state(client: &Client, agent: &str, state: &str) -> Result<Value> {
@@ -605,6 +637,26 @@ pub async fn rm(client: &Client, agents: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn status_shows_env_names_but_never_values() {
+        let spec = json!({"env": [{"name": "TOKEN", "value": "s3cret"}, {"name": "MODE"}]});
+        assert_eq!(
+            env_summary(&spec).as_deref(),
+            Some("TOKEN MODE (values hidden)")
+        );
+        assert_eq!(env_summary(&json!({})), None);
+    }
+
+    #[test]
+    fn status_shows_applied_and_pending_resources() {
+        let st = json!({"resources": {"applied": {"cpu": "1", "memory": "256Mi"}, "pending": ["memory"]}});
+        assert_eq!(
+            applied_summary(&st).as_deref(),
+            Some("cpu=1 memory=256Mi (memory at the next start)")
+        );
+        assert_eq!(applied_summary(&json!({})), None);
+    }
     use super::*;
 
     fn argv(file: &str, with: Option<&str>, args: &[&str]) -> Result<Vec<String>> {

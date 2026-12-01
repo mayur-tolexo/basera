@@ -112,6 +112,7 @@ cgroups = false               # true: each sandbox gets its own cgroup, so resou
 
 [images]                      # spec.image (gVisor tier)
 registries = ["docker.io", "ghcr.io", "quay.io", "registry.k8s.io", "public.ecr.aws", "mcr.microsoft.com", "gcr.io"]
+# credentials_file = "/etc/basera/registries/config.json"   # Docker config.json: the platform's own registry credentials
 
 [gateway]                     # a trusted gateway's tool protocol (ADR-036); off unless listen is set
 # listen = "0.0.0.0:44772"
