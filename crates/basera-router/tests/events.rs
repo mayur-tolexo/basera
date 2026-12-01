@@ -330,10 +330,23 @@ async fn the_route_feed_syncs_then_follows_changes() {
             .status(),
         200
     );
-    let lines = feed_lines(&h, "admin", &format!("?since={version}"), |l| l.len() >= 2).await;
+    // A late event of the first start can repeat the upsert first; every line is a full state.
+    let resumed = |l: &[Value]| {
+        let types: Vec<&str> = l.iter().map(|v| v["type"].as_str().unwrap_or("")).collect();
+        types.ends_with(&["delete", "upsert"])
+    };
+    let lines = feed_lines(&h, "admin", &format!("?since={version}"), resumed).await;
+    assert!(resumed(&lines), "{lines:?}");
     let types: Vec<&str> = lines.iter().map(|l| l["type"].as_str().unwrap()).collect();
-    assert_eq!(types, vec!["delete", "upsert"], "{lines:?}");
-    assert!(lines[1]["version"].as_i64().unwrap() > version);
+    assert!(
+        types[..types.len() - 2].iter().all(|t| *t == "upsert"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| l["version"].as_i64().unwrap() > version)
+    );
     // A version older than what is kept gets a full sync instead.
     h.store
         .exec_for_tests("delete from outbox", &[])
