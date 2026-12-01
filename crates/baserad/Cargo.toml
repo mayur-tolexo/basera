@@ -19,6 +19,7 @@ path = "src/main.rs"
 basera-api.workspace = true
 basera-core.workspace = true
 basera-platform.workspace = true
+basera-policy.workspace = true
 basera-server.workspace = true
 basera-cluster.workspace = true
 basera-snapshot.workspace = true

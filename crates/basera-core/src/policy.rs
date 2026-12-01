@@ -20,10 +20,11 @@ pub struct FsRule {
     pub access: Vec<FsAccess>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum NetProto {
+    #[default]
     Tcp,
     Udp,
 }
@@ -32,12 +33,17 @@ pub enum NetProto {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NetRule {
+    #[serde(default)]
     pub proto: NetProto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     /// Enforced only by the egress gateway; kernels see addresses, not names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// A named set of hosts, such as a package registry's (`pypi`, `npm`, `debian`), in place of
+    /// `port` and `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

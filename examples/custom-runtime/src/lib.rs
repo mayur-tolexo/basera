@@ -180,6 +180,7 @@ mod tests {
             egress_socket: None,
             ports_socket: None,
             image: None,
+            root: false,
         }
     }
 

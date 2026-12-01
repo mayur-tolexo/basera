@@ -7,6 +7,24 @@ use basera_policy::{Access, Layer, wire};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// A container root's default capabilities (as Docker grants them), inside the sandbox only.
+const ROOT_CAPS: &[&str] = &[
+    "CAP_CHOWN",
+    "CAP_DAC_OVERRIDE",
+    "CAP_FSETID",
+    "CAP_FOWNER",
+    "CAP_MKNOD",
+    "CAP_NET_RAW",
+    "CAP_SETGID",
+    "CAP_SETUID",
+    "CAP_SETFCAP",
+    "CAP_SETPCAP",
+    "CAP_NET_BIND_SERVICE",
+    "CAP_SYS_CHROOT",
+    "CAP_KILL",
+    "CAP_AUDIT_WRITE",
+];
+
 /// Paths the sandbox always provides itself, whatever the grants say.
 const PROVIDED: &[&str] = &["/proc", "/dev", "/tmp", "/sys"];
 
@@ -30,6 +48,8 @@ pub struct Host<'a> {
     pub cgroups_path: Option<&'a str>,
     /// The root is an OCI image, so host paths aren't bound in.
     pub image_root: bool,
+    /// Commands run as root, with the capabilities a container's root has by default.
+    pub root: bool,
     /// Host paths to cover where a grant would show them, and whether each is a directory.
     pub hidden: &'a [(PathBuf, bool)],
     /// An empty, read-only file to cover hidden files with.
@@ -48,6 +68,7 @@ pub fn config(
     let Host {
         cgroups_path,
         image_root,
+        root,
         hidden,
         empty_file,
     } = host;
@@ -106,6 +127,11 @@ pub fn config(
     if let Some(sock) = egress_socket {
         mounts.push(json!({"destination": wire::EGRESS_SOCKET, "type": "bind", "source": sock, "options": ["bind"]}));
     }
+    let caps: &[&str] = if root {
+        ROOT_CAPS
+    } else {
+        &["CAP_SETUID", "CAP_SETGID"]
+    };
     json!({
         "ociVersion": "1.0.2",
         "process": {
@@ -115,11 +141,12 @@ pub fn config(
             "env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
             "cwd": "/",
             "noNewPrivileges": true,
-            // Only what pid 1 needs to start commands as the agent user, who has none.
+            // Only what pid 1 needs to start commands as the agent user, who has none; a root
+            // agent's commands get a container root's defaults, so package managers work.
             "capabilities": {
-                "bounding": ["CAP_SETUID", "CAP_SETGID"],
-                "effective": ["CAP_SETUID", "CAP_SETGID"],
-                "permitted": ["CAP_SETUID", "CAP_SETGID"],
+                "bounding": caps,
+                "effective": caps,
+                "permitted": caps,
             },
         },
         "root": {"path": rootfs, "readonly": false},

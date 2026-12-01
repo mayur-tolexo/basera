@@ -257,11 +257,12 @@ spec:
 |---|---|
 | `runtimeClass` | Which driver runs the agents (`light` or `gvisor`) |
 | `policy.fs` | File rules, `{path, access: [read, write, execute]}`. Unset means "no restriction from this layer". |
-| `policy.net` | Egress grants, `{proto: tcp, port, host}`. `host` may be `*.example.com`. No grant anywhere means no egress. |
+| `policy.net` | Egress grants, `{proto: tcp, port, host}` or `{preset: NAME}`: `pypi`, `npm`, `yarn`, `debian`, `ubuntu`, `alpine`, `crates`, `go`, `github`, `internet` (any host on 80 and 443), or one from `[policy.presets]`. `host` may be `*.example.com`. No grant anywhere means no egress. |
 | `env` | `KEY=VALUE` for every command |
 | `idleTimeout` | How long the agent stays running without calls (`30s`, `10m`, `1h`) |
 | `suspendAfter` | How long a frozen agent keeps its memory before it is suspended (default `1h`) |
 | `image` | An OCI image as the agents' root filesystem, pulled from a registry |
+| `root` | Commands run as root in the sandbox, on a root filesystem of the agent's own that keeps installs (gVisor; see the guide) |
 | `restartPolicy` | When a sandbox dies: `OnDemand` (default, on the next call), `Always` (at once, with backoff) or `Never` |
 | `wakeOnCall` | In a cluster, whether a call wakes a suspended agent (default `true`) |
 | `placement.selector` | In a cluster, labels a chunk must carry, e.g. `{accel: gpu}` |

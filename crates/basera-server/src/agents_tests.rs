@@ -41,6 +41,8 @@ struct Fake {
     ports: Mutex<HashMap<u16, std::net::SocketAddr>>,
     /// Trace events the next sandbox reports.
     trace: Mutex<Vec<TraceEvent>>,
+    /// The spec of every sandbox created, by agent name.
+    specs: Mutex<Vec<(String, SandboxSpec)>>,
     /// How long each checkpoint takes.
     checkpoint_delay: Mutex<Duration>,
 }
@@ -80,10 +82,14 @@ impl Isolator for Fake {
         &self,
         agent: &AgentRef,
         workspace: &std::path::Path,
-        _: &SandboxSpec,
+        spec: &SandboxSpec,
     ) -> Result<WorkerId, PlatformError> {
         assert!(workspace.is_dir());
         self.created.lock().unwrap().push(agent.name.to_string());
+        self.specs
+            .lock()
+            .unwrap()
+            .push((agent.name.to_string(), spec.clone()));
         self.deaths
             .lock()
             .unwrap()
@@ -365,6 +371,8 @@ async fn env_build(
             snapshots,
             preview_domain: Some("preview.test".into()),
             snapshot_secret,
+            root_image: Some(ROOT_IMAGE.into()),
+            presets: Default::default(),
         },
     );
     mgr.run_background();
@@ -1186,6 +1194,8 @@ async fn restart_marks_running_agents_suspended() {
             snapshots: None,
             preview_domain: None,
             snapshot_secret: None,
+            root_image: None,
+            presets: Default::default(),
         },
     );
     fresh.recover().await;
@@ -1291,6 +1301,8 @@ async fn restart_marks_frozen_agents_suspended() {
             snapshots: None,
             preview_domain: None,
             snapshot_secret: None,
+            root_image: None,
+            presets: Default::default(),
         },
     );
     fresh.recover().await;
@@ -1958,19 +1970,7 @@ async fn janitor_prunes_snapshots_with_no_agent_only_when_asked() {
 async fn janitor_caps_the_image_cache_but_keeps_images_agents_name() {
     let e = env().await;
     let images = e.state.path().join("images");
-    let fake_image = |reference: &str, digest: &str| {
-        let root = images.join(digest.replace(':', "-"));
-        std::fs::create_dir_all(root.join("rootfs")).unwrap();
-        std::fs::write(root.join("rootfs/blob"), vec![0u8; 4096]).unwrap();
-        let img = json!({"digest": digest, "rootfs": root.join("rootfs"), "env": []});
-        std::fs::write(root.join("image.json"), img.to_string()).unwrap();
-        std::fs::write(root.join("last_used"), "1").unwrap();
-        use sha2::Digest;
-        let h = sha2::Sha256::digest(reference.as_bytes());
-        let name: String = h.iter().map(|b| format!("{b:02x}")).collect();
-        std::fs::create_dir_all(images.join("refs")).unwrap();
-        std::fs::write(images.join("refs").join(name), digest).unwrap();
-    };
+    let fake_image = |reference: &str, digest: &str| cache_image(&images, reference, digest);
     fake_image("docker.io/library/used:1", "sha256:aa");
     fake_image("docker.io/library/unused:1", "sha256:bb");
     // An agent that names an image keeps it, running or not.
@@ -4643,4 +4643,137 @@ async fn named_snapshots_never_hold_env_values_in_the_clear() {
             "the value is sealed or left out"
         );
     }
+}
+
+const ROOT_IMAGE: &str = "docker.io/library/basera-root:test";
+
+/// An image already in the node's cache, as if pulled: no registry is needed.
+fn cache_image(images: &std::path::Path, reference: &str, digest: &str) -> std::path::PathBuf {
+    let root = images.join(digest.replace(':', "-"));
+    std::fs::create_dir_all(root.join("rootfs")).unwrap();
+    std::fs::write(root.join("rootfs/blob"), vec![0u8; 4096]).unwrap();
+    let img = json!({"digest": digest, "rootfs": root.join("rootfs"), "env": []});
+    std::fs::write(root.join("image.json"), img.to_string()).unwrap();
+    std::fs::write(root.join("last_used"), "1").unwrap();
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(reference.as_bytes());
+    let name: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::create_dir_all(images.join("refs")).unwrap();
+    std::fs::write(images.join("refs").join(name), digest).unwrap();
+    root.join("rootfs")
+}
+
+#[tokio::test]
+async fn root_needs_a_runtime_that_runs_images() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default", "root": true})).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "true"})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert!(out["message"].as_str().unwrap().contains("gvisor"), "{out}");
+}
+
+#[tokio::test]
+async fn root_agents_without_an_image_run_on_the_root_image() {
+    let e = env_with(
+        Fake {
+            can_image: true,
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+    )
+    .await;
+    let rootfs = cache_image(&e.state.path().join("images"), ROOT_IMAGE, "sha256:root");
+    agent(&e, "a", json!({"class": "default", "root": true})).await;
+    // The fake runs nothing from an image; the sandbox it was asked for is what counts.
+    tool(&e, "a", "exec", json!({"program": "true"})).await;
+    let specs = e.fake.specs.lock().unwrap().clone();
+    let (_, spec) = specs.iter().find(|(n, _)| n == "a").unwrap();
+    assert!(spec.root, "root mode reaches the runtime");
+    let image = spec
+        .image
+        .as_ref()
+        .expect("the root image is the lower layer");
+    assert_eq!(image.rootfs, rootfs);
+    assert!(
+        image.overlay.is_dir(),
+        "its own directory for the upper layer"
+    );
+    // An agent without root keeps the old behaviour.
+    agent(&e, "b", json!({"class": "default"})).await;
+    tool(&e, "b", "exec", json!({"program": "true"})).await;
+    let specs = e.fake.specs.lock().unwrap().clone();
+    let (_, spec) = specs.iter().find(|(n, _)| n == "b").unwrap();
+    assert!(!spec.root && spec.image.is_none());
+    // The janitor never evicts the root image while agents may need it.
+    let r = e
+        .mgr
+        .janitor_pass(&crate::agents::JanitorConfig {
+            image_cache_max_bytes: 0,
+            ..janitor()
+        })
+        .await;
+    assert_eq!(r.removed("image"), 0);
+    assert!(rootfs.exists());
+}
+
+#[tokio::test]
+async fn a_root_agents_layer_goes_with_its_snapshots_and_forks() {
+    let (e, _store, _dir) = env_snapshots(Fake {
+        can_image: true,
+        ..Default::default()
+    })
+    .await;
+    cache_image(&e.state.path().join("images"), ROOT_IMAGE, "sha256:root");
+    agent(&e, "a", json!({"class": "default", "root": true})).await;
+    tool(&e, "a", "exec", json!({"program": "true"})).await;
+    let uid = uid_of(&e, "a").await;
+    // What the agent installed, as the runtime leaves it in the upper layer.
+    let upper = e.state.path().join("overlays/me").join(&uid).join("upper");
+    std::fs::create_dir_all(upper.join("usr/local/bin")).unwrap();
+    std::fs::write(upper.join("usr/local/bin/tool"), "tool-v1").unwrap();
+    let (code, out) = snapshot(&e, "a", "s1").await;
+    assert_eq!(code, StatusCode::CREATED, "{out}");
+    agent(
+        &e,
+        "b",
+        json!({"class": "default", "root": true, "from": {"agent": "a", "snapshot": "s1"}}),
+    )
+    .await;
+    let b = uid_of(&e, "b").await;
+    let got = e
+        .state
+        .path()
+        .join("overlays/me")
+        .join(&b)
+        .join("upper/usr/local/bin/tool");
+    assert_eq!(std::fs::read_to_string(got).unwrap(), "tool-v1");
+}
+
+#[tokio::test]
+async fn a_call_during_a_suspend_waits_for_it_and_restores() {
+    let fake = Fake {
+        can_checkpoint: true,
+        checkpoint_delay: Mutex::new(Duration::from_millis(600)),
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let suspended = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "a"}, "spec": {"class": "default", "state": "Suspended"}});
+    put(&e, &format!("{A}/a"), suspended).await;
+    // Running again before the checkpoint is done, as an owner flipping it back would.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    assert_eq!(read(&e, "a", "notes.txt").await, "v1");
+    assert_eq!(
+        e.fake.created.lock().unwrap().len(),
+        1,
+        "no second sandbox started beside the one being checkpointed"
+    );
+    assert_eq!(
+        *e.fake.restored.lock().unwrap(),
+        vec!["a".to_string()],
+        "woken from the checkpoint"
+    );
 }

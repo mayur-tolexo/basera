@@ -457,12 +457,14 @@ impl AgentManager {
                 let mut park = l.park.lock().await;
                 let froze =
                     park.is_none() && l.can_freeze && l.runtime.freeze(&l.worker).await.is_ok();
-                let packed = pack_with_record(record, workspace, None, out.to_path_buf()).await;
+                let layer = self.layer_dir(tenant, uid);
+                let packed =
+                    pack_with_record(record, workspace, None, layer, out.to_path_buf()).await;
                 if froze && let Err(e) = l.runtime.thaw(&l.worker).await {
                     *park = Some(std::time::Instant::now());
                     drop(park);
                     tracing::warn!(agent = %name, error = %e, "thaw after a snapshot failed; suspending");
-                    self.suspend(uid, "thaw failed").await;
+                    self.suspend_now(uid, "thaw failed").await;
                 }
                 packed
             }
@@ -470,7 +472,8 @@ impl AgentManager {
                 let ckpt = self.checkpoint_dir(tenant, uid);
                 let ckpt = ckpt.is_dir().then_some(ckpt);
                 let memory = ckpt.is_some();
-                let size = pack_with_record(record, workspace, ckpt, out.to_path_buf())
+                let layer = self.layer_dir(tenant, uid);
+                let size = pack_with_record(record, workspace, ckpt, layer, out.to_path_buf())
                     .await?
                     .map_err(io_err)?;
                 return Ok((size, memory));
@@ -505,6 +508,7 @@ impl AgentManager {
             record,
             l.workspace.clone(),
             Some(dir.0.clone()),
+            self.layer_dir(&l.tenant, &l.uid),
             out.to_path_buf(),
         )
         .await;
@@ -725,6 +729,7 @@ impl AgentManager {
                 cluster_uid,
                 workspace: self.workspace_dir(tenant, uid),
                 checkpoint: checkpoint.exists().then_some(checkpoint),
+                layer: Some(self.layer_dir(tenant, uid)).filter(|l| l.is_dir()),
                 tenant: tenant.to_owned(),
                 name: name.to_owned(),
                 uid: uid.to_owned(),

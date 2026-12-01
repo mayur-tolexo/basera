@@ -182,11 +182,13 @@ fn per_tenant(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Packs `record`, the workspace and a checkpoint into the snapshot tar `out`; returns its size.
+/// Packs `record`, the workspace, a checkpoint and a root agent's layer into the snapshot tar
+/// `out`; returns its size.
 pub(super) async fn pack_with_record(
     record: Vec<u8>,
     workspace: PathBuf,
     checkpoint: Option<PathBuf>,
+    layer: PathBuf,
     out: PathBuf,
 ) -> Result<std::io::Result<u64>, tokio::task::JoinError> {
     let record_dir = out.with_extension("record");
@@ -205,6 +207,8 @@ pub(super) async fn pack_with_record(
         if let Some(c) = &checkpoint {
             parts.push(("checkpoint", c.as_path()));
         }
+        // Absent for agents without root: the packer skips a missing part.
+        parts.push((basera_snapshot::LAYER, layer.as_path()));
         // An I/O error keeps its kind, so a full disk can be told apart.
         let packed = basera_snapshot::pack(&parts, &out).map_err(|e| match e {
             SnapshotError::Io(io) => io,
@@ -342,7 +346,8 @@ impl AgentManager {
             }
         };
         let checkpoint = checkpoint.is_dir().then_some(checkpoint);
-        let packed = pack_with_record(record, workspace, checkpoint, tar.clone()).await;
+        let layer = self.layer_dir(tenant, uid);
+        let packed = pack_with_record(record, workspace, checkpoint, layer, tar.clone()).await;
         let result = match packed {
             Ok(Ok(_)) if self.snaps.runs(uid) != runs || self.get_live(uid).is_some() => {
                 // It ran while being packed: the copy may be torn. Its next suspend saves again.
@@ -602,11 +607,12 @@ impl AgentManager {
                 }
             }
         }
-        // The image cache, sparing images any agent or class names.
+        // The image cache, sparing images any agent or class names, and the root image.
         let keep: HashSet<String> = known
             .values()
             .filter_map(|k| k.image.as_deref())
             .chain(class_images.iter().map(String::as_str))
+            .chain(self.cfg.root_image.as_deref())
             .filter_map(|r| self.images.digest_of(r))
             .collect();
         if let Some(me) = self.me.upgrade() {

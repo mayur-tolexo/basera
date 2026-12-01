@@ -8,7 +8,7 @@ pub mod presigned;
 mod s3;
 
 pub use local::{BLOB_PATH, BlobMethod, LocalStore};
-pub use pack::{pack, read_file, unpack};
+pub use pack::{LAYER, pack, read_file, unpack};
 pub use s3::{S3Config, S3Store};
 
 use std::path::Path;

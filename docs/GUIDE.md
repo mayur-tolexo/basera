@@ -211,6 +211,68 @@ to the right chunk.
 | 507 | `insufficient_capacity` | Cluster: the chunk has no room for the new size and there is no snapshot store to move with, or no chunk has room |
 | 202 | `resize_pending` | Cluster: the agent was suspended with its new size, but its snapshot wasn't stored within 60 s; it wakes on a chunk with room at its next call |
 
+## Let agents install packages
+
+Agents often need a tool the sandbox doesn't have. With `root: true` an agent's commands run as
+root inside its sandbox, on a root filesystem of its own: `apt-get install`, `pip install` and
+`npm install -g` work, and what they install stays with the agent across idle suspends, wakes on
+another node, snapshots, rollbacks and forks. It needs the gVisor runtime.
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: builder}
+spec:
+  runtimeClass: gvisor
+  root: true                         # every agent of this class; an agent can set it too
+  image: docker.io/library/ubuntu:24.04   # optional: without it the daemon's root image is used
+  policy:
+    net:
+      - {preset: ubuntu}             # apt
+      - {preset: pypi}               # pip
+```
+
+```sh
+basera apply -f builder.yaml
+basera new dev --class builder
+basera exec dev -- sh -c 'apt-get update && apt-get install -y jq'
+basera exec dev -- jq --version      # still there after the agent sleeps and wakes
+basera snapshot dev with-jq          # and in every fork of this snapshot
+basera fork dev dev-2 --snapshot with-jq
+```
+
+- **Root inside, not outside.** gVisor is the kernel root talks to; root in the sandbox can change
+  only the sandbox's own files. The node's directories are not mounted into a root agent at all:
+  its `/usr` and `/etc` come from its image.
+- **Without an image** a root agent starts from `[agents] root_image`, by default the official
+  Basera image of the daemon's release, which has `python3`, `node`, `gcc` and the rest of what
+  agents without root see.
+- **Installs need egress.** No grant means no network. `preset` names a set of hosts: `pypi`,
+  `npm`, `yarn`, `debian`, `ubuntu`, `alpine`, `crates`, `go`, `github`, and `internet` (any host
+  on ports 80 and 443). A preset is like listing its hosts yourself, so a tenant policy still
+  narrows it. Private, loopback and link-local addresses (cloud metadata) stay unreachable
+  whatever the policy says.
+
+  Your own registry or mirror is a rule like any other, `{port: 443, host: artifactory.example.com}`
+  (`host` may be `*.example.com`; leave it out for any host on that port), or a preset of your own
+  that agents and tenants name like the built-in ones:
+
+  ```toml
+  [policy.presets]
+  artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # "*:8443" is any host on 8443
+  ```
+- **What persists.** Everything the agent writes outside `/workspace` and `/tmp` lives in its own
+  layer next to the shared image, as plain files on the node. Snapshots carry it with the
+  workspace, so its size counts toward the snapshot.
+- **Without root** (the default), agents run as an unprivileged user; their own installs go in
+  `/workspace` (`pip install --user`, a virtualenv, `npm install`).
+
+| Error | Meaning |
+|---|---|
+| 422 `invalid` | `root` on a runtime that can't run images (Light) |
+| 503 `no_root_image` | A root agent without an image on a daemon with an empty `root_image` |
+| 403 `policy_denied` / connection refused | The registry's hosts aren't granted: add a preset |
+
 ## Working with a running agent
 
 Once an agent is running you can do four things with it besides calling its tools:

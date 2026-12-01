@@ -9,7 +9,7 @@
 pub mod fdpass;
 pub mod wire;
 
-use basera_core::{FsAccess, FsRule, NetProto, NetRule, PolicyLayer, PolicyLayers};
+use basera_core::{FsAccess, FsRule, NetProto, PolicyLayer, PolicyLayers};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,75 @@ pub enum PolicyError {
     NoAccess { layer: &'static str, path: PathBuf },
     #[error("{layer} layer: tcp/udp rules need a port")]
     NoPort { layer: &'static str },
+    #[error("{layer} layer: no preset {preset:?}; known: {known}")]
+    UnknownPreset {
+        layer: &'static str,
+        preset: String,
+        known: String,
+    },
+    #[error("{layer} layer: a preset rule takes no port or host")]
+    PresetWithTarget { layer: &'static str },
 }
+
+/// Hosts that package managers reach, by name, so a policy can allow installs in one line. An
+/// empty host is any host on that port.
+pub const PRESETS: &[(&str, &[(&str, u16)])] = &[
+    ("internet", &[("", 80), ("", 443)]),
+    (
+        "pypi",
+        &[("pypi.org", 443), ("files.pythonhosted.org", 443)],
+    ),
+    ("npm", &[("registry.npmjs.org", 443)]),
+    (
+        "yarn",
+        &[("registry.yarnpkg.com", 443), ("repo.yarnpkg.com", 443)],
+    ),
+    (
+        "debian",
+        &[
+            ("deb.debian.org", 80),
+            ("deb.debian.org", 443),
+            ("security.debian.org", 80),
+            ("security.debian.org", 443),
+        ],
+    ),
+    (
+        "ubuntu",
+        &[
+            ("archive.ubuntu.com", 80),
+            ("archive.ubuntu.com", 443),
+            ("security.ubuntu.com", 80),
+            ("security.ubuntu.com", 443),
+            ("ports.ubuntu.com", 80),
+            ("ports.ubuntu.com", 443),
+        ],
+    ),
+    (
+        "alpine",
+        &[
+            ("dl-cdn.alpinelinux.org", 80),
+            ("dl-cdn.alpinelinux.org", 443),
+        ],
+    ),
+    (
+        "crates",
+        &[
+            ("index.crates.io", 443),
+            ("static.crates.io", 443),
+            ("crates.io", 443),
+        ],
+    ),
+    ("go", &[("proxy.golang.org", 443), ("sum.golang.org", 443)]),
+    (
+        "github",
+        &[
+            ("github.com", 443),
+            ("codeload.github.com", 443),
+            ("objects.githubusercontent.com", 443),
+            ("raw.githubusercontent.com", 443),
+        ],
+    ),
+];
 
 /// Read, write and execute as a small bit set, so intersections are cheap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -125,7 +193,7 @@ pub fn is_beneath(p: &Path, root: &Path) -> bool {
     p.starts_with(root)
 }
 
-fn layer(name: &'static str, l: &PolicyLayer) -> Result<Layer, PolicyError> {
+fn layer(name: &'static str, l: &PolicyLayer, presets: &Presets) -> Result<Layer, PolicyError> {
     let fs =
         l.fs.as_ref()
             .map(|rules| {
@@ -153,31 +221,94 @@ fn layer(name: &'static str, l: &PolicyLayer) -> Result<Layer, PolicyError> {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
-    if let Some(rules) = &l.net
-        && rules.iter().any(|r| r.port.is_none())
-    {
-        return Err(PolicyError::NoPort { layer: name });
-    }
-    let net = l.net.as_ref().map(|rules| {
-        rules
-            .iter()
-            .filter_map(|NetRule { proto, port, host }| {
-                port.map(|port| PortGrant {
-                    proto: *proto,
-                    port,
-                    host: host.clone(),
-                })
-            })
-            .collect()
-    });
+    let net = l
+        .net
+        .as_ref()
+        .map(|rules| {
+            let mut grants = Vec::new();
+            for r in rules {
+                match (&r.preset, r.port) {
+                    (Some(_), _) if r.port.is_some() || r.host.is_some() => {
+                        return Err(PolicyError::PresetWithTarget { layer: name });
+                    }
+                    (Some(p), _) => {
+                        let hosts: Vec<(Option<String>, u16)> =
+                            match PRESETS.iter().find(|(n, _)| n == p) {
+                                Some((_, h)) => h
+                                    .iter()
+                                    .map(|(host, port)| {
+                                        ((!host.is_empty()).then(|| (*host).to_owned()), *port)
+                                    })
+                                    .collect(),
+                                None => presets.get(p).cloned().ok_or_else(|| {
+                                    PolicyError::UnknownPreset {
+                                        layer: name,
+                                        preset: p.clone(),
+                                        known: PRESETS
+                                            .iter()
+                                            .map(|(n, _)| *n)
+                                            .chain(presets.keys().map(String::as_str))
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                    }
+                                })?,
+                            };
+                        grants.extend(hosts.into_iter().map(|(host, port)| PortGrant {
+                            proto: NetProto::Tcp,
+                            port,
+                            host,
+                        }));
+                    }
+                    (None, None) => return Err(PolicyError::NoPort { layer: name }),
+                    (None, Some(port)) => grants.push(PortGrant {
+                        proto: r.proto,
+                        port,
+                        host: r.host.clone(),
+                    }),
+                }
+            }
+            Ok(grants)
+        })
+        .transpose()?;
     Ok(Layer { fs, net })
 }
 
+/// Presets an operator defines, by name: hosts (`None` for any) and ports.
+pub type Presets = std::collections::BTreeMap<String, Vec<(Option<String>, u16)>>;
+
+/// One entry of an operator's preset: `host:port`, where the host may be `*.example.com`, or
+/// `*` for any host.
+pub fn parse_preset_entry(s: &str) -> Result<(Option<String>, u16), String> {
+    let (host, port) = s
+        .rsplit_once(':')
+        .ok_or_else(|| format!("{s:?} is not host:port"))?;
+    let port: u16 = port
+        .parse()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| format!("{s:?}: {port:?} is not a port"))?;
+    match host {
+        "" => Err(format!("{s:?} has no host; use * for any host")),
+        "*" => Ok((None, port)),
+        h => Ok((Some(h.to_owned()), port)),
+    }
+}
+
+/// Whether `name` is a built-in preset, which an operator's can't replace.
+pub fn is_builtin_preset(name: &str) -> bool {
+    PRESETS.iter().any(|(n, _)| *n == name)
+}
+
 pub fn validate(layers: &PolicyLayers) -> Result<Layers, PolicyError> {
+    validate_with(layers, &Presets::new())
+}
+
+/// [`validate`], with the operator's own presets beside the built-in ones.
+pub fn validate_with(layers: &PolicyLayers, presets: &Presets) -> Result<Layers, PolicyError> {
     Ok(Layers {
-        platform: layer("platform", &layers.platform)?,
-        tenant: layer("tenant", &layers.tenant)?,
-        agent: layer("agent", &layers.agent)?,
+        platform: layer("platform", &layers.platform, presets)?,
+        tenant: layer("tenant", &layers.tenant, presets)?,
+        agent: layer("agent", &layers.agent, presets)?,
     })
 }
 

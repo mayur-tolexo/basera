@@ -114,6 +114,7 @@ fn suspended(ws: &Path, row: &AgentRow, uid: &str) -> SuspendedAgent {
         cluster_uid: Some(uid.into()),
         workspace: ws.to_path_buf(),
         checkpoint: None,
+        layer: None,
     }
 }
 
@@ -146,7 +147,14 @@ async fn suspend_uploads_through_the_router_and_records() {
     let base = format!("http://{}", l.local_addr().unwrap());
     router(store.clone(), &dir.path().join("snaps"), l).await;
     let up = Uploader::new(client(&base), dir.path().join("exports"));
-    up.suspended(suspended(&ws, &row, &row.uid));
+    // A root agent's installs go with it.
+    let layer = dir.path().join("upper");
+    std::fs::create_dir_all(layer.join("usr/local/bin")).unwrap();
+    std::fs::write(layer.join("usr/local/bin/tool"), "tool-v1").unwrap();
+    up.suspended(SuspendedAgent {
+        layer: Some(layer),
+        ..suspended(&ws, &row, &row.uid)
+    });
     let r = wait_for_ref(&store).await.expect("recorded");
     assert!(r.contains("tenants/acme/a/"), "{r}");
     let tar = dir.path().join("got.tar");
@@ -159,6 +167,10 @@ async fn suspend_uploads_through_the_router_and_records() {
     assert_eq!(
         std::fs::read_to_string(out.join("workspace/notes.txt")).unwrap(),
         "kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("upper/usr/local/bin/tool")).unwrap(),
+        "tool-v1"
     );
 }
 
