@@ -266,7 +266,7 @@ spec:
 | `restartPolicy` | When a sandbox dies: `OnDemand` (default, on the next call), `Always` (at once, with backoff) or `Never` |
 | `wakeOnCall` | In a cluster, whether a call wakes a suspended agent (default `true`) |
 | `placement.selector` | In a cluster, labels a chunk must carry, e.g. `{accel: gpu}`. Chunks on x86 also label themselves `basera.dev/virtualized: "true"` or `"false"`, so `{basera.dev/virtualized: "false"}` keeps agents on bare metal, where gVisor runs several times faster |
-| `warmPool` | AgentClass only: sandboxes of this class each daemon (each chunk, in a cluster) keeps booted, so creating an agent claims one instead of booting. Agents that set their own `policy`, `resources`, `image`, `root` or `imagePullSecret` boot their own; classes with `root` keep no pool. Watch `basera_warm_slots` and `basera_warm_claims_total` |
+| `warmPool` | AgentClass only: sandboxes of this class each daemon (each chunk, in a cluster) keeps booted, so creating an agent claims one instead of booting. Agents that set their own `policy`, `resources`, `image`, `root` or `imagePullSecret` boot their own; classes with `root` keep no pool. In a cluster, chunks report their free slots and routers place such agents on a chunk with one first. Slots refill `[agents] warm_concurrency` at a time (0, the default: one per CPU). Watch `basera_warm_slots` and `basera_warm_claims_total` |
 | `resources` | `cpu` (`500m`, `2`) and `memory` (`512Mi`, `2Gi`). These need a delegated cgroup; an agent that asks for limits on a host without one is refused rather than run unlimited. |
 
 An agent's own `spec.policy` replaces the class policy as the agent layer. Neither can widen the

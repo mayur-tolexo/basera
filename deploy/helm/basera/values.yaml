@@ -159,7 +159,8 @@ agents:
   journalSync: always
   journalInterval: 5ms
   # Warm sandboxes booted at once while filling AgentClass warmPool pools (RFC-0005).
-  warmConcurrency: 2
+  # 0: as many as the node (or chunk) has CPUs.
+  warmConcurrency: 0
 
 # Reclaims disk on every daemon pod: files of agents that no longer exist, checkpoints running
 # agents no longer need, and least recently used images beyond imageCacheMax (never one an agent

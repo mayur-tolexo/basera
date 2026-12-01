@@ -65,6 +65,7 @@ pub(crate) async fn move_and_start(
         pools: vec![row.pool.clone()],
         need,
         selector: crate::place::selector_of(&spec, class.as_ref()),
+        warm: None,
     };
     // A scaled pool below its max is growing: wait a little for its next chunk.
     let deadline = std::time::Instant::now() + r.config().capacity_wait;

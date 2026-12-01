@@ -60,6 +60,9 @@ pub struct ChunkView {
     /// Placed by this router since the last read; not yet in `reserved`.
     pub pending: Need,
     pub lease_until: DateTime<Utc>,
+    /// Free warm slots by `basera_api::warm_key`, from the chunk's last renewal, less those this
+    /// router has placed agents on since it read them.
+    pub warm: HashMap<String, i64>,
 }
 
 impl ChunkView {
@@ -289,6 +292,15 @@ impl Router {
                         reserved: c.reserved,
                         pending: Need::default(),
                         lease_until: c.lease_until,
+                        warm: c
+                            .warm
+                            .as_object()
+                            .map(|m| {
+                                m.iter()
+                                    .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                     },
                 )
             })
@@ -420,6 +432,15 @@ impl Router {
     }
 
     /// Counts a placement against a chunk until the next read of the store.
+    /// Counts one of chunk `id`'s free warm slots under `key` as used, until the next read.
+    pub fn take_warm(&self, id: &str, key: &str) {
+        if let Ok(mut chunks) = self.0.chunks.write()
+            && let Some(n) = chunks.get_mut(id).and_then(|c| c.warm.get_mut(key))
+        {
+            *n = (*n - 1).max(0);
+        }
+    }
+
     pub fn add_pending(&self, id: &str, need: Need) {
         if let Ok(mut chunks) = self.0.chunks.write()
             && let Some(c) = chunks.get_mut(id)

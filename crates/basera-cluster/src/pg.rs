@@ -114,6 +114,7 @@ fn chunk_row(r: &Row) -> Result<ChunkRow, StoreError> {
         },
         lease_until: r.try_get("lease_until").map_err(db)?,
         state: r.try_get("state").map_err(db)?,
+        warm: r.try_get("warm").map_err(db)?,
     })
 }
 
@@ -332,10 +333,10 @@ impl ClusterStore for PgStore {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(db)?;
         let sql =
-            "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until)
-             values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))
+            "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until, warm)
+             values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9)
              on conflict (id) do update set endpoint = excluded.endpoint,
-               labels = excluded.labels, cap_cpu_millis = excluded.cap_cpu_millis,
+               labels = excluded.labels, warm = excluded.warm, cap_cpu_millis = excluded.cap_cpu_millis,
                cap_memory_bytes = excluded.cap_memory_bytes, cpu_overcommit = excluded.cpu_overcommit,
                lease_until = excluded.lease_until,
                state = case when chunks.state in ('lost', 'draining') then chunks.state else 'active' end
@@ -353,6 +354,7 @@ impl ClusterStore for PgStore {
                     &c.capacity.memory_bytes,
                     &c.capacity.cpu_overcommit,
                     &ttl.as_secs_f64(),
+                    &c.warm,
                 ],
             )
             .await

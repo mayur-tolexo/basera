@@ -275,6 +275,7 @@ async fn router_client_renews_uploads_and_records() {
             memory_bytes: 8 << 30,
             cpu_overcommit: 1.0,
         },
+        warm: serde_json::json!({}),
     };
     let got = c.renew(&reg, Duration::from_secs(10)).await.unwrap();
     assert_eq!(got.len(), 1);

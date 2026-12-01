@@ -231,4 +231,6 @@ create table named_snapshots (
   primary key (tenant, agent_uid, name)
 );
 "#,
+    // Free warm slots a chunk reported in its last lease renewal, by tenant/class (RFC-0005).
+    "alter table chunks add column warm jsonb not null default '{}';",
 ];

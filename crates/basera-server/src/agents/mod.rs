@@ -72,7 +72,7 @@ pub struct AgentsConfig {
     pub root_image: Option<String>,
     /// The operator's own `policy.net` presets.
     pub presets: basera_policy::Presets,
-    /// Warm slots booted at once while filling pools (RFC-0005); 0 means 2.
+    /// Warm slots booted at once while filling pools (RFC-0005); 0: the node's CPU count.
     pub warm_concurrency: usize,
 }
 
@@ -2707,7 +2707,10 @@ impl AgentManager {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(WARM_EVERY);
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = me.warm.wake.notified() => {}
+                }
                 me.fill_warm().await;
             }
         });

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Implemented per daemon (`warmPool`, `[agents] warm_concurrency`); not yet: router placement on free slots, pools for classes with `root` |
+| Status | Implemented: per-daemon pools, router placement on free slots. Not yet: pools for classes with `root`; slots for an agent of another tenant than its class's |
 | Builds on | RFC-0003 (gVisor tier), RFC-0004 (cluster mode) |
 
 ## Summary

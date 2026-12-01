@@ -13,7 +13,7 @@ pub use kinds::{
     AgentClassSpec, AgentSpec, AgentStatus, ApiResource, EnvVar, ForkFrom, PolicySpec, PortSpec,
     QuotaSpec, RegistryCredentialSpec, ResourceDefinitionSpec, ResourceDefinitionVersion,
     ResourceStatus, Resources, RestartPolicy, RuntimeClassSpec, Scope, SnapshotInfo,
-    SnapshotRetention,
+    SnapshotRetention, warm_key,
 };
 pub use object::{Object, ObjectMeta};
 pub use watch::{JournalEvent, WatchEvent, WatchEventType};

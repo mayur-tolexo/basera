@@ -60,6 +60,9 @@ pub struct LeaseBody {
     labels: Value,
     capacity: ChunkCapacity,
     ttl_seconds: u64,
+    /// Free warm slots by tenant/class (RFC-0005); older chunks send none.
+    #[serde(default)]
+    warm: Value,
 }
 
 /// `POST /cluster/v1/lease`: registers or renews the chunk; answers what it holds.
@@ -78,6 +81,11 @@ pub async fn lease(
             b.labels
         },
         capacity: b.capacity,
+        warm: if b.warm.is_object() {
+            b.warm
+        } else {
+            json!({})
+        },
     };
     let ttl = Duration::from_secs(b.ttl_seconds.clamp(1, 60));
     match r.store().renew_chunk(&reg, ttl).await {

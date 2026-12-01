@@ -32,6 +32,9 @@ impl Renew for StoreRenew {
 /// Called with the agents the cluster assigns to this chunk after every renewal.
 pub type OnAssigned = Arc<dyn Fn(Vec<Assignment>) + Send + Sync>;
 
+/// Reads this chunk's free warm slots before every renewal.
+pub type WarmCounts = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
 /// Keeps this chunk registered. Fences it (refuses routed calls) once its lease could have
 /// lapsed, so a partitioned chunk never serves an agent the cluster has moved.
 #[derive(Debug, Clone)]
@@ -69,6 +72,19 @@ impl ChunkLease {
         fenced: Arc<AtomicBool>,
         on_assigned: Option<OnAssigned>,
     ) -> Self {
+        Self::start_reporting(store, reg, every, ttl, fenced, on_assigned, None)
+    }
+
+    /// As `start_with`, sending `warm`'s free slots with every renewal.
+    pub fn start_reporting(
+        store: Arc<dyn Renew>,
+        mut reg: ChunkRegistration,
+        every: Duration,
+        ttl: Duration,
+        fenced: Arc<AtomicBool>,
+        on_assigned: Option<OnAssigned>,
+        warm: Option<WarmCounts>,
+    ) -> Self {
         let f = fenced.clone();
         // Fence two renewals early: one because the store's clock started the lease before we
         // saw the answer, one because a failing renewal takes up to `every` to time out.
@@ -78,6 +94,9 @@ impl ChunkLease {
             let mut tick = tokio::time::interval(every);
             loop {
                 tick.tick().await;
+                if let Some(w) = &warm {
+                    reg.warm = w();
+                }
                 let started = Instant::now();
                 // A black-holed store must not stall the loop past its fence check.
                 let result = match tokio::time::timeout(every, store.renew(&reg, ttl)).await {
