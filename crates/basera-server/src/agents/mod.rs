@@ -189,6 +189,8 @@ pub struct Live {
     /// What the sandbox has now, as written in specs; `spec.resources` can be ahead of it.
     applied: Mutex<Resources>,
     limits: Mutex<ResourceLimits>,
+    /// The root image as `reference@digest`; `None` for the host's directories.
+    pub image: Option<String>,
     pub procs: procs::Table,
     /// What the sandbox was started with, so it can be restored in place.
     sandbox: SandboxSpec,
@@ -533,6 +535,7 @@ impl Journal {
                 snapshot: None,
                 message,
                 resources: None,
+                image: None,
             },
             wait,
         )
@@ -1439,6 +1442,9 @@ impl AgentManager {
             }
             None => None,
         };
+        let image_status = image_ref
+            .zip(image.as_ref())
+            .map(|(r, i)| format!("{r}@{}", i.digest));
         // The image's environment comes first so the class, the agent and the gateway can
         // override it.
         let mut base_env = image.as_ref().map(|i| i.env.clone()).unwrap_or_default();
@@ -1589,6 +1595,7 @@ impl AgentManager {
                             restart,
                             applied,
                             resources,
+                            image_status.clone(),
                         )
                         .await;
                 }
@@ -1656,6 +1663,7 @@ impl AgentManager {
             restart,
             applied,
             resources,
+            image_status,
         )
         .await
     }
@@ -1719,8 +1727,10 @@ impl AgentManager {
         restart: basera_api::RestartPolicy,
         applied: Resources,
         limits: ResourceLimits,
+        image: Option<String>,
     ) -> Result<Arc<Live>, ApiErr> {
         let live = Arc::new(Live {
+            image,
             uid: uid.to_owned(),
             tenant: tenant.to_owned(),
             name: name.to_owned(),
@@ -2027,6 +2037,7 @@ impl AgentManager {
             snapshot,
             message: Some(reason.into()),
             resources: None,
+            image: None,
         };
         crate::metrics::get().transition("Suspended", reason_label(Some(reason)));
         self.journal
@@ -2241,6 +2252,12 @@ impl AgentManager {
         Ok(())
     }
 
+    /// The image a running agent's root is (`host` without one); `None` when not running.
+    pub fn image_status(&self, uid: &str) -> Option<String> {
+        let live = self.get_live(uid)?;
+        Some(live.image.clone().unwrap_or_else(|| "host".into()))
+    }
+
     /// What a running agent has against what its spec asks for; `None` when not running.
     pub fn resource_status(&self, uid: &str, spec: &Value) -> Option<basera_api::ResourceStatus> {
         let live = self.get_live(uid)?;
@@ -2333,6 +2350,7 @@ impl AgentManager {
             snapshot: ckpt.exists().then(|| ckpt.to_string_lossy().into_owned()),
             message: Some("restored from a snapshot".into()),
             resources: None,
+            image: None,
         };
         self.journal.status(tenant, name, status, true).await;
         Ok(())

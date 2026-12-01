@@ -213,6 +213,10 @@ pub struct AgentStatus {
     /// Filled in on reads of a running agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceStatus>,
+    /// On reads of a running agent: the image its root filesystem is, as `reference@digest`,
+    /// or `host` when it runs on the host's directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 /// JSON Schema for `T`, as served to validators and clients.

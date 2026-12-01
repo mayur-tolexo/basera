@@ -4777,3 +4777,20 @@ async fn a_call_during_a_suspend_waits_for_it_and_restores() {
         "woken from the checkpoint"
     );
 }
+
+#[tokio::test]
+async fn reads_say_which_image_a_running_agent_runs_on() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (_, before) = call(&e, "GET", &format!("{A}/a"), None).await;
+    assert!(
+        before["status"].get("image").is_none(),
+        "not running: {before}"
+    );
+    write(&e, "a", "notes.txt", "x").await;
+    let (_, after) = call(&e, "GET", &format!("{A}/a"), None).await;
+    assert_eq!(
+        after["status"]["image"], "host",
+        "no image: the host's directories"
+    );
+}

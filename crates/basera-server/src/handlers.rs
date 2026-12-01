@@ -456,6 +456,13 @@ fn live_status(s: &AppState, mut o: Object) -> Object {
         st.insert("resources".into(), v);
     }
     if o.kind == crate::agents::AGENT
+        && let (Some(m), Some(uid)) = (&s.agents, o.metadata.uid.as_deref())
+        && let Some(image) = m.image_status(uid)
+        && let Some(st) = o.status.as_object_mut()
+    {
+        st.insert("image".into(), image.into());
+    }
+    if o.kind == crate::agents::AGENT
         && let Some(m) = &s.agents
         && let Some(ports) = crate::ports::status(m, &o.spec)
         && let Some(st) = o.status.as_object_mut()
