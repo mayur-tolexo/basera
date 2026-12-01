@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "examples/custom-runtime"]
 exclude = ["poc"]
 
 [workspace.package]

@@ -1,7 +1,7 @@
 # Examples
 
-Each example runs against a daemon started with `basera up` and uses only standard libraries. The
-Python and Node clients also reach a remote Basera when `BASERA_URL` and `BASERA_TOKEN` are set
+The client and controller examples run against a daemon started with `basera up`; every example
+uses only standard libraries. The Python and Node clients also reach a remote Basera when `BASERA_URL` and `BASERA_TOKEN` are set
 (and `BASERA_CA` for a private certificate), the same variables the CLI reads.
 
 | Example | Shows |
@@ -12,6 +12,11 @@ Python and Node clients also reach a remote Basera when `BASERA_URL` and `BASERA
 | [terminal/attach.py](terminal/attach.py) | A terminal in an agent over the `attach` WebSocket, with the WebSocket framing written out ([GUIDE.md](../docs/GUIDE.md)) |
 | [protocol-adapter/](protocol-adapter) | A platform's own sandbox REST API served by mapping it onto Basera's tools, exec stream and ranged raw files |
 | [controller/](controller) | A custom `Notebook` kind and a ~60-line controller that runs each notebook in its own sandbox and reports to `/status` |
+| [auth-webhook/](auth-webhook) | A verify webhook: tells a cluster which tenant owns a token, from a file of known tokens |
+| [admission-webhook/](admission-webhook) | An admission webhook: holds each tenant to a per-agent size and a list of classes |
+| [scale-webhook/](scale-webhook) | A scale webhook: verifies a `ScaleRequest` and runs your command to add or remove chunks |
+| [event-receiver/](event-receiver) | A lifecycle event receiver: verifies, drops duplicates, prints and stores each event |
+| [custom-runtime/](custom-runtime) | A skeleton sandbox driver (the `Isolator` trait), built and tested with the workspace |
 
 ```sh
 basera up &
@@ -35,4 +40,12 @@ python3 examples/python/basera_client.py
 node examples/node/basera-client.mjs
 ```
 
-[docs/EXTENDING.md](../docs/EXTENDING.md) explains the patterns behind them.
+The webhook examples need no daemon: each starts on a local port, and its `test_example.py`
+sends it the requests a router would.
+
+```sh
+for t in examples/*/test_*.py; do python3 "$t"; done
+```
+
+[docs/EXTENDING.md](../docs/EXTENDING.md#extension-points) lists every extension point and the
+example for each.

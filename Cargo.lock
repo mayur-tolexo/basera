@@ -292,6 +292,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "basera-example-runtime"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "basera-core",
+ "basera-platform",
+ "basera-policy",
+ "tokio",
+]
+
+[[package]]
 name = "basera-exec"
 version = "0.2.0"
 dependencies = [

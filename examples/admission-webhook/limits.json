@@ -1,0 +1,4 @@
+{
+  "acme": {"maxCpuMillis": 2000, "maxMemoryMiB": 4096, "classes": ["default", "data"]},
+  "*": {"maxCpuMillis": 500, "maxMemoryMiB": 512}
+}
