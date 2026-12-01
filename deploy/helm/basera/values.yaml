@@ -158,6 +158,8 @@ agents:
   # committed every journalInterval in the background; a crash can lose that much journal.
   journalSync: always
   journalInterval: 5ms
+  # Warm sandboxes booted at once while filling AgentClass warmPool pools (RFC-0005).
+  warmConcurrency: 2
 
 # Reclaims disk on every daemon pod: files of agents that no longer exist, checkpoints running
 # agents no longer need, and least recently used images beyond imageCacheMax (never one an agent

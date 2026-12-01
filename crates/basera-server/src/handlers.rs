@@ -360,11 +360,17 @@ pub async fn put_one(
         _ => json!({}),
     };
 
+    // A new agent of a class with a warm pool takes a booted slot's uid (RFC-0005).
+    let warm = match (&s.agents, info.builtin, &fork) {
+        (Some(m), Some(Builtin::Agent), None) => m.promise_warm(&tenant, &obj.spec).await,
+        _ => None,
+    };
     let store = s.store.clone();
     let principal = p.name.clone();
     let info2 = info.clone();
     let (t2, n2) = (tenant.clone(), o.name.clone());
-    let (mut saved, outcome) = blocking(move || {
+    let warm_uid = warm.clone();
+    let applied = blocking(move || {
         Ok(store.apply(Apply {
             key: store_key(&info2, &tenant, &o.name),
             api_version: &api_version,
@@ -373,9 +379,18 @@ pub async fn put_one(
             initial_status,
             expected_rv,
             principal: &principal,
+            uid: warm_uid.as_deref(),
         })?)
     })
-    .await?;
+    .await;
+    // The slot goes back unless it became this agent.
+    if let (Some(uid), Some(m)) = (&warm, &s.agents) {
+        let became = matches!(&applied, Ok((o, Outcome::Created)) if o.metadata.uid.as_deref() == Some(uid.as_str()));
+        if !became {
+            m.unpromise_warm(uid);
+        }
+    }
+    let (mut saved, outcome) = applied?;
     if let Some(k) = new_kind {
         s.registry.register(k).map_err(ApiErr::internal)?;
     }

@@ -290,6 +290,7 @@ mod tests {
                 initial_status: json!({"phase": "Created"}),
                 expected_rv: None,
                 principal: "test",
+                uid: None,
             })
             .unwrap();
         o.metadata.uid.unwrap()

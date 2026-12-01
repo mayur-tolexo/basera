@@ -113,6 +113,8 @@ pub struct Metrics {
     pub tool_duration: Hist<ToolName>,
     pub sandbox_start: Hist<StartLabels>,
     pub sandbox_start_failures: Family<RuntimeLabel, Counter>,
+    pub warm_claims: Counter,
+    pub warm_slots: Gauge,
     pub checkpoint_duration: Hist<RuntimeLabel>,
     pub transitions: Family<TransitionLabels, Counter>,
     pub agents: Family<PhaseLabels, Gauge>,
@@ -142,6 +144,8 @@ impl Metrics {
             tool_duration: Family::new_with_constructor(latency),
             sandbox_start: Family::new_with_constructor(latency),
             sandbox_start_failures: Family::default(),
+            warm_claims: Counter::default(),
+            warm_slots: Gauge::default(),
             checkpoint_duration: Family::new_with_constructor(latency),
             transitions: Family::default(),
             agents: Family::default(),
@@ -183,6 +187,16 @@ impl Metrics {
             "sandbox_start_failures",
             "Sandboxes that failed to start",
             m.sandbox_start_failures.clone(),
+        );
+        r.register(
+            "warm_claims",
+            "Agents that started on a warm slot instead of booting",
+            m.warm_claims.clone(),
+        );
+        r.register(
+            "warm_slots",
+            "Booted warm sandboxes waiting for an agent",
+            m.warm_slots.clone(),
         );
         r.register(
             "checkpoint_duration_seconds",

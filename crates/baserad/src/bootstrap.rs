@@ -162,6 +162,7 @@ fn ensure(
             initial_status: json!({}),
             expected_rv: None,
             principal: "bootstrap",
+            uid: None,
         })?;
         tracing::info!(kind, name, tenant, "created default");
     }

@@ -602,6 +602,7 @@ async fn watch_without_version_streams_more_than_the_channel_holds() {
                 initial_status: json!({"phase": "Created"}),
                 expected_rv: None,
                 principal: "t",
+                uid: None,
             })
             .unwrap();
     }
@@ -854,6 +855,7 @@ async fn a_bad_stored_definition_does_not_stop_startup() {
             initial_status: json!({}),
             expected_rv: None,
             principal: "t",
+            uid: None,
         })
         .unwrap();
     let app = app_with(store, owner("acme"));

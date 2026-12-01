@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+uuid.workspace = true
 basera-snapshot.workspace = true
 basera-api.workspace = true
 basera-core.workspace = true

@@ -281,6 +281,10 @@ pub struct AgentClassSpec {
     /// Where a cluster may place this class's agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
+    /// Sandboxes of this class each daemon (each chunk, in a cluster) keeps booted, so creating
+    /// an agent claims one instead of booting (RFC-0005). Unset or 0: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_pool: Option<u32>,
 }
 
 /// See [`AgentClassSpec::restart_policy`].

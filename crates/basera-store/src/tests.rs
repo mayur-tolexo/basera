@@ -23,6 +23,7 @@ fn apply(s: &Store, k: Key<'_>, spec: Value, rv: Option<i64>) -> Result<(Object,
         initial_status: json!({"phase": "Created"}),
         expected_rv: rv,
         principal: "test",
+        uid: None,
     })
 }
 
@@ -268,6 +269,7 @@ fn every_tenants_journal_after_a_sequence_in_order() {
         initial_status: json!({}),
         expected_rv: None,
         principal: "test",
+        uid: None,
     })
     .unwrap();
     apply(&s, key("acme", "b"), json!({"class": "py"}), None).unwrap();

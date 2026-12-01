@@ -15,6 +15,7 @@ pub mod procs;
 pub mod sealed;
 pub mod tools;
 pub mod usage;
+mod warm;
 
 use crate::error::ApiErr;
 use crate::handlers::check_phase;
@@ -36,6 +37,8 @@ use std::time::{Duration, Instant};
 pub const AGENT: &str = "Agent";
 pub const CONTROLLER: &str = "controller";
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often warm pools are brought back to size.
+const WARM_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub struct AgentsConfig {
@@ -69,6 +72,8 @@ pub struct AgentsConfig {
     pub root_image: Option<String>,
     /// The operator's own `policy.net` presets.
     pub presets: basera_policy::Presets,
+    /// Warm slots booted at once while filling pools (RFC-0005); 0 means 2.
+    pub warm_concurrency: usize,
 }
 
 pub use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
@@ -607,6 +612,8 @@ pub struct AgentManager {
     /// Activity and usage per agent.
     usage: usage::Usage,
     named: named::Named,
+    /// Booted sandboxes waiting for agents of their class (RFC-0005).
+    warm: warm::Pools,
 }
 
 /// Runs a task the daemon can't work without. If it ever panics the process exits, so the
@@ -858,6 +865,7 @@ pub async fn shutdown_all(grace: Duration) {
                 tracing::warn!("checkpoints did not finish within the grace period");
             }
         }
+        m.stop_warm().await;
         m.journal.flush().await;
     }
 }
@@ -895,6 +903,7 @@ impl AgentManager {
             snaps: housekeeping::Snapshots::default(),
             usage: usage::Usage::default(),
             named: named::Named::default(),
+            warm: warm::Pools::default(),
         })
     }
 
@@ -1165,6 +1174,15 @@ impl AgentManager {
                 )
             })?;
         let class: AgentClassSpec = serde_json::from_value(class.spec).map_err(ApiErr::internal)?;
+        let (runtime, rc) = self.runtime_of(&class).await?;
+        Ok((runtime, class, rc))
+    }
+
+    /// The driver and RuntimeClass `class` runs on.
+    pub(super) async fn runtime_of(
+        &self,
+        class: &AgentClassSpec,
+    ) -> Result<(Arc<dyn Isolator>, RuntimeClassSpec), ApiErr> {
         let rc = self
             .get("", "RuntimeClass", &class.runtime_class)
             .await?
@@ -1182,7 +1200,7 @@ impl AgentManager {
                 format!("no driver {:?} in this daemon", rc.driver),
             )
         })?;
-        Ok((runtime, class, rc))
+        Ok((runtime, rc))
     }
 
     /// The running agent, starting its sandbox if needed (Created or Suspended → Running).
@@ -1332,6 +1350,138 @@ impl AgentManager {
                 ));
             }
         }
+        // A warm slot promised to this agent when it was created: claim it instead of booting,
+        // but only for its first start; an agent with a snapshot comes back from it.
+        if let Some(slot) = self.warm.take(&uid) {
+            let first = agent.status["phase"]
+                .as_str()
+                .is_none_or(|p| p == "Created")
+                && agent.status["snapshot"].is_null();
+            if !first {
+                self.discard_slot(slot).await;
+            } else if let Some(live) = self
+                .claim_slot(tenant, &name, &uid, &spec, &class, slot)
+                .await
+            {
+                return live;
+            } else {
+                tracing::info!(agent = %name, "warm slot unusable; starting normally");
+            }
+        }
+        let from: Phase =
+            serde_json::from_value(agent.status["phase"].clone()).unwrap_or(Phase::Created);
+        // A suspended agent whose files are gone (a lost disk, a new host) comes back from its
+        // snapshot; it never starts empty over one that exists but can't be read.
+        let mut restored_checkpoint = None;
+        if from == Phase::Suspended
+            && self.cfg.snapshots.is_some()
+            && !self.workspace_dir(tenant, &uid).exists()
+            && let housekeeping::Fetched::Restored =
+                self.fetch_snapshot(tenant, &name, &uid).await?
+        {
+            // The snapshot is now the truth: a disk image that outlived the workspace goes, and
+            // a fresh one at the spec's size is made below with the restored files moved in.
+            let _ = std::fs::remove_file(self.disk_image(tenant, &uid));
+            let ckpt = self.checkpoint_dir(tenant, &uid);
+            restored_checkpoint = ckpt.exists().then_some(ckpt);
+        }
+
+        let plan = self
+            .plan_sandbox(tenant, &name, &uid, &spec, &class, &rc, &caps, true)
+            .await?;
+        if matches!(from, Phase::Suspended | Phase::Failed) {
+            self.set_phase(tenant, &name, Phase::Resuming, None, None)
+                .await;
+        }
+        // A suspended agent with a checkpoint comes back with its processes and memory; if that
+        // fails it starts fresh over the same files.
+        let snapshot =
+            restored_checkpoint.or_else(|| agent.status["snapshot"].as_str().map(PathBuf::from));
+        if let Some(dir) =
+            snapshot.filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory)
+        {
+            let restoring = Instant::now();
+            let restored = tokio::time::timeout(
+                START_TIMEOUT,
+                runtime.restore(&plan.agent_ref, &plan.workspace, &plan.sandbox, &dir),
+            )
+            .await;
+            if matches!(restored, Ok(Ok(_))) {
+                crate::metrics::get().start(
+                    &runtime_label(runtime.as_ref()),
+                    "restore",
+                    restoring.elapsed(),
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            match restored {
+                Ok(Ok(w)) => {
+                    return self
+                        .finish_planned(tenant, &name, &uid, runtime, w, plan, caps.freeze, &spec)
+                        .await;
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(agent = %name, error = %e, "restore failed; starting fresh")
+                }
+                Err(_) => tracing::warn!(agent = %name, "restore timed out; starting fresh"),
+            }
+        }
+        // A sandbox that cannot start must fail the call, not hang it.
+        let creating = Instant::now();
+        let created = tokio::time::timeout(
+            START_TIMEOUT,
+            runtime.create(&plan.agent_ref, &plan.workspace, &plan.sandbox),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(basera_platform::PlatformError::Timeout(format!(
+                "the sandbox did not start within {}s",
+                START_TIMEOUT.as_secs()
+            )))
+        });
+        let rt_label = runtime_label(runtime.as_ref());
+        let worker = match created {
+            Ok(w) => {
+                crate::metrics::get().start(&rt_label, "create", creating.elapsed());
+                w
+            }
+            Err(e) => {
+                crate::metrics::get()
+                    .sandbox_start_failures
+                    .get_or_create(&crate::metrics::RuntimeLabel {
+                        runtime: rt_label.clone(),
+                    })
+                    .inc();
+                self.set_phase(tenant, &name, Phase::Failed, None, Some(e.to_string()))
+                    .await;
+                return Err(ApiErr::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "start_failed",
+                    e.to_string(),
+                ));
+            }
+        };
+        self.finish_planned(
+            tenant,
+            &name,
+            &uid,
+            runtime,
+            worker,
+            plan,
+            caps.freeze,
+            &spec,
+        )
+        .await
+    }
+
+    /// An agent's policy layers: the platform's, its tenant's default Policy and its own (or its
+    /// class's), validated.
+    async fn layers_for(
+        &self,
+        tenant: &str,
+        spec: &AgentSpec,
+        class: &AgentClassSpec,
+    ) -> Result<Layers, ApiErr> {
         let tenant_layer: PolicyLayer = match self.get(tenant, "Policy", "default").await? {
             Some(p) => serde_json::from_value::<PolicySpec>(p.spec)
                 .map_err(ApiErr::internal)?
@@ -1352,6 +1502,26 @@ impl AgentManager {
             &self.cfg.presets,
         )
         .map_err(|e| ApiErr::invalid("invalid policy", vec![e.to_string()]))?;
+        Ok(layers)
+    }
+
+    /// Everything a sandbox for agent `name` (`uid`) needs before it boots: its policy layers,
+    /// resources (reserved here), image, egress gateway, workspace and sandbox spec. A warm slot
+    /// is planned the same way under a placeholder name.
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_sandbox(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        spec: &AgentSpec,
+        class: &AgentClassSpec,
+        rc: &RuntimeClassSpec,
+        caps: &basera_platform::RuntimeCapabilities,
+        may_evict: bool,
+    ) -> Result<warm::Planned, ApiErr> {
+        let journal_name = Arc::new(Mutex::new(name.to_owned()));
+        let layers = self.layers_for(tenant, spec, class).await?;
         let effective = basera_policy::effective(&layers);
         let wants_ports = effective.net.as_ref().is_some_and(|n| !n.is_empty())
             || layers.iter().any(|(_, l)| l.net.is_some());
@@ -1360,7 +1530,17 @@ impl AgentManager {
             .unwrap_or(1)
             .max(if wants_ports { 4 } else { 1 });
         let resources = limits(class.resources.as_ref(), spec.resources.as_ref())?;
-        let reservation = self.reserve(&uid, &resources)?;
+        // A node full of warm slots gives one up for an agent that can't claim it.
+        let reservation = match self.reserve(uid, &resources) {
+            Err(e)
+                if may_evict
+                    && e.0 == StatusCode::INSUFFICIENT_STORAGE
+                    && self.evict_warm().await =>
+            {
+                self.reserve(uid, &resources)?
+            }
+            r => r?,
+        };
         let idle = spec
             .idle_timeout
             .as_deref()
@@ -1374,24 +1554,6 @@ impl AgentManager {
             .and_then(parse_duration)
             .unwrap_or(self.cfg.default_suspend_after);
         let restart = class.restart_policy.unwrap_or_default();
-        let from: Phase =
-            serde_json::from_value(agent.status["phase"].clone()).unwrap_or(Phase::Created);
-        // A suspended agent whose files are gone (a lost disk, a new host) comes back from its
-        // snapshot; it never starts empty over one that exists but can't be read.
-        let mut restored_checkpoint = None;
-        if from == Phase::Suspended
-            && self.cfg.snapshots.is_some()
-            && !self.workspace_dir(tenant, &uid).exists()
-            && let housekeeping::Fetched::Restored =
-                self.fetch_snapshot(tenant, &name, &uid).await?
-        {
-            // The snapshot is now the truth: a disk image that outlived the workspace goes, and
-            // a fresh one at the spec's size is made below with the restored files moved in.
-            let _ = std::fs::remove_file(self.disk_image(tenant, &uid));
-            let ckpt = self.checkpoint_dir(tenant, &uid);
-            restored_checkpoint = ckpt.exists().then_some(ckpt);
-        }
-
         let root = spec.root.or(class.root).unwrap_or(false);
         if root && !caps.images {
             return Err(ApiErr::invalid(
@@ -1444,7 +1606,7 @@ impl AgentManager {
             Some(r) => {
                 // The daemon's root image is pulled with the platform's credentials.
                 let credential = match own_image {
-                    Some(_) => self.pull_credential(tenant, &spec, r).await?,
+                    Some(_) => self.pull_credential(tenant, spec, r).await?,
                     None => None,
                 };
                 Some(
@@ -1479,16 +1641,17 @@ impl AgentManager {
                 basera_policy::egress_allowed(&net, host, port)
             });
             let (tx, mut rx) = tokio::sync::mpsc::channel::<egress::Decision>(256);
-            let gw = egress::start(egress::socket_path(&self.cfg.state_dir, &uid), policy, tx)
+            let gw = egress::start(egress::socket_path(&self.cfg.state_dir, uid), policy, tx)
                 .map_err(ApiErr::internal)?;
             let (journal, t, n, u) = (
                 self.journal.clone(),
                 tenant.to_owned(),
-                name.clone(),
-                uid.clone(),
+                journal_name.clone(),
+                uid.to_owned(),
             );
             tokio::spawn(async move {
                 while let Some(d) = rx.recv().await {
+                    let n = n.lock().map(|n| n.clone()).unwrap_or_default();
                     let payload = json!({"host": d.host, "port": d.port, "allowed": d.allowed, "reason": d.reason});
                     crate::metrics::get()
                         .egress
@@ -1527,12 +1690,7 @@ impl AgentManager {
             None
         };
 
-        let workspace = self
-            .cfg
-            .state_dir
-            .join("workspaces")
-            .join(tenant)
-            .join(&uid);
+        let workspace = self.cfg.state_dir.join("workspaces").join(tenant).join(uid);
         let mut b = std::fs::DirBuilder::new();
         b.recursive(true);
         #[cfg(unix)]
@@ -1540,17 +1698,13 @@ impl AgentManager {
         b.create(&workspace).map_err(ApiErr::internal)?;
         let applied = effective_resources(class.resources.as_ref(), spec.resources.as_ref());
         if let Some(bytes) = disk_bytes(&applied)? {
-            ensure_disk(workspace.clone(), self.disk_image(tenant, &uid), bytes).await?;
+            ensure_disk(workspace.clone(), self.disk_image(tenant, uid), bytes).await?;
         }
 
-        if matches!(from, Phase::Suspended | Phase::Failed) {
-            self.set_phase(tenant, &name, Phase::Resuming, None, None)
-                .await;
-        }
         let agent_ref = AgentRef {
             tenant: TenantId::new(tenant).map_err(ApiErr::internal)?,
-            name: AgentName::new(&name).map_err(ApiErr::internal)?,
-            uid: uid.clone(),
+            name: AgentName::new(name).map_err(ApiErr::internal)?,
+            uid: uid.to_owned(),
         };
         let sandbox = SandboxSpec {
             layers: layers.clone(),
@@ -1560,7 +1714,7 @@ impl AgentManager {
             ports_socket: Some(self.cfg.state_dir.join("ports").join(format!("{uid}.sock"))),
             image: match &image {
                 Some(i) => {
-                    let overlay = self.overlay_dir(tenant, &uid);
+                    let overlay = self.overlay_dir(tenant, uid);
                     std::fs::create_dir_all(&overlay).map_err(ApiErr::internal)?;
                     Some(basera_platform::SandboxImage {
                         rootfs: i.rootfs.clone(),
@@ -1571,122 +1725,66 @@ impl AgentManager {
             },
             root,
         };
-        // A suspended agent with a checkpoint comes back with its processes and memory; if that
-        // fails it starts fresh over the same files.
-        let snapshot =
-            restored_checkpoint.or_else(|| agent.status["snapshot"].as_str().map(PathBuf::from));
-        if let Some(dir) =
-            snapshot.filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory)
-        {
-            let restoring = Instant::now();
-            let restored = tokio::time::timeout(
-                START_TIMEOUT,
-                runtime.restore(&agent_ref, &workspace, &sandbox, &dir),
-            )
-            .await;
-            if matches!(restored, Ok(Ok(_))) {
-                crate::metrics::get().start(
-                    &runtime_label(runtime.as_ref()),
-                    "restore",
-                    restoring.elapsed(),
-                );
-            }
-            let _ = std::fs::remove_dir_all(&dir);
-            match restored {
-                Ok(Ok(w)) => {
-                    reservation.keep();
-                    return self
-                        .finish_start(
-                            tenant,
-                            &name,
-                            &uid,
-                            runtime,
-                            w,
-                            layers,
-                            effective,
-                            workspace,
-                            Env {
-                                base: base_env,
-                                agent: Mutex::new(agent_env(&spec)),
-                                gateway: env,
-                            },
-                            gateway,
-                            sandbox,
-                            idle,
-                            suspend_after,
-                            caps.freeze,
-                            restart,
-                            applied,
-                            resources,
-                            image_status.clone(),
-                        )
-                        .await;
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(agent = %name, error = %e, "restore failed; starting fresh")
-                }
-                Err(_) => tracing::warn!(agent = %name, "restore timed out; starting fresh"),
-            }
-        }
-        // A sandbox that cannot start must fail the call, not hang it.
-        let creating = Instant::now();
-        let created = tokio::time::timeout(
-            START_TIMEOUT,
-            runtime.create(&agent_ref, &workspace, &sandbox),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(basera_platform::PlatformError::Timeout(format!(
-                "the sandbox did not start within {}s",
-                START_TIMEOUT.as_secs()
-            )))
-        });
-        let rt_label = runtime_label(runtime.as_ref());
-        let worker = match created {
-            Ok(w) => {
-                crate::metrics::get().start(&rt_label, "create", creating.elapsed());
-                w
-            }
-            Err(e) => {
-                crate::metrics::get()
-                    .sandbox_start_failures
-                    .get_or_create(&crate::metrics::RuntimeLabel {
-                        runtime: rt_label.clone(),
-                    })
-                    .inc();
-                self.set_phase(tenant, &name, Phase::Failed, None, Some(e.to_string()))
-                    .await;
-                return Err(ApiErr::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "start_failed",
-                    e.to_string(),
-                ));
-            }
-        };
-        reservation.keep();
-        self.finish_start(
-            tenant,
-            &name,
-            &uid,
-            runtime,
-            worker,
+        Ok(warm::Planned {
             layers,
             effective,
-            workspace,
-            Env {
-                base: base_env,
-                agent: Mutex::new(agent_env(&spec)),
-                gateway: env,
-            },
-            gateway,
-            sandbox,
+            resources,
+            reservation,
             idle,
             suspend_after,
-            caps.freeze,
             restart,
-            applied,
-            resources,
             image_status,
+            base_env,
+            gateway_env: env,
+            gateway,
+            workspace,
+            applied,
+            sandbox,
+            agent_ref,
+            journal_name,
+        })
+    }
+
+    /// Registers a sandbox started from `plan` as agent `name`, keeping its reservation.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_planned(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        runtime: Arc<dyn Isolator>,
+        worker: WorkerId,
+        plan: warm::Planned,
+        can_freeze: bool,
+        spec: &AgentSpec,
+    ) -> Result<Arc<Live>, ApiErr> {
+        plan.reservation.keep();
+        if let Ok(mut n) = plan.journal_name.lock() {
+            *n = name.to_owned();
+        }
+        self.finish_start(
+            tenant,
+            name,
+            uid,
+            runtime,
+            worker,
+            plan.layers,
+            plan.effective,
+            plan.workspace,
+            Env {
+                base: plan.base_env,
+                agent: Mutex::new(agent_env(spec)),
+                gateway: plan.gateway_env,
+            },
+            plan.gateway,
+            plan.sandbox,
+            plan.idle,
+            plan.suspend_after,
+            can_freeze,
+            plan.restart,
+            plan.applied,
+            plan.resources,
+            plan.image_status,
         )
         .await
     }
@@ -2472,6 +2570,10 @@ impl AgentManager {
     /// After deletion: stop the sandbox and remove the workspace, so nothing of the agent is left
     /// for the next one.
     async fn scrub(&self, tenant: &str, uid: &str) {
+        // A slot promised to an agent deleted before it started.
+        if let Some(slot) = self.warm.take(uid) {
+            self.discard_slot(slot).await;
+        }
         // Waits out a named snapshot restoring the sandbox in place, which would outlive this.
         let current = self.get_live(uid);
         let _parked = match &current {
@@ -2602,6 +2704,14 @@ impl AgentManager {
             }
         });
         let me = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(WARM_EVERY);
+            loop {
+                tick.tick().await;
+                me.fill_warm().await;
+            }
+        });
+        let me = self.clone();
         spawn_critical("usage", async move {
             let mut tick = tokio::time::interval(me.usage.config().sample_every);
             loop {
@@ -2642,6 +2752,16 @@ impl AgentManager {
                             me.scrub(&e.tenant, &e.uid).await;
                             me.usage.deleted(&e.uid);
                         });
+                    }
+                    // Suspended before it ever started: its promised slot goes.
+                    EVENT_APPLIED
+                        if e.payload["spec"]["state"] == "Suspended"
+                            && me.get_live(&e.uid).is_none() =>
+                    {
+                        if let Some(slot) = me.warm.take(&e.uid) {
+                            let me = me.clone();
+                            tokio::spawn(async move { me.discard_slot(slot).await });
+                        }
                     }
                     EVENT_APPLIED
                         if e.payload["spec"]["state"] == "Suspended"

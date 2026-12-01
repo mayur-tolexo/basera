@@ -1,0 +1,377 @@
+//! Warm pools (RFC-0005): sandboxes of an AgentClass booted ahead of time, so creating an agent
+//! of that class claims a running one instead of booting it.
+//!
+//! A slot is planned and booted exactly as an agent's sandbox would be, under a uid chosen for
+//! it. Creating an eligible agent gives the agent that uid (`promise`), so every path keyed by
+//! the uid (workspace, egress and ports sockets, the runtime's own state) is already the agent's;
+//! its start then takes the slot (`take`) instead of booting.
+
+use super::{AgentManager, ApiErr, Live, Reservation, START_TIMEOUT, egress};
+use basera_api::{AgentClassSpec, AgentSpec, Resources};
+use basera_platform::{AgentRef, Isolator, ResourceLimits, SandboxSpec, WorkerId};
+use basera_policy::{Layer, Layers};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// A sandbox's plan: what `plan_sandbox` worked out before it boots.
+pub(super) struct Planned {
+    pub layers: Layers,
+    pub effective: Layer,
+    pub resources: ResourceLimits,
+    pub reservation: Reservation,
+    pub idle: Duration,
+    pub suspend_after: Duration,
+    pub restart: basera_api::RestartPolicy,
+    pub image_status: Option<String>,
+    pub base_env: Vec<String>,
+    pub gateway_env: Vec<String>,
+    pub gateway: Option<egress::Gateway>,
+    pub workspace: PathBuf,
+    pub applied: Resources,
+    pub sandbox: SandboxSpec,
+    pub agent_ref: AgentRef,
+    /// The agent the egress gateway's decisions are journalled as; a slot learns it on claim.
+    pub journal_name: Arc<Mutex<String>>,
+}
+
+/// A booted, unclaimed sandbox of one tenant's class.
+pub(super) struct Slot {
+    pub tenant: String,
+    pub class: String,
+    pub uid: String,
+    pub runtime: Arc<dyn Isolator>,
+    pub worker: WorkerId,
+    pub plan: Planned,
+    pub can_freeze: bool,
+}
+
+/// The slots of every pool on this daemon.
+#[derive(Default)]
+pub(super) struct Pools {
+    /// Unclaimed slots by (tenant, class).
+    free: Mutex<HashMap<(String, String), Vec<Slot>>>,
+    /// Slots given to an agent being created, by uid, until its start takes them.
+    promised: Mutex<HashMap<String, Slot>>,
+    /// Slots booting now, by (tenant, class).
+    booting: Mutex<HashMap<(String, String), usize>>,
+}
+
+impl Pools {
+    /// A free slot's uid for a new agent of (tenant, class), set aside for it.
+    pub fn promise(&self, tenant: &str, class: &str) -> Option<String> {
+        let slot = self
+            .free
+            .lock()
+            .ok()?
+            .get_mut(&(tenant.to_owned(), class.to_owned()))?
+            .pop()?;
+        let uid = slot.uid.clone();
+        self.promised.lock().ok()?.insert(uid.clone(), slot);
+        Some(uid)
+    }
+
+    /// Gives back a promised slot whose agent was not created after all.
+    pub fn unpromise(&self, uid: &str) {
+        let Some(slot) = self.promised.lock().ok().and_then(|mut p| p.remove(uid)) else {
+            return;
+        };
+        if let Ok(mut f) = self.free.lock() {
+            f.entry((slot.tenant.clone(), slot.class.clone()))
+                .or_default()
+                .push(slot);
+        }
+    }
+
+    /// The slot promised to `uid`, for its start to claim.
+    pub fn take(&self, uid: &str) -> Option<Slot> {
+        self.promised.lock().ok()?.remove(uid)
+    }
+
+    /// Free plus booting slots of (tenant, class).
+    fn count(&self, key: &(String, String)) -> usize {
+        let free = self
+            .free
+            .lock()
+            .map(|f| f.get(key).map_or(0, Vec::len))
+            .unwrap_or(0);
+        let booting = self
+            .booting
+            .lock()
+            .map(|b| b.get(key).copied().unwrap_or(0))
+            .unwrap_or(0);
+        free + booting
+    }
+
+    /// Free slots of every pool.
+    fn free_total(&self) -> usize {
+        self.free
+            .lock()
+            .map(|f| f.values().map(Vec::len).sum())
+            .unwrap_or(0)
+    }
+
+    /// Takes up to `n` free slots of (tenant, class) out of the pool, newest first.
+    fn remove(&self, key: &(String, String), n: usize) -> Vec<Slot> {
+        let Ok(mut f) = self.free.lock() else {
+            return Vec::new();
+        };
+        let Some(v) = f.get_mut(key) else {
+            return Vec::new();
+        };
+        let keep = v.len().saturating_sub(n);
+        v.split_off(keep)
+    }
+
+    /// Takes one free slot of any pool out, to make room for an agent that can't claim one.
+    pub fn evict_one(&self) -> Option<Slot> {
+        let mut f = self.free.lock().ok()?;
+        f.values_mut().find_map(Vec::pop)
+    }
+
+    /// Every slot, free or promised, out of the pools: at shutdown.
+    pub fn drain_all(&self) -> Vec<Slot> {
+        let mut out: Vec<Slot> = self
+            .free
+            .lock()
+            .map(|mut f| f.drain().flat_map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        if let Ok(mut p) = self.promised.lock() {
+            out.extend(p.drain().map(|(_, s)| s));
+        }
+        out
+    }
+
+    fn pool_keys(&self) -> Vec<(String, String)> {
+        self.free
+            .lock()
+            .map(|f| f.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Whether an agent can take a slot booted from `class` alone: it sets nothing the boot fixed.
+pub(super) fn eligible(spec: &AgentSpec, class: &AgentClassSpec) -> bool {
+    class.warm_pool.unwrap_or(0) > 0
+        && !class.root.unwrap_or(false)
+        && spec.policy.is_none()
+        && spec.resources.is_none()
+        && spec.image.is_none()
+        && spec.root.is_none()
+        && spec.image_pull_secret.is_none()
+        // Created asleep (a fork or a restore): it comes back from its snapshot instead.
+        && spec.state != basera_core::DesiredState::Suspended
+}
+
+impl AgentManager {
+    /// For a new agent with `spec` in `tenant`: the uid of a warm slot set aside for it, if its
+    /// class keeps a pool and the agent can use one. The caller creates the agent with that uid,
+    /// or gives the slot back with `unpromise_warm`.
+    pub async fn promise_warm(&self, tenant: &str, spec: &serde_json::Value) -> Option<String> {
+        let spec: AgentSpec = serde_json::from_value(spec.clone()).ok()?;
+        let class = self.get(tenant, "AgentClass", &spec.class).await.ok()??;
+        let class: AgentClassSpec = serde_json::from_value(class.spec).ok()?;
+        if !eligible(&spec, &class) {
+            return None;
+        }
+        self.warm.promise(tenant, &spec.class)
+    }
+
+    pub fn unpromise_warm(&self, uid: &str) {
+        self.warm.unpromise(uid);
+    }
+
+    /// Makes `slot` agent `name`'s running sandbox. `None` when the slot can't serve this agent
+    /// any more (the tenant's policy changed since it booted, or it died): it is stopped, and the
+    /// caller starts the agent normally.
+    pub(super) async fn claim_slot(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        spec: &AgentSpec,
+        class: &AgentClassSpec,
+        mut slot: Slot,
+    ) -> Option<Result<Arc<Live>, ApiErr>> {
+        let current = self.layers_for(tenant, spec, class).await.ok();
+        let alive = slot.runtime.stats(&slot.worker).await.is_ok();
+        if current.as_ref() != Some(&slot.plan.layers) || !alive {
+            self.discard_slot(slot).await;
+            return None;
+        }
+        // The agent's own durations; everything else came from the class, as the boot did.
+        slot.plan.idle = spec
+            .idle_timeout
+            .as_deref()
+            .or(class.idle_timeout.as_deref())
+            .and_then(super::parse_duration)
+            .unwrap_or(self.cfg.default_idle);
+        slot.plan.suspend_after = spec
+            .suspend_after
+            .as_deref()
+            .or(class.suspend_after.as_deref())
+            .and_then(super::parse_duration)
+            .unwrap_or(self.cfg.default_suspend_after);
+        crate::metrics::get().warm_claims.inc();
+        Some(
+            self.finish_planned(
+                tenant,
+                name,
+                uid,
+                slot.runtime,
+                slot.worker,
+                slot.plan,
+                slot.can_freeze,
+                spec,
+            )
+            .await,
+        )
+    }
+
+    /// Stops a slot and frees what it held.
+    pub(super) async fn discard_slot(&self, slot: Slot) {
+        let _ = slot.runtime.stop(&slot.worker).await;
+        let _ = std::fs::remove_dir_all(&slot.plan.workspace);
+        drop(slot.plan.reservation);
+        if let Ok(mut r) = self.reserved.lock() {
+            r.remove(&slot.uid);
+        }
+    }
+
+    /// Frees a slot's room for an agent that can't claim one; true when one was freed.
+    pub(super) async fn evict_warm(&self) -> bool {
+        match self.warm.evict_one() {
+            Some(slot) => {
+                self.discard_slot(slot).await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Stops every slot: at shutdown.
+    pub(super) async fn stop_warm(&self) {
+        for slot in self.warm.drain_all() {
+            self.discard_slot(slot).await;
+        }
+    }
+
+    /// Brings every pool to its class's `warmPool`: boots missing slots, at most
+    /// `cfg.warm_concurrency` at once, and stops slots beyond the size.
+    pub(super) async fn fill_warm(self: &Arc<Self>) {
+        let store = self.store.clone();
+        let Ok(Ok(classes)) =
+            tokio::task::spawn_blocking(move || store.list_kind(basera_api::GROUP, "AgentClass"))
+                .await
+        else {
+            return;
+        };
+        let mut wanted: HashMap<(String, String), (usize, AgentClassSpec)> = HashMap::new();
+        for c in classes {
+            let Ok(spec) = serde_json::from_value::<AgentClassSpec>(c.spec) else {
+                continue;
+            };
+            let size = spec.warm_pool.unwrap_or(0) as usize;
+            if size == 0 || spec.root.unwrap_or(false) {
+                continue;
+            }
+            let tenant = c.metadata.tenant.clone().unwrap_or_default();
+            wanted.insert((tenant, c.metadata.name.clone()), (size, spec));
+        }
+        // Pools whose class went away or shrank give back their extra slots.
+        for key in self.warm.pool_keys() {
+            let size = wanted.get(&key).map_or(0, |(n, _)| *n);
+            let have = self.warm.count(&key);
+            if have > size {
+                for slot in self.warm.remove(&key, have - size) {
+                    self.discard_slot(slot).await;
+                }
+            }
+        }
+        crate::metrics::get()
+            .warm_slots
+            .set(self.warm.free_total() as i64);
+        let room = if self.cfg.warm_concurrency == 0 {
+            2
+        } else {
+            self.cfg.warm_concurrency
+        };
+        let booting: usize = self
+            .warm
+            .booting
+            .lock()
+            .map(|b| b.values().sum())
+            .unwrap_or(0);
+        let mut budget = room.saturating_sub(booting);
+        for (key, (size, class)) in wanted {
+            while budget > 0 && self.warm.count(&key) < size {
+                budget -= 1;
+                if let Ok(mut b) = self.warm.booting.lock() {
+                    *b.entry(key.clone()).or_default() += 1;
+                }
+                let me = self.clone();
+                let (key, class) = (key.clone(), class.clone());
+                tokio::spawn(async move {
+                    let booted = me.boot_slot(&key.0, &key.1, &class).await;
+                    if let Ok(mut b) = me.warm.booting.lock()
+                        && let Some(n) = b.get_mut(&key)
+                    {
+                        *n = n.saturating_sub(1);
+                    }
+                    match booted {
+                        Ok(slot) => {
+                            if let Ok(mut f) = me.warm.free.lock() {
+                                f.entry(key).or_default().push(slot);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(class = %key.1, error = %e.1.message, "warm slot did not boot")
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Boots one slot of `class` in `tenant`, planned as an agent of that class with no
+    /// settings of its own.
+    async fn boot_slot(
+        &self,
+        tenant: &str,
+        class_name: &str,
+        class: &AgentClassSpec,
+    ) -> Result<Slot, ApiErr> {
+        let (runtime, rc) = self.runtime_of(class).await?;
+        let caps = runtime.capabilities();
+        if caps.unavailable.is_some() || caps.isolation == basera_core::Isolation::AccessControl {
+            return Err(ApiErr::invalid(
+                "this class's runtime can't keep a warm pool",
+                vec![],
+            ));
+        }
+        let uid = uuid::Uuid::now_v7().to_string();
+        let name = format!("warm-{}", &uid[uid.len() - 12..]);
+        let spec: AgentSpec = serde_json::from_value(serde_json::json!({"class": class_name}))
+            .map_err(ApiErr::internal)?;
+        let plan = self
+            .plan_sandbox(tenant, &name, &uid, &spec, class, &rc, &caps, false)
+            .await?;
+        let worker = tokio::time::timeout(
+            START_TIMEOUT,
+            runtime.create(&plan.agent_ref, &plan.workspace, &plan.sandbox),
+        )
+        .await
+        .map_err(|_| ApiErr::internal("the warm sandbox did not start in time"))?
+        .map_err(ApiErr::internal)?;
+        Ok(Slot {
+            tenant: tenant.to_owned(),
+            class: class_name.to_owned(),
+            uid,
+            runtime,
+            worker,
+            plan,
+            can_freeze: caps.freeze,
+        })
+    }
+}

@@ -291,6 +291,22 @@ YAML
   check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
 
+  echo "== gVisor tier: warm pools"
+  cat >"$HOME/warm.yaml" <<'YAML'
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: warm}
+spec: {runtimeClass: gvisor, warmPool: 1}
+YAML
+  "$basera" apply -f "$HOME/warm.yaml" >/dev/null
+  for _ in $(seq 150); do "$basera" metrics warm_slots | grep -q 'basera_warm_slots 1' && break; sleep 0.2; done
+  check   "warm: a slot is booted"   "basera_warm_slots 1" "$basera" metrics warm_slots
+  printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: warmed}\nspec: {class: warm, state: Running}\n' | "$basera" apply -f - >/dev/null
+  check   "warm: claimed and runs"   "warm-ok"     "$basera" exec warmed -- echo warm-ok
+  check   "warm: counted as a claim" "basera_warm_claims_total 1" "$basera" metrics warm_claims
+  "$basera" rm warmed >/dev/null
+  printf 'apiVersion: basera.dev/v1alpha1\nkind: AgentClass\nmetadata: {name: warm}\nspec: {runtimeClass: gvisor}\n' | "$basera" apply -f - >/dev/null
+
   echo "== gVisor tier: per-sandbox limits, OCI images"
   # The image must be able to run basera-exec: release builds are static; a debug build needs
   # the image's libc to match the build host's.

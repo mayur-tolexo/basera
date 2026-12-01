@@ -76,6 +76,8 @@ pub struct Apply<'a> {
     /// When set, the write succeeds only if the object exists at exactly this version.
     pub expected_rv: Option<i64>,
     pub principal: &'a str,
+    /// The uid a new object gets instead of a fresh one; an existing object keeps its own.
+    pub uid: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -263,7 +265,11 @@ impl Store {
                     metadata: ObjectMeta {
                         name: a.key.name.to_owned(),
                         tenant: tenant_opt(a.key.tenant),
-                        uid: Some(uuid::Uuid::now_v7().to_string()),
+                        uid: Some(
+                            a.uid
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
+                        ),
                         generation: Some(1),
                         resource_version: None,
                         labels: a.labels.clone(),

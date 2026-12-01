@@ -593,6 +593,9 @@ pub struct AgentsSection {
     /// image of this release, which has what agents without root see (python3, node, gcc).
     #[serde(default = "default_root_image")]
     pub root_image: String,
+    /// Warm sandboxes booted at once while filling AgentClass warm pools (RFC-0005).
+    #[serde(default = "default_warm_concurrency")]
+    pub warm_concurrency: usize,
 }
 
 fn default_root_image() -> String {
@@ -619,8 +622,13 @@ impl Default for AgentsSection {
             journal_sync: default_journal_sync(),
             journal_interval: default_journal_interval(),
             root_image: default_root_image(),
+            warm_concurrency: default_warm_concurrency(),
         }
     }
+}
+
+fn default_warm_concurrency() -> usize {
+    2
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
