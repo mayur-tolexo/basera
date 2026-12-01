@@ -108,6 +108,23 @@ curl -s --unix-socket $S $A/demo/tools                  # tools this agent suppo
 curl -s --unix-socket $S $A/demo/events                 # the journal
 ```
 
+With a snapshot store (`[snapshots]`, or `cluster.snapshots`), agents can be saved under a name,
+rolled back and forked ([SNAPSHOTS.md](SNAPSHOTS.md) has the guide and the full API):
+
+```sh
+curl -s --unix-socket $S -X POST $A/demo/snapshots -d '{"name":"before"}'   # {snapshot, size, memory, created_at}
+curl -s --unix-socket $S $A/demo/snapshots                                  # {"items": [...]}, oldest first
+curl -s --unix-socket $S -X POST $A/demo/rollback -d '{"snapshot":"before"}'
+curl -s --unix-socket $S -X DELETE $A/demo/snapshots/before
+curl -s --unix-socket $S -X PUT $A/try -d '{"apiVersion":"basera.dev/v1alpha1","kind":"Agent","metadata":{"name":"try"},
+  "spec":{"class":"default","from":{"agent":"demo","snapshot":"before"}}}'  # a fork: new uid, same files
+```
+
+A snapshot answers 409 `snapshot_in_progress` while another snapshot or rollback of the agent
+runs and 409 `snapshot_exists` for a name in use, 404 for an unknown agent or snapshot, 507
+`insufficient_storage` when the disk or store is out of room, and 501 `snapshots_unavailable`
+without a store. `spec.snapshots.keep: N` keeps the newest N.
+
 Ready-made clients using only the standard library:
 
 | Language | File |
@@ -470,6 +487,12 @@ To test it:
 Optional trait methods default to `Unsupported`, and a capability flag advertises each: `freeze`
 and `thaw` (`capabilities().freeze`), `checkpoint` and `restore`
 (`capabilities().checkpoint == Checkpoint::Memory`).
+
+Named snapshots (ADR-049) use the same methods. A snapshot of a running agent calls `checkpoint`
+and then `restore` on the same agent, which must return the same `WorkerId`; the death watcher
+ignores the stop in between. A fork calls `restore` with another agent's checkpoint, under the
+new agent's uid and workspace, so a checkpoint must not depend on the paths or ids it was taken
+with. A driver without `freeze` has its files read while the agent runs.
 
 ## 7. Add a host probe
 

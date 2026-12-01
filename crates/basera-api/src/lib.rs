@@ -10,9 +10,10 @@ pub mod watch;
 
 pub use error::ApiError;
 pub use kinds::{
-    AgentClassSpec, AgentSpec, AgentStatus, ApiResource, EnvVar, PolicySpec, PortSpec, QuotaSpec,
-    RegistryCredentialSpec, ResourceDefinitionSpec, ResourceDefinitionVersion, ResourceStatus,
-    Resources, RestartPolicy, RuntimeClassSpec, Scope,
+    AgentClassSpec, AgentSpec, AgentStatus, ApiResource, EnvVar, ForkFrom, PolicySpec, PortSpec,
+    QuotaSpec, RegistryCredentialSpec, ResourceDefinitionSpec, ResourceDefinitionVersion,
+    ResourceStatus, Resources, RestartPolicy, RuntimeClassSpec, Scope, SnapshotInfo,
+    SnapshotRetention,
 };
 pub use object::{Object, ObjectMeta};
 pub use watch::{JournalEvent, WatchEvent, WatchEventType};

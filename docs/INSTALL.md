@@ -191,6 +191,26 @@ s3_credentials_file = "/etc/basera/s3"   # access_key = ... and secret_key = ...
   last suspend is not in its snapshot.
 - A cluster chunk doesn't use `[snapshots]`; its router keeps snapshots (`cluster.snapshots`).
 
+The same store holds **named snapshots**, which owners take, roll back to and fork from
+([SNAPSHOTS.md](SNAPSHOTS.md) is the guide):
+
+```sh
+basera snapshot demo before-upgrade             # files; on gVisor memory and processes too
+basera snapshots ls demo
+basera rollback demo before-upgrade             # same agent, back to that state
+basera fork demo demo-try --snapshot before-upgrade   # a new agent starting from it
+```
+
+- A running Light agent is frozen while its files are packed (a few milliseconds for a small
+  workspace). A running gVisor agent is checkpointed, packed with its files and restored in place,
+  so it pauses for the checkpoint, the packing and the restore (runsc's checkpoint and restore
+  measured 33 ms and 38 ms on the bench host, ADR-027; packing adds the time to copy its memory
+  image).
+- Named snapshots live under `named/<tenant>/<agent uid>/` in the store, apart from suspend
+  snapshots, and are kept until deleted or until `spec.snapshots.keep` newer ones exist. Deleting
+  an agent forgets its named snapshots; their objects go with the janitor's `prune_snapshots`.
+- Without `[snapshots]`, the snapshot, rollback and fork calls answer 501.
+
 The janitor runs every 10 minutes by default. It removes files of agents that no longer exist,
 checkpoints running agents no longer need, and least recently used images beyond
 `image_cache_max` (10 GiB), never an image an agent or class names. With
@@ -430,6 +450,13 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   and deletes snapshots that no longer count. A suspend never waits for the upload; a move waits
   for it rather than restore an older snapshot. A chunk that stops cleanly (a rollout, a drain)
   suspends every agent and waits for the uploads first.
+- **Named snapshots, rollback and fork** (ADR-049) go through routers too. A router records the
+  snapshot's name in Postgres before anything is uploaded (a second snapshot of the agent while
+  one is uploading is 409), hands the agent's chunk a URL presigned for exactly that snapshot,
+  and records it only if the agent is still at the same uid and epoch. Rollback hands the chunk a
+  download URL; a fork is placed on any chunk with room like a new agent, created asleep, given
+  the snapshot and woken. Like any new agent, a fork has no durable copy until it first
+  suspends. Deleting an agent deletes its named snapshots.
 - **What survives a lost chunk.** Agents with a snapshot become suspended and wake on another
   chunk of their pool at their next call, with their files (and memory, on gVisor) as of their
   last snapshot; work since then is lost. Agents with no snapshot become `Failed`, with the

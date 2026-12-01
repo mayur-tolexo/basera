@@ -387,3 +387,31 @@ impl PoolScaling {
         Ok(())
     }
 }
+
+/// A named snapshot of an agent, as the cluster records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedSnapshotRow {
+    pub tenant: String,
+    /// The agent's cluster uid: a recreated agent with the same name never sees these.
+    pub agent_uid: String,
+    pub name: String,
+    pub snapshot_ref: String,
+    pub size: i64,
+    pub memory: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// What claiming a name for a new named snapshot found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NamedClaim {
+    /// Claimed for an upload; the token names this claim to finish or release it.
+    Reserved(String),
+    /// The agent already has a snapshot by that name.
+    Exists,
+    /// Another snapshot of the agent is uploading.
+    InFlight,
+    /// No such agent at that uid.
+    NoAgent,
+    /// The agent is no longer at the epoch the caller routed by.
+    Moved,
+}

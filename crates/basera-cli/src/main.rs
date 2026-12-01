@@ -51,6 +51,10 @@ Manage agents:
   rm             Delete agents
   events         Show an agent's journal: everything it did
   ports          Expose an agent's server ports by slug or path
+  snapshot       Save an agent under a name (files; memory too on gVisor)
+  snapshots      List or delete an agent's snapshots; restore agents after losing the database
+  rollback       Put an agent back to one of its snapshots
+  fork           Start a new agent from another agent's snapshot
 
 Any resource (YAML, like kubectl):
   apply          Create or update objects from a YAML file
@@ -63,7 +67,6 @@ Integrations:
 
 Operate:
   token          Create, list and revoke API tokens
-  snapshots      Recreate agents from snapshots after losing the database
   metrics        Print the daemon's Prometheus metrics
   bench          Measure this host end to end
 
@@ -504,13 +507,32 @@ agents and takes about 30 seconds.",
         #[command(subcommand)]
         action: TokenAction,
     },
-    /// Recreate agents from the snapshot store after the daemon lost its database (platform admins).
+    /// Save an agent's files, and its memory on gVisor, as a named snapshot.
     #[command(
-        long_about = "Recreate agents from the snapshot store after the daemon lost its database \
-(basera.db). Each snapshot carries its agent's record, so the agents come back as Suspended with \
-their uid, spec, class and tenant policy, and wake from the snapshot on their next call. An agent \
-that exists is never overwritten. Needs [snapshots] configured.",
+        long_about = "Save an agent's files as a named snapshot in the snapshot store, with its \
+memory and processes on gVisor (the agent pauses while it is checkpointed). Snapshots are kept \
+until deleted, or until `spec.snapshots.keep` newer ones exist. Roll back to one with `basera \
+rollback`, or start a new agent from one with `basera fork`. Needs [snapshots] configured.",
         after_help = "Examples:
+  basera snapshot demo before-upgrade
+  basera snapshots ls demo"
+    )]
+    Snapshot {
+        /// The agent.
+        agent: String,
+        /// The snapshot's name: lowercase letters, digits and '-'.
+        name: String,
+    },
+    /// List or delete an agent's snapshots, or recreate agents after losing the database.
+    #[command(
+        long_about = "List or delete an agent's named snapshots. `restore` recreates agents from \
+the snapshot store after the daemon lost its database (basera.db, platform admins): each suspend \
+snapshot carries its agent's record, so the agents come back as Suspended with their uid, spec, \
+class and tenant policy, and wake from the snapshot on their next call. An agent that exists is \
+never overwritten. Needs [snapshots] configured.",
+        after_help = "Examples:
+  basera snapshots ls demo
+  basera snapshots rm demo before-upgrade
   basera snapshots restore --all --dry-run   # what would come back
   basera snapshots restore --all
   basera snapshots restore researcher acme/notebook"
@@ -518,6 +540,39 @@ that exists is never overwritten. Needs [snapshots] configured.",
     Snapshots {
         #[command(subcommand)]
         action: SnapshotsAction,
+    },
+    /// Put an agent back to one of its snapshots: files, and memory on gVisor.
+    #[command(
+        long_about = "Put an agent back to one of its named snapshots, in place: it keeps its \
+name and uid, its files become the snapshot's, and on gVisor its memory and processes too. A \
+running agent is stopped and started again from the snapshot. The journal records the rollback.",
+        after_help = "Examples:
+  basera rollback demo before-upgrade"
+    )]
+    Rollback {
+        /// The agent.
+        agent: String,
+        /// The snapshot to go back to.
+        snapshot: String,
+    },
+    /// Start a new agent from another agent's snapshot (its files, and memory on gVisor).
+    #[command(
+        long_about = "Create a new agent with AGENT's spec that starts from one of AGENT's \
+snapshots: its files, and on gVisor its memory and processes. The new agent has its own uid and \
+journal; nothing it does reaches AGENT. Without --snapshot, NEW starts from AGENT as it is now \
+(a snapshot taken for the fork and deleted once NEW has it).",
+        after_help = "Examples:
+  basera fork demo demo-try --snapshot before-upgrade
+  basera fork demo demo-copy"
+    )]
+    Fork {
+        /// The agent to fork.
+        agent: String,
+        /// The new agent's name.
+        new: String,
+        /// Which of AGENT's snapshots to start from; AGENT as it is now when omitted.
+        #[arg(long)]
+        snapshot: Option<String>,
     },
     /// Print the daemon's Prometheus metrics (the same text `GET /metrics` serves).
     #[command(after_help = "Examples:
@@ -738,6 +793,22 @@ pub enum TokenAction {
 
 #[derive(Debug, Subcommand)]
 pub enum SnapshotsAction {
+    /// List an agent's named snapshots: name, size, what they keep, age.
+    Ls {
+        /// The agent.
+        agent: String,
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = Output::Table)]
+        output: Output,
+    },
+    /// Delete named snapshots of an agent.
+    Rm {
+        /// The agent.
+        agent: String,
+        /// The snapshots to delete.
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
     /// Recreate agents from their latest snapshots, as Suspended.
     Restore {
         /// Agents to recreate: NAME (your tenant) or TENANT/NAME.
@@ -899,7 +970,37 @@ async fn dispatch(
             .map(|_| 0),
         Command::Mcp { agent } => mcp::serve(client, agent).await.map(|_| 0),
         Command::Token { action } => commands::token(&client, action).await.map(|_| 0),
-        Command::Snapshots { action } => commands::snapshots(&client, action).await,
+        Command::Snapshot { agent, name } => {
+            agent::snapshot(&client, &agent, &name).await.map(|_| 0)
+        }
+        Command::Snapshots {
+            action: SnapshotsAction::Ls { agent, output },
+        } => agent::snapshots_ls(&client, &agent, output)
+            .await
+            .map(|_| 0),
+        Command::Snapshots {
+            action: SnapshotsAction::Rm { agent, names },
+        } => agent::snapshots_rm(&client, &agent, &names)
+            .await
+            .map(|_| 0),
+        Command::Snapshots {
+            action:
+                SnapshotsAction::Restore {
+                    agents,
+                    all,
+                    dry_run,
+                },
+        } => commands::snapshots(&client, agents, all, dry_run).await,
+        Command::Rollback { agent, snapshot } => {
+            agent::rollback(&client, &agent, &snapshot).await.map(|_| 0)
+        }
+        Command::Fork {
+            agent,
+            new,
+            snapshot,
+        } => agent::fork(&client, &agent, &new, snapshot.as_deref())
+            .await
+            .map(|_| 0),
         Command::Metrics { filter } => {
             use http_body_util::BodyExt;
             let resp = client.send(hyper::Method::GET, "/metrics", None).await?;
@@ -1016,6 +1117,54 @@ mod tests {
                 "grouped help names `{name}`, which is not a command"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_commands_parse_and_sit_with_agent_management() {
+        let manage = HELP_TEMPLATE
+            .split("Manage agents:")
+            .nth(1)
+            .and_then(|s| s.split("\n\n").next())
+            .unwrap();
+        for c in ["snapshot", "snapshots", "rollback", "fork"] {
+            assert!(
+                manage
+                    .lines()
+                    .any(|l| l.split_whitespace().next() == Some(c)),
+                "{c} under Manage agents"
+            );
+        }
+        let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        assert!(matches!(
+            parse(&["basera", "snapshot", "demo", "s1"]),
+            Command::Snapshot { agent, name } if agent == "demo" && name == "s1"
+        ));
+        assert!(matches!(
+            parse(&["basera", "snapshots", "ls", "demo"]),
+            Command::Snapshots { action: SnapshotsAction::Ls { agent, .. } } if agent == "demo"
+        ));
+        assert!(matches!(
+            parse(&["basera", "snapshots", "rm", "demo", "a", "b"]),
+            Command::Snapshots { action: SnapshotsAction::Rm { names, .. } } if names == ["a", "b"]
+        ));
+        assert!(matches!(
+            parse(&["basera", "snapshots", "restore", "--all"]),
+            Command::Snapshots {
+                action: SnapshotsAction::Restore { all: true, .. }
+            }
+        ));
+        assert!(matches!(
+            parse(&["basera", "rollback", "demo", "s1"]),
+            Command::Rollback { snapshot, .. } if snapshot == "s1"
+        ));
+        assert!(matches!(
+            parse(&["basera", "fork", "demo", "copy", "--snapshot", "s1"]),
+            Command::Fork { new, snapshot: Some(s), .. } if new == "copy" && s == "s1"
+        ));
+        assert!(matches!(
+            parse(&["basera", "fork", "demo", "copy"]),
+            Command::Fork { snapshot: None, .. }
+        ));
     }
 
     #[test]

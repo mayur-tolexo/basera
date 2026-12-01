@@ -81,6 +81,13 @@ pub struct AgentSpec {
     /// A `RegistryCredential` in the agent's tenant to pull `image` with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pull_secret: Option<String>,
+    /// Starts a new agent from another agent's named snapshot: its files, and its memory on
+    /// runtimes that checkpoint. Read only when the agent is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<ForkFrom>,
+    /// How the agent's named snapshots are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<SnapshotRetention>,
 }
 
 /// One environment variable of an agent.
@@ -122,6 +129,38 @@ pub struct PortSpec {
 
 fn is_false(b: &bool) -> bool {
     !b
+}
+
+/// The snapshot a forked agent starts from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkFrom {
+    /// The agent the snapshot belongs to, in the same tenant.
+    pub agent: String,
+    /// The snapshot's name; without one, the agent as it is now is snapshotted for the fork and
+    /// that snapshot deleted once the fork has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SnapshotRetention {
+    /// The most named snapshots to keep: each new one deletes the oldest beyond it. Unset keeps
+    /// every snapshot until it is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<u32>,
+}
+
+/// A named snapshot of an agent, as the snapshot endpoints report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    pub snapshot: String,
+    /// Bytes stored.
+    pub size: u64,
+    /// Whether it holds the agent's memory and processes, not only its files.
+    pub memory: bool,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// Where a cluster places agents, within the tenant's pools.

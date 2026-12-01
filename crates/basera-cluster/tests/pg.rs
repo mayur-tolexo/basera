@@ -1506,3 +1506,144 @@ async fn journal_entries_are_kept_once_in_order_and_pruned_after_delivery() {
     assert_eq!(pruned, 1);
     assert_eq!(s.journal_after(0, None, 100).await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn named_snapshots_are_claimed_once_and_fenced_by_uid_and_epoch() {
+    let Some(s) = store().await else {
+        return eprintln!("BASERA_TEST_PG unset: skipped");
+    };
+    s.renew_chunk(&reg("c1", 4), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    let stale = Duration::from_secs(900);
+    let claim = |snap: &'static str, uid: String, epoch: i64| {
+        let s = &s;
+        async move {
+            let r = format!("named/acme/{uid}/{snap}.tar");
+            s.claim_named("acme", "a", &uid, epoch, snap, &r, stale)
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    let (uid, e) = (a.uid.clone(), a.epoch);
+    let NamedClaim::Reserved(t1) = claim("s1", uid.clone(), e).await else {
+        panic!("s1 not claimed");
+    };
+    assert_eq!(
+        claim("s2", uid.clone(), e).await,
+        NamedClaim::InFlight,
+        "one upload at a time"
+    );
+    assert_eq!(
+        claim("s1", "other-uid".into(), e).await,
+        NamedClaim::NoAgent
+    );
+    assert_eq!(claim("s1", uid.clone(), e + 1).await, NamedClaim::Moved);
+    assert!(
+        s.named_snapshots("acme", &uid).await.unwrap().is_empty(),
+        "pending is not listed"
+    );
+    let done = s
+        .finish_named("acme", "a", &uid, "s1", 42, true, &t1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((done.size, done.memory), (42, true));
+    assert_eq!(claim("s1", uid.clone(), e).await, NamedClaim::Exists);
+    let NamedClaim::Reserved(t2) = claim("s2", uid.clone(), e).await else {
+        panic!("s2 not claimed");
+    };
+    // The agent moved while s2 uploaded: its record is refused.
+    s.exec_for_tests("update agents set epoch = epoch + 1 where name = 'a'", &[])
+        .await
+        .unwrap();
+    assert!(
+        s.finish_named("acme", "a", &uid, "s2", 1, false, &t2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        s.drop_named("acme", &uid, "s2").await.unwrap().as_deref(),
+        Some(format!("named/acme/{uid}/s2.tar").as_str())
+    );
+    // A claim left by a router that died stops blocking once stale, and hands back its ref.
+    assert!(matches!(
+        claim("s3", uid.clone(), e + 1).await,
+        NamedClaim::Reserved(_)
+    ));
+    let (fresh, gone) = s
+        .claim_named("acme", "a", &uid, e + 1, "s4", "x", Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(matches!(fresh, NamedClaim::Reserved(_)));
+    assert_eq!(gone, [format!("named/acme/{uid}/s3.tar")]);
+    let names: Vec<_> = s
+        .named_snapshots("acme", &uid)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    assert_eq!(names, ["s1"]);
+    let mut all = s.drop_all_named("acme", &uid).await.unwrap();
+    all.sort();
+    assert_eq!(all, [format!("named/acme/{uid}/s1.tar"), "x".to_string()]);
+}
+
+#[tokio::test]
+async fn a_late_router_never_touches_the_claim_that_replaced_its_own() {
+    let Some(s) = store().await else {
+        return eprintln!("BASERA_TEST_PG unset: skipped");
+    };
+    s.renew_chunk(&reg("c1", 4), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    let (uid, e) = (a.uid.clone(), a.epoch);
+    let r = format!("named/acme/{uid}/s1.tar");
+    let claim = |stale: Duration| {
+        let (s, uid, r) = (&s, uid.clone(), r.clone());
+        async move {
+            match s
+                .claim_named("acme", "a", &uid, e, "s1", &r, stale)
+                .await
+                .unwrap()
+                .0
+            {
+                NamedClaim::Reserved(token) => token,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let old = claim(Duration::from_secs(900)).await;
+    // The first router stalls past the stale window; a second claims the same name.
+    let new = claim(Duration::ZERO).await;
+    assert_ne!(old, new);
+    assert!(
+        s.finish_named("acme", "a", &uid, "s1", 1, false, &old)
+            .await
+            .unwrap()
+            .is_none(),
+        "the late upload is not recorded"
+    );
+    assert_eq!(
+        s.release_named("acme", &uid, "s1", &old).await.unwrap(),
+        None,
+        "the late give-up drops nothing"
+    );
+    let done = s
+        .finish_named("acme", "a", &uid, "s1", 42, true, &new)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.size, 42);
+    assert_eq!(
+        s.release_named("acme", &uid, "s1", &new).await.unwrap(),
+        None,
+        "a recorded snapshot is no claim to release"
+    );
+    assert_eq!(s.named_snapshots("acme", &uid).await.unwrap().len(), 1);
+}

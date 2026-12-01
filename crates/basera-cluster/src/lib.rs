@@ -107,6 +107,56 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
         pool: &str,
         snapshot: &str,
     ) -> Result<Recorded, StoreError>;
+    /// Claims snapshot `snapshot` of agent `name` (at `uid` and `epoch`) for an upload to
+    /// `snapshot_ref`. Claims older than `stale_after` belong to a router that died: they are
+    /// dropped, and their refs returned so their objects can go too.
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_named(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        epoch: i64,
+        snapshot: &str,
+        snapshot_ref: &str,
+        stale_after: Duration,
+    ) -> Result<(NamedClaim, Vec<String>), StoreError>;
+    /// Records claim `claim` as uploaded, only while agent `name` is still at `uid` and the
+    /// claim's epoch. `None` when it is not, or the claim was replaced.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_named(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        snapshot: &str,
+        size: i64,
+        memory: bool,
+        claim: &str,
+    ) -> Result<Option<NamedSnapshotRow>, StoreError>;
+    /// Drops claim `claim` if it is still pending; returns its ref.
+    async fn release_named(
+        &self,
+        tenant: &str,
+        uid: &str,
+        snapshot: &str,
+        claim: &str,
+    ) -> Result<Option<String>, StoreError>;
+    /// Removes a named snapshot's row, claimed or recorded; returns its ref.
+    async fn drop_named(
+        &self,
+        tenant: &str,
+        uid: &str,
+        snapshot: &str,
+    ) -> Result<Option<String>, StoreError>;
+    /// Removes every named snapshot row of agent `uid`, claimed or recorded; returns their refs.
+    async fn drop_all_named(&self, tenant: &str, uid: &str) -> Result<Vec<String>, StoreError>;
+    /// Agent `uid`'s recorded snapshots, oldest first.
+    async fn named_snapshots(
+        &self,
+        tenant: &str,
+        uid: &str,
+    ) -> Result<Vec<NamedSnapshotRow>, StoreError>;
     /// Moves a suspended agent to `to_chunk`, in its own pool, if its row is still at `version`
     /// and its newest snapshot is recorded: epoch + 1, room reserved there, phase Starting.
     /// `None` when another caller won, there is no room, or a snapshot is still uploading.

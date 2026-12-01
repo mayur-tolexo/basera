@@ -143,6 +143,18 @@ fn event_row(r: &Row) -> Result<Event, StoreError> {
     })
 }
 
+fn named_row(r: &Row) -> Result<NamedSnapshotRow, StoreError> {
+    Ok(NamedSnapshotRow {
+        tenant: r.try_get("tenant").map_err(db)?,
+        agent_uid: r.try_get("agent_uid").map_err(db)?,
+        name: r.try_get("name").map_err(db)?,
+        snapshot_ref: r.try_get("snapshot_ref").map_err(db)?,
+        size: r.try_get("size").map_err(db)?,
+        memory: r.try_get("memory").map_err(db)?,
+        created_at: r.try_get("created_at").map_err(db)?,
+    })
+}
+
 fn token_row(r: &Row) -> Result<TokenRow, StoreError> {
     Ok(TokenRow {
         id: r.try_get("id").map_err(db)?,
@@ -208,7 +220,7 @@ impl PgStore {
         loop {
             let r = c
                 .batch_execute(
-                    "truncate ports, agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors, pool_scaling, journal;
+                    "truncate ports, agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors, pool_scaling, journal, named_snapshots;
                      delete from pools where id <> 'default';
                      insert into pools (id, tenancy) values ('default', 'shared')
                        on conflict (id) do update set tenancy = 'shared', tenant = null, tiers = '{}'",
@@ -950,6 +962,173 @@ impl ClusterStore for PgStore {
             .await
             .map_err(db)?;
         Ok(n > 0)
+    }
+
+    async fn claim_named(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        epoch: i64,
+        snapshot: &str,
+        snapshot_ref: &str,
+        stale_after: Duration,
+    ) -> Result<(NamedClaim, Vec<String>), StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        // The agent's row lock orders claims of the same agent.
+        let Some(row) = tx
+            .query_opt(
+                "select epoch from agents where tenant = $1 and name = $2 and uid = $3 for update",
+                &[&tenant, &name, &uid],
+            )
+            .await
+            .map_err(db)?
+        else {
+            return Ok((NamedClaim::NoAgent, Vec::new()));
+        };
+        let now: i64 = row.try_get("epoch").map_err(db)?;
+        if now != epoch {
+            return Ok((NamedClaim::Moved, Vec::new()));
+        }
+        let stale = tx
+            .query(
+                "delete from named_snapshots where tenant = $1 and agent_uid = $2
+                   and state = 'pending' and created_at < now() - make_interval(secs => $3)
+                 returning snapshot_ref",
+                &[&tenant, &uid, &stale_after.as_secs_f64()],
+            )
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| r.try_get("snapshot_ref").map_err(db))
+            .collect::<Result<Vec<String>, _>>()?;
+        let busy = tx
+            .query_opt(
+                "select 1 from named_snapshots
+                 where tenant = $1 and agent_uid = $2 and state = 'pending'",
+                &[&tenant, &uid],
+            )
+            .await
+            .map_err(db)?;
+        if busy.is_some() {
+            tx.commit().await.map_err(db)?;
+            return Ok((NamedClaim::InFlight, stale));
+        }
+        let token = tx
+            .query_opt(
+                "insert into named_snapshots (tenant, agent_uid, name, snapshot_ref, epoch, claim)
+                 values ($1, $2, $3, $4, $5, gen_random_uuid()::text) on conflict do nothing
+                 returning claim",
+                &[&tenant, &uid, &snapshot, &snapshot_ref, &epoch],
+            )
+            .await
+            .map_err(db)?
+            .map(|r| r.try_get::<_, String>("claim").map_err(db))
+            .transpose()?;
+        tx.commit().await.map_err(db)?;
+        let claim = match token {
+            Some(token) => NamedClaim::Reserved(token),
+            None => NamedClaim::Exists,
+        };
+        Ok((claim, stale))
+    }
+
+    async fn drop_all_named(&self, tenant: &str, uid: &str) -> Result<Vec<String>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "delete from named_snapshots where tenant = $1 and agent_uid = $2
+             returning snapshot_ref",
+            &[&tenant, &uid],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.try_get("snapshot_ref").map_err(db))
+        .collect()
+    }
+
+    async fn finish_named(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        snapshot: &str,
+        size: i64,
+        memory: bool,
+        claim: &str,
+    ) -> Result<Option<NamedSnapshotRow>, StoreError> {
+        let c = self.client().await?;
+        c.query_opt(
+            "update named_snapshots s set state = 'ready', size = $5, memory = $6, created_at = now()
+             from agents a
+             where s.tenant = $1 and s.agent_uid = $3 and s.name = $4 and s.state = 'pending'
+               and s.claim = $7
+               and a.tenant = $1 and a.name = $2 and a.uid = $3 and a.epoch = s.epoch
+             returning s.*",
+            &[&tenant, &name, &uid, &snapshot, &size, &memory, &claim],
+        )
+        .await
+        .map_err(db)?
+        .as_ref()
+        .map(named_row)
+        .transpose()
+    }
+
+    async fn drop_named(
+        &self,
+        tenant: &str,
+        uid: &str,
+        snapshot: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let c = self.client().await?;
+        c.query_opt(
+            "delete from named_snapshots where tenant = $1 and agent_uid = $2 and name = $3
+             returning snapshot_ref",
+            &[&tenant, &uid, &snapshot],
+        )
+        .await
+        .map_err(db)?
+        .map(|r| r.try_get("snapshot_ref").map_err(db))
+        .transpose()
+    }
+
+    async fn release_named(
+        &self,
+        tenant: &str,
+        uid: &str,
+        snapshot: &str,
+        claim: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let c = self.client().await?;
+        c.query_opt(
+            "delete from named_snapshots where tenant = $1 and agent_uid = $2 and name = $3
+               and state = 'pending' and claim = $4
+             returning snapshot_ref",
+            &[&tenant, &uid, &snapshot, &claim],
+        )
+        .await
+        .map_err(db)?
+        .map(|r| r.try_get("snapshot_ref").map_err(db))
+        .transpose()
+    }
+
+    async fn named_snapshots(
+        &self,
+        tenant: &str,
+        uid: &str,
+    ) -> Result<Vec<NamedSnapshotRow>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "select * from named_snapshots where tenant = $1 and agent_uid = $2 and state = 'ready'
+             order by created_at, name",
+            &[&tenant, &uid],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(named_row)
+        .collect()
     }
 
     async fn wake_move(

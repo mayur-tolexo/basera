@@ -760,8 +760,153 @@ pub async fn rm(client: &Client, agents: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `1.2 MiB`-style sizes for tables.
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1048576 => format!("{:.1} KiB", bytes as f64 / 1024.0),
+        1048576..1073741824 => format!("{:.1} MiB", bytes as f64 / 1048576.0),
+        _ => format!("{:.1} GiB", bytes as f64 / 1073741824.0),
+    }
+}
+
+fn kept(memory: bool) -> &'static str {
+    if memory { "files+memory" } else { "files" }
+}
+
+pub async fn snapshot(client: &Client, agent: &str, name: &str) -> Result<()> {
+    let started = std::time::Instant::now();
+    let (_, s) = client
+        .json(
+            Method::POST,
+            &format!("{AGENTS}/{agent}/snapshots"),
+            Some(&json!({"name": name})),
+        )
+        .await?;
+    println!(
+        "agent/{agent} snapshot {name} saved: {}, {} in {} ms",
+        kept(s["memory"].as_bool().unwrap_or(false)),
+        size(s["size"].as_u64().unwrap_or(0)),
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
+pub async fn snapshots_ls(client: &Client, agent: &str, output: crate::Output) -> Result<()> {
+    let (_, v) = client
+        .json(Method::GET, &format!("{AGENTS}/{agent}/snapshots"), None)
+        .await?;
+    let items = v["items"].as_array().cloned().unwrap_or_default();
+    if !matches!(output, crate::Output::Table) {
+        return print_doc(&Value::Array(items), output);
+    }
+    if items.is_empty() {
+        println!("agent/{agent} has no snapshots: `basera snapshot {agent} NAME` takes one");
+        return Ok(());
+    }
+    let now = chrono::Utc::now();
+    println!("{:<32} {:<12} {:<14} AGE", "NAME", "SIZE", "KEPT");
+    for s in &items {
+        println!(
+            "{:<32} {:<12} {:<14} {}",
+            s["snapshot"].as_str().unwrap_or("?"),
+            size(s["size"].as_u64().unwrap_or(0)),
+            kept(s["memory"].as_bool().unwrap_or(false)),
+            age(s["created_at"].as_str().unwrap_or("").to_owned(), now)
+        );
+    }
+    Ok(())
+}
+
+pub async fn snapshots_rm(client: &Client, agent: &str, names: &[String]) -> Result<()> {
+    for name in names {
+        client
+            .json(
+                Method::DELETE,
+                &format!("{AGENTS}/{agent}/snapshots/{name}"),
+                None,
+            )
+            .await?;
+        println!("agent/{agent} snapshot {name} deleted");
+    }
+    Ok(())
+}
+
+pub async fn rollback(client: &Client, agent: &str, snapshot: &str) -> Result<()> {
+    let started = std::time::Instant::now();
+    let (_, v) = client
+        .json(
+            Method::POST,
+            &format!("{AGENTS}/{agent}/rollback"),
+            Some(&json!({"snapshot": snapshot})),
+        )
+        .await?;
+    println!(
+        "agent/{agent} rolled back to {snapshot} ({}) in {} ms, now {}",
+        kept(v["memory"].as_bool().unwrap_or(false)),
+        started.elapsed().as_millis(),
+        v["phase"].as_str().unwrap_or("?")
+    );
+    Ok(())
+}
+
+/// Creates `new` with `agent`'s spec, starting from one of its snapshots (a fresh one when none
+/// is named).
+/// The new agent's spec: the source's, with `from` set. Slugs are unique, so its ports get
+/// their own; the state is the default.
+fn fork_spec(src: &serde_json::Value, agent: &str, snapshot: Option<&str>) -> serde_json::Value {
+    let mut spec = src.clone();
+    if let Some(s) = spec.as_object_mut() {
+        s.remove("state");
+    }
+    if let Some(ports) = spec.get_mut("ports").and_then(|p| p.as_array_mut()) {
+        for p in ports.iter_mut().filter_map(|p| p.as_object_mut()) {
+            p.remove("slug");
+        }
+    }
+    spec["from"] = match snapshot {
+        Some(s) => json!({"agent": agent, "snapshot": s}),
+        None => json!({"agent": agent}),
+    };
+    spec
+}
+
+pub async fn fork(client: &Client, agent: &str, new: &str, snapshot: Option<&str>) -> Result<()> {
+    let started = std::time::Instant::now();
+    let (_, src) = client
+        .json(Method::GET, &format!("{AGENTS}/{agent}"), None)
+        .await?;
+    let spec = fork_spec(&src["spec"], agent, snapshot);
+    let body = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": new}, "spec": spec});
+    client
+        .json(Method::PUT, &format!("{AGENTS}/{new}"), Some(&body))
+        .await?;
+    println!(
+        "agent/{new} forked from {agent}{} in {} ms",
+        snapshot.map(|s| format!("/{s}")).unwrap_or_default(),
+        started.elapsed().as_millis()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_fork_copies_ports_without_their_slugs() {
+        let src = json!({"class": "default", "state": "Suspended",
+                         "ports": [{"port": 8000, "slug": "site", "public": true}, {"port": 9000}]});
+        let spec = fork_spec(&src, "a", Some("s1"));
+        assert_eq!(
+            spec["ports"],
+            json!([{"port": 8000, "public": true}, {"port": 9000}])
+        );
+        assert!(spec.get("state").is_none());
+        assert_eq!(spec["from"], json!({"agent": "a", "snapshot": "s1"}));
+        assert_eq!(fork_spec(&src, "a", None)["from"], json!({"agent": "a"}));
+        let bare = fork_spec(&json!({"class": "default"}), "a", None);
+        assert!(bare.get("ports").is_none(), "no ports added: {bare}");
+    }
 
     #[test]
     fn status_shows_env_names_but_never_values() {

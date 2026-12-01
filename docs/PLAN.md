@@ -22,7 +22,7 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | CLI follow-ups | A persistent Node interpreter (a `language` field in the interpreter tool protocol), so `basera node` keeps state like `basera python` | Planned |
 | Agent spec | Per-agent `env` (kept out of the journal and of tenants' reads), private registries (`RegistryCredential`, `imagePullSecret`, platform credentials), workspace `disk` sizes, and live resize, moving a cluster agent when its chunk lacks room (ADR-046) | Done |
 | M8c Exec, attach and file transfer | Streamed exec and followed process logs, `attach` terminals over WebSocket with reattach, `files/raw` with `Range`, `Content-Range` and `HEAD` for resumable transfers; on the API and through routers. Platform protocols are adapters outside Basera, with runnable examples and a user guide (ADR-045, GUIDE.md). Next: stdin for streamed exec Preview ports: an agent's servers by slug or path, the sandbox network kept closed (ADR-048). | Done |
-| M9 Snapshots and fork | Named snapshots, fork an agent from a snapshot and a journal position, journal blobs and retention | Planned |
+| M9 Snapshots and fork | Done: named snapshots (files, and memory on gVisor) in the snapshot store with `spec.snapshots.keep`, rollback in place, fork from a snapshot onto any chunk with room, in a single daemon and in cluster mode (ADR-049). Next: fork at a journal position (replay), journal blobs and their retention | In progress |
 | M10 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |
 
 Tier 0 (Wasm) was dropped (ADR-020): it runs only Python and Wasm modules, and Basera's point is
