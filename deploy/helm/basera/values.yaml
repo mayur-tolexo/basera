@@ -21,8 +21,12 @@ mode: single
 cluster:
   router:
     replicas: 2
+    # Keep a CPU limit: the router's async runtime starts a worker per CPU it may use, and on a
+    # large node with no limit the idle workers spin through bursts (18 CPU against 0.5 with a
+    # limit of 4, at the same calls per second). Add replicas rather than raising it far.
     resources:
       requests: {cpu: 100m, memory: 64Mi}
+      limits: {cpu: "2"}
     # Seconds a create or wake with no room waits for a scaled pool below its max to add a chunk,
     # instead of answering 507 at once. 0 turns it off.
     capacityWait: 20

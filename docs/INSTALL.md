@@ -364,6 +364,7 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait |
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
 | `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers and the bundled Postgres |
+| `cluster.router.resources` | 100m request, 2 CPU limit | Keep a CPU limit: without one, the router's runtime starts a worker per node CPU and idle workers spin under load. Scale with `cluster.router.replicas` |
 
 **Why privileged.** Sandboxes create user namespaces, mount a root and mount a fresh `/proc`.
 Kubernetes' defaults block all three, exactly as Docker's do (see the container image section).
