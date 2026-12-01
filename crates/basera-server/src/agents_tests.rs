@@ -542,6 +542,31 @@ async fn first_tool_call_starts_the_agent_and_is_journalled() {
 }
 
 #[tokio::test]
+async fn an_agent_created_running_starts_without_waiting_for_a_call() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    for _ in 0..100 {
+        if phase(&e, "a").await == "Running" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(phase(&e, "a").await, "Running");
+    assert_eq!(e.fake.created.lock().unwrap().as_slice(), ["a"]);
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(
+        e.fake.created.lock().unwrap().len(),
+        1,
+        "the call found it started"
+    );
+    // Applying it again doesn't start a second sandbox.
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(e.fake.created.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn interval_journal_answers_first_and_commits_within_the_window() {
     let window = Duration::from_millis(300);
     let e = env_with_sync(

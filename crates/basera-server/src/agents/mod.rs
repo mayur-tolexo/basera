@@ -2651,6 +2651,18 @@ impl AgentManager {
                         tokio::spawn(async move { me.suspend(&e.uid, "suspended by owner").await });
                     }
                     EVENT_APPLIED if me.get_live(&e.uid).is_some() => me.spec_changed(&e.uid).await,
+                    // Created asking to run: start now, so the first call finds it booted.
+                    EVENT_APPLIED
+                        if e.payload["spec"]["state"] == "Running"
+                            && e.payload["metadata"]["generation"] == 1 =>
+                    {
+                        let me = me.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = me.live(&e.tenant, &e.name).await {
+                                tracing::debug!(agent = %e.name, error = %err.1.message, "start at create failed; the first call starts it");
+                            }
+                        });
+                    }
                     _ => {}
                 }
             }
