@@ -39,6 +39,8 @@ pub struct RouterConfig {
     /// How long a placement with no room waits for a scaled pool below its max to grow; zero
     /// answers 507 at once.
     pub capacity_wait: Duration,
+    /// Exposed ports answer at `<slug>.<preview_domain>`; `None` serves them by path only.
+    pub preview_domain: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]

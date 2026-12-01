@@ -82,6 +82,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 .map(|u| Arc::new(u) as Arc<dyn basera_server::agents::SnapshotSink>),
             router: config.cluster.router.clone(),
             snapshots,
+            preview_domain: config.preview.domain.clone(),
         },
     );
     if let Some((every, cfg)) = janitor {

@@ -557,3 +557,198 @@ Every part of Basera you might want to change has a working default and a runnab
 copy: identity, admission, placement, scaling, lifecycle events, snapshot storage, runtimes,
 custom kinds, tools and clients. The [extension catalogue](EXTENDING.md#extension-points) lists
 them all, with how to plug in your own and a link to each example.
+
+## Share a port from an agent
+
+An agent can run a server: a web app it is building, a notebook, a docs preview. Sharing a port
+lets people and programs outside reach that server, while the agent's sandbox keeps its network
+closed. Basera carries each request into the agent itself.
+
+Two ways in:
+
+- **By slug.** A slug is a short name, like `docs`, that becomes a host name:
+  `https://docs.preview.example.com`. This needs a *preview domain*, set by whoever runs Basera
+  (see [Fronting it with DNS and TLS](#fronting-it-with-dns-and-tls)).
+- **By API path.** `/apis/basera.dev/v1alpha1/agents/AGENT/ports/PORT/proxy/...` always works,
+  with no domain, and takes the same token as the rest of the API.
+
+The examples talk to a daemon started with `basera up` and the preview domain `preview.localhost`
+(`BASERA_PREVIEW__DOMAIN=preview.localhost basera up`). curl names the host itself, so nothing has
+to resolve. They are the commands `scripts/e2e.sh` runs.
+
+```sh
+S=~/.basera/run/basera.sock
+A=http://basera/apis/basera.dev/v1alpha1/agents
+```
+
+### Share a port
+
+Start a server in the agent. It only has to listen on `127.0.0.1` inside the agent:
+
+```sh
+basera start demo -- python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+Then share the port:
+
+```sh
+basera ports demo expose 8000 --slug site
+# https://site.preview.localhost
+basera ports demo
+# PORT   SLUG     PUBLIC  URL
+# 8000   site     no      https://site.preview.localhost
+```
+
+Leave out `--slug` and Basera picks one: the agent's name, the port and a short hash, like
+`demo-8000-k3x9a2`. `basera ports demo rm 8000` stops sharing it and frees the slug.
+
+A shared port is part of the agent's spec, so `basera ports` is a shortcut for editing it. You can
+write it yourself and apply it like any other change:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: demo}
+spec:
+  class: default
+  ports:
+    - {port: 8000, slug: site}
+    - {port: 3000, public: true}     # slug filled in on write
+```
+
+### Reach it by slug or by path
+
+```sh
+curl --unix-socket $S -H 'Host: site.preview.localhost' http://basera/index.html
+curl --unix-socket $S $A/demo/ports/8000/proxy/index.html
+```
+
+Both reach the same server. The path after `proxy` (here `/index.html`) and the query string are
+what the server sees. Remotely, with a token:
+
+```sh
+curl -H "Authorization: Bearer $BASERA_TOKEN" https://site.preview.example.com/
+curl -H "Authorization: Bearer $BASERA_TOKEN" \
+  https://basera.example.com:7878/apis/basera.dev/v1alpha1/agents/demo/ports/8000/proxy/
+```
+
+The server sees `Host: localhost:8000`, since development servers often accept only local names,
+and the address the caller used in `X-Forwarded-Host`.
+
+### Who can reach it
+
+- **Private (the default).** The caller needs a token of the agent's tenant. A token of another
+  tenant gets 404, as if the slug didn't exist.
+- **Public.** `basera ports demo expose 3000 --public` (or `public: true`) lets anyone reach the
+  port without a token. Use it when the app does its own login.
+- **Basera's own credentials never reach the agent.** A Basera token (`Bearer bsr_...`) and
+  Basera's internal `X-Basera-*` headers are removed, on public ports too. A public port does get
+  the caller's other `Authorization` header, so the app's own tokens work.
+
+### WebSockets
+
+WebSocket connections pass through both ways, unbuffered. With a WebSocket echo server on port
+8001 in the agent (the e2e uses [scripts/ws-echo.py](../scripts/ws-echo.py)):
+
+```sh
+basera cp scripts/ws-echo.py demo:ws-echo.py
+basera start demo -- python3 ws-echo.py serve 8001
+basera ports demo expose 8001 --slug live
+python3 scripts/ws-echo.py client $S live.preview.localhost /
+# echo hi
+```
+
+Any WebSocket client works against `wss://live.preview.example.com/`.
+
+### Suspend and wake
+
+- A request to an agent that is asleep (frozen or suspended because it was idle) wakes it, like
+  any other call. An open connection counts as activity, so the agent doesn't go idle under it.
+- On **gVisor** a suspended agent keeps its memory, so the server is still running when it
+  wakes. On **Light** suspending stops the agent's programs: the port answers 502 until you start
+  the server again.
+- An agent its owner suspended (`spec.state: Suspended`) answers `409 agent_suspended`.
+
+### In a cluster
+
+Routers serve slugs and paths the same way. Slugs are unique across the whole cluster. A request
+finds the agent's chunk (the pod holding it), wakes the agent there or on another chunk if its
+own is gone, and follows the agent when it moves. Shared ports move with the agent, since they are
+part of its spec.
+
+### Fronting it with DNS and TLS
+
+Whoever runs Basera chooses the preview domain:
+
+- A daemon: `[preview] domain = "preview.example.com"` (or `BASERA_PREVIEW__DOMAIN`).
+- A cluster: `basera router --preview-domain preview.example.com`, or the Helm value
+  `preview.domain`.
+
+Then point a wildcard DNS record, `*.preview.example.com`, at the daemon or the routers, with a
+wildcard certificate for it. Basera routes by the `Host` header, so TLS can end at a load balancer
+or Ingress in front. The Helm chart can create that Ingress (`preview.ingress.enabled`; see
+[INSTALL.md](INSTALL.md#kubernetes)).
+
+A platform that logs its users in itself, in front of Basera, has two ways in:
+
+- **The API path with a scoped token.** The platform checks its user, then calls
+  `.../agents/AGENT/ports/PORT/proxy/...` with a Basera token for that tenant.
+- **The route feed.** `GET /cluster/v1/routes` (platform admins) streams where every running
+  agent is, including each shared port's slug and the chunk path to send it to
+  (`"ports": [{"slug", "port", "public", "path"}]`). An edge proxy can then send slug hosts
+  straight to the chunk with the headers the route carries, and send anything else (an agent
+  that is asleep) to a router. The edge must check users itself for ports that aren't public:
+  chunks trust the route's headers.
+
+### Errors and limits
+
+Errors are JSON, `{"code", "message", "details"}`, unless the agent's own server answered.
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `invalid_path` | The path climbs with `..` (also as `%2e%2e`), or contains `%2f` or `\` |
+| 401 | `unauthenticated` | A private port, and no valid token |
+| 404 | `not_found` | No such slug, an agent of another tenant, a port not shared, no such agent |
+| 409 | `conflict` | Writing a slug another agent holds |
+| 409 | `agent_suspended` | The agent's owner suspended it |
+| 422 | `validation_failed` | A bad `spec.ports` entry (see the limits below) |
+| 501 | `unsupported` | The agent's runtime can't reach ports |
+| 502 | `port_closed` | Nothing listens on the port inside the agent |
+| 502 | `bad_gateway` | The server didn't answer HTTP |
+| 503 | `chunk_unavailable`, `runtime_unavailable` | The agent can't be reached right now, or is waking elsewhere; retry |
+| 504 | `port_timeout` | The agent didn't connect to the port within 5 seconds |
+
+Limits:
+
+- Up to 32 shared ports per agent. Port 3128 is the agent's own proxy for going out and can't be
+  shared.
+- A slug is 1 to 63 lowercase letters, digits and inner hyphens, and only one label: a host like
+  `a.b.preview.example.com` is not a slug.
+- HTTP/1.1 and WebSocket only; other protocols over TCP are not passed through.
+- Each request opens its own connection to the server. Measured on a whole request to
+  `python3 -m http.server`: 0.8 ms on Light, 3.9 ms on gVisor (median).
+
+### Ports reference
+
+**In the spec.** `spec.ports` is a list. Each entry:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `port` | integer, 1 to 65535 | The port inside the agent, on `127.0.0.1` |
+| `slug` | string, optional | The host name label. Filled in on write when left out |
+| `public` | boolean, default `false` | Reachable without a token |
+
+**On reads.** `GET .../agents/AGENT` shows `status.ports`, and `GET .../agents/AGENT/ports`
+answers `{"items": [...]}` with the same entries: `{port, slug, public, url}`. `url` is present
+when the node has a preview domain. Through a router, use `GET .../ports`: chunks don't know the
+routers' domain.
+
+**Requests.** Any method, to either:
+
+- `Host: SLUG.PREVIEW_DOMAIN`, any path, on a daemon's API listener or local socket, or a
+  router's API listener;
+- `/apis/basera.dev/v1alpha1/agents/AGENT/ports/PORT/proxy` followed by the server's path.
+
+**Journal.** `basera events AGENT` shows `port_exposed` and `port_revoked` for each change of
+`spec.ports`, and `port_opened` and `port_closed` for each connection (these follow
+`agents.journal_sync`).

@@ -233,6 +233,25 @@ metadata: {name: default}
 spec: {maxAgents: 100, maxRunning: 20}
 ```
 
+### Shared ports
+
+`basera ports AGENT expose PORT` makes a server inside an agent reachable from outside (see
+[the guide](GUIDE.md#share-a-port-from-an-agent)). By path it works
+everywhere: `/apis/basera.dev/v1alpha1/agents/AGENT/ports/PORT/proxy/`. For URLs like
+`https://docs.preview.example.com`, give the daemon a domain and point a wildcard at it:
+
+```toml
+[preview]
+domain = "preview.example.com"
+```
+
+- **DNS:** a wildcard record, `*.preview.example.com`, to the daemon (or the load balancer in
+  front of it).
+- **TLS:** a wildcard certificate for `*.preview.example.com` as `api.tls_cert`/`tls_key`, or
+  terminate TLS at a proxy or Ingress in front; the daemon routes by the `Host` header either way.
+- **Auth:** a slug takes the same bearer tokens as the API, of the agent's tenant; `--public`
+  ports take none.
+
 ## Container image
 
 ```sh
@@ -442,6 +461,15 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   `gateway.port` for agents of `gateway.tenant`, named in `gateway.agentHeader`, with the same
   routing and waking as API calls; that tenant needs a pool and the AgentClasses its agents
   use. Like a daemon's gateway listener it checks no credentials.
+
+- **Shared ports** (`preview.domain`). Routers serve shared ports at `<slug>.<domain>` on the
+  API port, waking agents and following them across chunks; slugs are
+  unique across the cluster. Point a wildcard DNS record for `*.<domain>` at the API Service, or
+  set `preview.ingress.enabled` for an Ingress with host `*.<domain>` (`className`,
+  `annotations`, and `tlsSecretName` for a wildcard certificate). A single-node install serves
+  them the same way. Route-feed lines list each running agent's ports with the chunk path to send
+  them to, so an edge can route slug hosts directly; it must then authenticate non-public ports
+  itself.
 
 - **Plugins** (`cluster.plugins`, a TOML file). `[placement] strategy` is `pack` (fill chunks
   one at a time) or `spread`; unset, scaled pools pack and others spread. Agents and classes can set

@@ -452,6 +452,36 @@ flowchart LR
     unchecked.
 - **Raw traffic stays in.** UDP, raw sockets and DNS have no way out of the namespace.
 
+## 9b. Preview ports
+
+```mermaid
+flowchart LR
+    C["caller<br/>Host: docs.preview.example.com"]:::cp --> R{"router or daemon<br/>slug → tenant, agent, port"}:::cp
+    R -->|"unknown · unexposed"| N404["404"]:::store
+    R -->|"wake if suspended"| CH["chunk proxy<br/>.../ports/8000/proxy/..."]:::cp
+    CH -->|"Connect{id, port}<br/>control socket"| P1["pid 1"]:::dp
+    P1 -->|"fork: connect 127.0.0.1:8000"| S(("agent's server")):::star
+    P1 -->|"dial back /run/basera/ports.sock<br/>{id}, then bytes"| CH
+    CH -.-> J[("journal<br/>port_opened · port_closed")]:::store
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **The network stays closed.** Nothing listens outside the sandbox and the sandbox gets no
+  route in. Each request asks pid 1 for one connection; its child connects to the port inside
+  and hands the daemon the stream over the agent's ports socket (Light: bind-mounted next to the
+  egress socket; gVisor: a host UDS in the run directory). The socket is recreated on every start
+  and restore, so a moved or restored agent is reachable again at once (ADR-048).
+- **Slugs in the store.** `spec.ports` holds the ports; SQLite and Postgres index them by slug in
+  the agent's own write, so a slug names one port per daemon or cluster.
+- **One path for every caller.** Slug hosts and the API's `.../ports/{port}/proxy/...` end in
+  one proxy: HTTP/1.1, bodies and WebSocket upgrades
+  streamed, Basera credentials and `X-Basera-*` headers removed, and the connection counted as
+  activity so the agent isn't parked under it.
+
 ## 10. Journal and store
 
 ```mermaid

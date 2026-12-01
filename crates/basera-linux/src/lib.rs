@@ -4,6 +4,8 @@
 #[cfg(target_os = "linux")]
 pub mod gvisor;
 #[cfg(target_os = "linux")]
+pub mod ingress;
+#[cfg(target_os = "linux")]
 pub mod light;
 #[cfg(target_os = "linux")]
 pub mod probe;

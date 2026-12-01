@@ -26,6 +26,9 @@ pub enum PlatformError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Driver(String),
+    /// Nothing accepted the connection: no program listens on the agent's port.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// The agent a call acts on. `uid` separates an agent from a deleted one that had the same name.
@@ -182,6 +185,10 @@ pub struct SandboxSpec {
     /// Host path of this agent's egress gateway socket, mounted into the sandbox.
     #[serde(default)]
     pub egress_socket: Option<PathBuf>,
+    /// Host path for this agent's ports socket, through which the daemon reaches its local
+    /// ports. Runtimes that keep their own per-agent directory may place it there instead.
+    #[serde(default)]
+    pub ports_socket: Option<PathBuf>,
     /// An unpacked OCI image to use as the root filesystem instead of the host's.
     #[serde(default)]
     pub image: Option<SandboxImage>,
@@ -223,6 +230,9 @@ pub struct RuntimeCapabilities {
     /// Can run a program on a terminal (`pty`).
     #[serde(default)]
     pub pty: bool,
+    /// Can reach a port the agent listens on from outside (`connect_port`).
+    #[serde(default)]
+    pub ports: bool,
     pub checkpoint: Checkpoint,
     /// Why the runtime cannot run on this host, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,6 +252,10 @@ pub struct FsPolicyCapabilities {
     pub landlock_abi: Option<u32>,
     pub stacked_layers: bool,
 }
+
+/// A byte stream to a port inside a sandbox.
+pub trait PortStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> PortStream for T {}
 
 /// Runs sandboxes for one tier. A worker is created already running; `stop` ends every
 /// process in it and leaves the agent's workspace alone.
@@ -282,6 +296,20 @@ pub trait Isolator: Send + Sync {
             what: "terminals",
             platform: "this runtime",
             hint: "use exec or process_start",
+        })
+    }
+    /// A connection to 127.0.0.1:`port` inside the sandbox, as a host stream. Fails with
+    /// [`PlatformError::Refused`] when nothing listens there. Only called when
+    /// `capabilities().ports`.
+    async fn connect_port(
+        &self,
+        _worker: &WorkerId,
+        _port: u16,
+    ) -> Result<Box<dyn PortStream>, PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "ports",
+            platform: "this runtime",
+            hint: "run the server elsewhere, or call it from inside with exec",
         })
     }
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError>;

@@ -39,6 +39,10 @@ pub struct SandboxInit {
     pub control: PathBuf,
     /// Start the egress relay (see [`EGRESS_SOCKET`]).
     pub egress: bool,
+    /// The daemon's per-agent ports socket, as seen inside the sandbox: each [`ToInit::Connect`]
+    /// dials it back with the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<PathBuf>,
     /// The user and group commands run as. Pid 1 stays root inside the sandbox; commands never
     /// are, so the read-only host files root alone can read (`/etc/shadow`) stay unreadable.
     #[serde(default)]
@@ -94,6 +98,18 @@ pub enum ToInit {
     Input { id: u64, data: String },
     /// Framed mode: close a command's stdin.
     CloseInput { id: u64 },
+    /// Connect to 127.0.0.1:`port` inside the sandbox and hand the connection to the daemon:
+    /// a child dials the ports socket, sends an [`IngressHello`] line, then relays bytes.
+    Connect { id: u64, port: u16 },
+}
+
+/// The first line a [`ToInit::Connect`] child writes on the ports socket: which request it
+/// answers and, if the port could not be reached, why. Nothing follows an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngressHello {
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +197,14 @@ pub struct InitSpec {
     /// [`EGRESS_SOCKET`] and a relay listens on 127.0.0.1:[`EGRESS_PROXY_PORT`].
     #[serde(default)]
     pub egress_socket: Option<PathBuf>,
+    /// The daemon's ports socket for this agent. When set, it is mounted at [`PORTS_SOCKET`]
+    /// and [`ToInit::Connect`] reaches the agent's local ports through it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports_socket: Option<PathBuf>,
 }
+
+/// Where the ports socket appears inside a Light sandbox.
+pub const PORTS_SOCKET: &str = "/run/basera/ports.sock";
 
 /// Where the gateway socket appears inside the sandbox.
 pub const EGRESS_SOCKET: &str = "/run/basera/egress.sock";

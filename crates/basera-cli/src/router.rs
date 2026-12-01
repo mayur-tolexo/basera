@@ -173,6 +173,7 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
                 .map(read)
                 .transpose()?,
             capacity_wait: Duration::from_secs(a.capacity_wait),
+            preview_domain: a.preview_domain.clone().filter(|d| !d.is_empty()),
         },
     )
     .await?;

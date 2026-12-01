@@ -403,11 +403,13 @@ impl Router {
         uid: &str,
         epoch: i64,
         chunk: Option<&str>,
+        spec: &Value,
     ) -> Option<Value> {
         let c = self.chunk(chunk?)?;
         Some(json!({
             "tenant": tenant, "name": name, "uid": uid, "epoch": epoch,
             "pool": c.pool, "endpoint": c.endpoint,
+            "ports": crate::ports::route_ports(name, spec),
             "headers": {
                 basera_core::cluster::SECRET: basera_core::cluster::edge_secret(&self.secret_for(&c.pool)),
                 basera_core::cluster::TENANT: tenant,
@@ -458,7 +460,14 @@ pub async fn routes(
                 let routes: Vec<Value> = rows
                     .iter()
                     .filter_map(|a| {
-                        r.route_line(&a.tenant, &a.name, &a.uid, a.epoch, a.chunk_id.as_deref())
+                        r.route_line(
+                            &a.tenant,
+                            &a.name,
+                            &a.uid,
+                            a.epoch,
+                            a.chunk_id.as_deref(),
+                            &a.spec,
+                        )
                     })
                     .collect();
                 if tx
@@ -481,12 +490,34 @@ pub async fn routes(
                     Err(_) => break,
                 };
                 let mut moved = false;
+                let mut failed = false;
                 for e in evs.iter().filter(|e| e.id <= frontier) {
+                    // A `ports` event of a running agent is an upsert too; the ports are read
+                    // now, so a later change at worst arrives early.
+                    let up = e.kind == "running"
+                        || (e.kind == "ports" && e.phase.as_deref() == Some("Running"));
+                    let spec = match up {
+                        true => match r.store().agent(&e.tenant, &e.name).await {
+                            Ok(row) => row.map(|a| a.spec).unwrap_or_default(),
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        },
+                        false => Value::Null,
+                    };
                     let line = match (
-                        e.kind.as_str(),
-                        r.route_line(&e.tenant, &e.name, &e.uid, e.epoch, e.chunk.as_deref()),
+                        up,
+                        r.route_line(
+                            &e.tenant,
+                            &e.name,
+                            &e.uid,
+                            e.epoch,
+                            e.chunk.as_deref(),
+                            &spec,
+                        ),
                     ) {
-                        ("running", Some(mut route)) => {
+                        (true, Some(mut route)) => {
                             route["type"] = json!("upsert");
                             route["version"] = json!(e.id);
                             route
@@ -500,6 +531,10 @@ pub async fn routes(
                     }
                     after = e.id;
                     moved = true;
+                }
+                // The store failed mid-batch: resume from the last line sent, never skip.
+                if failed {
+                    break;
                 }
                 if !moved {
                     after = frontier;

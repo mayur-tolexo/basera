@@ -180,6 +180,11 @@ impl FramedControl {
         self.send(&ToInit::Input { id, data }).await
     }
 
+    /// Asks the zygote to connect to `port` inside the sandbox and dial the ports socket back.
+    pub async fn connect(&self, id: u64, port: u16) -> io::Result<()> {
+        self.send(&ToInit::Connect { id, port }).await
+    }
+
     pub async fn signal(&self, id: u64, signal: i32) {
         let _ = self.send(&ToInit::Signal { id, signal }).await;
     }

@@ -55,6 +55,7 @@ struct Agent {
     rt: Arc<LightRuntime>,
     id: WorkerId,
     workspace: tempfile::TempDir,
+    _run: tempfile::TempDir,
 }
 
 impl Agent {
@@ -84,11 +85,13 @@ impl Agent {
             name: AgentName::new(name).unwrap(),
             uid: format!("{name}-{}", std::process::id()),
         };
+        let run = tempfile::tempdir().unwrap();
         let spec = SandboxSpec {
             layers,
             resources: Default::default(),
             min_landlock_abi: min_abi,
             egress_socket: None,
+            ports_socket: Some(run.path().join("ports.sock")),
             image: None,
         };
         let id = rt
@@ -99,6 +102,7 @@ impl Agent {
             rt: rt.clone(),
             id,
             workspace,
+            _run: run,
         }
     }
 
@@ -154,8 +158,13 @@ async fn host_paths_are_absent_inside() {
     let a = Agent::start(&rt, "hidden", None, None, None).await;
     // The workspace's host path, /home and the daemon's usual paths do not exist inside.
     let host_ws = a.workspace.path().display().to_string();
-    let out = a.sh(&format!("for p in {host_ws} /home /run/basera /var/lib/basera /root; do test -e $p && echo VISIBLE:$p; done; true")).await;
+    let out = a.sh(&format!("for p in {host_ws} /home /var/lib/basera /root; do test -e $p && echo VISIBLE:$p; done; true")).await;
     assert_eq!(out.stdout, "", "{out:?}");
+    // /run/basera holds the agent's own ports socket, never the daemon's.
+    let run = a
+        .sh("test -S /run/basera/ports.sock && echo ports; test -e /run/basera/basera.sock && echo daemon; true")
+        .await;
+    assert_eq!(run.stdout, "ports\n", "{run:?}");
     assert_eq!(a.sh("hostname").await.stdout.trim(), "hidden");
     a.stop().await;
 }
@@ -644,5 +653,60 @@ async fn a_terminal_for_a_missing_program_is_refused_up_front() {
         matches!(err, basera_platform::PlatformError::NotFound(_)),
         "{err:?}"
     );
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn a_server_inside_is_reached_through_its_port_and_a_closed_port_is_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "ports", None, None, None).await;
+    std::fs::write(a.workspace.path().join("index.html"), "from inside").unwrap();
+    let out = a
+        .sh("cd /workspace && (python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &)")
+        .await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let body = loop {
+        match rt.connect_port(&a.id, 8000).await {
+            Ok(mut s) => {
+                s.write_all(b"GET /index.html HTTP/1.0\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut got = String::new();
+                s.read_to_string(&mut got).await.unwrap();
+                break got;
+            }
+            Err(basera_platform::PlatformError::Refused(_)) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("connect_port: {e}"),
+        }
+    };
+    assert!(body.starts_with("HTTP/1.0 200"), "{body}");
+    assert!(body.ends_with("from inside"), "{body}");
+    let mut took = vec![];
+    for _ in 0..20 {
+        let t = Instant::now();
+        let mut s = rt.connect_port(&a.id, 8000).await.unwrap();
+        s.write_all(b"GET /index.html HTTP/1.0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut got = String::new();
+        s.read_to_string(&mut got).await.unwrap();
+        took.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    took.sort_by(f64::total_cmp);
+    eprintln!(
+        "MEASURE light port_get_p50_ms={:.2} p90_ms={:.2}",
+        took[10], took[18]
+    );
+    let t = Instant::now();
+    let err = rt.connect_port(&a.id, 9).await.err().expect("refused");
+    assert!(
+        matches!(err, basera_platform::PlatformError::Refused(_)),
+        "{err}"
+    );
+    eprintln!("refusal took {:?}", t.elapsed());
     a.stop().await;
 }

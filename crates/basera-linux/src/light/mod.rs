@@ -69,6 +69,8 @@ struct Worker {
     init_pid: i32,
     init: tokio::sync::Mutex<Option<Child>>,
     control: Arc<Control>,
+    /// Gone with the worker, which removes its socket.
+    ingress: Option<Arc<crate::ingress::Ingress>>,
     cgroup: Option<PathBuf>,
     kernels: tokio::sync::Mutex<HashMap<String, Kernel>>,
 }
@@ -269,6 +271,7 @@ impl Isolator for LightRuntime {
             freeze: true,
             images: false,
             pty: true,
+            ports: true,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: self.unavailable.clone(),
         }
@@ -314,6 +317,15 @@ impl Isolator for LightRuntime {
                 }
             }
         }
+        // Bound before pid 1 starts: it bind-mounts the socket into the sandbox. An agent whose
+        // socket can't be bound (a path too long for a socket) still runs, without ports.
+        let ingress = spec.ports_socket.as_deref().and_then(|path| {
+            crate::ingress::Ingress::bind(path)
+                .inspect_err(
+                    |e| tracing::warn!(path = %path.display(), error = %e, "no ports socket"),
+                )
+                .ok()
+        });
         let req = Request {
             version: wire::VERSION,
             mode: Mode::Init(InitSpec {
@@ -324,6 +336,7 @@ impl Isolator for LightRuntime {
                 layers,
                 min_landlock_abi: spec.min_landlock_abi,
                 egress_socket: spec.egress_socket.clone(),
+                ports_socket: ingress.as_ref().map(|i| i.path().to_path_buf()),
             }),
         };
         let (ours, theirs) = basera_policy::fdpass::pair()?;
@@ -367,6 +380,7 @@ impl Isolator for LightRuntime {
             init_pid,
             init: tokio::sync::Mutex::new(Some(child)),
             control,
+            ingress,
             cgroup,
             kernels: tokio::sync::Mutex::new(HashMap::new()),
         });
@@ -572,6 +586,23 @@ impl Isolator for LightRuntime {
                 })
             }
         }
+    }
+
+    async fn connect_port(
+        &self,
+        worker: &WorkerId,
+        port: u16,
+    ) -> Result<Box<dyn basera_platform::PortStream>, PlatformError> {
+        let w = self.worker(worker)?;
+        let ingress = w
+            .ingress
+            .clone()
+            .ok_or_else(|| driver("this agent was started without a ports socket"))?;
+        let control = w.control.clone();
+        let stream = ingress
+            .connect(port, |id| async move { control.connect(id, port).await })
+            .await?;
+        Ok(Box::new(stream))
     }
 
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError> {

@@ -53,6 +53,9 @@ containers:
       {{- if .Values.images.credentialsSecretName }}
       - {name: BASERA_IMAGES__CREDENTIALS_FILE, value: /etc/basera/registries/config.json}
       {{- end }}
+      {{- if and .Values.preview.domain (not $chunk) }}
+      - {name: BASERA_PREVIEW__DOMAIN, value: {{ .Values.preview.domain | quote }}}
+      {{- end }}
       {{- with .Values.tracing.otlpEndpoint }}
       - {name: BASERA_TRACING__OTLP_ENDPOINT, value: {{ . | quote }}}
       {{- end }}

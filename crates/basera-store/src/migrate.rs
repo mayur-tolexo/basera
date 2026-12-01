@@ -6,6 +6,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_events_tenant_index.sql"),
     include_str!("../migrations/0003_tokens.sql"),
+    include_str!("../migrations/0004_ports.sql"),
 ];
 
 pub const LATEST_SCHEMA: i64 = MIGRATIONS.len() as i64;

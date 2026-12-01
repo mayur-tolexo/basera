@@ -266,6 +266,7 @@ fn build_root(spec: &InitSpec) -> Result<()> {
     }
     let workspace = open_path(&spec.workspace)?;
     let egress = spec.egress_socket.as_deref().map(open_path).transpose()?;
+    let ports = spec.ports_socket.as_deref().map(open_path).transpose()?;
     let fd_path = |f: &File| {
         use std::os::fd::AsRawFd;
         PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd()))
@@ -351,6 +352,15 @@ fn build_root(spec: &InitSpec) -> Result<()> {
         mount(Some(&fd_path(sock)), &dst, None, libc::MS_BIND, None)?;
     }
     drop(egress);
+    if let Some(sock) = &ports {
+        let dst = root.join(wire::PORTS_SOCKET.trim_start_matches('/'));
+        if let Some(parent) = dst.parent() {
+            mk(parent)?;
+        }
+        File::create(&dst).map_err(|e| fail("create", e))?;
+        mount(Some(&fd_path(sock)), &dst, None, libc::MS_BIND, None)?;
+    }
+    drop(ports);
     drop(sources);
 
     let old = root.join(".old-root");
@@ -460,7 +470,7 @@ fn init(spec: InitSpec) -> Result<()> {
                 }
                 let _ = w.write_all(b"K");
                 drop(w);
-                serve(prepared)
+                serve(prepared, spec.ports_socket.is_some())
             }
             Err(f) => {
                 let _ = w.write_all(format!("E{}: {}", f.stage, f.message).as_bytes());
@@ -524,18 +534,66 @@ fn relay(client: std::net::TcpStream) {
     let Ok(upstream) = std::os::unix::net::UnixStream::connect(wire::EGRESS_SOCKET) else {
         return;
     };
-    let (Ok(mut c_read), Ok(mut u_write)) = (client.try_clone(), upstream.try_clone()) else {
+    splice(client, upstream);
+}
+
+/// Copies both ways until each side has sent all it will, passing on half-closes.
+fn splice(tcp: std::net::TcpStream, unix: std::os::unix::net::UnixStream) {
+    let (Ok(mut t_read), Ok(mut u_write)) = (tcp.try_clone(), unix.try_clone()) else {
         return;
     };
-    let mut c_write = client;
-    let mut u_read = upstream;
+    let mut t_write = tcp;
+    let mut u_read = unix;
     let up = std::thread::spawn(move || {
-        let _ = std::io::copy(&mut c_read, &mut u_write);
+        let _ = std::io::copy(&mut t_read, &mut u_write);
         let _ = u_write.shutdown(std::net::Shutdown::Write);
     });
-    let _ = std::io::copy(&mut u_read, &mut c_write);
-    let _ = c_write.shutdown(std::net::Shutdown::Write);
+    let _ = std::io::copy(&mut u_read, &mut t_write);
+    let _ = t_write.shutdown(std::net::Shutdown::Write);
     let _ = up.join();
+}
+
+/// How long a [`start_ingress`] child tries to reach the agent's port.
+const INGRESS_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Reaches 127.0.0.1:`port` inside the sandbox for the daemon: a forked child connects, dials
+/// the ports socket, says which request it answers ([`wire::IngressHello`]) and relays bytes.
+/// Forking keeps pid 1 single-threaded; the child dies with it.
+pub(crate) fn start_ingress(id: u64, port: u16, socket: &Path) {
+    // SAFETY: called from pid 1, which is single-threaded; the child becomes the relay.
+    let pid = unsafe { libc::fork() };
+    if pid != 0 {
+        return;
+    }
+    // pid 1's descriptors (control socket, signalfd, commands' pipes) must not live on in a
+    // relay: a held stdin pipe would keep a command from ever seeing end of input.
+    // SAFETY: closing inherited descriptors in the child; it opens what it needs afterwards.
+    unsafe {
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
+            for fd in 3..4096 {
+                libc::close(fd);
+            }
+        }
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+    }
+    let target = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let tcp = std::net::TcpStream::connect_timeout(&target, INGRESS_CONNECT);
+    let Ok(mut daemon) = std::os::unix::net::UnixStream::connect(socket) else {
+        std::process::exit(0)
+    };
+    let hello = wire::IngressHello {
+        id,
+        error: tcp.as_ref().err().map(|e| e.to_string()),
+    };
+    let mut line = serde_json::to_vec(&hello).unwrap_or_default();
+    line.push(b'\n');
+    if daemon.write_all(&line).is_err() {
+        std::process::exit(0)
+    }
+    if let Ok(tcp) = tcp {
+        splice(tcp, daemon);
+    }
+    std::process::exit(0)
 }
 
 /// The policy every command gets, prepared once: the seccomp programs and one Landlock ruleset
@@ -627,7 +685,7 @@ fn send(msg: &FromInit) {
 }
 
 /// pid 1's loop: run commands the daemon asks for, report how they end, reap orphans.
-fn serve(mut prepared: Prepared) -> ! {
+fn serve(mut prepared: Prepared, ports: bool) -> ! {
     // SIGCHLD arrives through a signalfd, so one poll() covers requests and exits.
     // SAFETY: sigset manipulation on a local set; signalfd with valid arguments.
     let sfd = unsafe {
@@ -699,6 +757,11 @@ fn serve(mut prepared: Prepared) -> ! {
             // Framed mode only (gVisor); this mode passes stdio as descriptors, and the daemon
             // resizes a terminal through the master end it holds.
             ToInit::Input { .. } | ToInit::CloseInput { .. } | ToInit::Resize { .. } => {}
+            ToInit::Connect { id, port } => {
+                if ports {
+                    start_ingress(id, port, Path::new(wire::PORTS_SOCKET));
+                }
+            }
             ToInit::Freeze { frozen } => {
                 // kill(-1) from pid 1 reaches every process in the namespace except pid 1.
                 // SAFETY: plain kill.

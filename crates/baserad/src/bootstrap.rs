@@ -38,6 +38,7 @@ impl Isolator for Unavailable {
             freeze: false,
             images: false,
             pty: false,
+            ports: false,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: Some(self.0.clone()),
         }

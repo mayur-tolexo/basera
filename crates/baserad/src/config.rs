@@ -35,6 +35,17 @@ pub struct Config {
     pub snapshots: SnapshotsSection,
     #[serde(default)]
     pub janitor: JanitorSection,
+    #[serde(default)]
+    pub preview: PreviewSection,
+}
+
+/// Exposed ports by host name: `<slug>.<domain>` reaches the port with that slug. Point a
+/// wildcard DNS record (and certificate) for `*.<domain>` at the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewSection {
+    #[serde(default)]
+    pub domain: Option<String>,
 }
 
 /// The network API: every request needs a bearer token (`basera token create`). Off unless

@@ -44,6 +44,7 @@ impl Isolator for StubIsolator {
             freeze: false,
             images: false,
             pty: false,
+            ports: false,
             checkpoint: Checkpoint::None,
             unavailable: Some(planned("sandboxes").into()),
         }

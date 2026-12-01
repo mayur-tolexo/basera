@@ -9,6 +9,7 @@ pub mod gateway;
 pub mod place;
 pub mod plugins;
 pub mod pools;
+pub mod ports;
 pub mod scale;
 pub mod shared;
 pub mod state;

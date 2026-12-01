@@ -47,6 +47,7 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 | `basera resume AGENT` | Set it running and wait until it answers; prints how long that took |
 | `basera rm AGENT...` | Delete agents and their workspaces |
 | `basera events NAME [--resource KIND] [--since N] [-f]` | An object's journal: every tool call, file write, process and denial |
+| `basera ports AGENT [ls \| expose PORT [--slug S] [--public] \| rm PORT]` | Share a server the agent runs: list, add or remove entries of `spec.ports`; `expose` prints `https://<slug>.<preview domain>` ([guide](GUIDE.md#share-a-port-from-an-agent)) |
 
 **Any resource**
 
@@ -66,7 +67,7 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 | `basera snapshots restore [--all \| AGENT...] [--dry-run]` | Recreate agents from `[snapshots]` after losing `basera.db`, as Suspended; never overwrites (admins) |
 | `basera metrics [FILTER]` | The daemon's Prometheus metrics |
 | `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, throughput and density |
-| `basera router --store-dsn-file F --cluster-secret-file F [--pool ...] [--capacity-wait S]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)); `--capacity-wait` (20 s, 0 off) is how long a placement with no room waits for a growing pool |
+| `basera router --store-dsn-file F --cluster-secret-file F [--pool ...] [--capacity-wait S] [--preview-domain D]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)); `--capacity-wait` (20 s, 0 off) is how long a placement with no room waits for a growing pool; `--preview-domain` serves shared ports at `<slug>.D` |
 | `basera pool-secret POOL --cluster-secret-file F` | Print a pool's secret for its chunks |
 
 ## Configuration
@@ -123,6 +124,9 @@ registries = ["docker.io", "ghcr.io", "quay.io", "registry.k8s.io", "public.ecr.
 # listen = "0.0.0.0:44772"
 tenant = "gateway"            # the tenant gateway agents live in
 agent_header = "x-sandbox-id" # the header naming the agent
+
+[preview]                     # shared ports by host name (ADR-048)
+# domain = "preview.example.com"   # <slug>.<domain> reaches that shared port; point *.<domain> here
 
 [cluster]                     # makes this daemon a chunk of a cluster (RFC-0004)
 # router = "http://basera-router:7878"

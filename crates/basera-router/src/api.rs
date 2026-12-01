@@ -11,7 +11,7 @@ use axum::{Extension, Json};
 use basera_cluster::{AgentRow, Need, NewAgent, Phase, Placed, StoreError};
 use serde_json::{Value, json};
 
-const AGENTS: &str = "/apis/basera.dev/v1alpha1/agents";
+pub(crate) const AGENTS: &str = "/apis/basera.dev/v1alpha1/agents";
 /// Objects are buffered to place and store them; chunks refuse larger ones anyway.
 const MAX_OBJECT: usize = 1 << 20;
 
@@ -64,6 +64,20 @@ pub fn api(r: Router) -> axum::Router {
             get(agent_call).put(agent_call),
         )
         .route(&format!("{AGENTS}/{{name}}/attach"), get(agent_call))
+        .route(&format!("{AGENTS}/{{name}}/ports"), get(crate::ports::list))
+        .route(
+            &format!("{AGENTS}/{{name}}/ports/{{port}}/proxy"),
+            axum::routing::any(agent_call),
+        )
+        // A wildcard never matches an empty rest, so `proxy/` is a route of its own.
+        .route(
+            &format!("{AGENTS}/{{name}}/ports/{{port}}/proxy/"),
+            axum::routing::any(agent_call),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/ports/{{port}}/proxy/{{*rest}}"),
+            axum::routing::any(agent_call),
+        )
         .route(
             &format!("{AGENTS}/{{name}}/tools/{{tool}}"),
             post(agent_call),
@@ -133,7 +147,11 @@ pub fn api(r: Router) -> axum::Router {
         )
         .route("/healthz", get(|| async { "ok" }))
         .layer(axum::extract::DefaultBodyLimit::disable())
-        .with_state(r)
+        .with_state(r.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            crate::ports::Hosts { r },
+            crate::ports::by_host,
+        ))
 }
 
 async fn authenticate(
@@ -255,6 +273,9 @@ async fn put_agent(
         {
             return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e);
         }
+    }
+    if let Some(resp) = crate::ports::normalize(&p.tenant, &name, &mut v["spec"]) {
+        return resp;
     }
     let class = match class_of(&r, &p.tenant, &v).await {
         Ok(c) => c,
@@ -448,6 +469,10 @@ async fn update(
         }
         Err(e) => return store_error(e),
     };
+    // The chunk can't see other agents' slugs, so a taken one is refused before it hears of it.
+    if let Some(resp) = crate::ports::claimed_elsewhere(r, &p.tenant, name, &v["spec"]).await {
+        return resp;
+    }
     let to = phase_after(v);
     let resuming = row.phase == Phase::Suspended && to != Phase::Suspended;
     // Asleep it holds no room, so its new size is recorded before any is taken again.
@@ -614,6 +639,10 @@ async fn update(
         .update_spec(&p.tenant, name, &v["spec"], need)
         .await
     {
+        // Another agent took a slug since the check above: the caller must hear of it.
+        if let StoreError::Conflict(m) = e {
+            return error(StatusCode::CONFLICT, "conflict", m);
+        }
         tracing::warn!(error = %e, "could not record the agent's spec");
     }
     r.forget(&p.tenant, name);
@@ -763,6 +792,12 @@ async fn live_route(r: &Router, p: &Principal, name: &str) -> Result<AgentRoute,
     }
 }
 
+/// Whether a path is safe to forward: the HTTP client resolves `..` before sending, which would
+/// turn a port's path into another agent route.
+pub(crate) fn proxy_path_ok(path: &str) -> bool {
+    !basera_api::ports::climbs(path)
+}
+
 /// Agent calls that only need the agent's chunk: tools, reads, events, status.
 /// A lowercase name of letters, digits and hyphens, as agent names are: safe as a path segment.
 pub(crate) fn plain_name(n: &str) -> bool {
@@ -790,7 +825,18 @@ pub(crate) async fn agent_call(
         .iter()
         .find(|(k, _)| k == "tool")
         .map(|(_, v)| v.as_str());
-    if !plain_name(&name) || tool.is_some_and(|t| !basera_core::gateway::valid_tool(t)) {
+    let port_ok = params
+        .iter()
+        .all(|(k, v)| k != "port" || v.parse::<u16>().is_ok_and(|p| p > 0));
+    if !proxy_path_ok(req.uri().path()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "the path may not climb with `..`",
+        );
+    }
+    if !plain_name(&name) || tool.is_some_and(|t| !basera_core::gateway::valid_tool(t)) || !port_ok
+    {
         return error(
             StatusCode::BAD_REQUEST,
             "invalid_name",
