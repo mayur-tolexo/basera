@@ -307,6 +307,35 @@ async fn lifecycle(
         v,
     ));
 
+    // As it is now: Basera snapshots the running source itself, then forks from that.
+    let mut v = vec![];
+    for i in 0..rounds {
+        let fork = format!("bench-fork-now-{i}");
+        let body = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": fork},
+            "spec": {"class": CLASS, "from": {"agent": src}}});
+        let t = Instant::now();
+        c.json(Method::PUT, &format!("{AGENTS}/{fork}"), Some(&body))
+            .await?;
+        let out = call(
+            c,
+            &fork,
+            "exec",
+            &json!({"program": "cat", "args": ["state.txt"]}),
+        )
+        .await?;
+        v.push(ms(t.elapsed()));
+        if out["stdout"] != "v1" {
+            bail!("the fork does not have the source's files: {out}");
+        }
+        delete(c, &fork).await;
+        exec_true(c, src).await?;
+    }
+    latency.push(stat(
+        "fork_running",
+        "new agent from a running one as it is now + first exec (memory too on gvisor)",
+        v,
+    ));
+
     let mut v = vec![];
     for i in 0..=rounds {
         let t = Instant::now();

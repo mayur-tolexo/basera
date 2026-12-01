@@ -115,8 +115,12 @@ Nothing it does reaches the agent it came from.
 ```sh
 basera fork demo demo-try --snapshot before-upgrade
 # agent/demo-try forked from demo/before-upgrade in 14 ms
-basera fork demo demo-now              # from demo as it is now
+basera fork demo demo-now              # from demo as it is now, running or not
 ```
+
+Forking a running agent needs no snapshot of your own. On gVisor the fork gets its memory and
+running processes too (a Python variable, a dev server); the source pauses only for the
+checkpoint and runs on. On Light the source is frozen while its files are copied.
 
 `basera fork` copies the source's spec (class, policy, resources, image, ports) and adds `from`.
 Slugs are unique, so the fork's ports get their own instead of the source's. Through the API,

@@ -38,6 +38,7 @@ limits.
 | `snapshot` | Named snapshot of a running agent, until it answers again (needs `[snapshots]`) | | | 3.36 | 4.62 |
 | `rollback` | Roll a running agent back to a snapshot, first command | | | 7.53 | 16.05 |
 | `fork` | New agent from a snapshot, first command | | | 7.64 | 8.68 |
+| `fork_running` | New agent from a running one as it is now (Basera snapshots it first), first command | | | 11.79 | 17.84 |
 | `snapshot_delete` | Delete a named snapshot | | | 1.05 | 1.92 |
 
 `snapshot`, `rollback` and `fork` run when the daemon has a snapshot store (here a local one);
