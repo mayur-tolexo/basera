@@ -1530,16 +1530,15 @@ impl AgentManager {
             .unwrap_or(1)
             .max(if wants_ports { 4 } else { 1 });
         let resources = limits(class.resources.as_ref(), spec.resources.as_ref())?;
-        // A node full of warm slots gives one up for an agent that can't claim it.
-        let reservation = match self.reserve(uid, &resources) {
-            Err(e)
-                if may_evict
-                    && e.0 == StatusCode::INSUFFICIENT_STORAGE
-                    && self.evict_warm().await =>
-            {
-                self.reserve(uid, &resources)?
+        // A node full of warm slots gives up as many as an agent that can't claim one needs.
+        let reservation = loop {
+            match self.reserve(uid, &resources) {
+                Err(e)
+                    if may_evict
+                        && e.0 == StatusCode::INSUFFICIENT_STORAGE
+                        && self.evict_warm().await => {}
+                r => break r?,
             }
-            r => r?,
         };
         let idle = spec
             .idle_timeout

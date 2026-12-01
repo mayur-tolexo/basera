@@ -4975,3 +4975,37 @@ async fn a_slot_whose_sandbox_died_is_not_handed_out() {
         "the agent booted its own sandbox instead of a dead slot"
     );
 }
+
+#[tokio::test]
+async fn a_full_node_gives_up_as_many_warm_slots_as_an_agent_needs() {
+    // 1 GiB, of which six idle slots hold 768 MiB: an agent of its own size needs two of them.
+    let cap = crate::agents::Capacity {
+        cpu_millis: 4000,
+        memory_bytes: 1 << 30,
+        cpu_overcommit: 1.0,
+        default_cpu_millis: 100,
+        default_memory_bytes: 128 << 20,
+    };
+    let e = env_full(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        Some(cap),
+    )
+    .await;
+    warm_class(&e, "warm", 6).await;
+    until("six slots", || warm_slots(&e).len() == 6).await;
+    agent(
+        &e,
+        "big",
+        json!({"class": "warm", "state": "Running", "resources": {"memory": "512Mi"}}),
+    )
+    .await;
+    wait_phase(&e, "big", "Running").await;
+    assert!(e.fake.created.lock().unwrap().contains(&"big".to_string()));
+    assert!(
+        e.fake.stopped.lock().unwrap().len() >= 2,
+        "two slots made room"
+    );
+}
