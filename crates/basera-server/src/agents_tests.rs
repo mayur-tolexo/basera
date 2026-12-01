@@ -4952,3 +4952,26 @@ async fn suspending_an_agent_before_it_started_frees_its_slot() {
     .await;
     until("the pool refilled", || warm_slots(&e).len() == 2).await;
 }
+
+#[tokio::test]
+async fn a_slot_whose_sandbox_died_is_not_handed_out() {
+    let e = env().await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    let slot_uid = e
+        .fake
+        .deaths
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .cloned()
+        .unwrap();
+    e.fake.kill(&slot_uid, false);
+    agent(&e, "d", json!({"class": "warm", "state": "Running"})).await;
+    wait_phase(&e, "d", "Running").await;
+    assert!(
+        e.fake.created.lock().unwrap().contains(&"d".to_string()),
+        "the agent booted its own sandbox instead of a dead slot"
+    );
+}
