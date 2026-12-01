@@ -167,6 +167,46 @@ impl SnapshotStore for LocalStore {
         Some(self)
     }
 
+    async fn list(&self, prefix: &str) -> Result<Option<Vec<SnapshotRef>>, SnapshotError> {
+        let rel = Path::new(prefix.trim_end_matches('/'));
+        if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+            return Err(SnapshotError::Refused(format!("{prefix} leaves the store")));
+        }
+        let (root, start) = (self.root.clone(), self.root.join(rel));
+        let found = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            let mut todo = vec![start];
+            while let Some(dir) = todo.pop() {
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(e) => e,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                for e in entries {
+                    let e = e?;
+                    let path = e.path();
+                    // Never follow a link out of the store.
+                    let kind = e.file_type()?;
+                    if kind.is_dir() {
+                        todo.push(path);
+                    } else if kind.is_file()
+                        && path.extension().is_some_and(|x| x == "tar")
+                        && let Ok(rel) = path.strip_prefix(&root)
+                    {
+                        out.push(SnapshotRef(format!(
+                            "local:{}",
+                            rel.to_string_lossy().replace('\\', "/")
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| SnapshotError::Io(std::io::Error::other(e)))??;
+        Ok(Some(found))
+    }
+
     fn ref_for(&self, key: &SnapshotKey) -> SnapshotRef {
         SnapshotRef(format!("local:{}", key.path()))
     }

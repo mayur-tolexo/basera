@@ -388,3 +388,35 @@ pub async fn token(client: &Client, action: crate::TokenAction) -> Result<()> {
     }
     Ok(())
 }
+
+/// `basera snapshots restore`; exits 1 when something asked for did not come back.
+pub async fn snapshots(client: &Client, action: crate::SnapshotsAction) -> Result<i32> {
+    let crate::SnapshotsAction::Restore {
+        agents,
+        all,
+        dry_run,
+    } = action;
+    let body = serde_json::json!({"all": all, "agents": agents, "dry_run": dry_run});
+    let (_, v) = client
+        .json(Method::POST, "/snapshots/restore", Some(&body))
+        .await?;
+    let verb = if dry_run { "would restore" } else { "restored" };
+    for a in v["restored"].as_array().cloned().unwrap_or_default() {
+        println!("{verb:<14} {}", a.as_str().unwrap_or(""));
+    }
+    for o in v["objects"].as_array().cloned().unwrap_or_default() {
+        println!("{:<14} {}", "recreated", o.as_str().unwrap_or(""));
+    }
+    let skipped = v["skipped"].as_array().cloned().unwrap_or_default();
+    for s in &skipped {
+        println!(
+            "{:<14} {}: {}",
+            "skipped",
+            s["agent"].as_str().unwrap_or(""),
+            s["reason"].as_str().unwrap_or("")
+        );
+    }
+    let restored = v["restored"].as_array().map_or(0, Vec::len);
+    eprintln!("{restored} {verb}, {} skipped", skipped.len());
+    Ok(i32::from(!agents.is_empty() && !skipped.is_empty()))
+}

@@ -100,6 +100,68 @@ impl std::fmt::Debug for ImageStore {
     }
 }
 
+/// The file in an image's directory that records when a sandbox last used it.
+const LAST_USED: &str = "last_used";
+
+/// What an eviction removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Evicted {
+    pub images: usize,
+    pub bytes: u64,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// Bytes of the regular files under `dir`, not following links.
+pub fn tree_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0;
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => todo.push(e.path()),
+                Ok(t) if t.is_file() => total += e.metadata().map(|m| m.len()).unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
+/// Removes `dir` even where an image left directories without write permission.
+pub fn remove_tree(dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        #[cfg(unix)]
+        Err(_) => {
+            use std::os::unix::fs::PermissionsExt;
+            let mut todo = vec![dir.to_path_buf()];
+            while let Some(d) = todo.pop() {
+                if let Ok(m) = std::fs::symlink_metadata(&d)
+                    && m.is_dir()
+                {
+                    let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+                    if let Ok(entries) = std::fs::read_dir(&d) {
+                        todo.extend(entries.flatten().map(|e| e.path()));
+                    }
+                }
+            }
+            std::fs::remove_dir_all(dir)
+        }
+        #[cfg(not(unix))]
+        Err(e) => Err(e),
+    }
+}
+
 const GZIP: &[&str] = &[
     "application/vnd.oci.image.layer.v1.tar+gzip",
     "application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -175,7 +237,92 @@ impl ImageStore {
         let root = self.dir.join(digest.trim().replace(':', "-"));
         let img: Image =
             serde_json::from_slice(&std::fs::read(root.join("image.json")).ok()?).ok()?;
-        img.rootfs.is_dir().then_some(img)
+        if !img.rootfs.is_dir() {
+            return None;
+        }
+        let _ = std::fs::write(root.join(LAST_USED), now_secs().to_string());
+        Some(img)
+    }
+
+    /// The digest `reference` resolved to when this node pulled it.
+    pub fn digest_of(&self, reference: &str) -> Option<String> {
+        std::fs::read_to_string(self.ref_file(reference))
+            .ok()
+            .map(|d| d.trim().to_owned())
+    }
+
+    /// Removes least recently used images until the cache holds at most `max_bytes`, never one
+    /// in `keep` (digests) or used within `grace`, and drops references to what it removed.
+    /// With `dry_run`, reports what it would remove and removes nothing.
+    pub fn evict(
+        &self,
+        max_bytes: u64,
+        keep: &std::collections::HashSet<String>,
+        grace: Duration,
+        dry_run: bool,
+    ) -> std::io::Result<Evicted> {
+        let mut images = Vec::new();
+        let mut total = 0u64;
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Evicted::default()),
+            Err(e) => return Err(e),
+        };
+        for e in entries {
+            let path = e?.path();
+            let Ok(meta) = std::fs::read(path.join("image.json")) else {
+                continue;
+            };
+            let Ok(img) = serde_json::from_slice::<Image>(&meta) else {
+                continue;
+            };
+            let bytes = tree_bytes(&path);
+            total += bytes;
+            let used = std::fs::read_to_string(path.join(LAST_USED))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            images.push((used, bytes, img.digest, path));
+        }
+        images.sort_by_key(|(used, ..)| *used);
+        let fresh = now_secs().saturating_sub(grace.as_secs());
+        let mut out = Evicted::default();
+        let mut gone = std::collections::HashSet::new();
+        for (used, bytes, digest, path) in images {
+            if total <= max_bytes {
+                break;
+            }
+            if keep.contains(&digest) || used > fresh {
+                continue;
+            }
+            if dry_run {
+                total = total.saturating_sub(bytes);
+                out.images += 1;
+                out.bytes += bytes;
+                continue;
+            }
+            // Out of the cache first, so a lookup never finds half a tree.
+            let doomed = self
+                .dir
+                .join(format!(".evict-{}", digest.replace(':', "-")));
+            std::fs::rename(&path, &doomed)?;
+            remove_tree(&doomed)?;
+            total = total.saturating_sub(bytes);
+            out.images += 1;
+            out.bytes += bytes;
+            gone.insert(digest);
+        }
+        if !gone.is_empty()
+            && let Ok(refs) = std::fs::read_dir(self.dir.join("refs"))
+        {
+            for r in refs.flatten() {
+                let target = std::fs::read_to_string(r.path()).unwrap_or_default();
+                if gone.contains(target.trim()) {
+                    let _ = std::fs::remove_file(r.path());
+                }
+            }
+        }
+        Ok(out)
     }
 
     async fn pull(&self, reference: &str, r: &Reference) -> Result<Image, ImageError> {
@@ -585,6 +732,94 @@ fn unpack_layer(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A cached image of `bytes` bytes, last used `ago` before now, named by `reference`.
+    fn cached_image(store: &ImageStore, reference: &str, digest: &str, bytes: usize, ago: u64) {
+        let root = store.dir.join(digest.replace(':', "-"));
+        let rootfs = root.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("usr")).unwrap();
+        std::fs::write(rootfs.join("usr/blob"), vec![0u8; bytes]).unwrap();
+        let img = Image {
+            digest: digest.into(),
+            rootfs,
+            env: vec![],
+        };
+        std::fs::write(root.join("image.json"), serde_json::to_vec(&img).unwrap()).unwrap();
+        std::fs::write(root.join(LAST_USED), (now_secs() - ago).to_string()).unwrap();
+        std::fs::create_dir_all(store.dir.join("refs")).unwrap();
+        std::fs::write(store.ref_file(reference), digest).unwrap();
+    }
+
+    #[test]
+    fn eviction_drops_least_recently_used_images_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path().to_path_buf(), ImagePolicy::default(), false);
+        cached_image(&store, "docker.io/library/old:1", "sha256:aa", 4000, 7200);
+        cached_image(&store, "docker.io/library/kept:1", "sha256:bb", 4000, 9000);
+        cached_image(&store, "docker.io/library/new:1", "sha256:cc", 4000, 3600);
+        // A read-only tree, as layers often leave it, still goes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let usr = dir.path().join("sha256-aa/rootfs/usr");
+            std::fs::set_permissions(&usr, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        assert_eq!(
+            store.digest_of("docker.io/library/kept:1").as_deref(),
+            Some("sha256:bb")
+        );
+        let keep: std::collections::HashSet<String> = ["sha256:bb".to_string()].into();
+        let r = store
+            .evict(9000, &keep, Duration::from_secs(600), false)
+            .unwrap();
+        assert_eq!(r.images, 1);
+        assert!(r.bytes >= 4000);
+        assert!(
+            !dir.path().join("sha256-aa").exists(),
+            "oldest unkept image evicted"
+        );
+        assert!(
+            dir.path().join("sha256-bb").exists(),
+            "a kept image stays, however old"
+        );
+        assert!(
+            dir.path().join("sha256-cc").exists(),
+            "under the cap after one eviction"
+        );
+        assert!(
+            store.digest_of("docker.io/library/old:1").is_none(),
+            "its reference goes too"
+        );
+        assert!(store.cached("docker.io/library/old:1").is_none());
+    }
+
+    #[test]
+    fn eviction_spares_images_used_within_the_grace_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path().to_path_buf(), ImagePolicy::default(), false);
+        cached_image(&store, "docker.io/library/a:1", "sha256:aa", 4000, 30);
+        cached_image(&store, "docker.io/library/b:1", "sha256:bb", 4000, 7200);
+        let r = store
+            .evict(0, &Default::default(), Duration::from_secs(600), false)
+            .unwrap();
+        assert_eq!(r.images, 1);
+        assert!(dir.path().join("sha256-aa").exists(), "used a moment ago");
+        assert!(!dir.path().join("sha256-bb").exists());
+    }
+
+    #[test]
+    fn a_cache_hit_records_its_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path().to_path_buf(), ImagePolicy::default(), false);
+        cached_image(&store, "docker.io/library/a:1", "sha256:aa", 10, 7200);
+        assert!(store.cached("docker.io/library/a:1").is_some());
+        let used: u64 = std::fs::read_to_string(dir.path().join("sha256-aa").join(LAST_USED))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(now_secs() - used < 60);
+    }
 
     enum E<'a> {
         File(&'a str, &'a str),

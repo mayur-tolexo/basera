@@ -628,3 +628,43 @@ variable.
   (default 20 s, 0 off; Helm `cluster.router.capacityWait`) before answering 507. Waiting
   placements share one reread of the chunks per step; no lock is held while waiting, and a
   caller that hangs up ends its wait.
+
+## ADR-044 Snapshots for a single daemon, and a janitor (2026-11-30)
+- **One snapshot object per agent.** With `[snapshots]` set (`local` directory or `s3`), a single
+  daemon packs a suspended agent's workspace, and its gVisor checkpoint when there is one, in the
+  cluster's tar format and writes it to `tenants/<tenant>/<uid>/0-0.tar` in the store. Each
+  suspend overwrites that one object (a local store renames into place, S3 replaces whole
+  objects), so the store only ever holds the latest and there is nothing superseded to delete.
+  The uid in the key means a recreated agent with the same name never sees the old one's files.
+- **Uploads never hold up a call.** They run after the suspend, one per agent at a time; a queued
+  older one is skipped when a newer suspend exists. A pack taken while the agent started again is
+  dropped (its next suspend saves again), because files changing under the packer can tear it.
+  Failures retry with backoff and are journalled (`snapshot_saved`, `snapshot_failed`).
+- **Restore only when the files are gone.** Starting a Suspended agent whose workspace is missing
+  while its record survives (a state directory moved with only `basera.db`, a backup without the
+  workspaces) fetches its snapshot first. No
+  snapshot in the store starts it fresh and journals `snapshot_missing`; a snapshot that exists
+  but can't be read fails the start with 503 rather than run the agent empty and later overwrite
+  the only good copy.
+- **Each snapshot carries its agent's record.** The tar's first part, `basera/manifest.json`,
+  holds the Agent object (uid, spec, labels), its AgentClass and its tenant's `Policy/default` as
+  they were at the suspend. A daemon that lost `basera.db` recreates agents from them with an
+  explicit `basera snapshots restore [--all | AGENT...] [--dry-run]`, never on its own: the
+  operator decides when the store is the truth. Agents come back as Suspended with their uid, so
+  each wakes from its own snapshot on its next call (memory too on gVisor). An agent, class or
+  policy that already exists is never overwritten; restore skips it and says so. Snapshots saved
+  before records were kept are reported and skipped.
+- **Deleting an agent deletes its snapshot.** An upload that finishes after the delete removes its
+  object again; anything left is the janitor's to prune.
+- **The janitor reclaims disk every `interval` (default 10 min).** It removes workspaces,
+  checkpoints, image overlays and egress sockets of agents that no longer exist; checkpoints a
+  running agent no longer needs (restore removes its own, so these are leftovers); and least
+  recently used images beyond `image_cache_max` (default 10 GiB), never one an agent or class
+  names. With `prune_snapshots` it deletes store snapshots whose agent is gone (local and S3
+  stores list theirs; S3 with ListObjectsV2, page by page). Every removal re-reads the agents and checks the live table first, and
+  `grace` (10 min) spares images just used and checkpoints a suspend may be writing. `dry_run`
+  logs and removes nothing.
+- **Not yet:** lifecycle webhooks (`pre-start`, `post-checkpoint`, `pre-restore`). Restore reads a
+  whole snapshot to find its record; a record object of its own would save the download if
+  stores grow large. The Helm chart's single mode keeps the database and workspaces on one
+  volume, so it doesn't offer `[snapshots]`.

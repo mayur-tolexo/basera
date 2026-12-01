@@ -47,6 +47,8 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             "agents.journal_sync {other:?} must be \"always\", \"interval\" or \"off\""
         ),
     };
+    let snapshots = snapshot_store(&config.snapshots, &config.cluster)?;
+    let janitor = janitor(&config.janitor)?;
     let router = router_client(&config.cluster)?;
     let uploader = router
         .clone()
@@ -82,8 +84,21 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 .clone()
                 .map(|u| Arc::new(u) as Arc<dyn basera_server::agents::SnapshotSink>),
             router: config.cluster.router.clone(),
+            snapshots,
         },
     );
+    if let Some((every, cfg)) = janitor {
+        let agents = agents.clone();
+        tokio::spawn(async move {
+            // The first pass soon after start, so leftovers from a crash go early.
+            let mut wait = every.min(std::time::Duration::from_secs(60));
+            loop {
+                tokio::time::sleep(wait).await;
+                agents.janitor_pass(&cfg).await;
+                wait = every;
+            }
+        });
+    }
     let mut trust = cluster_trust(&config.cluster)?;
     if let (Some(reg), Some(router)) = (
         registration(&config.cluster, capacity(&config.cluster)?)?,
@@ -180,6 +195,87 @@ pub fn restrict_umask() {
 }
 
 /// The client for this chunk's router, when `[cluster] router` is set.
+/// The single daemon's snapshot store, from `[snapshots]`.
+fn snapshot_store(
+    s: &crate::config::SnapshotsSection,
+    cluster: &crate::config::ClusterSection,
+) -> anyhow::Result<Option<Arc<dyn basera_snapshot::SnapshotStore>>> {
+    if s.kind.is_empty() {
+        return Ok(None);
+    }
+    if cluster.router.is_some() {
+        anyhow::bail!(
+            "[snapshots] is for a single daemon; a cluster chunk keeps snapshots through its router"
+        );
+    }
+    let store: Arc<dyn basera_snapshot::SnapshotStore> = match s.kind.as_str() {
+        "local" => {
+            let dir = s
+                .dir
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("snapshots.kind = \"local\" needs snapshots.dir"))?;
+            Arc::new(basera_snapshot::LocalStore::new(dir))
+        }
+        "s3" => {
+            let need = |v: &Option<String>, k: &str| {
+                v.clone()
+                    .ok_or_else(|| anyhow::anyhow!("snapshots.kind = \"s3\" needs snapshots.{k}"))
+            };
+            let file = s.s3_credentials_file.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("snapshots.kind = \"s3\" needs snapshots.s3_credentials_file")
+            })?;
+            let text = std::fs::read_to_string(file).map_err(|e| {
+                anyhow::anyhow!("snapshots.s3_credentials_file {}: {e}", file.display())
+            })?;
+            let (access_key, secret_key) = basera_snapshot::parse_credentials(&text)
+                .map_err(|e| anyhow::anyhow!("snapshots.s3_credentials_file: {e}"))?;
+            Arc::new(basera_snapshot::S3Store::new(basera_snapshot::S3Config {
+                endpoint: need(&s.s3_endpoint, "s3_endpoint")?,
+                region: s.s3_region.clone(),
+                bucket: need(&s.s3_bucket, "s3_bucket")?,
+                prefix: s.s3_prefix.clone(),
+                access_key,
+                secret_key,
+                path_style: s.s3_path_style,
+            })?)
+        }
+        other => anyhow::bail!("snapshots.kind {other:?} must be \"\", \"local\" or \"s3\""),
+    };
+    Ok(Some(store))
+}
+
+/// The janitor's interval and limits, from `[janitor]`; `None` when it is off.
+fn janitor(
+    j: &crate::config::JanitorSection,
+) -> anyhow::Result<Option<(std::time::Duration, basera_server::agents::JanitorConfig)>> {
+    let every = basera_server::agents::parse_duration(&j.interval).ok_or_else(|| {
+        anyhow::anyhow!(
+            "janitor.interval {:?} is not a duration like 10m, or off",
+            j.interval
+        )
+    })?;
+    if every == std::time::Duration::MAX {
+        return Ok(None);
+    }
+    let grace = basera_server::agents::parse_duration(&j.grace)
+        .ok_or_else(|| anyhow::anyhow!("janitor.grace {:?} is not a duration like 10m", j.grace))?;
+    let max = basera_server::agents::parse_memory(&j.image_cache_max).ok_or_else(|| {
+        anyhow::anyhow!(
+            "janitor.image_cache_max {:?} is not a size like 10Gi",
+            j.image_cache_max
+        )
+    })?;
+    Ok(Some((
+        every,
+        basera_server::agents::JanitorConfig {
+            image_cache_max_bytes: max,
+            grace,
+            prune_snapshots: j.prune_snapshots,
+            dry_run: j.dry_run,
+        },
+    )))
+}
+
 fn router_client(
     c: &crate::config::ClusterSection,
 ) -> anyhow::Result<Option<basera_cluster::RouterClient>> {
@@ -556,6 +652,89 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    #[test]
+    fn snapshot_store_settings_are_checked() {
+        use crate::config::{ClusterSection, SnapshotsSection};
+        let none = SnapshotsSection::default();
+        assert!(
+            snapshot_store(&none, &ClusterSection::default())
+                .unwrap()
+                .is_none()
+        );
+        let d = tempfile::tempdir().unwrap();
+        let local = SnapshotsSection {
+            kind: "local".into(),
+            dir: Some(d.path().into()),
+            ..Default::default()
+        };
+        assert!(
+            snapshot_store(&local, &ClusterSection::default())
+                .unwrap()
+                .is_some()
+        );
+        let no_dir = SnapshotsSection {
+            kind: "local".into(),
+            ..Default::default()
+        };
+        assert!(snapshot_store(&no_dir, &ClusterSection::default()).is_err());
+        let creds = d.path().join("s3");
+        std::fs::write(&creds, "access_key = AK\nsecret_key = SK\n").unwrap();
+        let s3 = SnapshotsSection {
+            kind: "s3".into(),
+            s3_endpoint: Some("http://minio:9000".into()),
+            s3_bucket: Some("b".into()),
+            s3_credentials_file: Some(creds),
+            ..Default::default()
+        };
+        assert!(
+            snapshot_store(&s3, &ClusterSection::default())
+                .unwrap()
+                .is_some()
+        );
+        let s3_no_bucket = SnapshotsSection {
+            s3_bucket: None,
+            ..s3.clone()
+        };
+        assert!(snapshot_store(&s3_no_bucket, &ClusterSection::default()).is_err());
+        let chunk = ClusterSection {
+            router: Some("http://router:7878".into()),
+            ..Default::default()
+        };
+        assert!(
+            snapshot_store(&local, &chunk).is_err(),
+            "a chunk keeps snapshots through its router"
+        );
+        let odd = SnapshotsSection {
+            kind: "tape".into(),
+            ..Default::default()
+        };
+        assert!(snapshot_store(&odd, &ClusterSection::default()).is_err());
+    }
+
+    #[test]
+    fn janitor_settings_are_checked() {
+        use crate::config::JanitorSection;
+        let (every, j) = janitor(&JanitorSection::default()).unwrap().unwrap();
+        assert_eq!(every, std::time::Duration::from_secs(600));
+        assert_eq!(j.image_cache_max_bytes, 10 << 30);
+        assert!(!j.prune_snapshots && !j.dry_run);
+        let off = JanitorSection {
+            interval: "off".into(),
+            ..Default::default()
+        };
+        assert!(janitor(&off).unwrap().is_none());
+        let bad = JanitorSection {
+            image_cache_max: "lots".into(),
+            ..Default::default()
+        };
+        assert!(janitor(&bad).is_err());
+        let bad = JanitorSection {
+            interval: "soon".into(),
+            ..Default::default()
+        };
+        assert!(janitor(&bad).is_err());
     }
 
     #[test]

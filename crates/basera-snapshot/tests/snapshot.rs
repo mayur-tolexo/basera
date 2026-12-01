@@ -176,6 +176,53 @@ async fn s3_round_trip_and_multipart() {
     }
 }
 
+#[tokio::test]
+async fn s3_lists_every_page_under_a_prefix() {
+    let Ok(endpoint) = std::env::var("BASERA_TEST_S3") else {
+        return eprintln!("BASERA_TEST_S3 unset: skipped");
+    };
+    let store = S3Store::new(S3Config {
+        endpoint,
+        region: "us-east-1".into(),
+        bucket: "basera-test".into(),
+        prefix: format!("list-{}/", std::process::id()),
+        access_key: std::env::var("BASERA_TEST_S3_KEY").unwrap_or_default(),
+        secret_key: std::env::var("BASERA_TEST_S3_SECRET").unwrap_or_default(),
+        path_style: true,
+    })
+    .unwrap()
+    .with_page_size(2);
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("in");
+    std::fs::write(&src, b"x").unwrap();
+    let mut want = Vec::new();
+    for (tenant, n) in [("acme", 5u64), ("other", 1)] {
+        for seq in 0..n {
+            let k = SnapshotKey {
+                tenant: tenant.into(),
+                name: format!("a{seq}"),
+                epoch: 0,
+                seq: 0,
+            };
+            let r = store.put(&k, &src).await.unwrap();
+            if tenant == "acme" {
+                want.push(r);
+            }
+        }
+    }
+    let mut got = store.list("tenants/acme/").await.unwrap().unwrap();
+    got.sort_by(|a, b| a.0.cmp(&b.0));
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        got, want,
+        "five objects over three pages, none from another tenant"
+    );
+    for r in store.list("tenants/").await.unwrap().unwrap() {
+        store.delete(&r).await.unwrap();
+    }
+    assert!(store.list("tenants/").await.unwrap().unwrap().is_empty());
+}
+
 fn key(seq: u64) -> SnapshotKey {
     SnapshotKey {
         tenant: "acme".into(),
@@ -313,5 +360,32 @@ async fn s3_presigned_put_then_get() {
         presigned::get_file(&http, &store.presign_get(&r, ttl).unwrap(), &dst)
             .await
             .is_err()
+    );
+}
+
+#[test]
+fn reads_one_file_out_of_a_snapshot() {
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("rec/manifest.json"), "{\"v\":1}");
+    write(&src.path().join("ws/big"), &"x".repeat(4096));
+    let out = src.path().join("snap.tar");
+    basera_snapshot::pack(
+        &[
+            ("basera", &src.path().join("rec")),
+            ("workspace", &src.path().join("ws")),
+        ],
+        &out,
+    )
+    .unwrap();
+    let got = basera_snapshot::read_file(&out, "basera/manifest.json", 1024).unwrap();
+    assert_eq!(got.as_deref(), Some(&b"{\"v\":1}"[..]));
+    assert!(
+        basera_snapshot::read_file(&out, "basera/missing", 1024)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        basera_snapshot::read_file(&out, "workspace/big", 1024).is_err(),
+        "over the cap"
     );
 }

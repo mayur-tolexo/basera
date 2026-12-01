@@ -270,3 +270,25 @@ fn make_symlink(_: &Path, _: &Path) -> std::io::Result<()> {
         "symlinks in snapshots need a Unix host",
     ))
 }
+
+/// The contents of `path` inside the tar, or `None` when it has no such file; refuses a file over
+/// `max` bytes, so a crafted snapshot can't make the reader buffer it all.
+pub fn read_file(tar_path: &Path, path: &str, max: u64) -> Result<Option<Vec<u8>>, SnapshotError> {
+    let want = Path::new(path);
+    let mut a = tar::Archive::new(File::open(tar_path)?);
+    for entry in a.entries()? {
+        let mut e = entry?;
+        if !e.header().entry_type().is_file() || e.path()?.as_ref() != want {
+            continue;
+        }
+        if e.size() > max {
+            return Err(SnapshotError::Refused(format!(
+                "{path} in the snapshot is over {max} bytes"
+            )));
+        }
+        let mut out = Vec::with_capacity(e.size() as usize);
+        e.read_to_end(&mut out)?;
+        return Ok(Some(out));
+    }
+    Ok(None)
+}

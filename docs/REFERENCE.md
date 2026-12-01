@@ -58,6 +58,7 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 |---|---|
 | `basera mcp [--agent NAME]` | Serve an agent's tools over MCP on stdio |
 | `basera token create NAME --tenant T [--admin] [--ttl 30d]` | Issue an API token (`list`, `revoke ID`) |
+| `basera snapshots restore [--all \| AGENT...] [--dry-run]` | Recreate agents from `[snapshots]` after losing `basera.db`, as Suspended; never overwrites (admins) |
 | `basera metrics [FILTER]` | The daemon's Prometheus metrics |
 | `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, throughput and density |
 | `basera router --store-dsn-file F --cluster-secret-file F [--pool ...] [--capacity-wait S]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)); `--capacity-wait` (20 s, 0 off) is how long a placement with no room waits for a growing pool |
@@ -131,6 +132,23 @@ pool = "default"
 cpu_overcommit = "1"          # CPU may exceed cpu by this factor; memory never does
 default_cpu = "250m"          # what an agent without resources counts as
 default_memory = "256Mi"
+
+[snapshots]                   # a single daemon's durable snapshots (ADR-044); a chunk uses its router's
+kind = ""                     # "" (none), "local" or "s3"
+# dir = "/mnt/backup/basera"  # for local: ideally another disk or a shared filesystem
+# s3_endpoint = "https://s3.us-east-1.amazonaws.com"
+s3_region = "us-east-1"
+# s3_bucket = "my-basera-snapshots"
+s3_prefix = ""                # prepended to every key, like "basera/"
+s3_path_style = false         # true for MinIO and most self-hosted stores
+# s3_credentials_file = "/etc/basera/s3"   # access_key = ... and secret_key = ... lines
+
+[janitor]                     # reclaims disk in the background (ADR-044)
+interval = "10m"              # "off" disables it
+image_cache_max = "10Gi"      # images beyond this go, least recently used first; never one an agent names
+grace = "10m"                 # images used, and checkpoints written, more recently are left alone
+prune_snapshots = false       # also delete store snapshots whose agent is gone
+dry_run = false               # log what would go, remove nothing
 ```
 
 **Journal durability.** With `always`, a tool call answers once its journal entries are on disk.

@@ -297,6 +297,43 @@ impl Store {
         Ok((obj, outcome))
     }
 
+    /// Recreates `obj` as it was, uid and status included, for recovery from a snapshot. Returns
+    /// false, changing nothing, when an object already has that key.
+    pub fn restore(&self, key: Key<'_>, obj: &Object, principal: &str) -> Result<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if select(&tx, key)?.is_some() {
+            return Ok(false);
+        }
+        let now = Utc::now();
+        let mut obj = obj.clone();
+        obj.kind = key.kind.to_owned();
+        obj.metadata.name = key.name.to_owned();
+        obj.metadata.tenant = tenant_opt(key.tenant);
+        obj.metadata.generation = Some(obj.metadata.generation.unwrap_or(1));
+        obj.metadata.created_at = Some(obj.metadata.created_at.unwrap_or(now));
+        obj.metadata.updated_at = Some(now);
+        let uid = obj
+            .metadata
+            .uid
+            .get_or_insert_with(|| uuid::Uuid::now_v7().to_string())
+            .clone();
+        let ev = insert_event(
+            &tx,
+            key,
+            &uid,
+            EVENT_APPLIED,
+            principal,
+            &object_payload(&obj)?,
+            now,
+        )?;
+        obj.metadata.resource_version = Some(ev.seq.to_string());
+        upsert(&tx, key, &obj, ev.seq)?;
+        tx.commit()?;
+        let _ = self.events.send(ev);
+        Ok(true)
+    }
+
     /// Replaces `status`. `check` sees the old and new status and may refuse the change, which
     /// is how kind-specific rules such as the agent state machine are enforced atomically.
     pub fn update_status(

@@ -148,6 +148,47 @@ spec: {runtimeClass: gvisor, image: docker.io/library/python:3.12, resources: {c
 `basera get runtimeclasses gvisor -o yaml` shows the tier's capabilities on this host, or why it
 is unavailable.
 
+### Snapshots and disk housekeeping
+
+A single daemon can keep a durable copy of every suspended agent: its workspace, and on gVisor its
+processes and memory. If the agent's files are later gone from this node while its record in
+`basera.db` survives (the state directory moved to a new host with only `basera.db`, a backup
+that keeps the database but not the bulky workspaces, files removed by hand), its next start
+brings them back from the copy.
+
+```toml
+[snapshots]
+kind = "s3"                   # or "local" with dir = "/mnt/backup/basera"
+s3_endpoint = "https://s3.us-east-1.amazonaws.com"
+s3_bucket = "my-basera-snapshots"
+s3_credentials_file = "/etc/basera/s3"   # access_key = ... and secret_key = ... lines
+```
+
+- The copy is written after each suspend, in the background; calls never wait for it. Each agent
+  has one object, replaced on every suspend, and deleting the agent deletes it.
+- If a snapshot exists but can't be read, the start fails with 503 rather than run the agent empty.
+- Each copy also carries the agent's record (the Agent, its class and its tenant's default
+  policy). If `basera.db` itself is lost, start the daemon with the same `[snapshots]` and bring
+  the agents back explicitly:
+
+  ```sh
+  basera snapshots restore --all --dry-run   # what would come back
+  basera snapshots restore --all             # or name them: researcher acme/notebook
+  ```
+
+  They return as Suspended and wake from their snapshots on their next call. An agent, class or
+  policy that already exists is skipped and reported, never overwritten. Work since an agent's
+  last suspend is not in its snapshot.
+- A cluster chunk doesn't use `[snapshots]`; its router keeps snapshots (`cluster.snapshots`).
+
+The janitor runs every 10 minutes by default. It removes files of agents that no longer exist,
+checkpoints running agents no longer need, and least recently used images beyond
+`image_cache_max` (10 GiB), never an image an agent or class names. With
+`prune_snapshots = true` it also deletes snapshots whose agent is gone (local and S3). Set
+`dry_run = true` first to see what it would remove; it logs every pass that removed something.
+Running and frozen agents' files are never touched. See [REFERENCE.md](REFERENCE.md#configuration)
+for every option.
+
 ## Remote access
 
 The daemon listens on its private socket. To let other machines, CI or a Kubernetes service reach
@@ -249,6 +290,9 @@ export BASERA_TOKEN=$(kubectl get secret basera-admin -o jsonpath='{.data.token}
 basera exec demo -- uname -a
 basera token create ci --tenant default --ttl 30d       # a narrower token for CI or an app
 ```
+
+The chart's `janitor` values set disk housekeeping on every daemon pod (see
+[Snapshots and disk housekeeping](#snapshots-and-disk-housekeeping)).
 
 Inside the cluster, apps call `http://basera.<namespace>:7878` with a token. Set
 `api.tlsSecretName` to a `kubernetes.io/tls` Secret to serve TLS. Without it the API is plaintext,

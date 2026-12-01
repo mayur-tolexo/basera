@@ -64,6 +64,18 @@ pub struct HttpLabels {
     pub status: u16,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct OutcomeLabel {
+    /// `saved`, `failed` or `skipped`.
+    pub outcome: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct KindLabel {
+    /// `orphan`, `checkpoint`, `image` or `snapshot`.
+    pub kind: String,
+}
+
 type Hist<L> = Family<L, Histogram, fn() -> Histogram>;
 
 fn latency() -> Histogram {
@@ -93,6 +105,9 @@ pub struct Metrics {
     pub http_requests: Family<HttpLabels, Counter>,
     pub http_duration: Hist<RuntimeLabel>,
     pub process_rss: Gauge,
+    pub snapshot_uploads: Family<OutcomeLabel, Counter>,
+    pub janitor_removed: Family<KindLabel, Counter>,
+    pub janitor_bytes: Family<KindLabel, Counter>,
 }
 
 impl Metrics {
@@ -114,6 +129,9 @@ impl Metrics {
             http_requests: Family::default(),
             http_duration: Family::new_with_constructor(latency),
             process_rss: Gauge::default(),
+            snapshot_uploads: Family::default(),
+            janitor_removed: Family::default(),
+            janitor_bytes: Family::default(),
             registry: Registry::default(),
         };
         let r = &mut registry;
@@ -187,6 +205,21 @@ impl Metrics {
             "process_resident_memory_bytes",
             "Daemon resident memory",
             m.process_rss.clone(),
+        );
+        r.register(
+            "snapshot_uploads",
+            "Single-daemon snapshot uploads after a suspend, by outcome",
+            m.snapshot_uploads.clone(),
+        );
+        r.register(
+            "janitor_removed",
+            "Files and directories the janitor removed, by kind",
+            m.janitor_removed.clone(),
+        );
+        r.register(
+            "janitor_reclaimed_bytes",
+            "Bytes the janitor reclaimed, by kind",
+            m.janitor_bytes.clone(),
         );
         Self { registry, ..m }
     }

@@ -122,6 +122,10 @@ fn api(
         )
         .route("/tokens", get(auth::list).post(auth::create))
         .route("/tokens/{id}", axum::routing::delete(auth::revoke))
+        .route(
+            "/snapshots/restore",
+            axum::routing::post(handlers::restore_snapshots),
+        )
         .route("/metrics", get(serve_metrics))
         .route("/capacity", get(serve_capacity))
         .route(

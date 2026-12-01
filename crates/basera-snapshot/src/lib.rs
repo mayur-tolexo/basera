@@ -8,7 +8,7 @@ pub mod presigned;
 mod s3;
 
 pub use local::{BLOB_PATH, BlobMethod, LocalStore};
-pub use pack::{pack, unpack};
+pub use pack::{pack, read_file, unpack};
 pub use s3::{S3Config, S3Store};
 
 use std::path::Path;
@@ -64,4 +64,23 @@ pub trait SnapshotStore: Send + Sync + std::fmt::Debug {
     fn as_local(&self) -> Option<&LocalStore> {
         None
     }
+    /// Every snapshot under `prefix` (a key path prefix such as `tenants/me/`); `None` where the
+    /// store can't list.
+    async fn list(&self, prefix: &str) -> Result<Option<Vec<SnapshotRef>>, SnapshotError> {
+        let _ = prefix;
+        Ok(None)
+    }
+}
+
+/// Access and secret key from an S3 credentials file: `access_key = ...` and `secret_key = ...`
+/// lines, values optionally quoted.
+pub fn parse_credentials(text: &str) -> Result<(String, String), SnapshotError> {
+    let field = |k: &str| {
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(name, _)| name.trim() == k)
+            .map(|(_, v)| v.trim().trim_matches('"').to_owned())
+            .ok_or_else(|| SnapshotError::Refused(format!("the S3 credentials file has no {k}")))
+    };
+    Ok((field("access_key")?, field("secret_key")?))
 }

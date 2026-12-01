@@ -59,6 +59,7 @@ Integrations:
 
 Operate:
   token          Create, list and revoke API tokens
+  snapshots      Recreate agents from snapshots after losing the database
   metrics        Print the daemon's Prometheus metrics
   bench          Measure this host end to end
 
@@ -446,6 +447,21 @@ agents and takes about 30 seconds.",
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Recreate agents from the snapshot store after the daemon lost its database (platform admins).
+    #[command(
+        long_about = "Recreate agents from the snapshot store after the daemon lost its database \
+(basera.db). Each snapshot carries its agent's record, so the agents come back as Suspended with \
+their uid, spec, class and tenant policy, and wake from the snapshot on their next call. An agent \
+that exists is never overwritten. Needs [snapshots] configured.",
+        after_help = "Examples:
+  basera snapshots restore --all --dry-run   # what would come back
+  basera snapshots restore --all
+  basera snapshots restore researcher acme/notebook"
+    )]
+    Snapshots {
+        #[command(subcommand)]
+        action: SnapshotsAction,
+    },
     /// Print the daemon's Prometheus metrics (the same text `GET /metrics` serves).
     #[command(after_help = "Examples:
   basera metrics
@@ -646,6 +662,22 @@ pub enum TokenAction {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum SnapshotsAction {
+    /// Recreate agents from their latest snapshots, as Suspended.
+    Restore {
+        /// Agents to recreate: NAME (your tenant) or TENANT/NAME.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        agents: Vec<String>,
+        /// Every agent the store has a snapshot of.
+        #[arg(long)]
+        all: bool,
+        /// Report what would be recreated without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
 /// `/run/basera/basera.sock` for a system daemon, else the per-user one `basera up` uses.
 pub fn default_socket() -> PathBuf {
     let system = PathBuf::from("/run/basera/basera.sock");
@@ -787,6 +819,7 @@ async fn dispatch(
             .map(|_| 0),
         Command::Mcp { agent } => mcp::serve(client, agent).await.map(|_| 0),
         Command::Token { action } => commands::token(&client, action).await.map(|_| 0),
+        Command::Snapshots { action } => commands::snapshots(&client, action).await,
         Command::Metrics { filter } => {
             use http_body_util::BodyExt;
             let resp = client.send(hyper::Method::GET, "/metrics", None).await?;

@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use basera_core::{Checkpoint, Isolation, TenantId, Tier};
 use basera_platform::*;
+use basera_snapshot::SnapshotStore as _;
 use basera_store::Store;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -23,7 +24,9 @@ struct Fake {
     no_exec: bool,
     can_freeze: bool,
     can_image: bool,
+    can_checkpoint: bool,
     created: Mutex<Vec<String>>,
+    restored: Mutex<Vec<String>>,
     stopped: Mutex<Vec<String>>,
     frozen: Mutex<Vec<String>>,
     /// One per started sandbox: sending true is the sandbox dying.
@@ -52,7 +55,11 @@ impl Isolator for Fake {
             egress: false,
             freeze: self.can_freeze,
             images: self.can_image,
-            checkpoint: Checkpoint::FilesystemOnly,
+            checkpoint: if self.can_checkpoint {
+                Checkpoint::Memory
+            } else {
+                Checkpoint::FilesystemOnly
+            },
             unavailable: None,
         }
     }
@@ -161,6 +168,27 @@ impl Isolator for Fake {
         self.frozen.lock().unwrap().retain(|x| x != &w.0);
         Ok(())
     }
+    async fn checkpoint(&self, w: &WorkerId, dir: &std::path::Path) -> Result<(), PlatformError> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("memory"), &w.0)?;
+        Ok(())
+    }
+    async fn restore(
+        &self,
+        agent: &AgentRef,
+        workspace: &std::path::Path,
+        _: &SandboxSpec,
+        dir: &std::path::Path,
+    ) -> Result<WorkerId, PlatformError> {
+        assert!(workspace.is_dir());
+        assert!(dir.join("memory").exists(), "a checkpoint to restore");
+        self.restored.lock().unwrap().push(agent.name.to_string());
+        self.deaths
+            .lock()
+            .unwrap()
+            .insert(agent.uid.clone(), tokio::sync::watch::channel(false).0);
+        Ok(WorkerId(agent.uid.clone()))
+    }
 }
 
 struct Env {
@@ -195,7 +223,15 @@ async fn env_full(
     sync: JournalSync,
     capacity: Option<crate::agents::Capacity>,
 ) -> Env {
-    env_build(fake, principal, idle, sync, capacity, None, None).await
+    env_build(fake, principal, idle, sync, capacity, Keeping::default()).await
+}
+
+/// How a node keeps snapshots: a cluster sink and router, or a single daemon's store.
+#[derive(Default)]
+struct Keeping {
+    sink: Option<Arc<dyn crate::agents::SnapshotSink>>,
+    router: Option<String>,
+    snapshots: Option<Arc<dyn basera_snapshot::SnapshotStore>>,
 }
 
 async fn env_build(
@@ -204,9 +240,13 @@ async fn env_build(
     idle: Duration,
     sync: JournalSync,
     capacity: Option<crate::agents::Capacity>,
-    snapshot_sink: Option<Arc<dyn crate::agents::SnapshotSink>>,
-    router: Option<String>,
+    keep: Keeping,
 ) -> Env {
+    let Keeping {
+        sink: snapshot_sink,
+        router,
+        snapshots,
+    } = keep;
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = tempfile::tempdir().unwrap();
     let fake = Arc::new(fake);
@@ -226,6 +266,7 @@ async fn env_build(
             capacity,
             snapshot_sink,
             router,
+            snapshots,
         },
     );
     mgr.run_background();
@@ -243,6 +284,25 @@ async fn env_build(
     e
 }
 
+/// A single daemon keeping snapshots in a local store under the returned directory.
+async fn env_snapshots(fake: Fake) -> (Env, basera_snapshot::LocalStore, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = basera_snapshot::LocalStore::new(dir.path());
+    let e = env_build(
+        fake,
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            snapshots: Some(Arc::new(store.clone())),
+            ..Default::default()
+        },
+    )
+    .await;
+    (e, store, dir)
+}
+
 /// A chunk in a cluster: with a snapshot sink and router as `baserad` would wire them.
 async fn env_cluster(
     sink: Option<Arc<dyn crate::agents::SnapshotSink>>,
@@ -254,8 +314,11 @@ async fn env_cluster(
         Duration::from_secs(600),
         JournalSync::Always,
         None,
-        sink,
-        router,
+        Keeping {
+            sink,
+            router,
+            snapshots: None,
+        },
     )
     .await
 }
@@ -993,6 +1056,7 @@ async fn restart_marks_running_agents_suspended() {
             capacity: None,
             snapshot_sink: None,
             router: None,
+            snapshots: None,
         },
     );
     fresh.recover().await;
@@ -1095,6 +1159,7 @@ async fn restart_marks_frozen_agents_suspended() {
             capacity: None,
             snapshot_sink: None,
             router: None,
+            snapshots: None,
         },
     );
     fresh.recover().await;
@@ -1489,4 +1554,491 @@ async fn chunks_accept_cluster_fields_on_classes_and_agents() {
         "spec": {"class": "sleepy", "placement": {"selector": {"accel": "gpu"}}}});
     let (code, body) = put(&e, &format!("{A}/p"), agent).await;
     assert!(code.is_success(), "{code} {body}");
+}
+
+async fn suspend_and_save(e: &Env, name: &str) {
+    let n0 = journal_types(e, name)
+        .await
+        .iter()
+        .filter(|t| *t == "snapshot_saved")
+        .count();
+    agent(e, name, json!({"class": "default", "state": "Suspended"})).await;
+    wait_phase(e, name, "Suspended").await;
+    for _ in 0..200 {
+        let n = journal_types(e, name)
+            .await
+            .iter()
+            .filter(|t| *t == "snapshot_saved")
+            .count();
+        if n > n0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no new snapshot_saved: {:?}", journal_types(e, name).await);
+}
+
+fn lose_local_state(e: &Env, uid: &str) {
+    let _ = std::fs::remove_dir_all(e.state.path().join("workspaces/me").join(uid));
+    let _ = std::fs::remove_dir_all(e.state.path().join("checkpoints/me").join(uid));
+}
+
+#[tokio::test]
+async fn a_lost_workspace_and_checkpoint_come_back_from_the_snapshot() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(
+        &e,
+        "a",
+        "fs_write",
+        json!({"path": "notes.txt", "content": "kept"}),
+    )
+    .await;
+    let uid = uid_of(&e, "a").await;
+    suspend_and_save(&e, "a").await;
+    assert_eq!(store.list("tenants/me/").await.unwrap().unwrap().len(), 1);
+    lose_local_state(&e, &uid);
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    let (code, out) = tool(&e, "a", "fs_read", json!({"path": "notes.txt"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["content"], "kept");
+    assert_eq!(
+        *e.fake.restored.lock().unwrap(),
+        vec!["a".to_string()],
+        "memory restored too"
+    );
+    assert!(
+        journal_types(&e, "a")
+            .await
+            .iter()
+            .any(|t| t == "snapshot_restored")
+    );
+}
+
+#[tokio::test]
+async fn only_the_latest_snapshot_is_kept() {
+    let (e, store, _dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(
+        &e,
+        "a",
+        "fs_write",
+        json!({"path": "v.txt", "content": "1"}),
+    )
+    .await;
+    let uid = uid_of(&e, "a").await;
+    suspend_and_save(&e, "a").await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    tool(
+        &e,
+        "a",
+        "fs_write",
+        json!({"path": "v.txt", "content": "2"}),
+    )
+    .await;
+    suspend_and_save(&e, "a").await;
+    assert_eq!(store.list("tenants/").await.unwrap().unwrap().len(), 1);
+    lose_local_state(&e, &uid);
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    let (_, out) = tool(&e, "a", "fs_read", json!({"path": "v.txt"})).await;
+    assert_eq!(out["content"], "2");
+}
+
+#[tokio::test]
+async fn deleting_an_agent_deletes_its_snapshot() {
+    let (e, store, _dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "fs_write", json!({"path": "x", "content": "x"})).await;
+    suspend_and_save(&e, "a").await;
+    call(&e, "DELETE", &format!("{A}/a"), None).await;
+    for _ in 0..200 {
+        if store.list("tenants/").await.unwrap().unwrap().is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("snapshot left after delete");
+}
+
+#[tokio::test]
+async fn a_missing_snapshot_starts_fresh_but_an_unreadable_one_fails_the_start() {
+    let (e, store, dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "fs_write", json!({"path": "x", "content": "x"})).await;
+    let uid = uid_of(&e, "a").await;
+    suspend_and_save(&e, "a").await;
+    // Corrupt: the start must fail rather than run empty over a snapshot it can't read.
+    let refs = store.list("tenants/").await.unwrap().unwrap();
+    let path = dir.path().join(refs[0].0.strip_prefix("local:").unwrap());
+    std::fs::write(&path, b"not a tar").unwrap();
+    lose_local_state(&e, &uid);
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    let (code, out) = tool(&e, "a", "fs_exists", json!({"path": "x"})).await;
+    assert!(
+        code.is_server_error() || code == StatusCode::UNPROCESSABLE_ENTITY,
+        "{code} {out}"
+    );
+    assert!(
+        !e.state.path().join("workspaces/me").join(&uid).exists(),
+        "no empty workspace created"
+    );
+    // Gone: the agent starts fresh, and says so.
+    std::fs::remove_file(&path).unwrap();
+    let (code, out) = tool(&e, "a", "fs_exists", json!({"path": "x"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["exists"], false);
+    assert!(
+        journal_types(&e, "a")
+            .await
+            .iter()
+            .any(|t| t == "snapshot_missing")
+    );
+}
+
+fn janitor() -> crate::agents::JanitorConfig {
+    crate::agents::JanitorConfig {
+        image_cache_max_bytes: u64::MAX,
+        grace: Duration::ZERO,
+        prune_snapshots: false,
+        dry_run: false,
+    }
+}
+
+#[tokio::test]
+async fn janitor_removes_orphans_but_never_a_live_agents_files() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "fs_write", json!({"path": "keep", "content": "x"})).await;
+    let uid = uid_of(&e, "a").await;
+    let root = e.state.path();
+    for d in [
+        "workspaces/me/ghost",
+        "checkpoints/me/ghost",
+        "overlays/me/ghost",
+    ] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+        std::fs::write(root.join(d).join("f"), b"12345").unwrap();
+    }
+    std::fs::create_dir_all(root.join("egress")).unwrap();
+    std::fs::write(root.join("egress/ghost.sock"), b"").unwrap();
+    // A dry run reports and removes nothing.
+    let dry = e
+        .mgr
+        .janitor_pass(&crate::agents::JanitorConfig {
+            dry_run: true,
+            ..janitor()
+        })
+        .await;
+    assert_eq!(dry.removed("orphan"), 4);
+    assert!(root.join("workspaces/me/ghost").exists());
+    let r = e.mgr.janitor_pass(&janitor()).await;
+    assert_eq!(r.removed("orphan"), 4);
+    assert!(r.bytes("orphan") >= 15);
+    for d in [
+        "workspaces/me/ghost",
+        "checkpoints/me/ghost",
+        "overlays/me/ghost",
+        "egress/ghost.sock",
+    ] {
+        assert!(!root.join(d).exists(), "{d} removed");
+    }
+    assert!(root.join("workspaces/me").join(&uid).join("keep").exists());
+    let (_, out) = tool(&e, "a", "fs_read", json!({"path": "keep"})).await;
+    assert_eq!(out["content"], "x");
+}
+
+#[tokio::test]
+async fn janitor_drops_checkpoints_running_agents_no_longer_need() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "run", json!({"class": "default"})).await;
+    tool(&e, "run", "exec", json!({"program": "echo"})).await;
+    agent(&e, "sleep", json!({"class": "default"})).await;
+    tool(&e, "sleep", "exec", json!({"program": "echo"})).await;
+    agent(
+        &e,
+        "sleep",
+        json!({"class": "default", "state": "Suspended"}),
+    )
+    .await;
+    wait_phase(&e, "sleep", "Suspended").await;
+    let (run, sleep) = (uid_of(&e, "run").await, uid_of(&e, "sleep").await);
+    let ck = e.state.path().join("checkpoints/me");
+    std::fs::create_dir_all(ck.join(&run)).unwrap();
+    std::fs::write(ck.join(&run).join("memory"), b"old").unwrap();
+    assert!(ck.join(&sleep).join("memory").exists());
+    let r = e.mgr.janitor_pass(&janitor()).await;
+    assert_eq!(r.removed("checkpoint"), 1);
+    assert!(
+        !ck.join(&run).exists(),
+        "a running agent's stale checkpoint goes"
+    );
+    assert!(
+        ck.join(&sleep).join("memory").exists(),
+        "a suspended agent's checkpoint stays"
+    );
+}
+
+#[tokio::test]
+async fn janitor_prunes_snapshots_with_no_agent_only_when_asked() {
+    let (e, store, dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "fs_write", json!({"path": "x", "content": "x"})).await;
+    suspend_and_save(&e, "a").await;
+    let tar = dir.path().join("ghost.tar");
+    std::fs::write(&tar, b"x").unwrap();
+    let ghost = basera_snapshot::SnapshotKey {
+        tenant: "me".into(),
+        name: "no-such-uid".into(),
+        epoch: 0,
+        seq: 0,
+    };
+    store.put(&ghost, &tar).await.unwrap();
+    let r = e.mgr.janitor_pass(&janitor()).await;
+    assert_eq!(r.removed("snapshot"), 0);
+    assert_eq!(store.list("tenants/").await.unwrap().unwrap().len(), 2);
+    let r = e
+        .mgr
+        .janitor_pass(&crate::agents::JanitorConfig {
+            prune_snapshots: true,
+            ..janitor()
+        })
+        .await;
+    assert_eq!(r.removed("snapshot"), 1);
+    let left = store.list("tenants/").await.unwrap().unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(left[0].0.contains(&uid_of(&e, "a").await));
+}
+
+#[tokio::test]
+async fn janitor_caps_the_image_cache_but_keeps_images_agents_name() {
+    let e = env().await;
+    let images = e.state.path().join("images");
+    let fake_image = |reference: &str, digest: &str| {
+        let root = images.join(digest.replace(':', "-"));
+        std::fs::create_dir_all(root.join("rootfs")).unwrap();
+        std::fs::write(root.join("rootfs/blob"), vec![0u8; 4096]).unwrap();
+        let img = json!({"digest": digest, "rootfs": root.join("rootfs"), "env": []});
+        std::fs::write(root.join("image.json"), img.to_string()).unwrap();
+        std::fs::write(root.join("last_used"), "1").unwrap();
+        use sha2::Digest;
+        let h = sha2::Sha256::digest(reference.as_bytes());
+        let name: String = h.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::create_dir_all(images.join("refs")).unwrap();
+        std::fs::write(images.join("refs").join(name), digest).unwrap();
+    };
+    fake_image("docker.io/library/used:1", "sha256:aa");
+    fake_image("docker.io/library/unused:1", "sha256:bb");
+    // An agent that names an image keeps it, running or not.
+    put(&e, &format!("{A}/img"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "img"}, "spec": {"class": "default", "image": "docker.io/library/used:1", "state": "Suspended"}})).await;
+    let r = e
+        .mgr
+        .janitor_pass(&crate::agents::JanitorConfig {
+            image_cache_max_bytes: 0,
+            ..janitor()
+        })
+        .await;
+    assert_eq!(r.removed("image"), 1);
+    assert!(images.join("sha256-aa").exists());
+    assert!(!images.join("sha256-bb").exists());
+}
+
+/// A daemon with a fresh database and state directory over an existing snapshot store: what a
+/// host that lost `basera.db` (and its disk) starts with.
+async fn env_over(fake: Fake, store: &basera_snapshot::LocalStore) -> Env {
+    env_build(
+        fake,
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            snapshots: Some(Arc::new(store.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn saved(e: &Env, name: &str, class: &str) {
+    agent(e, name, json!({"class": class, "state": "Suspended"})).await;
+    wait_phase(e, name, "Suspended").await;
+    for _ in 0..200 {
+        if journal_types(e, name)
+            .await
+            .iter()
+            .any(|t| t == "snapshot_saved")
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{name} was never saved");
+}
+
+#[tokio::test]
+async fn a_lost_database_is_rebuilt_from_snapshot_records() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (old, store, _dir) = env_snapshots(fake).await;
+    put(&old, "/apis/basera.dev/v1alpha1/agentclasses/big", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": "big"}, "spec": {"runtimeClass": "fake"}})).await;
+    put(&old, "/apis/basera.dev/v1alpha1/policies/default", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Policy", "metadata": {"name": "default"}, "spec": {}})).await;
+    agent(&old, "a", json!({"class": "big"})).await;
+    tool(
+        &old,
+        "a",
+        "fs_write",
+        json!({"path": "notes.txt", "content": "kept"}),
+    )
+    .await;
+    let uid = uid_of(&old, "a").await;
+    saved(&old, "a", "big").await;
+    agent(&old, "b", json!({"class": "default"})).await;
+    tool(&old, "b", "fs_write", json!({"path": "x", "content": "x"})).await;
+    saved(&old, "b", "default").await;
+    drop(old);
+
+    let new = env_over(
+        Fake {
+            can_checkpoint: true,
+            ..Default::default()
+        },
+        &store,
+    )
+    .await;
+    let (code, dry) = call(
+        &new,
+        "POST",
+        "/snapshots/restore",
+        Some(json!({"all": true, "dry_run": true})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{dry}");
+    assert_eq!(dry["restored"].as_array().unwrap().len(), 2, "{dry}");
+    assert_eq!(
+        call(&new, "GET", &format!("{A}/a"), None).await.0,
+        StatusCode::NOT_FOUND,
+        "a dry run creates nothing"
+    );
+
+    let (code, out) = call(
+        &new,
+        "POST",
+        "/snapshots/restore",
+        Some(json!({"agents": ["a"]})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["restored"], json!(["me/a"]), "{out}");
+    assert_eq!(
+        call(&new, "GET", &format!("{A}/b"), None).await.0,
+        StatusCode::NOT_FOUND,
+        "only the agent asked for"
+    );
+    let (_, a) = call(&new, "GET", &format!("{A}/a"), None).await;
+    assert_eq!(
+        a["metadata"]["uid"],
+        uid.as_str(),
+        "same uid, so the same snapshot"
+    );
+    assert_eq!(a["status"]["phase"], "Suspended");
+    assert_eq!(
+        call(
+            &new,
+            "GET",
+            "/apis/basera.dev/v1alpha1/agentclasses/big",
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK,
+        "its class came back with it"
+    );
+
+    // It wakes from its snapshot on the next call, files and memory. (It was suspended by
+    // hand, so it is asked to run first, as it would be after any manual suspend.)
+    agent(&new, "a", json!({"class": "big", "state": "Running"})).await;
+    let (code, read) = tool(&new, "a", "fs_read", json!({"path": "notes.txt"})).await;
+    assert_eq!(code, StatusCode::OK, "{read}");
+    assert_eq!(read["content"], "kept");
+    assert_eq!(*new.fake.restored.lock().unwrap(), vec!["a".to_string()]);
+
+    // Never over an agent that exists.
+    let (_, again) = call(
+        &new,
+        "POST",
+        "/snapshots/restore",
+        Some(json!({"all": true})),
+    )
+    .await;
+    assert_eq!(again["restored"], json!(["me/b"]), "{again}");
+    assert!(
+        again["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["agent"] == "me/a" && s["reason"].as_str().unwrap().contains("exists")),
+        "{again}"
+    );
+}
+
+#[tokio::test]
+async fn restore_reports_snapshots_without_a_record_and_needs_an_admin() {
+    let (e, store, _dir) = env_snapshots(Fake::default()).await;
+    let src = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(src.path().join("ws")).unwrap();
+    let tar = src.path().join("old.tar");
+    basera_snapshot::pack(&[("workspace", &src.path().join("ws"))], &tar).unwrap();
+    use basera_snapshot::SnapshotStore;
+    store
+        .put(&crate::agents::snapshot_key("me", "old-uid"), &tar)
+        .await
+        .unwrap();
+    let (code, out) = call(&e, "POST", "/snapshots/restore", Some(json!({"all": true}))).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["restored"], json!([]));
+    assert!(
+        out["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no record"),
+        "{out}"
+    );
+    let (code, _) = call(&e, "POST", "/snapshots/restore", Some(json!({}))).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "nothing named");
+
+    let tenant = env_build(
+        Fake::default(),
+        Principal {
+            name: "tok".into(),
+            tenant: Some(TenantId::new("me").unwrap()),
+            platform_admin: false,
+            cluster: false,
+        },
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            snapshots: Some(Arc::new(store.clone())),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (code, _) = call(
+        &tenant,
+        "POST",
+        "/snapshots/restore",
+        Some(json!({"all": true})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
 }

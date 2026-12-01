@@ -31,6 +31,10 @@ pub struct Config {
     pub gateway: GatewaySection,
     #[serde(default)]
     pub cluster: ClusterSection,
+    #[serde(default)]
+    pub snapshots: SnapshotsSection,
+    #[serde(default)]
+    pub janitor: JanitorSection,
 }
 
 /// The network API: every request needs a bearer token (`basera token create`). Off unless
@@ -270,6 +274,87 @@ impl Default for ClusterSection {
             cpu_overcommit: default_overcommit(),
             default_cpu: default_agent_cpu(),
             default_memory: default_agent_memory(),
+        }
+    }
+}
+
+/// Where a single daemon keeps a durable snapshot of each suspended agent (workspace, and the
+/// gVisor checkpoint when there is one), restored when its files are gone from this node. A
+/// cluster chunk keeps snapshots through its router instead.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotsSection {
+    /// `""` (none), `local` or `s3`.
+    #[serde(default)]
+    pub kind: String,
+    /// For `local`: a directory, ideally on another disk or a shared filesystem.
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    #[serde(default = "default_s3_region")]
+    pub s3_region: String,
+    #[serde(default)]
+    pub s3_bucket: Option<String>,
+    /// Prepended to every key, like `basera/`.
+    #[serde(default)]
+    pub s3_prefix: String,
+    /// `endpoint/bucket/key` addressing, which MinIO and most self-hosted stores need.
+    #[serde(default)]
+    pub s3_path_style: bool,
+    /// A file with `access_key = ...` and `secret_key = ...` lines.
+    #[serde(default)]
+    pub s3_credentials_file: Option<PathBuf>,
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".into()
+}
+
+/// A background pass that reclaims disk: files of agents that no longer exist, checkpoints
+/// running agents no longer need, the image cache over its cap, and optionally snapshots in
+/// the store whose agent is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JanitorSection {
+    /// How often it runs, like `10m`; `off` disables it.
+    #[serde(default = "default_janitor_interval")]
+    pub interval: String,
+    /// The image cache is trimmed to this, least recently used first, like `10Gi`. Images an
+    /// agent or class names are never removed.
+    #[serde(default = "default_image_cache_max", deserialize_with = "quantity")]
+    pub image_cache_max: String,
+    /// Images used, and checkpoints written, more recently than this are left alone.
+    #[serde(default = "default_janitor_grace")]
+    pub grace: String,
+    /// Also delete snapshots whose agent is gone (any store that can list: local and S3).
+    #[serde(default)]
+    pub prune_snapshots: bool,
+    /// Log what would be removed, and remove nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+fn default_janitor_interval() -> String {
+    "10m".into()
+}
+
+fn default_image_cache_max() -> String {
+    "10Gi".into()
+}
+
+fn default_janitor_grace() -> String {
+    "10m".into()
+}
+
+impl Default for JanitorSection {
+    fn default() -> Self {
+        Self {
+            interval: default_janitor_interval(),
+            image_cache_max: default_image_cache_max(),
+            grace: default_janitor_grace(),
+            prune_snapshots: false,
+            dry_run: false,
         }
     }
 }

@@ -495,7 +495,7 @@ flowchart LR
     DB --> RT["build runtimes<br/>probe the host"]:::cp
     RT --> BOOT["bootstrap<br/>RuntimeClass light + capabilities<br/>AgentClass default for the owner"]:::cp
     BOOT --> REC["recover<br/>Running to Suspended"]:::cp
-    REC --> BG["background<br/>idle reaper · delete watcher"]:::cp
+    REC --> BG["background<br/>idle reaper · delete watcher<br/>snapshot uploads · janitor"]:::cp
     BG --> SOCK["serve 0600 socket<br/>peer uid check"]:::star
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
@@ -508,6 +508,10 @@ flowchart LR
   then `BASERA_<SECTION>__<KEY>` variables. Unknown keys are rejected (ADR-016).
 - **`basera up`** runs the same daemon in the foreground with per-user defaults: state in
   `~/.basera/state`, socket at `~/.basera/run/basera.sock`, and your user name as the owner tenant.
+- **Background housekeeping** (ADR-044): with `[snapshots]`, each suspend is followed by an upload
+  of the agent's workspace and checkpoint to the store, and a start whose files are gone fetches
+  them first. The janitor runs every `janitor.interval`, removing what belongs to no agent, stale
+  checkpoints and old images, re-reading the agents before every removal.
 - **On a host that can't run the Light tier** (macOS, Windows, or Linux without user namespaces),
   the `light` RuntimeClass reports why in `status.capabilities.unavailable`, and agent calls return
   `503 runtime_unavailable` with that reason.

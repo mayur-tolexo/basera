@@ -138,6 +138,17 @@ agents:
   journalSync: always
   journalInterval: 5ms
 
+# Reclaims disk on every daemon pod: files of agents that no longer exist, checkpoints running
+# agents no longer need, and least recently used images beyond imageCacheMax (never one an agent
+# or class names). See docs/REFERENCE.md [janitor].
+janitor:
+  interval: 10m         # "off" disables it
+  imageCacheMax: 10Gi
+  grace: 10m
+  pruneSnapshots: false # also delete snapshots whose agent is gone (local stores only)
+  dryRun: false
+
+
 api:
   enabled: true
   port: 7878
