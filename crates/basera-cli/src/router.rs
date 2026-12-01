@@ -199,7 +199,7 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             .with_context(|| format!("gateway listener on {addr}"))?;
         eprintln!("basera router: serving gateway tool calls on {addr}");
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(l, app).await {
+            if let Err(e) = axum::serve(baserad::server::nodelay(l), app).await {
                 eprintln!("basera router: gateway listener stopped: {e}");
             }
         });
@@ -211,15 +211,18 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             .with_context(|| format!("metrics listener on {addr}"))?;
         eprintln!("basera router: serving metrics on {addr}");
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(l, app).await {
+            if let Err(e) = axum::serve(baserad::server::nodelay(l), app).await {
                 eprintln!("basera router: metrics listener stopped: {e}");
             }
         });
     }
     eprintln!("basera router: serving the API on {}", a.listen);
-    axum::serve(listener, basera_router::api(router))
-        .with_graceful_shutdown(baserad::server::shutdown_signal())
-        .await?;
+    axum::serve(
+        baserad::server::nodelay(listener),
+        basera_router::api(router),
+    )
+    .with_graceful_shutdown(baserad::server::shutdown_signal())
+    .await?;
     Ok(())
 }
 

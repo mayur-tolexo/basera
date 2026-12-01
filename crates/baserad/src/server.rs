@@ -141,7 +141,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         tracing::info!(addr = %addr, "serving /metrics over TCP");
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, router).await {
+            if let Err(e) = axum::serve(nodelay(listener), router).await {
                 tracing::warn!(error = %e, "metrics listener stopped");
             }
         });
@@ -162,7 +162,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         tracing::info!(addr = %addr, tenant = %config.gateway.tenant, "serving gateway tool calls");
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(listener, router).await {
+            if let Err(e) = axum::serve(nodelay(listener), router).await {
                 tracing::warn!(error = %e, "gateway listener stopped");
             }
         });
@@ -599,6 +599,19 @@ pub async fn serve_unix(
     result
 }
 
+/// A TCP listener whose connections send small writes at once: with Nagle on, each chunk of
+/// a streamed reply waits for the peer's delayed ACK, about 40 ms.
+pub fn nodelay(
+    l: tokio::net::TcpListener,
+) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
+    fn set(s: &mut tokio::net::TcpStream) {
+        if let Err(e) = s.set_nodelay(true) {
+            tracing::debug!(error = %e, "could not set TCP_NODELAY");
+        }
+    }
+    axum::serve::ListenerExt::tap_io(l, set as fn(&mut tokio::net::TcpStream))
+}
+
 /// Resolves on SIGTERM (how systemd stops services) or Ctrl-C.
 #[cfg(unix)]
 pub async fn shutdown_signal() {
@@ -646,7 +659,7 @@ fn spawn_remote_api(
     match tls {
         None => {
             tokio::spawn(async move {
-                if let Err(e) = axum::serve(listener, router).await {
+                if let Err(e) = axum::serve(nodelay(listener), router).await {
                     tracing::warn!(error = %e, "api listener stopped");
                 }
             });
@@ -657,6 +670,7 @@ fn spawn_remote_api(
                     let Ok((tcp, _)) = listener.accept().await else {
                         continue;
                     };
+                    let _ = tcp.set_nodelay(true);
                     let (acceptor, router) = (acceptor.clone(), router.clone());
                     tokio::spawn(async move {
                         let Ok(stream) = acceptor.accept(tcp).await else {
@@ -713,6 +727,16 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn accepted_tcp_connections_send_without_delay() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut l = nodelay(l);
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (io, _) = axum::serve::Listener::accept(&mut l).await;
+        assert!(io.nodelay().unwrap());
     }
 
     #[test]

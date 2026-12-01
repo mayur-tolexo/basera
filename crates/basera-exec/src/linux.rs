@@ -601,6 +601,9 @@ pub(crate) fn start_ingress(id: u64, port: u16, socket: &Path) {
     }
     let target = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let tcp = std::net::TcpStream::connect_timeout(&target, INGRESS_CONNECT);
+    if let Ok(t) = &tcp {
+        let _ = t.set_nodelay(true);
+    }
     let Ok(mut daemon) = std::os::unix::net::UnixStream::connect(socket) else {
         std::process::exit(0)
     };
