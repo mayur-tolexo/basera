@@ -539,6 +539,9 @@ pub struct ImagesSection {
     /// that bring none of their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials_file: Option<PathBuf>,
+    /// Images pulled in the background at start, so the first agent on each doesn't wait.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefetch: Vec<String>,
 }
 
 impl Default for ImagesSection {
@@ -546,6 +549,7 @@ impl Default for ImagesSection {
         Self {
             registries: basera_image::ImagePolicy::default().registries,
             credentials_file: None,
+            prefetch: Vec::new(),
         }
     }
 }
@@ -814,6 +818,33 @@ mod tests {
     }
 
     #[test]
+    fn images_prefetch_from_file_and_env() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "p.toml",
+                r#"
+                [images]
+                prefetch = ["docker.io/library/python:3.12"]
+                "#,
+            )?;
+            let c = Config::load(Some(Path::new("p.toml"))).map_err(|e| e.to_string())?;
+            assert_eq!(c.images.prefetch, ["docker.io/library/python:3.12"]);
+            // The Helm chart passes the list as one variable.
+            jail.set_env(
+                "BASERA_IMAGES__PREFETCH",
+                r#"["docker.io/library/node:22","ghcr.io/acme/tools:1"]"#,
+            );
+            let c = Config::load(Some(Path::new("p.toml"))).map_err(|e| e.to_string())?;
+            assert_eq!(
+                c.images.prefetch,
+                ["docker.io/library/node:22", "ghcr.io/acme/tools:1"]
+            );
+            assert!(Config::default().images.prefetch.is_empty());
+            Ok(())
+        });
+    }
+
+    #[test]
     fn file_then_env() {
         Jail::expect_with(|jail| {
             jail.create_file(
@@ -849,6 +880,7 @@ mod tests {
         let s = ImagesSection {
             registries: vec!["r.example.com".into()],
             credentials_file: Some(f.clone()),
+            prefetch: Vec::new(),
         };
         let p = s.policy().unwrap();
         assert_eq!(

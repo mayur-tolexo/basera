@@ -142,6 +142,7 @@ batch = 500                   # events per delivery (a chunk ships at most 1000 
 [images]                      # spec.image (gVisor tier)
 registries = ["docker.io", "ghcr.io", "quay.io", "registry.k8s.io", "public.ecr.aws", "mcr.microsoft.com", "gcr.io"]
 # credentials_file = "/etc/basera/registries/config.json"   # Docker config.json: the platform's own registry credentials
+# prefetch = ["docker.io/library/python:3.12"]   # pulled in the background at start
 
 [gateway]                     # a trusted gateway's tool protocol (ADR-036); off unless listen is set
 # listen = "0.0.0.0:44772"

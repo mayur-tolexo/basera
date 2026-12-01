@@ -56,6 +56,9 @@ containers:
       {{- with .Values.images.registries }}
       - {name: BASERA_IMAGES__REGISTRIES, value: {{ toJson . | quote }}}
       {{- end }}
+      {{- with .Values.images.prefetch }}
+      - {name: BASERA_IMAGES__PREFETCH, value: {{ toJson . | quote }}}
+      {{- end }}
       {{- if and .Values.preview.domain (not $chunk) }}
       - {name: BASERA_PREVIEW__DOMAIN, value: {{ .Values.preview.domain | quote }}}
       {{- end }}

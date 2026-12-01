@@ -193,6 +193,9 @@ images:
   # ghcr.io, quay.io, registry.k8s.io, public.ecr.aws, mcr.microsoft.com, gcr.io). Naming
   # any replaces that list, so include the defaults you still want.
   registries: []
+  # Images every daemon or chunk pulls in the background at start, so the first agent on each
+  # doesn't wait for the pull (the platform's credentials apply).
+  prefetch: []
 
 # Exposed ports (basera ports AGENT expose PORT) answer at <slug>.<domain> on the API port. Point
 # a wildcard DNS record for *.<domain> at the API Service, with a wildcard certificate, or let
