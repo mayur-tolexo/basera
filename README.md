@@ -36,7 +36,9 @@ curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/in
 ```
 
 The installer starts Basera as a systemd user service. Where it can't (no systemd, or a
-container), it says so; then run `basera up &` before the commands below.
+container), it says so; then run `basera up &` before the commands below. To upgrade or remove
+Basera later, installed any of these ways, see
+[Upgrade and uninstall](docs/INSTALL.md#upgrade-and-uninstall).
 
 Then feel it:
 
