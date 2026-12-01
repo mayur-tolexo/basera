@@ -33,8 +33,10 @@ alias basera='docker exec -i basera basera'
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh
-basera up &    # only if the installer couldn't start its systemd user service
 ```
+
+The installer starts Basera as a systemd user service. Where it can't (no systemd, or a
+container), it says so; then run `basera up &` before the commands below.
 
 Then feel it:
 
