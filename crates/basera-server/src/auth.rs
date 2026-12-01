@@ -73,6 +73,7 @@ pub fn register_admin(
         created_at: chrono::Utc::now(),
         expires_at: None,
         revoked_at: None,
+        labels: Default::default(),
     };
     store.put_token(&rec).map_err(|e| e.to_string())
 }
@@ -94,7 +95,9 @@ pub fn verify(store: &basera_store::Store, token: &str) -> Result<Principal, &'s
         return Err("expired token");
     }
     Ok(Principal {
-        name: format!("token:{}", rec.name),
+        name: basera_core::audit::Principal::named(&format!("token:{}", rec.name))
+            .with_extra(&rec.labels)
+            .encode(),
         tenant: TenantId::new(&rec.tenant).ok(),
         platform_admin: rec.platform_admin,
         cluster: false,
@@ -193,6 +196,9 @@ pub struct NewToken {
     /// Lifetime in seconds; unset never expires.
     #[serde(default)]
     pub ttl_seconds: Option<i64>,
+    /// Details the audit events of this token's callers carry (`team = "red"`).
+    #[serde(default)]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 /// `POST /tokens`: the token is in the response and nowhere else.
@@ -206,6 +212,18 @@ pub async fn create(
     if req.name.is_empty() || req.name.len() > 63 {
         return Err(ApiErr::invalid("name must be 1 to 63 characters", vec![]));
     }
+    let probe = basera_core::audit::Principal::named("token:x").with_extra(&req.labels);
+    if probe.extra != req.labels {
+        return Err(ApiErr::invalid(
+            format!(
+                "labels: at most {} of up to {} and {} printable characters",
+                basera_core::audit::MAX_EXTRA,
+                basera_core::audit::MAX_KEY,
+                basera_core::audit::MAX_VALUE
+            ),
+            vec![],
+        ));
+    }
     let id = random_hex(6)?;
     let secret = random_hex(32)?;
     let now = chrono::Utc::now();
@@ -218,6 +236,7 @@ pub async fn create(
         created_at: now,
         expires_at: req.ttl_seconds.map(|t| now + chrono::Duration::seconds(t)),
         revoked_at: None,
+        labels: req.labels,
     };
     let store = s.store.clone();
     let r2 = rec.clone();
@@ -277,6 +296,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             expires_at: None,
             revoked_at: None,
+            labels: Default::default(),
         };
         store.create_token(&rec).unwrap();
         let p = verify(&store, "bsr_abc123_s3cret").unwrap();
@@ -300,6 +320,20 @@ mod tests {
         };
         store.create_token(&expired).unwrap();
         assert_eq!(verify(&store, "bsr_old_s3cret"), Err("expired token"));
+        // A token's labels go with its callers into their audit events.
+        let labelled = TokenRecord {
+            id: "lab".into(),
+            expires_at: None,
+            labels: [("team".to_owned(), "red".to_owned())].into(),
+            ..expired
+        };
+        store.create_token(&labelled).unwrap();
+        let p = verify(&store, "bsr_lab_s3cret").unwrap();
+        let who = basera_core::audit::Principal::decode(&p.name);
+        assert_eq!(
+            (who.id.as_str(), who.extra["team"].as_str()),
+            ("token:ci", "red")
+        );
         assert!(
             constant_time_eq("abc", "abc")
                 && !constant_time_eq("abc", "abd")

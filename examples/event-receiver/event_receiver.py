@@ -1,10 +1,11 @@
 """A lifecycle event receiver: the router POSTs every agent lifecycle change to it.
 
 Events (created, starting, running, paused, suspended, failed, moved, deleted) arrive in order and
-at least once, so a receiver drops the ones it has already seen by `id`. Today's routers send
-`{"events": [{id, at, tenant, name, uid, epoch, kind, phase, chunk, pool, reason}, ...]}`;
-CloudEvents 1.0 bodies (one event, or a batch as a JSON array) are read too. This one prints each
-event and appends it to a file; replace `handle_event` to feed billing, a dashboard or a queue.
+at least once, as CloudEvents 1.0: a batch is a JSON array (`application/cloudevents-batch+json`)
+of `{specversion, id, source, type: "dev.basera.agent.<kind>", subject, time, data}`, where `data`
+is `{id, at, tenant, name, uid, epoch, kind, phase, chunk, pool, reason}`. A receiver drops the
+ones it has already seen by `id`. This one prints each event and appends it to a file; replace
+`handle_event` to feed billing, a dashboard or a queue.
 
     python3 event_receiver.py --secret-file events.secret --out events.ndjson --port 8084
 """
@@ -21,14 +22,12 @@ import webhooks  # noqa: E402
 
 
 def events_in(body):
-    """The events of one request body, each as a flat dict with `id` and `kind`."""
-    if isinstance(body, dict) and "events" in body:
-        return body["events"]
+    """The events of one request body (a CloudEvent or a batch), each as a flat dict."""
     batch = body if isinstance(body, list) else [body]
     out = []
     for ce in batch:
-        if ce.get("specversion") != "1.0":
-            raise ValueError("neither a Basera event batch nor a CloudEvent")
+        if not isinstance(ce, dict) or ce.get("specversion") != "1.0":
+            raise ValueError("not a CloudEvent")
         data = ce.get("data") or {}
         # The CloudEvent's own id is the one a sender keeps across retries.
         out.append({**data, "id": ce["id"], "kind": data.get("kind") or ce["type"]})

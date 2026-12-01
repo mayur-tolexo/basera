@@ -109,6 +109,18 @@ fn own_workspace(ws: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `runsc events --stats` output: `{"type":"stats","data":{"cpu":{"usage":{"total":ns}},
+/// "memory":{"usage":{"usage":bytes}},"pids":{"current":n}}}`.
+fn runsc_stats(out: &[u8]) -> Option<SandboxStats> {
+    let v: serde_json::Value = serde_json::from_slice(out).ok()?;
+    let d = &v["data"];
+    Some(SandboxStats {
+        cpu_usage_usec: d["cpu"]["usage"]["total"].as_u64()? / 1000,
+        memory_bytes: d["memory"]["usage"]["usage"].as_u64().unwrap_or(0),
+        pids: d["pids"]["current"].as_u64().unwrap_or(0) as u32,
+    })
+}
+
 fn driver(e: impl std::fmt::Display) -> PlatformError {
     PlatformError::Driver(e.to_string())
 }
@@ -720,8 +732,23 @@ impl Isolator for GvisorRuntime {
         Ok(())
     }
 
-    async fn stats(&self, _worker: &WorkerId) -> Result<SandboxStats, PlatformError> {
-        Ok(SandboxStats::default())
+    async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError> {
+        if let Some(c) = &self.cgroups {
+            let leaf = c.dir(&format!("agent-{}", worker.0));
+            if leaf.exists() {
+                return Ok(crate::light::cgroup_stats(&leaf));
+            }
+        }
+        // Without its own cgroup, ask runsc: CPU and memory as the sandbox's kernel counts them.
+        let w = self.worker(worker)?;
+        let mut c = self.runsc();
+        c.args(["events", "--stats", &w.cid]);
+        let o = c.output().await.map_err(driver)?;
+        Ok(o.status
+            .success()
+            .then(|| runsc_stats(&o.stdout))
+            .flatten()
+            .unwrap_or_default())
     }
 
     fn exited(&self, worker: &WorkerId) -> Option<tokio::sync::watch::Receiver<bool>> {
@@ -840,5 +867,26 @@ impl Isolator for GvisorRuntime {
             }
         }
         self.register(&agent.uid, w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn runsc_event_stats_become_sandbox_stats() {
+        let out = br#"{"type":"stats","id":"basera-x","data":{"cpu":{"usage":{"total":2500000000,"user":1}},"memory":{"usage":{"usage":4194304}},"pids":{"current":3}}}"#;
+        assert_eq!(
+            runsc_stats(out),
+            Some(SandboxStats {
+                cpu_usage_usec: 2_500_000,
+                memory_bytes: 4 << 20,
+                pids: 3,
+            })
+        );
+        assert_eq!(runsc_stats(b"not json"), None);
+        assert_eq!(runsc_stats(br#"{"type":"stats","data":{}}"#), None);
     }
 }

@@ -99,6 +99,7 @@ pub fn runtimes(config: &Config) -> HashMap<String, Arc<dyn Isolator>> {
     cfg.cgroups = config.light.cgroups;
     cfg.allow_without_cgroup = config.light.allow_without_cgroup;
     cfg.allow_root = config.light.allow_root;
+    cfg.trace = config.light.trace;
     let light = LightRuntime::new(cfg);
     if let Some(why) = basera_platform::Isolator::capabilities(&light).unavailable {
         tracing::warn!(reason = %why, "the Light tier is unavailable on this host");

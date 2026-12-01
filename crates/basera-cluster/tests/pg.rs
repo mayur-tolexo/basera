@@ -175,9 +175,14 @@ async fn shared_objects_and_tokens_round_trip() {
         created_at: chrono::Utc::now(),
         expires_at: None,
         revoked_at: None,
+        labels: [("team".to_owned(), "red".to_owned())].into(),
     };
     s.put_token(&t).await.unwrap();
-    assert_eq!(s.token("abc").await.unwrap().unwrap().tenant, "acme");
+    let got = s.token("abc").await.unwrap().unwrap();
+    assert_eq!(
+        (got.tenant.as_str(), got.labels["team"].as_str()),
+        ("acme", "red")
+    );
     assert!(s.revoke_token("abc").await.unwrap());
 }
 
@@ -1440,4 +1445,64 @@ async fn exposed_ports_follow_the_spec_and_a_slug_is_unique() {
     );
     s.delete_agent("acme", "web").await.unwrap();
     assert_eq!(s.port("app").await.unwrap(), None);
+}
+
+fn jentry(tenant: &str, agent: &str, uid: &str, seq: i64) -> JournalEntry {
+    JournalEntry {
+        tenant: tenant.into(),
+        agent: agent.into(),
+        uid: uid.into(),
+        seq,
+        at: chrono::Utc::now(),
+        kind: "tool_call".into(),
+        principal: "user:alice".into(),
+        detail: serde_json::json!({"tool": "exec", "n": seq}),
+        cursor: 0,
+        cluster_uid: Some(format!("cluster-{uid}")),
+    }
+}
+
+#[tokio::test]
+async fn journal_entries_are_kept_once_in_order_and_pruned_after_delivery() {
+    let Some(s) = store().await else {
+        return;
+    };
+    let batch = vec![
+        jentry("acme", "a", "u-a", 1),
+        jentry("acme", "a", "u-a", 2),
+        jentry("globex", "b", "u-b", 1),
+    ];
+    assert_eq!(s.insert_journal(&batch, "default").await.unwrap(), 3);
+    // A chunk retrying the same batch adds nothing.
+    assert_eq!(s.insert_journal(&batch, "default").await.unwrap(), 0);
+    let all = s.journal_after(0, None, 100).await.unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|e| (e.uid.as_str(), e.seq))
+            .collect::<Vec<_>>(),
+        [("u-a", 1), ("u-a", 2), ("u-b", 1)]
+    );
+    assert!(all.windows(2).all(|w| w[0].cursor < w[1].cursor));
+    assert_eq!(all[0].principal, "user:alice");
+    assert_eq!(all[0].cluster_uid.as_deref(), Some("cluster-u-a"));
+    assert_eq!(all[1].detail["n"], 2);
+    let acme = s.journal_after(0, Some("acme"), 100).await.unwrap();
+    assert_eq!(acme.len(), 2);
+    let after_first = s.journal_after(all[0].cursor, None, 100).await.unwrap();
+    assert_eq!(after_first.len(), 2);
+    let (ids, _) = s.journal_ids_after(0, 100).await.unwrap();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(s.oldest_journal_id().await.unwrap(), Some(all[0].cursor));
+    assert!(s.max_journal_id().await.unwrap() >= all[2].cursor);
+
+    // Old enough, but the sink has only had the first: the rest stay.
+    s.set_sink_cursor("hook/journal", all[0].cursor)
+        .await
+        .unwrap();
+    let pruned = s
+        .prune_journal(Duration::ZERO, &["hook/journal".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(s.journal_after(0, None, 100).await.unwrap().len(), 2);
 }

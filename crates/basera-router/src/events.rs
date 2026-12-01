@@ -12,10 +12,8 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use basera_cluster::{Event, settled_frontier};
-use hmac::{Hmac, KeyInit, Mac};
+use basera_cluster::{Event, JournalEntry, settled_frontier};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use std::time::Duration;
 
 /// A missing event id older than this is a rolled-back transaction, not one still committing.
@@ -30,28 +28,53 @@ pub trait EventSink: Send + Sync + std::fmt::Debug {
     /// Names its delivery cursor; stable across restarts.
     fn name(&self) -> &str;
     async fn deliver(&self, events: &[Event]) -> Result<(), String>;
+    /// Whether it also takes agent journal entries (with `audit` on).
+    fn wants_journal(&self) -> bool {
+        false
+    }
+    /// A batch of journal entries, in order; receivers drop duplicates by `(uid, seq)`.
+    async fn deliver_journal(&self, _entries: &[JournalEntry]) -> Result<(), String> {
+        Err(format!("{} takes no journal entries", self.name()))
+    }
 }
 
-/// `sha256=<hex>`: the HMAC-SHA256 of `body` with `secret`, as `X-Basera-Signature` carries it.
-pub fn signature(secret: &str, body: &[u8]) -> String {
-    let Ok(mut m) = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes()) else {
-        return String::new();
-    };
-    m.update(body);
-    let hex: String = m
-        .finalize()
-        .into_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("sha256={hex}")
+/// POSTs `body` signed the Standard Webhooks way when a secret is set (`webhook-id` is `id`, so
+/// a retry repeats it). Any 2xx is delivered.
+pub async fn post_signed(
+    http: &reqwest::Client,
+    url: &str,
+    secret: Option<&str>,
+    id: &str,
+    content_type: &str,
+    body: Vec<u8>,
+) -> Result<(), String> {
+    let mut req = http
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, content_type);
+    for (k, v) in basera_core::webhooks::headers(secret, id, chrono::Utc::now().timestamp(), &body)
+    {
+        req = req.header(k, v);
+    }
+    let resp = req
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(resp.status().to_string())
+    }
 }
 
-/// POSTs `{"events": [...]}` to a URL, signed when a secret is set. Any 2xx is delivered.
+/// POSTs batches of CloudEvents (`application/cloudevents-batch+json`) to a URL, signed when a
+/// secret is set. Any 2xx is delivered.
 pub struct WebhookSink {
     name: String,
     url: String,
     secret: Option<String>,
+    journal: bool,
+    origin: String,
     http: reqwest::Client,
 }
 
@@ -76,9 +99,50 @@ impl WebhookSink {
             name: name.to_owned(),
             url: url.to_owned(),
             secret,
+            journal: false,
+            origin: "basera".into(),
             http,
         })
     }
+
+    /// Also POST agent journal entries, the audit trail.
+    pub fn with_journal(mut self, on: bool) -> Self {
+        self.journal = on;
+        self
+    }
+
+    /// Names the cluster in each event's `source`: `basera://<origin>/<tenant>/<agent>`.
+    pub fn with_origin(mut self, origin: &str) -> Self {
+        self.origin = origin.to_owned();
+        self
+    }
+
+    async fn post(&self, id: String, events: Vec<Value>) -> Result<(), String> {
+        let body = serde_json::to_vec(&events).map_err(|e| e.to_string())?;
+        post_signed(
+            &self.http,
+            &self.url,
+            self.secret.as_deref(),
+            &id,
+            basera_core::audit::BATCH_CONTENT_TYPE,
+            body,
+        )
+        .await
+        .map_err(|e| format!("{}: {e}", self.name))
+    }
+}
+
+/// A lifecycle event as CloudEvents: `data` carries everything the event knows.
+pub fn cloud_event(origin: &str, e: &Event) -> Value {
+    basera_core::audit::lifecycle_event(
+        origin,
+        e.id,
+        &e.at,
+        &e.tenant,
+        &e.name,
+        &e.kind,
+        serde_json::to_value(e).unwrap_or_default(),
+    )
 }
 
 #[async_trait::async_trait]
@@ -88,24 +152,31 @@ impl EventSink for WebhookSink {
     }
 
     async fn deliver(&self, events: &[Event]) -> Result<(), String> {
-        let body = serde_json::to_vec(&json!({ "events": events })).map_err(|e| e.to_string())?;
-        let mut req = self
-            .http
-            .post(&self.url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
-        if let Some(s) = &self.secret {
-            req = req.header("x-basera-signature", signature(s, &body));
-        }
-        let resp = req
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| e.without_url().to_string())?;
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(format!("{}: {}", self.name, resp.status()))
-        }
+        let (first, last) = match (events.first(), events.last()) {
+            (Some(f), Some(l)) => (f.id, l.id),
+            _ => return Ok(()),
+        };
+        let batch = events
+            .iter()
+            .map(|e| cloud_event(&self.origin, e))
+            .collect();
+        self.post(format!("events-{first}-{last}"), batch).await
+    }
+
+    fn wants_journal(&self) -> bool {
+        self.journal
+    }
+
+    async fn deliver_journal(&self, entries: &[JournalEntry]) -> Result<(), String> {
+        let (first, last) = match (entries.first(), entries.last()) {
+            (Some(f), Some(l)) => (f.cursor, l.cursor),
+            _ => return Ok(()),
+        };
+        let batch = entries
+            .iter()
+            .map(|e| e.cloud_event(&self.origin))
+            .collect();
+        self.post(format!("audit-{first}-{last}"), batch).await
     }
 }
 

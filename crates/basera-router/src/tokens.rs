@@ -18,6 +18,9 @@ pub struct NewToken {
     platform_admin: bool,
     #[serde(default)]
     ttl_seconds: Option<i64>,
+    /// Details the audit events of this token's callers carry.
+    #[serde(default)]
+    labels: std::collections::BTreeMap<String, String>,
 }
 
 fn random_hex(n: usize) -> Option<String> {
@@ -46,6 +49,7 @@ pub fn admin_row(token: &str, tenant: &str) -> Result<TokenRow, String> {
         created_at: chrono::Utc::now(),
         expires_at: None,
         revoked_at: None,
+        labels: Default::default(),
     })
 }
 
@@ -81,6 +85,17 @@ pub async fn create(
             "name must be 1 to 63 characters",
         );
     }
+    if basera_core::audit::Principal::named("token:x")
+        .with_extra(&req.labels)
+        .extra
+        != req.labels
+    {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid",
+            "labels: at most 16, keys up to 64 and values up to 256 printable characters",
+        );
+    }
     let (Some(id), Some(secret)) = (random_hex(6), random_hex(32)) else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -98,6 +113,7 @@ pub async fn create(
         created_at: now,
         expires_at: req.ttl_seconds.map(|t| now + chrono::Duration::seconds(t)),
         revoked_at: None,
+        labels: req.labels,
     };
     if let Err(e) = r.store().put_token(&row).await {
         return store_error(e);

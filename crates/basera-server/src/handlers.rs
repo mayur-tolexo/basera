@@ -835,6 +835,19 @@ pub async fn events(
     events_inner(State(s), Extension(p), Path(o), q).await
 }
 
+/// `GET .../agents/{name}/stats`: activity and usage, without starting the agent.
+pub async fn stats(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ObjectPath>,
+) -> Result<Response, ApiErr> {
+    held_here(&s, &p, &o.group, &o.version, &o.plural, &o.name).await?;
+    let mgr = agents_of(&s, &o.group, &o.version, &o.plural)?;
+    let info = kind(&s, &o.group, &o.version, &o.plural)?;
+    let tenant = tenant_for(&p, &info)?;
+    Ok(Json(mgr.stats(&tenant, &o.name).await?).into_response())
+}
+
 pub async fn list_tools(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

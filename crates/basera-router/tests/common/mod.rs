@@ -55,6 +55,8 @@ pub fn config() -> RouterConfig {
         token_cache_ttl: Duration::from_millis(50),
         lost_after: Duration::from_millis(300),
         controller_every: Duration::from_millis(100),
+        audit: false,
+        cluster_name: "basera".into(),
         capacity_wait: Duration::ZERO,
         preview_domain: Some("preview.test".into()),
     }
@@ -186,6 +188,7 @@ pub async fn token(store: &PgStore, tenant: &str, admin: bool) -> String {
             created_at: chrono::Utc::now(),
             expires_at: None,
             revoked_at: None,
+            labels: Default::default(),
         })
         .await
         .unwrap();
@@ -417,7 +420,23 @@ async fn tool(
     if tool == "fs_write" {
         return axum::Json(serde_json::json!({"bytes": body.len()})).into_response();
     }
-    axum::Json(serde_json::json!({"chunk": f.id})).into_response()
+    let principal = h
+        .get("x-basera-principal")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    axum::Json(serde_json::json!({"chunk": f.id, "principal": principal})).into_response()
+}
+
+async fn stats(State(f): State<Arc<Fake>>, Path(name): Path<String>, h: HeaderMap) -> Response {
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !f.agents.lock().unwrap().contains_key(&(tenant, name)) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    axum::Json(serde_json::json!({"chunk": f.id, "running": true, "cpu_seconds": 2.5}))
+        .into_response()
 }
 
 /// An exec stream: one line now, the next a second later, so a buffering proxy shows.
@@ -678,6 +697,7 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
             &format!("{g}/{{name}}/ports/{{port}}/proxy/{{*rest}}"),
             axum::routing::any(port_proxy),
         )
+        .route(&format!("{g}/{{name}}/stats"), get(stats))
         .route("/cluster/v1/agents/{name}/restore", post(restore))
         .route(
             "/apis/{g}/{v}/{plural}/{name}",
@@ -730,6 +750,29 @@ macro_rules! fwd {
 impl ClusterStore for ToggleStore {
     async fn migrate(&self) -> Result<(), StoreError> {
         fwd!(self, self.inner.migrate())
+    }
+    async fn insert_journal(&self, e: &[JournalEntry], p: &str) -> Result<u64, StoreError> {
+        fwd!(self, self.inner.insert_journal(e, p))
+    }
+    async fn journal_after(
+        &self,
+        a: i64,
+        t: Option<&str>,
+        l: i64,
+    ) -> Result<Vec<JournalEntry>, StoreError> {
+        fwd!(self, self.inner.journal_after(a, t, l))
+    }
+    async fn journal_ids_after(&self, a: i64, l: i64) -> Result<EventIds, StoreError> {
+        fwd!(self, self.inner.journal_ids_after(a, l))
+    }
+    async fn max_journal_id(&self) -> Result<i64, StoreError> {
+        fwd!(self, self.inner.max_journal_id())
+    }
+    async fn oldest_journal_id(&self) -> Result<Option<i64>, StoreError> {
+        fwd!(self, self.inner.oldest_journal_id())
+    }
+    async fn prune_journal(&self, o: Duration, s: &[String]) -> Result<u64, StoreError> {
+        fwd!(self, self.inner.prune_journal(o, s))
     }
     async fn renew_chunk(
         &self,

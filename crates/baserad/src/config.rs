@@ -37,6 +37,8 @@ pub struct Config {
     pub janitor: JanitorSection,
     #[serde(default)]
     pub preview: PreviewSection,
+    #[serde(default)]
+    pub audit: AuditSection,
 }
 
 /// Exposed ports by host name: `<slug>.<domain>` reaches the port with that slug. Point a
@@ -46,6 +48,89 @@ pub struct Config {
 pub struct PreviewSection {
     #[serde(default)]
     pub domain: Option<String>,
+}
+
+/// The audit trail: every agent's journal entries as CloudEvents. The journal always keeps
+/// them (`GET /audit` reads it); `sinks` also send them elsewhere, each at least once, in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditSection {
+    /// Names this daemon in events' `source` (`basera://<name>/<tenant>/<agent>`); the host
+    /// name when unset.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Entries per delivery.
+    #[serde(default = "default_audit_batch")]
+    pub batch: i64,
+    #[serde(default)]
+    pub sinks: Vec<AuditSink>,
+}
+
+/// One place the audit trail goes. `name` keeps its delivery position across restarts; it
+/// defaults to the kind, so two sinks of one kind need names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum AuditSink {
+    /// POSTs CloudEvents batches, signed the Standard Webhooks way with `secret_file`.
+    Webhook {
+        url: String,
+        #[serde(default)]
+        secret_file: Option<PathBuf>,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Appends one CloudEvent per line.
+    File {
+        path: PathBuf,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Writes one CloudEvent per line to the daemon's standard output.
+    Stdout {
+        #[serde(default)]
+        name: Option<String>,
+    },
+}
+
+impl AuditSink {
+    pub fn name(&self) -> String {
+        let (named, kind) = match self {
+            AuditSink::Webhook { name, .. } => (name, "webhook"),
+            AuditSink::File { name, .. } => (name, "file"),
+            AuditSink::Stdout { name } => (name, "stdout"),
+        };
+        named.clone().unwrap_or_else(|| kind.into())
+    }
+}
+
+impl AuditSection {
+    pub fn origin(&self) -> String {
+        self.name
+            .clone()
+            .filter(|n| !n.is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .or_else(|| {
+                std::fs::read_to_string("/etc/hostname")
+                    .ok()
+                    .map(|h| h.trim().to_owned())
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "basera".into())
+    }
+}
+
+fn default_audit_batch() -> i64 {
+    500
+}
+
+impl Default for AuditSection {
+    fn default() -> Self {
+        Self {
+            name: None,
+            batch: default_audit_batch(),
+            sinks: Vec::new(),
+        }
+    }
 }
 
 /// The network API: every request needs a bearer token (`basera token create`). Off unless
@@ -73,11 +158,44 @@ pub struct ApiSection {
 
 /// Prometheus metrics. They are always served on the control socket at `/metrics`; `listen`
 /// also serves them over TCP for a scraper, for example `0.0.0.0:9464` in a Kubernetes pod.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsSection {
     #[serde(default)]
     pub listen: Option<String>,
+    /// `basera_agent_*` series per agent (activity, CPU, memory, network), labelled by tenant
+    /// and agent name. Turn off where agent names must not reach a scraper.
+    #[serde(default = "yes")]
+    pub agent_series: bool,
+    /// At most this many agents get series; the rest still answer `/stats`.
+    #[serde(default = "default_agent_series_max")]
+    pub agent_series_max: usize,
+    /// How often running agents' usage is sampled.
+    #[serde(default = "default_sample_interval")]
+    pub sample_interval: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_agent_series_max() -> usize {
+    1000
+}
+
+fn default_sample_interval() -> String {
+    "10s".into()
+}
+
+impl Default for MetricsSection {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            agent_series: true,
+            agent_series_max: default_agent_series_max(),
+            sample_interval: default_sample_interval(),
+        }
+    }
 }
 
 /// OpenTelemetry traces over OTLP/HTTP, for example `http://otel-collector:4318`. Off when unset;
@@ -131,6 +249,10 @@ pub struct LightSection {
     /// daemon uses the gvisor runtime.
     #[serde(default)]
     pub allow_root: bool,
+    /// Record every command a Light agent's pid 1 starts and its exit in the agent's journal
+    /// (`trace_exec`, `trace_exit`). Programs those commands start themselves aren't seen.
+    #[serde(default)]
+    pub trace: bool,
 }
 
 impl Default for LightSection {
@@ -140,6 +262,7 @@ impl Default for LightSection {
             cgroups: true,
             allow_without_cgroup: false,
             allow_root: false,
+            trace: false,
         }
     }
 }

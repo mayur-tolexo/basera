@@ -78,6 +78,7 @@ pub fn api(r: Router) -> axum::Router {
             &format!("{AGENTS}/{{name}}/ports/{{port}}/proxy/{{*rest}}"),
             axum::routing::any(agent_call),
         )
+        .route(&format!("{AGENTS}/{{name}}/stats"), get(agent_stats))
         .route(
             &format!("{AGENTS}/{{name}}/tools/{{tool}}"),
             post(agent_call),
@@ -103,6 +104,7 @@ pub fn api(r: Router) -> axum::Router {
         .route("/cluster/v1/pools", get(crate::pools::list))
         .route("/cluster/v1/events", get(crate::events::stream))
         .route("/cluster/v1/routes", get(crate::events::routes))
+        .route("/cluster/v1/audit", get(crate::audit::read))
         .route(
             "/cluster/v1/pools/{id}",
             put(crate::pools::put).delete(crate::pools::delete),
@@ -133,6 +135,7 @@ pub fn api(r: Router) -> axum::Router {
             "/cluster/v1/snapshots/abandon",
             post(crate::chunk_api::abandon),
         )
+        .route("/cluster/v1/audit/ship", post(crate::audit::ship))
         .layer(axum::middleware::from_fn_with_state(
             r.clone(),
             crate::chunk_api::authenticate,
@@ -174,7 +177,32 @@ async fn authenticate(
         );
     };
     match r.authenticate(&token).await {
-        Ok(p) => {
+        Ok(mut p) => {
+            // A platform admin acting for an end user names them; the journal records that.
+            if let Some(v) = req.headers().get(basera_core::audit::PRINCIPAL_HEADER) {
+                if !p.platform_admin {
+                    return error(
+                        StatusCode::FORBIDDEN,
+                        "principal_not_allowed",
+                        "only a platform admin may name the principal it acts for",
+                    );
+                }
+                match v
+                    .to_str()
+                    .ok()
+                    .and_then(basera_core::audit::Principal::from_header)
+                {
+                    Some(named) => p.name = named.encode(),
+                    None => {
+                        return error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_principal",
+                            "the principal header must be a name of 1 to 256 printable \
+                             characters, or JSON {id, kind, extra} with at most 16 extra details",
+                        );
+                    }
+                }
+            }
             req.extensions_mut().insert(p);
             next.run(req).await
         }
@@ -796,6 +824,43 @@ async fn live_route(r: &Router, p: &Principal, name: &str) -> Result<AgentRoute,
 /// turn a port's path into another agent route.
 pub(crate) fn proxy_path_ok(path: &str) -> bool {
     !basera_api::ports::climbs(path)
+}
+
+/// `GET .../agents/{name}/stats`: from the chunk holding the agent; never wakes one. An agent
+/// whose chunk was lost has nothing running and no recent usage on any chunk.
+pub(crate) async fn agent_stats(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    let Some(name) = params
+        .iter()
+        .find(|(k, _)| k == "name")
+        .map(|(_, v)| v.clone())
+    else {
+        return error(StatusCode::NOT_FOUND, "not_found", "no agent");
+    };
+    if !plain_name(&name) {
+        return error(StatusCode::BAD_REQUEST, "invalid_name", "bad agent name");
+    }
+    match r.route(&p.tenant, &name).await {
+        Ok(Some(_)) => agent_call(State(r), Extension(p), Path(params), req).await,
+        Ok(None) => match r.store().agent(&p.tenant, &name).await {
+            Ok(Some(_)) => Json(json!({
+                "last_activity": null, "cpu_seconds": 0.0, "memory_bytes": 0,
+                "net_rx": 0, "net_tx": 0, "sampled_at": null, "running": false,
+            }))
+            .into_response(),
+            Ok(None) => error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("agent {name} not found"),
+            ),
+            Err(e) => store_error(e),
+        },
+        Err(e) => store_error(e),
+    }
 }
 
 /// Agent calls that only need the agent's chunk: tools, reads, events, status.

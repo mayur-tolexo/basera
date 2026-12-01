@@ -164,6 +164,25 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     /// Deletes events older than `older_than` that every one of `sinks` has passed.
     async fn prune_events(&self, older_than: Duration, sinks: &[String])
     -> Result<u64, StoreError>;
+    /// Keeps shipped journal entries; a retry adds nothing. Returns how many were new.
+    async fn insert_journal(&self, entries: &[JournalEntry], pool: &str)
+    -> Result<u64, StoreError>;
+    /// Journal entries after `after`, oldest first, for one tenant or all.
+    async fn journal_after(
+        &self,
+        after: i64,
+        tenant: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<JournalEntry>, StoreError>;
+    async fn journal_ids_after(&self, after: i64, limit: i64) -> Result<EventIds, StoreError>;
+    async fn max_journal_id(&self) -> Result<i64, StoreError>;
+    async fn oldest_journal_id(&self) -> Result<Option<i64>, StoreError>;
+    /// Deletes entries older than `older_than` that every one of `sinks` has passed.
+    async fn prune_journal(
+        &self,
+        older_than: Duration,
+        sinks: &[String],
+    ) -> Result<u64, StoreError>;
     async fn scalings(&self) -> Result<Vec<PoolScaling>, StoreError>;
     async fn put_scaling(&self, s: &PoolScaling) -> Result<(), StoreError>;
     /// Makes the flag-managed scalings exactly `flags`: upserted, and any other flag row

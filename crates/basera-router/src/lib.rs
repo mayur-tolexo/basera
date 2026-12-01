@@ -1,6 +1,7 @@
 //! A stateless router in front of Basera chunks.
 
 pub mod api;
+pub mod audit;
 pub mod chunk_api;
 mod controller;
 pub mod events;

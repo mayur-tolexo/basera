@@ -1,5 +1,6 @@
 //! Daemon internals, shared with the `basera` CLI where both need the same behaviour.
 
+pub mod audit;
 pub mod bootstrap;
 pub mod config;
 pub mod host;

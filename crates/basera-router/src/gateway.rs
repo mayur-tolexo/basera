@@ -29,6 +29,7 @@ pub fn gateway(r: Router, cfg: GatewayConfig) -> axum::Router {
     axum::Router::new()
         .route("/v1/tools/call", post(call))
         .route("/v1/tools/list", post(list))
+        .route("/v1/stats", get(stats))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(Gateway {
             r,
@@ -53,6 +54,51 @@ struct Call {
     tool: String,
     #[serde(default)]
     args: Value,
+}
+
+/// `GET /v1/stats`: the named agent's activity and usage, from its chunk; never wakes it.
+async fn stats(State(g): State<Gateway>, headers: HeaderMap) -> Response {
+    let Some(agent) = headers
+        .get(g.cfg.agent_header.as_str())
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+    else {
+        return refuse(
+            403,
+            "permission_denied",
+            format!("no {} header", g.cfg.agent_header),
+        );
+    };
+    if !crate::api::plain_name(&agent) {
+        return refuse(400, "invalid_argument", "bad agent name");
+    }
+    let p = Principal {
+        name: "gateway".into(),
+        tenant: g.cfg.tenant.clone(),
+        platform_admin: false,
+    };
+    let path = format!("/apis/basera.dev/v1alpha1/agents/{agent}/stats");
+    let Ok(inner) = axum::http::Request::builder()
+        .method(Method::GET)
+        .uri(&path)
+        .body(axum::body::Body::empty())
+    else {
+        return refuse(400, "invalid_argument", "bad agent name");
+    };
+    let params = vec![("name".to_owned(), agent)];
+    let resp =
+        crate::api::agent_stats(State(g.r.clone()), axum::Extension(p), Path(params), inner).await;
+    if resp.status().is_success() {
+        return resp;
+    }
+    let status = resp.status();
+    let v: Value = match axum::body::to_bytes(resp.into_body(), 1 << 20).await {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    };
+    let (s, r) = proto::reason(status.as_u16());
+    refuse(s, r, v["message"].as_str().unwrap_or("").to_owned())
 }
 
 async fn call(State(g): State<Gateway>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
@@ -91,8 +137,20 @@ async fn call(State(g): State<Gateway>, headers: HeaderMap, body: axum::body::By
         // A gateway's cell deadline; Basera bounds cells itself.
         o.remove("deadline");
     }
+    // The gateway authenticated the end user; it may name them for the journal.
+    let name = match headers.get(basera_core::audit::PRINCIPAL_HEADER) {
+        None => "gateway".to_owned(),
+        Some(v) => match v
+            .to_str()
+            .ok()
+            .and_then(basera_core::audit::Principal::from_header)
+        {
+            Some(n) => n.encode(),
+            None => return refuse(400, "invalid_argument", "bad principal header"),
+        },
+    };
     let p = Principal {
-        name: "gateway".into(),
+        name,
         tenant: g.cfg.tenant.clone(),
         platform_admin: false,
     };

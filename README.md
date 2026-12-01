@@ -221,12 +221,12 @@ API: [RFC-0001](docs/rfcs/0001-core-model.md), [Architecture](docs/ARCHITECTURE.
 | Document | For |
 |---|---|
 | [Installing](docs/INSTALL.md) | The install script, container image, Kubernetes (single daemon and cluster), AppArmor, cgroups |
-| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing), work with a running one (streamed commands, terminals, logs, resumable file transfer, the exact protocol, protocol adapters), where to start extending Basera, and [share a port from an agent](docs/GUIDE.md#share-a-port-from-an-agent) |
+| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing), work with a running one (streamed commands, terminals, logs, resumable file transfer, the exact protocol, protocol adapters), where to start extending Basera, [share a port from an agent](docs/GUIDE.md#share-a-port-from-an-agent), [see what an agent is using](docs/GUIDE.md#see-what-an-agent-is-using), [send the audit trail to your system](docs/GUIDE.md#send-the-audit-trail-to-your-system), [add your own identity details to audit](docs/GUIDE.md#add-your-own-identity-details-to-audit) and [trace the commands an agent runs](docs/GUIDE.md#trace-the-commands-an-agent-runs) |
 | [Reference](docs/REFERENCE.md) | Every CLI command and configuration option |
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
 | [Extending Basera](docs/EXTENDING.md) | The [catalogue of extension points](docs/EXTENDING.md#extension-points), each with a default and a runnable example |
 | [Performance](docs/PERFORMANCE.md) | Benchmarks, method, and a comparison with Agent Substrate |
-| [Observability](docs/OBSERVABILITY.md) | Metrics, traces, the dashboard and alerts |
+| [Observability](docs/OBSERVABILITY.md) | Metrics (including per-agent activity and usage), traces, the audit trail, the dashboard and alerts |
 | [Examples](examples) | Runnable clients, manifests, a controller, webhooks and a runtime skeleton |
 | [RFCs](docs/rfcs) and [decisions](docs/DECISIONS.md) | Why it is built the way it is |
 | [Plan](docs/PLAN.md) | What is done and what is next |

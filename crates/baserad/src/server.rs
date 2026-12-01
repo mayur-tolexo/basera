@@ -97,6 +97,8 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             }
         });
     }
+    agents.configure_usage(usage_config(&config.metrics)?);
+    spawn_audit(config, &store, router.clone())?;
     let mut trust = cluster_trust(&config.cluster)?;
     if let (Some(reg), Some(router)) = (
         registration(&config.cluster, capacity(&config.cluster)?)?,
@@ -190,6 +192,45 @@ pub fn restrict_umask() {
     unsafe {
         libc::umask(0o077);
     }
+}
+
+/// Usage sampling and per-agent series from `[metrics]`. Sampling at most every 15 s keeps
+/// `/stats` and the series that fresh.
+fn usage_config(
+    m: &crate::config::MetricsSection,
+) -> anyhow::Result<basera_server::agents::usage::UsageConfig> {
+    let every = basera_server::agents::parse_duration(&m.sample_interval)
+        .filter(|d| !d.is_zero() && *d <= std::time::Duration::from_secs(15))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "metrics.sample_interval {:?} must be a duration from 1ms to 15s",
+                m.sample_interval
+            )
+        })?;
+    Ok(basera_server::agents::usage::UsageConfig {
+        agent_series: m.agent_series,
+        max_series: m.agent_series_max,
+        sample_every: every,
+    })
+}
+
+/// Sends the audit trail to `[audit] sinks`, and a chunk ships it to its router.
+fn spawn_audit(
+    config: &Config,
+    store: &Arc<Store>,
+    router: Option<basera_cluster::RouterClient>,
+) -> anyhow::Result<()> {
+    let a = &config.audit;
+    if a.batch < 1 {
+        anyhow::bail!("audit.batch must be at least 1");
+    }
+    basera_server::export::set_origin(&a.origin());
+    let state = &config.daemon.state_dir;
+    crate::audit::spawn_sinks(a, store, state)?;
+    if let Some(r) = router {
+        crate::audit::spawn_ship(store.clone(), state.clone(), r, a.batch);
+    }
+    Ok(())
 }
 
 /// The client for this chunk's router, when `[cluster] router` is set.
@@ -733,6 +774,26 @@ mod tests {
             ..Default::default()
         };
         assert!(janitor(&bad).is_err());
+    }
+
+    #[test]
+    fn usage_is_sampled_at_most_every_fifteen_seconds() {
+        let mut m = crate::config::MetricsSection::default();
+        let c = usage_config(&m).unwrap();
+        assert!(c.agent_series);
+        assert_eq!(
+            (c.max_series, c.sample_every),
+            (1000, std::time::Duration::from_secs(10))
+        );
+        for bad in ["16s", "0s", "soon"] {
+            m.sample_interval = bad.into();
+            assert!(usage_config(&m).is_err(), "{bad}");
+        }
+        m.sample_interval = "2s".into();
+        assert_eq!(
+            usage_config(&m).unwrap().sample_every,
+            std::time::Duration::from_secs(2)
+        );
     }
 
     #[test]

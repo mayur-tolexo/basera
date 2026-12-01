@@ -15,9 +15,13 @@ SECRET = "a-test-event-secret"
 
 
 def event(i, kind):
-    return {"id": i, "at": "2026-12-01T10:00:00Z", "tenant": "acme", "name": "a1", "uid": "u1",
+    """A lifecycle event as the router sends it: a CloudEvent around the event's fields."""
+    data = {"id": i, "at": "2026-12-01T10:00:00Z", "tenant": "acme", "name": "a1", "uid": "u1",
             "epoch": 1, "kind": kind, "phase": kind.capitalize(), "chunk": "chunk-a",
             "pool": "shared", "reason": None}
+    return {"specversion": "1.0", "id": str(i), "source": "basera://basera/acme/a1",
+            "type": f"dev.basera.agent.{kind}", "subject": "a1", "time": data["at"],
+            "datacontenttype": "application/json", "data": data}
 
 
 def signed(body):
@@ -40,28 +44,25 @@ class EventReceiver(unittest.TestCase):
             return [json.loads(line) for line in f]
 
     def test_a_batch_is_handled_in_order(self):
-        status, r = webhooks.post(self.url, *signed({"events": [event(1, "created"),
-                                                                event(2, "running")]}))
+        status, r = webhooks.post(self.url, *signed([event(1, "created"), event(2, "running")]))
         self.assertEqual((status, r), (200, {"received": 2}))
         self.assertEqual([(e["id"], e["kind"]) for e in self.written()],
-                         [(1, "created"), (2, "running")])
+                         [("1", "created"), ("2", "running")])
 
     def test_a_redelivered_event_is_dropped(self):
-        webhooks.post(self.url, *signed({"events": [event(1, "created")]}))
-        _, r = webhooks.post(self.url, *signed({"events": [event(1, "created"),
-                                                           event(2, "running")]}))
+        webhooks.post(self.url, *signed([event(1, "created")]))
+        _, r = webhooks.post(self.url, *signed([event(1, "created"), event(2, "running")]))
         self.assertEqual(r, {"received": 1})
-        self.assertEqual([e["id"] for e in self.written()], [1, 2])
+        self.assertEqual([e["id"] for e in self.written()], ["1", "2"])
 
-    def test_cloudevents_are_read(self):
-        ce = {"specversion": "1.0", "id": "7", "source": "/basera/cluster",
-              "type": "dev.basera.agent.suspended", "data": event(7, "suspended")}
-        self.assertEqual(webhooks.post(self.url, *signed([ce]))[1], {"received": 1})
-        self.assertEqual(webhooks.post(self.url, *signed(ce))[1], {"received": 0})
+    def test_a_single_event_is_read_too(self):
+        ce = event(7, "suspended")
+        self.assertEqual(webhooks.post(self.url, *signed(ce))[1], {"received": 1})
+        self.assertEqual(webhooks.post(self.url, *signed([ce]))[1], {"received": 0})
         self.assertEqual(self.written()[0]["kind"], "suspended")
 
     def test_unsigned_is_refused(self):
-        self.assertEqual(webhooks.post(self.url, {"events": [event(1, "created")]})[0], 401)
+        self.assertEqual(webhooks.post(self.url, [event(1, "created")])[0], 401)
 
     def test_an_unknown_body_is_a_bad_request(self):
         self.assertEqual(webhooks.post(self.url, *signed({"hello": "world"}))[0], 400)

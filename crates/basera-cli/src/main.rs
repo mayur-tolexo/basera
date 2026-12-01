@@ -632,9 +632,20 @@ pub struct RouterArgs {
         value_delimiter = ' '
     )]
     pub event_webhooks: Vec<String>,
-    /// A secret that signs every webhook body (`X-Basera-Signature: sha256=<hmac>`).
+    /// A secret that signs every webhook body the Standard Webhooks way (`webhook-signature`);
+    /// `whsec_<base64>` is decoded, anything else used as is.
     #[arg(long, env = "BASERA_ROUTER_EVENT_WEBHOOK_SECRET_FILE")]
     pub event_webhook_secret_file: Option<PathBuf>,
+    /// Keep every agent's audit trail (its journal, shipped by the chunks) in the cluster store,
+    /// readable at `/cluster/v1/audit`.
+    #[arg(long, env = "BASERA_ROUTER_AUDIT")]
+    pub audit: bool,
+    /// Also send the audit trail to the event webhooks, as CloudEvents. Turns on `--audit`.
+    #[arg(long, env = "BASERA_ROUTER_EVENT_WEBHOOK_AUDIT")]
+    pub event_webhook_audit: bool,
+    /// The name this cluster goes by in events' `source`: `basera://<name>/<tenant>/<agent>`.
+    #[arg(long, env = "BASERA_ROUTER_CLUSTER_NAME", default_value = "basera")]
+    pub cluster_name: String,
     /// How a pool is sized, applied at start: `<pool>=kubernetes:<ns>/<deployment>,min=N,max=N,headroom=N`
     /// or `<pool>=webhook:<url>,...`. Repeatable.
     #[arg(
@@ -643,7 +654,7 @@ pub struct RouterArgs {
         value_delimiter = ' '
     )]
     pub pool_scales: Vec<String>,
-    /// A secret that signs scale webhook requests (`X-Basera-Signature: sha256=<hmac>`).
+    /// A secret that signs scale webhook requests the Standard Webhooks way.
     #[arg(long, env = "BASERA_ROUTER_SCALE_WEBHOOK_SECRET_FILE")]
     pub scale_webhook_secret_file: Option<PathBuf>,
     /// Serve per-pool capacity metrics here (`/metrics`), for Prometheus, an HPA or KEDA.
@@ -712,6 +723,9 @@ pub enum TokenAction {
         /// Lifetime, e.g. 30d, 12h; never expires when unset.
         #[arg(long)]
         ttl: Option<String>,
+        /// A detail its callers' audit events carry, KEY=VALUE. Repeatable.
+        #[arg(long = "label")]
+        labels: Vec<String>,
     },
     /// List tokens (never the secrets).
     List,

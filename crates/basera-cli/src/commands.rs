@@ -274,7 +274,8 @@ pub(crate) fn print_event(e: &JournalEvent) {
         e.object_seq,
         e.at.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
         e.event_type,
-        e.principal
+        // Details a sign-in added are for audit systems; the table shows who.
+        basera_core::audit::Principal::decode(&e.principal).id
     );
 }
 
@@ -332,7 +333,16 @@ pub async fn token(client: &Client, action: crate::TokenAction) -> Result<()> {
             tenant,
             admin,
             ttl,
+            labels,
         } => {
+            let labels = labels
+                .iter()
+                .map(|l| {
+                    l.split_once('=')
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .with_context(|| format!("--label {l:?}: use KEY=VALUE"))
+                })
+                .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
             let ttl_seconds = ttl
                 .as_deref()
                 .map(|t| {
@@ -347,7 +357,7 @@ pub async fn token(client: &Client, action: crate::TokenAction) -> Result<()> {
                     Ok(n.parse::<i64>()? * mult)
                 })
                 .transpose()?;
-            let body = serde_json::json!({"name": name, "tenant": tenant, "platformAdmin": admin, "ttlSeconds": ttl_seconds});
+            let body = serde_json::json!({"name": name, "tenant": tenant, "platformAdmin": admin, "ttlSeconds": ttl_seconds, "labels": labels});
             let (_, v) = client.json(Method::POST, "/tokens", Some(&body)).await?;
             eprintln!(
                 "token {} for tenant {} (shown once; store it now):",

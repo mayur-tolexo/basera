@@ -105,6 +105,19 @@ impl RouterClient {
         let v = self.post("/cluster/v1/snapshots/record", json!(f)).await?;
         Ok(v["recorded"].as_bool().unwrap_or(false))
     }
+
+    /// Ships journal entries for the cluster to keep. `Ok(false)`: the routers don't keep
+    /// journals, so there is nothing to ship for now.
+    pub async fn ship_journal(&self, entries: &[crate::JournalEntry]) -> Result<bool, StoreError> {
+        match self
+            .post("/cluster/v1/audit/ship", json!({ "entries": entries }))
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(StoreError::Other(m)) if m.contains("audit_off") => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 #[async_trait::async_trait]

@@ -7,6 +7,9 @@
 //! It checks no credentials: only the gateway must be able to reach it (a NetworkPolicy, or a
 //! listener bound to a private address).
 
+// Errors are responses ready to send; boxing them would only add noise.
+#![allow(clippy::result_large_err)]
+
 use crate::agents::AgentManager;
 use crate::error::ApiErr;
 use axum::Json;
@@ -37,6 +40,7 @@ pub fn router(mgr: Arc<AgentManager>, cfg: GatewayConfig) -> Router {
     Router::new()
         .route("/v1/tools/call", post(call))
         .route("/v1/tools/list", post(list))
+        .route("/v1/stats", get(stats))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(Gateway {
             mgr,
@@ -73,6 +77,53 @@ fn version_ok(h: &HeaderMap) -> bool {
     basera_core::gateway::version_ok(h.get("x-protocol-version").and_then(|v| v.to_str().ok()))
 }
 
+/// The agent the gateway named, or the refusal to send.
+fn agent_of(g: &Gateway, headers: &HeaderMap) -> Result<String, Response> {
+    headers
+        .get(g.cfg.agent_header.as_str())
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                format!("no {} header", g.cfg.agent_header),
+            )
+        })
+}
+
+/// Who the journal records: the end user the gateway names, else the gateway itself.
+fn principal_of(headers: &HeaderMap) -> Result<String, Response> {
+    match headers.get(basera_core::audit::PRINCIPAL_HEADER) {
+        None => Ok("gateway".into()),
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(basera_core::audit::Principal::from_header)
+            .map(|p| p.encode())
+            .ok_or_else(|| {
+                refuse(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_argument",
+                    "bad principal header",
+                )
+            }),
+    }
+}
+
+/// `GET /v1/stats`: the agent's activity and usage, without starting it.
+async fn stats(State(g): State<Gateway>, headers: HeaderMap) -> Response {
+    let agent = match agent_of(&g, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    match g.mgr.stats(&g.cfg.tenant, &agent).await {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => reason(e),
+    }
+}
+
 async fn call(State(g): State<Gateway>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !version_ok(&headers) {
         return refuse(
@@ -81,17 +132,13 @@ async fn call(State(g): State<Gateway>, headers: HeaderMap, body: axum::body::By
             "protocol_version_unsupported",
         );
     }
-    let Some(agent) = headers
-        .get(g.cfg.agent_header.as_str())
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty())
-    else {
-        return refuse(
-            StatusCode::FORBIDDEN,
-            "permission_denied",
-            format!("no {} header", g.cfg.agent_header),
-        );
+    let agent = match agent_of(&g, &headers) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let principal = match principal_of(&headers) {
+        Ok(p) => p,
+        Err(r) => return r,
     };
     let req: Call = match serde_json::from_slice(&body) {
         Ok(c) => c,
@@ -110,7 +157,7 @@ async fn call(State(g): State<Gateway>, headers: HeaderMap, body: axum::body::By
         // A gateway's cell deadline; Basera bounds cells itself.
         o.remove("deadline");
     }
-    match crate::agents::tools::call(&g.mgr, &g.cfg.tenant, &agent, "gateway", &tool, args).await {
+    match crate::agents::tools::call(&g.mgr, &g.cfg.tenant, &agent, &principal, &tool, args).await {
         Ok(result) => Json(json!({ "result": result })).into_response(),
         Err(e) => reason(e),
     }

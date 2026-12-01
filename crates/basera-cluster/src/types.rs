@@ -254,6 +254,9 @@ pub struct TokenRow {
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// Details its callers' audit events carry.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -285,6 +288,10 @@ pub struct Event {
     pub pool: Option<String>,
     pub reason: Option<String>,
 }
+
+/// One agent journal entry as the cluster keeps and exports it: shipped by chunks, read by
+/// platforms, delivered to webhooks.
+pub type JournalEntry = basera_core::audit::Entry;
 
 /// Event ids with their insert times, and the store's clock when they were read.
 pub type EventIds = (Vec<(i64, DateTime<Utc>)>, DateTime<Utc>);

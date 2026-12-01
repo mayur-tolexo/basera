@@ -39,11 +39,103 @@ pub struct Decision {
 
 pub type Policy = Arc<dyn Fn(&str, u16) -> bool + Send + Sync>;
 
+/// Bytes an agent sent (`tx`) and received (`rx`) through its gateway, counted as they flow.
+#[derive(Debug, Default)]
+pub struct Traffic {
+    rx: std::sync::atomic::AtomicU64,
+    tx: std::sync::atomic::AtomicU64,
+}
+
+impl Traffic {
+    /// `(rx, tx)` so far.
+    pub fn totals(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.rx.load(Relaxed), self.tx.load(Relaxed))
+    }
+
+    fn add(&self, d: Direction, n: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match d {
+            Direction::Rx => self.rx.fetch_add(n as u64, Relaxed),
+            Direction::Tx => self.tx.fetch_add(n as u64, Relaxed),
+        };
+    }
+}
+
+/// Which way the bytes read from a stream go, from the agent's side.
+#[derive(Debug, Clone, Copy)]
+pub enum Direction {
+    Rx,
+    Tx,
+}
+
+/// Counts the bytes read from `inner` into a `Traffic`.
+pub struct Counted<S> {
+    inner: S,
+    traffic: Arc<Traffic>,
+    dir: Direction,
+}
+
+impl<S> std::fmt::Debug for Counted<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Counted").field("dir", &self.dir).finish()
+    }
+}
+
+impl<S> Counted<S> {
+    pub fn new(inner: S, traffic: Arc<Traffic>, dir: Direction) -> Self {
+        Self {
+            inner,
+            traffic,
+            dir,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let n = buf.filled().len() - before;
+        if n > 0 {
+            self.traffic.add(self.dir, n);
+        }
+        r
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[cfg(unix)]
 /// Stops the gateway when dropped.
 #[derive(Debug)]
 pub struct Gateway {
     pub socket: PathBuf,
+    pub traffic: Arc<Traffic>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -95,20 +187,26 @@ pub fn start(
     }
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
+    let traffic = Arc::new(Traffic::default());
+    let counts = traffic.clone();
     let task = tokio::spawn(async move {
         loop {
             let Ok((conn, _)) = listener.accept().await else {
                 return;
             };
-            let (policy, decisions) = (policy.clone(), decisions.clone());
+            let (policy, decisions, counts) = (policy.clone(), decisions.clone(), counts.clone());
             tokio::spawn(async move {
-                if let Err(e) = handle(conn, policy, decisions).await {
+                if let Err(e) = handle(conn, policy, decisions, counts).await {
                     tracing::debug!(error = %e, "egress connection ended");
                 }
             });
         }
     });
-    Ok(Gateway { socket, task })
+    Ok(Gateway {
+        socket,
+        traffic,
+        task,
+    })
 }
 
 #[cfg(unix)]
@@ -226,6 +324,7 @@ async fn handle(
     mut conn: UnixStream,
     policy: Policy,
     decisions: mpsc::Sender<Decision>,
+    traffic: Arc<Traffic>,
 ) -> std::io::Result<()> {
     let Some(head) = read_head(&mut conn).await? else {
         return reply(
@@ -320,6 +419,7 @@ async fn handle(
             .await?;
         if !head.rest.is_empty() {
             upstream.write_all(&head.rest).await?;
+            traffic.add(Direction::Tx, head.rest.len());
         }
     } else {
         let mut out = format!("{} {} {}\r\n", head.method, path, head.version);
@@ -333,8 +433,11 @@ async fn handle(
         out.push_str("Connection: close\r\n\r\n");
         upstream.write_all(out.as_bytes()).await?;
         upstream.write_all(&head.rest).await?;
+        traffic.add(Direction::Tx, out.len() + head.rest.len());
     }
-    let _ = tokio::io::copy_bidirectional(&mut conn, &mut upstream).await;
+    let mut agent = Counted::new(conn, traffic.clone(), Direction::Tx);
+    let mut remote = Counted::new(upstream, traffic, Direction::Rx);
+    let _ = tokio::io::copy_bidirectional(&mut agent, &mut remote).await;
     Ok(())
 }
 
@@ -343,6 +446,7 @@ async fn handle(
 #[derive(Debug)]
 pub struct Gateway {
     pub socket: PathBuf,
+    pub traffic: Arc<Traffic>,
 }
 
 #[cfg(not(unix))]
@@ -363,6 +467,37 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traffic_is_counted_while_a_connection_is_open() {
+        let traffic = Arc::new(Traffic::default());
+        let (agent, gw_side) = tokio::io::duplex(64);
+        let (upstream_gw, upstream) = tokio::io::duplex(64);
+        let relay = {
+            let t = traffic.clone();
+            tokio::spawn(async move {
+                let mut a = Counted::new(gw_side, t.clone(), Direction::Tx);
+                let mut b = Counted::new(upstream_gw, t, Direction::Rx);
+                let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+            })
+        };
+        let (mut agent_r, mut agent_w) = tokio::io::split(agent);
+        let (mut up_r, mut up_w) = tokio::io::split(upstream);
+        agent_w.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        up_r.read_exact(&mut buf).await.unwrap();
+        up_w.write_all(b"0123456789").await.unwrap();
+        let mut buf = [0u8; 10];
+        agent_r.read_exact(&mut buf).await.unwrap();
+        // Still open: both directions already counted.
+        assert_eq!(traffic.totals(), (10, 5));
+        drop((agent_r, agent_w, up_r, up_w));
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn internal_addresses() {

@@ -251,6 +251,46 @@ fn pages_and_tenant_scoped_catch_up() {
 }
 
 #[test]
+fn every_tenants_journal_after_a_sequence_in_order() {
+    let s = Store::open_in_memory().unwrap();
+    apply(&s, key("acme", "a"), json!({"class": "py"}), None).unwrap();
+    apply(&s, key("globex", "z"), json!({"class": "py"}), None).unwrap();
+    s.apply(Apply {
+        key: Key {
+            tenant: "acme",
+            group: G,
+            kind: "Policy",
+            name: "default",
+        },
+        api_version: AV,
+        spec: &json!({}),
+        labels: &BTreeMap::new(),
+        initial_status: json!({}),
+        expected_rv: None,
+        principal: "test",
+    })
+    .unwrap();
+    apply(&s, key("acme", "b"), json!({"class": "py"}), None).unwrap();
+    let all = s.events_after_all(G, "Agent", 0, None, 100).unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|e| (e.tenant.as_str(), e.name.as_str()))
+            .collect::<Vec<_>>(),
+        [("acme", "a"), ("globex", "z"), ("acme", "b")]
+    );
+    assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+    let after = s
+        .events_after_all(G, "Agent", all[0].seq, None, 100)
+        .unwrap();
+    assert_eq!(after.len(), 2);
+    let acme = s
+        .events_after_all(G, "Agent", 0, Some("acme"), 100)
+        .unwrap();
+    assert_eq!(acme.len(), 2);
+    assert_eq!(s.events_after_all(G, "Agent", 0, None, 1).unwrap().len(), 1);
+}
+
+#[test]
 fn file_store_reads_its_own_writes_and_batches_appends() {
     let dir = tempfile::tempdir().unwrap();
     let s = Arc::new(Store::open(&dir.path().join("b.db")).unwrap());
@@ -330,6 +370,7 @@ fn tokens_round_trip_and_revoke() {
         created_at: Utc::now(),
         expires_at: None,
         revoked_at: None,
+        labels: [("team".to_owned(), "red".to_owned())].into(),
     };
     s.create_token(&t).unwrap();
     let got = s.token("abc").unwrap().unwrap();
@@ -341,6 +382,7 @@ fn tokens_round_trip_and_revoke() {
         ),
         ("acme", "deadbeef", None)
     );
+    assert_eq!(got.labels["team"], "red");
     assert_eq!(s.tokens().unwrap().len(), 1);
     assert!(s.revoke_token("abc").unwrap());
     assert!(!s.revoke_token("abc").unwrap(), "already revoked");

@@ -12,6 +12,7 @@ pub mod files;
 mod housekeeping;
 pub mod procs;
 pub mod tools;
+pub mod usage;
 
 use crate::error::ApiErr;
 use crate::handlers::check_phase;
@@ -187,6 +188,10 @@ pub struct Live {
     /// never runs in a frozen sandbox.
     park: tokio::sync::Mutex<Option<Instant>>,
     last_used: Mutex<Instant>,
+    /// Wall-clock milliseconds of the last activity, for activity and usage.
+    last_activity_ms: std::sync::atomic::AtomicI64,
+    /// Unique per sandbox started on this node, so usage samples know which one they read.
+    sandbox_id: u64,
     inflight: AtomicUsize,
     generations: Mutex<HashMap<String, u64>>,
 }
@@ -262,10 +267,21 @@ impl Live {
         OwnedBusy(self.clone())
     }
 
-    fn touch(&self) {
+    /// Marks the agent active now: a call, a process, or a session a client holds open.
+    pub fn touch(&self) {
         if let Ok(mut t) = self.last_used.lock() {
             *t = Instant::now();
         }
+        self.last_activity_ms
+            .store(usage::now_ms(), Ordering::Relaxed);
+    }
+
+    /// Bytes `(rx, tx)` through the agent's egress gateway since this sandbox started.
+    pub fn traffic(&self) -> (u64, u64) {
+        self._gateway
+            .as_ref()
+            .map(|g| g.traffic.totals())
+            .unwrap_or_default()
     }
 
     pub fn busy(&self) -> Busy<'_> {
@@ -568,6 +584,8 @@ pub struct AgentManager {
     /// (cpu millis, memory bytes) held by each running agent, against `cfg.capacity`.
     reserved: Reservations,
     snaps: housekeeping::Snapshots,
+    /// Activity and usage per agent.
+    usage: usage::Usage,
 }
 
 /// Runs a task the daemon can't work without. If it ever panics the process exits, so the
@@ -588,6 +606,45 @@ fn spawn_critical(
             std::process::exit(70);
         }
     });
+}
+
+/// Runtime trace entries one agent may write to its journal each second.
+const TRACE_PER_SECOND: u32 = 200;
+/// Longest program, argument or address a trace entry keeps, and the most arguments: the
+/// sandbox chooses them, so they bound what it can make the journal store.
+const TRACE_FIELD: usize = 256;
+const TRACE_ARGS: usize = 16;
+
+fn clip(s: &mut String) {
+    if s.len() > TRACE_FIELD {
+        let mut end = TRACE_FIELD;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
+fn clipped(mut ev: basera_platform::TraceEvent) -> basera_platform::TraceEvent {
+    use basera_platform::TraceEvent;
+    match &mut ev {
+        TraceEvent::Exec { program, args, .. } => {
+            clip(program);
+            args.truncate(TRACE_ARGS);
+            args.iter_mut().for_each(clip);
+        }
+        TraceEvent::Connect { program, dst, .. } => {
+            clip(program);
+            clip(dst);
+        }
+        TraceEvent::Exit { .. } | TraceEvent::Dropped { .. } => {}
+    }
+    ev
+}
+
+fn next_sandbox_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Restart backoff after the `n`th death in a row: 1 s doubling to 5 min, like a kubelet.
@@ -815,7 +872,81 @@ impl AgentManager {
             by_name: Mutex::default(),
             starting: Mutex::default(),
             snaps: housekeeping::Snapshots::default(),
+            usage: usage::Usage::default(),
         })
+    }
+
+    /// How usage is sampled and exported; set before `run_background`.
+    pub fn configure_usage(&self, cfg: usage::UsageConfig) {
+        self.usage.configure(cfg);
+    }
+
+    /// One agent's activity and usage, sampled now if it is running. Never starts it.
+    pub async fn stats(&self, tenant: &str, name: &str) -> Result<usage::AgentStats, ApiErr> {
+        let uid = self
+            .by_name
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(tenant.to_owned(), name.to_owned())).cloned());
+        let uid = match uid {
+            Some(uid) => uid,
+            None => match self.get(tenant, AGENT, name).await? {
+                Some(o) => o.metadata.uid.unwrap_or_default(),
+                None => return Err(ApiErr::not_found(format!("agent {name} not found"))),
+            },
+        };
+        if let Some(l) = self.get_live(&uid) {
+            self.sample(&l, true).await;
+        }
+        Ok(self.usage.stats(&uid))
+    }
+
+    /// Marks a running agent active now, for code that serves it outside a tool call (a
+    /// terminal, a port forward). An agent that isn't running stays as it is.
+    pub fn touch(&self, tenant: &str, name: &str) {
+        let uid = self
+            .by_name
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(tenant.to_owned(), name.to_owned())).cloned());
+        if let Some(l) = uid.and_then(|u| self.get_live(&u)) {
+            l.touch();
+        }
+    }
+
+    /// The last sample of a sandbox about to stop, so none of its usage is lost.
+    async fn retire(&self, l: &Live) {
+        self.sample(l, false).await;
+        self.usage.stopped(&l.uid, l.sandbox_id);
+    }
+
+    /// Reads a sandbox's usage into the totals. With `if_live`, a sandbox that stopped while
+    /// it was read is left out: its last sample was taken when it stopped.
+    async fn sample(&self, l: &Live, if_live: bool) {
+        if l.procs.running() > 0 || l.inflight.load(Ordering::SeqCst) > 0 {
+            l.touch();
+        }
+        let stats = l.runtime.stats(&l.worker).await.unwrap_or_default();
+        let (rx, tx) = l.traffic();
+        if if_live
+            && !self
+                .get_live(&l.uid)
+                .is_some_and(|now| std::ptr::eq(&*now, l))
+        {
+            return;
+        }
+        self.usage.record(
+            &l.uid,
+            &l.tenant,
+            &l.name,
+            usage::Sample {
+                stats,
+                rx,
+                tx,
+                last_activity_ms: l.last_activity_ms.load(Ordering::Relaxed),
+                sandbox: l.sandbox_id,
+            },
+        );
     }
 
     /// Thaws a frozen agent before a call uses it, and marks it used, so the reaper cannot
@@ -1538,6 +1669,8 @@ impl AgentManager {
             restart,
             park: tokio::sync::Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
+            last_activity_ms: std::sync::atomic::AtomicI64::new(usage::now_ms()),
+            sandbox_id: next_sandbox_id(),
             inflight: AtomicUsize::new(0),
             generations: Mutex::default(),
         });
@@ -1554,7 +1687,54 @@ impl AgentManager {
             let watched = live.clone();
             tokio::spawn(async move { me.watch_exit(watched, rx).await });
         }
+        if let (Some(rx), Some(me)) = (live.runtime.take_trace(&live.worker), self.me.upgrade()) {
+            let traced = live.clone();
+            tokio::spawn(async move { me.journal_trace(traced, rx).await });
+        }
         Ok(live)
+    }
+
+    /// Writes what the runtime saw the sandbox do into its journal, up to `TRACE_PER_SECOND`
+    /// entries a second; beyond that, one `trace_dropped` entry says how many were left out.
+    async fn journal_trace(
+        self: Arc<Self>,
+        live: Arc<Live>,
+        mut rx: tokio::sync::mpsc::Receiver<basera_platform::TraceEvent>,
+    ) {
+        use basera_platform::TraceEvent;
+        let (mut window, mut used, mut skipped) = (Instant::now(), 0u32, 0u64);
+        while let Some(ev) = rx.recv().await {
+            if window.elapsed() >= Duration::from_secs(1) {
+                if skipped > 0 {
+                    self.journal(&live, "trace_dropped", "runtime", json!({"count": skipped}))
+                        .await;
+                }
+                (window, used, skipped) = (Instant::now(), 0, 0);
+            }
+            if used >= TRACE_PER_SECOND {
+                skipped += match ev {
+                    TraceEvent::Dropped { count } => count,
+                    _ => 1,
+                };
+                continue;
+            }
+            used += 1;
+            let kind = match &ev {
+                TraceEvent::Exec { .. } => "trace_exec",
+                TraceEvent::Exit { .. } => "trace_exit",
+                TraceEvent::Connect { .. } => "trace_connect",
+                TraceEvent::Dropped { .. } => "trace_dropped",
+            };
+            let mut payload = serde_json::to_value(clipped(ev)).unwrap_or_default();
+            if let Some(o) = payload.as_object_mut() {
+                o.remove("kind");
+            }
+            self.journal(&live, kind, "runtime", payload).await;
+        }
+        if skipped > 0 {
+            self.journal(&live, "trace_dropped", "runtime", json!({"count": skipped}))
+                .await;
+        }
     }
 
     /// Reacts to a sandbox dying under a running agent: it is dropped, the agent marked
@@ -1582,6 +1762,7 @@ impl AgentManager {
             return;
         }
         self.forget(&live.uid);
+        self.retire(&live).await;
         let reason = live.runtime.exit_reason(&live.worker);
         let _ = live.runtime.stop(&live.worker).await;
         let message = format!("sandbox exited: {reason}");
@@ -1697,6 +1878,7 @@ impl AgentManager {
     pub async fn suspend(&self, uid: &str, reason: &str) {
         let live = self.forget(uid);
         let Some(live) = live else { return };
+        self.retire(&live).await;
         self.set_phase(
             &live.tenant,
             &live.name,
@@ -2131,6 +2313,9 @@ impl AgentManager {
     /// for the next one.
     async fn scrub(&self, tenant: &str, uid: &str) {
         let live = self.forget(uid);
+        if let Some(live) = &live {
+            self.retire(live).await;
+        }
         if let Some(live) = live
             && let Err(e) = live.runtime.stop(&live.worker).await
         {
@@ -2247,6 +2432,26 @@ impl AgentManager {
             }
         });
         let me = self.clone();
+        spawn_critical("usage", async move {
+            let mut tick = tokio::time::interval(me.usage.config().sample_every);
+            loop {
+                tick.tick().await;
+                let agents: Vec<Arc<Live>> = me
+                    .live
+                    .lock()
+                    .map(|l| l.values().cloned().collect())
+                    .unwrap_or_default();
+                for a in &agents {
+                    me.sample(a, true).await;
+                }
+                for uid in me.usage.running() {
+                    if !agents.iter().any(|a| a.uid == uid) {
+                        me.usage.stopped(&uid, 0);
+                    }
+                }
+            }
+        });
+        let me = self.clone();
         let mut events = self.store.subscribe();
         tokio::spawn(async move {
             loop {
@@ -2259,7 +2464,10 @@ impl AgentManager {
                     continue;
                 }
                 match e.event_type.as_str() {
-                    EVENT_DELETED => me.scrub(&e.tenant, &e.uid).await,
+                    EVENT_DELETED => {
+                        me.scrub(&e.tenant, &e.uid).await;
+                        me.usage.deleted(&e.uid);
+                    }
                     EVENT_APPLIED
                         if e.payload["spec"]["state"] == "Suspended"
                             && me.get_live(&e.uid).is_some() =>

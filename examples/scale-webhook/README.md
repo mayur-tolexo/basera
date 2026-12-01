@@ -65,10 +65,9 @@ puts the chunks back in service, so a command still running could then delete a 
 agents again. Keep the command under 10 seconds: for slow work, have it queue the job with your
 orchestrator and return. A drain that is never carried out is undone after 5 minutes.
 
-Today's routers sign with `X-Basera-Signature` (an HMAC of the body), which has no timestamp, so a
-captured request could be sent again. Serve the webhook over HTTPS on a private network. The
-helper also checks the Standard Webhooks headers, which carry a timestamp and are refused after
-5 minutes.
+Routers sign the request the Standard Webhooks way (`webhook-id`, `webhook-timestamp`,
+`webhook-signature`); the helper refuses a bad signature and a timestamp more than 5 minutes off,
+so a captured request can't be replayed later. Serve the webhook over HTTPS on a private network.
 
 ## Test it
 

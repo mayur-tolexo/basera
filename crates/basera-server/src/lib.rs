@@ -6,6 +6,7 @@ pub mod auth;
 mod cluster_api;
 pub mod cluster_auth;
 mod error;
+pub mod export;
 pub mod gateway;
 mod handlers;
 pub mod metrics;
@@ -141,6 +142,10 @@ fn api(
             get(handlers::list_tools),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/stats",
+            get(handlers::stats),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/tools/{tool}",
             axum::routing::post(handlers::call_tool),
         )
@@ -179,6 +184,7 @@ fn api(
             "/apis/{group}/{version}/{plural}/{name}/ports/{port}/proxy/{*rest}",
             axum::routing::any(handlers::port_proxy),
         )
+        .route("/audit", get(export::audit))
         .route("/tokens", get(auth::list).post(auth::create))
         .route("/tokens/{id}", axum::routing::delete(auth::revoke))
         .route(
@@ -191,6 +197,7 @@ fn api(
             "/cluster/v1/agents/{name}/restore",
             axum::routing::post(cluster_api::restore),
         )
+        .layer(axum::middleware::from_fn(on_behalf))
         .layer(axum::middleware::from_fn(count_requests))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
     Ok((router, state))
@@ -200,6 +207,54 @@ fn api(
 mod agents_tests;
 #[cfg(test)]
 mod tests;
+
+/// A platform admin acting for an end user names them in `X-Basera-Principal`, a name or JSON
+/// `{id, kind, extra}`; the journal then records that. Cluster callers already carry the
+/// principal their router accepted.
+async fn on_behalf(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let named = req
+        .headers()
+        .get(basera_core::audit::PRINCIPAL_HEADER)
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(basera_core::audit::Principal::from_header)
+        });
+    let Some(named) = named else {
+        return next.run(req).await;
+    };
+    let Some(p) = req.extensions_mut().get_mut::<Principal>() else {
+        return next.run(req).await;
+    };
+    if p.cluster {
+        return next.run(req).await;
+    }
+    if !p.platform_admin {
+        return ApiErr::forbidden(
+            "principal_not_allowed",
+            "only a platform admin may name the principal it acts for",
+        )
+        .into_response();
+    }
+    match named {
+        Some(named) => p.name = named.encode(),
+        None => {
+            return ApiErr::bad_request(format!(
+                "{} must be a name of 1 to {} printable characters, or JSON {{id, kind, extra}} \
+                 with at most {} extra details",
+                basera_core::audit::PRINCIPAL_HEADER,
+                basera_core::audit::MAX_ID,
+                basera_core::audit::MAX_EXTRA,
+            ))
+            .into_response();
+        }
+    }
+    next.run(req).await
+}
 
 /// Request counts and latency, labelled by the matched route template so agent names never
 /// become label values.
@@ -258,6 +313,7 @@ async fn serve_capacity(
 
 async fn serve_metrics(
     axum::extract::State(s): axum::extract::State<AppState>,
+    caller: Option<axum::Extension<Principal>>,
 ) -> axum::response::Response {
     let m = metrics::get();
     let store = s.store.clone();
@@ -285,12 +341,32 @@ async fn serve_metrics(
             "content-type",
             "application/openmetrics-text; version=1.0.0; charset=utf-8",
         )
-        .body(axum::body::Body::from(m.encode()))
+        .body(axum::body::Body::from(match caller {
+            Some(axum::Extension(p)) if !p.platform_admin => own_agent_series(m.encode(), &p),
+            _ => m.encode(),
+        }))
         .unwrap_or_default()
 }
 
+/// The text a tenant may read: per-agent series name agents, so only its own are kept.
+fn own_agent_series(text: String, p: &Principal) -> String {
+    let own = p
+        .tenant
+        .as_ref()
+        .map(|t| format!("tenant=\"{}\"", t.as_str()));
+    text.lines()
+        .filter(|l| {
+            !l.starts_with("basera_agent_")
+                || !l.contains("tenant=")
+                || own.as_ref().is_some_and(|o| l.contains(o.as_str()))
+        })
+        .flat_map(|l| [l, "\n"])
+        .collect()
+}
+
 /// A router with only `GET /metrics`, for a TCP listener Prometheus can scrape. It exposes no
-/// API and no agent data beyond aggregate counts, so it needs no authentication.
+/// API, so it needs no authentication; its per-agent series name tenants and agents unless
+/// `metrics.agent_series` is off, so bind it where only the scraper reaches it.
 pub fn metrics_router(
     store: Arc<Store>,
     agents: Option<Arc<agents::AgentManager>>,

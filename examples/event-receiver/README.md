@@ -5,11 +5,20 @@ suspended, failed, moved, deleted) to the webhooks you configure. Use them to bi
 update a dashboard, or start work when an agent comes up.
 
 Events arrive in order and at least once: after a network error the router sends a batch again,
-so a receiver drops events it has already seen by `id`. This example checks the signature, drops
-duplicates, prints each new event, and appends it to a file as one JSON line.
+so a receiver drops events it has already seen by `id`. This example checks the signature
+([Standard Webhooks](https://www.standardwebhooks.com)), drops duplicates, prints each new event,
+and appends it to a file as one JSON line.
 
-It reads today's batches, `{"events": [...]}`, and CloudEvents 1.0 bodies (one event, or a JSON
-array of them).
+Each event is a [CloudEvent](https://cloudevents.io) 1.0; a batch is a JSON array of them, sent as
+`application/cloudevents-batch+json`:
+
+```json
+{"specversion": "1.0", "id": "42", "source": "basera://basera/acme/researcher",
+ "type": "dev.basera.agent.running", "subject": "researcher", "time": "2026-12-01T10:00:01.000000Z",
+ "datacontenttype": "application/json",
+ "data": {"id": 42, "at": "2026-12-01T10:00:01Z", "tenant": "acme", "name": "researcher", "uid": "9b1d",
+          "epoch": 1, "kind": "running", "phase": "Running", "chunk": "chunk-7f2c", "pool": "shared", "reason": null}}
+```
 
 ## Run it
 
@@ -22,9 +31,9 @@ Send it a signed batch with the helper in `examples/_shared`, then the same last
 
 ```sh
 python3 examples/_shared/webhooks.py --secret-file events.secret http://127.0.0.1:8084 \
-  '{"events":[{"id":41,"at":"2026-12-01T10:00:00Z","tenant":"acme","name":"researcher","uid":"9b1d","epoch":1,"kind":"created","phase":"Starting","chunk":"chunk-7f2c","pool":"shared","reason":null},{"id":42,"at":"2026-12-01T10:00:01Z","tenant":"acme","name":"researcher","uid":"9b1d","epoch":1,"kind":"running","phase":"Running","chunk":"chunk-7f2c","pool":"shared","reason":null}]}'
+  '[{"specversion":"1.0","id":"41","source":"basera://basera/acme/researcher","type":"dev.basera.agent.created","subject":"researcher","data":{"id":41,"tenant":"acme","name":"researcher","kind":"created","phase":"Starting","chunk":"chunk-7f2c"}},{"specversion":"1.0","id":"42","source":"basera://basera/acme/researcher","type":"dev.basera.agent.running","subject":"researcher","data":{"id":42,"tenant":"acme","name":"researcher","kind":"running","phase":"Running","chunk":"chunk-7f2c"}}]'
 python3 examples/_shared/webhooks.py --secret-file events.secret http://127.0.0.1:8084 \
-  '{"events":[{"id":42,"at":"2026-12-01T10:00:01Z","tenant":"acme","name":"researcher","uid":"9b1d","epoch":1,"kind":"running","phase":"Running","chunk":"chunk-7f2c","pool":"shared","reason":null}]}'
+  '[{"specversion":"1.0","id":"42","source":"basera://basera/acme/researcher","type":"dev.basera.agent.running","subject":"researcher","data":{"id":42,"tenant":"acme","name":"researcher","kind":"running","phase":"Running","chunk":"chunk-7f2c"}}]'
 ```
 
 ```text

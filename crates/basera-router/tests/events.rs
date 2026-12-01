@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Signature header and body of every request a receiver kept.
-type Kept = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+type Kept = Arc<Mutex<Vec<([String; 4], Vec<u8>)>>>;
 
 /// A webhook receiver that refuses its first `fail` requests, then keeps every body.
 struct Receiver {
@@ -30,11 +30,18 @@ async fn receiver(fail: usize) -> Receiver {
                     left.fetch_sub(1, Ordering::SeqCst);
                     return axum::http::StatusCode::SERVICE_UNAVAILABLE;
                 }
-                let sig = h
-                    .get("x-basera-signature")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_owned();
+                let get = |k: &str| {
+                    h.get(k)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let sig = [
+                    get("webhook-id"),
+                    get("webhook-timestamp"),
+                    get("webhook-signature"),
+                    get("content-type"),
+                ];
                 keep.lock().unwrap().push((sig, b.to_vec()));
                 axum::http::StatusCode::OK
             }
@@ -52,10 +59,28 @@ fn delivered(r: &Receiver) -> Vec<Value> {
         .unwrap()
         .iter()
         .flat_map(|(_, b)| {
-            serde_json::from_slice::<Value>(b).unwrap()["events"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
+            serde_json::from_slice::<Vec<Value>>(b)
+                .unwrap()
+                .into_iter()
+                .map(|e| {
+                    assert_eq!(e["specversion"], "1.0", "{e}");
+                    assert_eq!(e["id"], e["data"]["id"].to_string(), "{e}");
+                    assert_eq!(
+                        e["type"],
+                        format!("dev.basera.agent.{}", e["data"]["kind"].as_str().unwrap())
+                    );
+                    assert_eq!(
+                        e["source"],
+                        format!(
+                            "basera://basera/{}/{}",
+                            e["data"]["tenant"].as_str().unwrap(),
+                            e["data"]["name"].as_str().unwrap()
+                        )
+                    );
+                    assert_eq!(e["subject"], e["data"]["name"]);
+                    e["data"].clone()
+                })
+                .collect::<Vec<_>>()
         })
         .collect()
 }
@@ -95,9 +120,14 @@ async fn a_webhook_gets_every_event_in_order_even_after_failures() {
         ids.windows(2).all(|w| w[0] < w[1]),
         "in order, no repeats: {ids:?}"
     );
-    // Signed with the sink's secret over the exact body.
-    let (sig, body) = hook.bodies.lock().unwrap()[0].clone();
-    assert_eq!(sig, basera_router::events::signature("hook-secret", &body));
+    // Signed the Standard Webhooks way with the sink's secret, over the exact body.
+    let ([id, ts, sig, ctype], body) = hook.bodies.lock().unwrap()[0].clone();
+    assert_eq!(
+        sig,
+        basera_core::webhooks::sign("hook-secret", &id, ts.parse().unwrap(), &body)
+    );
+    assert!(id.starts_with("events-"), "{id}");
+    assert_eq!(ctype, "application/cloudevents-batch+json");
     assert_eq!(
         h.store.sink_cursor("audit").await.unwrap(),
         *ids.last().unwrap()

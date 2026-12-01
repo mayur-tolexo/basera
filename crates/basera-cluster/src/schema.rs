@@ -193,4 +193,25 @@ end $$;
 create trigger agents_ports after insert or update of spec on agents
   for each row execute function basera_agent_ports();
 "#,
+    // Agent journals shipped by chunks, kept for platforms to read and webhooks to receive.
+    r#"
+create table journal (
+  id bigserial primary key,
+  at timestamptz not null default clock_timestamp(),
+  tenant text not null,
+  agent text not null,
+  uid text not null,
+  seq bigint not null,
+  entry_at timestamptz not null,
+  type text not null,
+  principal text not null,
+  detail jsonb not null,
+  cluster_uid text,
+  pool_id text,
+  unique (uid, seq)
+);
+create index journal_tenant on journal (tenant, id);
+"#,
+    // Labels on a token: its callers' audit events carry them.
+    "alter table tokens add column labels jsonb not null default '{}';",
 ];

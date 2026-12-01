@@ -33,7 +33,7 @@ Points marked *cluster* exist only in cluster mode, where routers place agents o
 | Tools | The verbs every agent gets | The catalogue: `exec`, `fs_*`, `process_*`, `interpreter_run` | Rust: a catalogue entry and a dispatch arm ([section 5](#5-add-a-tool)) | [section 5](#5-add-a-tool) |
 | Clients | How your app or agent loop drives agents | The HTTP API; MCP (`basera mcp`) | HTTP: any language, no SDK | [python](../examples/python), [node](../examples/node) |
 | Protocol adapters | Your platform's own SDK, REST or terminal protocol | The Basera API: tools, `exec`, `attach`, `files/raw`, logs | HTTP: an adapter service that speaks your protocol and calls Basera ([Protocol adapters](GUIDE.md#protocol-adapters)) | [protocol-adapter](../examples/protocol-adapter) |
-| Audit sinks | Where the audit trail goes | — | — | [Send the audit trail to your system](#send-the-audit-trail-to-your-system) |
+| Audit sinks | Where the audit trail goes: every journal entry, as CloudEvents | The journal (always, read with `GET /audit`); a signed webhook, a JSON-lines file or stdout (`[audit] sinks`); on routers, the event webhooks (`--event-webhook-audit`) | HTTP: any receiver that checks Standard Webhooks signatures. Rust: `EventSink::deliver_journal` in `basera-router`. OpenTelemetry logs: next | [audit-receiver](../examples/audit-receiver), [guide](GUIDE.md#send-the-audit-trail-to-your-system) |
 
 The Python examples use only the standard library. Each has a README (what it does, how to run
 it, what you should see, how to extend it) and a `test_example.py` that starts it on a free port
@@ -490,20 +490,24 @@ orchestration stay in your systems. Hooks run on lifecycle changes, never on a t
 
 | Point | Request | Answer |
 |---|---|---|
-| Authenticator: OIDC/JWT (`[[auth.oidc]]`) | Verified locally against `jwks_url`, with `issuer`, `audience` and a tenant claim | — |
-| Authenticator: verify webhook (`[[auth.webhook]]`) | `{kind: "TokenReview", request: {token}}` | `{response: {authenticated, tenant, name, platformAdmin}}` |
+| Authenticator: OIDC/JWT (`[[auth.oidc]]`) | Verified locally against `jwks_url`, with `issuer`, `audience` and a tenant claim; `audit_claims` copies claims into audit events | — |
+| Authenticator: verify webhook (`[[auth.webhook]]`) | `{kind: "TokenReview", request: {token}}` | `{response: {authenticated, tenant, name, platformAdmin, extra?}}`; `extra` (string to string) reaches audit events |
 | Admission (`[[admission.webhook]]`, `actions = ["create", "start"]`) | `{kind: "AdmissionReview", request: {action, tenant, name, class, need, spec}}` | `{response: {allowed, reason}}` |
 | Placement (`[placement] strategy`) | — | `spread` (default) or `pack`; agents and classes narrow chunks with `placement.selector` |
-| Lifecycle events (`--event-webhook name=url`) | `{events: [{id, at, tenant, name, uid, epoch, kind, phase, chunk, pool, reason}]}`, in order, at least once | Any 2xx. Drop duplicates by `id`. |
+| Lifecycle events (`--event-webhook name=url`) | A JSON array of CloudEvents, `type: dev.basera.agent.<kind>`, `data: {id, at, tenant, name, uid, epoch, kind, phase, chunk, pool, reason}`, in order, at least once | Any 2xx. Drop duplicates by `id`. |
+| Audit trail (`--event-webhook-audit`; a daemon's `[[audit.sinks]] kind = "webhook"`) | A JSON array of CloudEvents, `id: <uid>:<seq>`, `data: {agent, uid, tenant, seq, principal: {id, kind, extra}, detail}`, in order, at least once | Any 2xx. Drop duplicates by `id`. |
 | Pool scaling (`--pool-scale pool=webhook:url,…`) | `{kind: "ScaleRequest", pool, replicas, add, remove}` | Any 2xx; start `add` chunks, delete the ones in `remove` |
 
-Event and scale webhooks are signed when a secret is set: `X-Basera-Signature: sha256=<hex>`, the
-HMAC-SHA256 of the body. Verify it before acting, above all on a `ScaleRequest`, which names
-chunks to delete.
+Event, audit and scale webhooks are signed when a secret is set, the [Standard
+Webhooks](https://www.standardwebhooks.com) way: `webhook-id`, `webhook-timestamp` and
+`webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`, the key being the secret
+(base64-decoded when written `whsec_<base64>`). Verify it, and refuse old timestamps, before
+acting, above all on a `ScaleRequest`, which names chunks to delete. `examples/_shared/webhooks.py`
+does both.
 
 Each hook has a runnable example to start from: [auth-webhook](../examples/auth-webhook),
-[admission-webhook](../examples/admission-webhook), [event-receiver](../examples/event-receiver)
-and [scale-webhook](../examples/scale-webhook).
+[admission-webhook](../examples/admission-webhook), [event-receiver](../examples/event-receiver),
+[audit-receiver](../examples/audit-receiver) and [scale-webhook](../examples/scale-webhook).
 
 ## Building and testing
 

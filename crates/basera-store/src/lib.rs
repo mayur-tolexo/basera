@@ -116,6 +116,9 @@ pub struct TokenRecord {
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// Details its callers' audit events carry.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 fn row_to_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenRecord> {
@@ -132,6 +135,7 @@ fn row_to_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenRecord> {
         created_at: ts(r.get(5)?).unwrap_or_default(),
         expires_at: ts(r.get(6)?),
         revoked_at: ts(r.get(7)?),
+        labels: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
     })
 }
 
@@ -145,7 +149,7 @@ pub struct PortRoute {
 }
 
 const TOKEN_COLUMNS: &str =
-    "id, name, tenant, platform_admin, secret_sha256, created_at, expires_at, revoked_at";
+    "id, name, tenant, platform_admin, secret_sha256, created_at, expires_at, revoked_at, labels";
 
 /// One write in a [`Store::commit_batch`].
 #[derive(Debug)]
@@ -492,7 +496,7 @@ impl Store {
         let conn = self.lock()?;
         conn.execute(
             &format!(
-                "INSERT INTO tokens ({TOKEN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)"
+                "INSERT INTO tokens ({TOKEN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)"
             ),
             params![
                 t.id,
@@ -501,7 +505,8 @@ impl Store {
                 t.platform_admin as i64,
                 t.secret_sha256,
                 t.created_at.to_rfc3339(),
-                t.expires_at.map(|d| d.to_rfc3339())
+                t.expires_at.map(|d| d.to_rfc3339()),
+                serde_json::to_string(&t.labels).unwrap_or_else(|_| "{}".into())
             ],
         )?;
         Ok(())
@@ -513,10 +518,11 @@ impl Store {
         let conn = self.lock()?;
         conn.execute(
             &format!(
-                "INSERT INTO tokens ({TOKEN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL) \
+                "INSERT INTO tokens ({TOKEN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8) \
                  ON CONFLICT(id) DO UPDATE SET name=excluded.name, tenant=excluded.tenant, \
                  platform_admin=excluded.platform_admin, secret_sha256=excluded.secret_sha256, \
-                 created_at=excluded.created_at, expires_at=excluded.expires_at, revoked_at=NULL"
+                 created_at=excluded.created_at, expires_at=excluded.expires_at, revoked_at=NULL, \
+                 labels=excluded.labels"
             ),
             params![
                 t.id,
@@ -525,7 +531,8 @@ impl Store {
                 t.platform_admin as i64,
                 t.secret_sha256,
                 t.created_at.to_rfc3339(),
-                t.expires_at.map(|d| d.to_rfc3339())
+                t.expires_at.map(|d| d.to_rfc3339()),
+                serde_json::to_string(&t.labels).unwrap_or_else(|_| "{}".into())
             ],
         )?;
         Ok(())
@@ -681,6 +688,27 @@ impl Store {
         ))?;
         collect_events(
             stmt.query_map(params![tenant, group, kind, after_seq, limit], row_to_event)?,
+        )
+    }
+
+    /// Every tenant's events of one kind after a global sequence (or one tenant's), oldest
+    /// first: what an export reads. One writer assigns sequences in commit order, so a reader
+    /// that moves past a sequence never misses an earlier one.
+    pub fn events_after_all(
+        &self,
+        group: &str,
+        kind: &str,
+        after_seq: i64,
+        tenant: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS} FROM events WHERE api_group=?1 AND kind=?2 AND seq>?3 \
+             AND (?4 IS NULL OR tenant=?4) ORDER BY seq LIMIT ?5"
+        ))?;
+        collect_events(
+            stmt.query_map(params![group, kind, after_seq, tenant, limit], row_to_event)?,
         )
     }
 }

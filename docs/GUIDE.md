@@ -752,3 +752,303 @@ routers' domain.
 **Journal.** `basera events AGENT` shows `port_exposed` and `port_revoked` for each change of
 `spec.ports`, and `port_opened` and `port_closed` for each connection (these follow
 `agents.journal_sync`).
+
+## See what an agent is using
+
+Basera samples every running agent's CPU, memory and network, and notes when it last did work.
+"Activity" is any API or tool call, a supervised process that is still running, or a session a
+client holds open (a streamed command, a terminal); code serving an agent some other way marks
+it with `AgentManager::touch`. Use the numbers to pause idle agents, bill by use, or find the
+agent eating a node.
+
+### From the CLI
+
+```sh
+basera status researcher
+# Name:          researcher
+# Phase:         Running
+# ...
+# Usage:         cpu 1.5s, memory 48.0 MiB, network in 2.3 MiB out 0.1 MiB
+# Last active:   12s ago
+```
+
+### Over the API
+
+`GET .../agents/AGENT/stats` reads the numbers on the spot and never starts the agent:
+
+```sh
+curl -s --unix-socket ~/.basera/run/basera.sock \
+  localhost/apis/basera.dev/v1alpha1/agents/researcher/stats
+```
+
+```json
+{"last_activity": "2026-12-01T10:00:00Z", "cpu_seconds": 1.5, "memory_bytes": 50331648,
+ "net_rx": 2411724, "net_tx": 104857, "sampled_at": "2026-12-01T10:00:04Z", "running": true}
+```
+
+| Field | Meaning |
+|---|---|
+| `last_activity` | The last call, running process or open session; `null` if never |
+| `cpu_seconds` | CPU used, summed over the agent's sandboxes on this node (suspend and restart keep it) |
+| `memory_bytes` | Memory now; `0` while the agent isn't running |
+| `net_rx`, `net_tx` | Bytes the agent received and sent through its egress gateway, summed like CPU |
+| `sampled_at` | When the numbers were read |
+| `running` | Whether a sandbox is up |
+
+A gateway asks the same on its own listener, naming the agent in its header:
+`curl -H 'x-sandbox-id: researcher' http://basera:44772/v1/stats`. Through a cluster router both
+forms reach the agent's chunk; an agent that has no chunk right now reports zeros and
+`running: false`.
+
+### In Prometheus
+
+Each agent gets four series, labelled `tenant` and `agent`:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `basera_agent_last_activity_timestamp_seconds` | gauge | When the agent last did work (Unix seconds) |
+| `basera_agent_cpu_seconds_total` | counter | CPU used |
+| `basera_agent_memory_bytes` | gauge | Memory of a running agent |
+| `basera_agent_network_bytes_total` | counter | Bytes through the egress gateway, `direction` = `rx` or `tx` |
+
+```promql
+# Agents idle for more than 10 minutes
+time() - basera_agent_last_activity_timestamp_seconds > 600
+# CPU cores each tenant uses
+sum by (tenant) (rate(basera_agent_cpu_seconds_total[5m]))
+# The ten agents using the most memory
+topk(10, basera_agent_memory_bytes)
+# Bytes each tenant sent out in the last hour
+sum by (tenant) (increase(basera_agent_network_bytes_total{direction="tx"}[1h]))
+```
+
+Numbers are at most `[metrics] sample_interval` old (10 s by default, 15 s at most). While an agent
+is suspended its CPU, memory and network series go away; `last_activity` stays.
+
+**Cardinality.** These are the only series that name agents, so each agent adds five (activity,
+CPU, memory, two network directions): 5,000 at the default cap of 1,000 agents per daemon. Agents
+past `[metrics] agent_series_max` still answer `/stats`, and `basera_agent_series_dropped_total`
+counts the samples left out. Set `agent_series = false` where agent names must not reach a
+scraper. A tenant reading `/metrics` with its own token sees only its own agents; the
+`[metrics] listen` port has no tokens, so keep it where only Prometheus reaches it.
+
+## Send the audit trail to your system
+
+The audit trail is every agent's journal: each tool call and result, file write, process,
+network decision, phase change and spec change, with who did it. Basera always keeps it in the
+agent's journal; it can also send it to your system, and you can read it whenever you like.
+
+Each entry is a [CloudEvent](https://cloudevents.io) 1.0 in JSON:
+
+```json
+{
+  "specversion": "1.0",
+  "id": "01a23072-2e7e-702a-8204-01dda0e0de3d:1",
+  "source": "basera://laptop/me/researcher",
+  "type": "dev.basera.agent.tool_call",
+  "subject": "researcher",
+  "time": "2026-12-01T07:11:59.102780Z",
+  "datacontenttype": "application/json",
+  "cursor": 4,
+  "data": {
+    "agent": "researcher", "uid": "01a23072-2e7e-702a-8204-01dda0e0de3d", "tenant": "me", "seq": 1,
+    "principal": {"id": "user:alice", "kind": "user", "extra": {"team": "red"}},
+    "detail": {"tool": "exec", "input": {"program": "ls"}}
+  }
+}
+```
+
+`id` is `uid:seq`, the same on every delivery of an entry, so dedupe by it. `type` is
+`dev.basera.agent.` plus the journal entry's kind (`tool_call`, `tool_result`, `policy_denied`,
+`net_allowed`, `net_denied`, `phase_changed`, `applied`, `deleted`, `sandbox_exited`,
+`process_start`, `process_exit`, `port_opened`, `trace_exec` and the rest). In a cluster
+`data.cluster_uid` is the agent's id across moves; `uid` is new on each chunk it runs on.
+
+### Push it to a webhook
+
+On a daemon, add a sink to the configuration:
+
+```toml
+[audit]
+name = "node-1"                       # source: basera://node-1/<tenant>/<agent>; the host name if unset
+
+[[audit.sinks]]
+kind = "webhook"
+url = "https://audit.example.com/basera"
+secret_file = "/etc/basera/audit.secret"
+
+[[audit.sinks]]
+kind = "file"                         # one event per line; or kind = "stdout"
+path = "/var/log/basera/audit.jsonl"
+```
+
+On a cluster, the routers keep everyone's trail in Postgres and send it on the event webhooks:
+
+```sh
+basera router ... --event-webhook audit=https://audit.example.com/basera \
+  --event-webhook-secret-file audit.secret --event-webhook-audit --cluster-name prod
+```
+
+(Helm: `cluster.events.webhooks`, `cluster.events.secretName`, `cluster.events.audit: true`.)
+
+Batches arrive as a JSON array of events (`content-type: application/cloudevents-batch+json`),
+in order, at least once. A receiver that answers anything but 2xx gets the batch again, with
+backoff, until it accepts; the daemon remembers its place across restarts. Each request is signed
+the [Standard Webhooks](https://www.standardwebhooks.com) way:
+
+| Header | Value |
+|---|---|
+| `webhook-id` | The batch's id; a retry of the same batch repeats it |
+| `webhook-timestamp` | Unix seconds when it was sent |
+| `webhook-signature` | `v1,` and the base64 HMAC-SHA256 of `id.timestamp.body` |
+
+The key is the secret file's content: written `whsec_<base64>` it is base64-decoded, as the spec
+says; anything else is used as its bytes. Check it in a few lines of Python:
+
+```python
+import base64, hashlib, hmac, time
+
+def verify(secret, headers, body, tolerance=300):
+    key = base64.b64decode(secret[6:]) if secret.startswith("whsec_") else secret.encode()
+    msg_id, ts = headers["webhook-id"], headers["webhook-timestamp"]
+    if abs(time.time() - int(ts)) > tolerance:
+        raise ValueError("stale or future timestamp")
+    mac = hmac.new(key, f"{msg_id}.{ts}.".encode() + body, hashlib.sha256).digest()
+    want = "v1," + base64.b64encode(mac).decode()
+    if not any(hmac.compare_digest(want, s) for s in headers["webhook-signature"].split()):
+        raise ValueError("bad signature")
+```
+
+[`examples/audit-receiver`](../examples/audit-receiver) is a complete receiver: it verifies,
+drops duplicates, adds your own fields, stores and forwards. Try it against a daemon:
+
+```sh
+printf 'whsec_%s' "$(openssl rand -base64 32)" > audit.secret
+python3 examples/audit-receiver/audit_receiver.py --secret-file audit.secret --out received.jsonl --port 8085
+# 2026-12-01T07:11:59.102780Z me/researcher applied  by user:alice (user)
+```
+
+### Pull it
+
+```sh
+# One page, up to 1000 events, and where to read on from
+curl -s --unix-socket ~/.basera/run/basera.sock 'localhost/audit?after=0'
+# {"events": [...], "cursor": 4}
+
+# A live stream from a cursor, one event per line, with a keepalive every 15 s
+curl -sN --unix-socket ~/.basera/run/basera.sock 'localhost/audit?after=4&watch=true'
+
+# A cluster's trail (with --audit on the routers)
+curl -sN -H "authorization: Bearer $TOKEN" "$BASERA_URL/cluster/v1/audit?after=0&watch=true"
+```
+
+A tenant reads its own agents' events; a platform admin reads all, or names `tenant=`. A router
+answers `410 resync` when `after` is older than what it keeps (7 days), and `404 audit_off` when
+it doesn't keep the trail.
+
+### Say who acted
+
+Basera records the caller of each request: `token:<name>` for a Basera token, `oidc:<sub>` for an
+OIDC token, `hook:<name>` for a verify webhook's caller, and Basera's own work as `system`
+(`runtime`, `router`, `gateway`). A platform admin, or a gateway, that acts for an end user names
+them in `X-Basera-Principal`:
+
+```sh
+curl -s -H "authorization: Bearer $ADMIN" \
+  -H 'x-basera-principal: {"id": "user:alice", "kind": "user", "extra": {"team": "red"}}' \
+  -X POST "$BASERA_URL/apis/basera.dev/v1alpha1/agents/researcher/tools/exec" -d '{"program": "ls"}'
+```
+
+The header is a plain name (`user:alice`) or that JSON. Anyone else sending it gets
+`403 principal_not_allowed`; a header past the limits below gets `400`.
+
+## Add your own identity details to audit
+
+Your sign-in system knows things about a caller that your auditors want: an email, a team, a
+plan, a ticket. Have it add them, and every audit event of that caller's calls carries them in
+`data.principal.extra`.
+
+| Source | How | Example |
+|---|---|---|
+| OIDC token | `audit_claims` on the issuer copies those claims | `audit_claims = ["email", "groups"]` |
+| Verify webhook | `response.extra` in its answer, string to string | `"extra": {"team": "red"}` |
+| Basera token | Labels, set when the token is made | `basera token create ci --tenant acme --label team=red` |
+| A trusted caller | `extra` in `X-Basera-Principal` | `{"id": "user:alice", "extra": {"ticket": "OPS-7"}}` |
+
+Limits: at most 16 details; keys up to 64 characters, values up to 256, no control characters. From
+an authenticator or a label, anything past the limits is dropped or cut; in the header, it is
+refused with `400`. A claim that is a list of strings is joined with commas; numbers and booleans
+become text; objects are left out.
+
+### Worked example: a verify webhook
+
+1. Run the example webhook; its `tokens.json` gives `demo-token-alice` the extras
+   `{"team": "research", "plan": "pro"}`:
+
+   ```sh
+   python3 examples/auth-webhook/auth_webhook.py --tokens examples/auth-webhook/tokens.json --port 8081
+   ```
+
+2. Point the routers at it in their plugins file:
+
+   ```toml
+   [[auth.webhook]]
+   url = "http://auth-webhook.internal:8081"
+   timeout = "500ms"
+   fail_mode = "closed"
+   cache_ttl = "60s"
+   ```
+
+3. Call an agent with that token, then read the trail:
+
+   ```sh
+   curl -s -H 'authorization: Bearer demo-token-alice' -X POST \
+     "$BASERA_URL/apis/basera.dev/v1alpha1/agents/researcher/tools/exec" -d '{"program": "ls"}'
+   curl -s -H "authorization: Bearer $ADMIN" "$BASERA_URL/cluster/v1/audit?after=0" \
+     | jq '.events[] | select(.type == "dev.basera.agent.tool_call") | .data.principal'
+   # {"id": "hook:alice", "kind": "hook", "extra": {"plan": "pro", "team": "research"}}
+   ```
+
+### Worked example: OIDC claims
+
+```toml
+[[auth.oidc]]
+issuer = "https://login.example.com"
+audience = "basera"
+jwks_url = "https://login.example.com/.well-known/jwks.json"
+tenant_claim = "org"
+audit_claims = ["email", "groups"]
+```
+
+A token with `"email": "alice@example.com", "groups": ["dev", "ops"]` makes events whose
+principal is `{"id": "oidc:<sub>", "kind": "oidc", "extra": {"email": "alice@example.com",
+"groups": "dev,ops"}}`.
+
+## Trace the commands an agent runs
+
+The audit trail shows what callers asked an agent to do. A process trace adds what ran: every
+command Basera started in the agent, and how it exited.
+
+```toml
+[light]
+trace = true
+```
+
+The entries join the agent's journal (and so the audit trail), with principal `runtime`:
+
+| Entry | Fields |
+|---|---|
+| `trace_exec` | `pid`, `program`, `args` |
+| `trace_exit` | `pid`, `exit_code` (128 plus the signal for a killed process) |
+| `trace_dropped` | `count`: entries left out by the limit below |
+
+```sh
+basera events researcher | grep trace_
+```
+
+An entry keeps at most 16 arguments of 256 bytes, and an agent writes at most 200 entries a
+second; past that, one `trace_dropped` entry counts the rest. Programs those commands start, and
+connections, aren't seen on Light: it has no view from outside the process tree.
+
+A gVisor trace, seen by gVisor's own kernel and so including programs the workload starts by
+itself, is planned; see ADR-047.

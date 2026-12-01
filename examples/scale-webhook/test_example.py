@@ -33,13 +33,6 @@ class ScaleWebhook(unittest.TestCase):
         url = self.serve()
         self.assertEqual(webhooks.post(url, *signed(REQ))[0], 200)
 
-    def test_old_style_signature_is_accepted(self):
-        import hashlib
-        import hmac
-        raw = json.dumps(REQ).encode()
-        sig = "sha256=" + hmac.new(SECRET.encode(), raw, hashlib.sha256).hexdigest()
-        self.assertEqual(webhooks.post(self.serve(), raw, {"x-basera-signature": sig})[0], 200)
-
     def test_unsigned_or_wrongly_signed_is_refused(self):
         url = self.serve()
         self.assertEqual(webhooks.post(url, REQ)[0], 401)

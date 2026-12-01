@@ -542,6 +542,7 @@ variable.
   the cursor only on success: at least once, in order, one task per sink so a slow one delays
   only itself, and a new leader resumes from the cursor. Events are kept 7 days, with or without
   sinks, and never pruned before every sink has them.
+  (Since ADR-047 a delivery is a CloudEvents batch signed the Standard Webhooks way.)
 - **Route feed.** Platform admins only. Each route carries an edge secret derived from its
   pool's secret: chunks accept it for forwarded calls, routers never accept it as a chunk's
   credential, and the pool's secret can't be recovered from it. An edge can still act as any
@@ -803,3 +804,59 @@ opening the sandbox's network.
   connection, queued without waiting for the disk and following `journal_sync`.
 - **Not built:** HTTP/2 to the agent, raw TCP ports (only HTTP and WebSocket), per-port rate
   limits, and a cache of slug lookups at routers (one indexed query per request).
+## ADR-047 Activity and usage, an audit trail in standard formats, a process trace (2026-12-01)
+- **Why.** A platform pausing idle agents, billing by use or keeping its own audit record had to
+  infer all three from tool results. Basera already sees them: it serves every call, owns the
+  cgroups and the egress gateway, and journals every action.
+- **Activity and usage.** Each daemon samples running agents every `[metrics] sample_interval`
+  (10 s, at most 15 s): CPU and memory from the agent's cgroup (Light, gVisor with `cgroups`) or
+  `runsc events --stats`, bytes from counters in the egress gateway's copy loop. Activity is the
+  last call, a running supervised process or an open session (an in-flight stream or terminal
+  counts at each sample, not only when it began); `AgentManager::touch` lets other code add to it.
+  Totals fold into the agent when its sandbox stops, so CPU and network survive suspend and
+  restart on that node; samples carry a per-sandbox id so a late read of a stopped sandbox never
+  counts twice. `GET .../agents/{name}/stats`, the gateway's `GET /v1/stats` and `basera status`
+  read on the spot and never start an agent; routers relay to the agent's chunk.
+- **Cardinality.** `basera_agent_*` are the only series labelled by tenant and agent: on by
+  default (a platform wants them), capped at `agent_series_max` agents (1000, so 5,000 series),
+  with drops counted, and `agent_series = false` removes them. A tenant reading `/metrics` with
+  its token sees only its own agents' series. While an agent is suspended its usage series are
+  removed and `last_activity` stays.
+- **The audit trail is CloudEvents 1.0.** Every journal entry, read or delivered, is a structured
+  JSON CloudEvent: `id` = `uid:seq`, `source` = `basera://<daemon or cluster>/<tenant>/<agent>`,
+  `type` = `dev.basera.agent.<kind>`, `subject` = the agent, `data` = `{agent, uid, tenant, seq,
+  principal, detail}`; batches are a JSON array (`application/cloudevents-batch+json`). Router
+  lifecycle webhooks use the same envelope (ADR-040's body changes; its pull stream does not).
+  A standard envelope lets SIEMs and event buses take the trail without a Basera-specific parser.
+- **Idempotency key.** `uid` is the agent's uid where the entry was written and `seq` its gapless
+  local number. A move recreates the agent on another chunk with a new uid and `seq` from 1, so
+  the cluster uid can't be the key; it rides along as `data.cluster_uid` for joining with
+  lifecycle events. A per-placement key also means a chunk can't pre-empt another chunk's entries
+  by shipping its next `seq` first.
+- **Delivery.** One pump reads the journal past a cursor file and moves it only when a sink
+  accepts, so every sink gets entries at least once and in order across restarts. Daemon sinks
+  (`[audit] sinks`) are a signed webhook, a JSON-lines file (synced after each batch) and stdout;
+  the journal itself is always the first sink. A chunk ships the same pages to its router;
+  routers keep them in a Postgres `journal` table with `unique (uid, seq)` and deliver them with
+  ADR-040's settled frontier and per-sink cursors. What a router acknowledged survives the chunk;
+  what a chunk had not yet shipped when it died is lost with it. OpenTelemetry logs are next: the
+  daemon's OTel setup exports traces only today.
+- **Standard Webhooks for every outgoing webhook.** Lifecycle events, the audit trail and scale
+  requests carry `webhook-id`, `webhook-timestamp` and `webhook-signature: v1,<base64 HMAC-SHA256
+  of "id.timestamp.body">`. Unlike the old `X-Basera-Signature` (removed) it carries a timestamp,
+  so receivers can refuse replays, and every language has a verifier. The key is the secret's
+  bytes, or the base64-decoded part of a `whsec_` secret as the spec says, so existing secret files
+  keep working. A batch's `webhook-id` is derived from its first and last entry, so a retry of the
+  same batch repeats it.
+- **Who acted.** A principal is `{id, kind, extra}`. `extra` comes from the sign-in: OIDC
+  `audit_claims`, a verify webhook's `response.extra`, a Basera token's labels, or the JSON form
+  of `X-Basera-Principal`, which only platform admins and gateways may send. It is capped at 16
+  entries (keys 64, values 256 characters): authenticator values past the caps are cut, a header
+  past them is refused. Journals store the principal as its id when there is nothing else, or as
+  ASCII-escaped JSON, so the existing column and the router-to-chunk header carry it unchanged.
+- **gVisor trace: next.** runsc can report programs, exits and connects to a remote sink
+  (seccheck). A first version connected but delivered no events in CI, so it is left for a
+  change of its own, tested against a real runsc before it ships.
+- **Light.** `[light] trace = true` reports what pid 1 starts and its exits, read off the control
+  socket it already speaks. Programs those start, and connects, would need ptrace or eBPF: a
+  non-goal for a tier whose point is running without privileges.
