@@ -191,6 +191,138 @@ async fn measure_throughput(
     done.load(Ordering::Relaxed) as f64 / started.elapsed().as_secs_f64()
 }
 
+/// Named snapshots, rollback and fork, each until the agent answers again. Skipped (with a
+/// note) on a daemon without a snapshot store.
+async fn lifecycle(
+    c: &Client,
+    n: usize,
+    latency: &mut Vec<Stat>,
+    say: &impl Fn(&str),
+) -> Result<()> {
+    say("snapshots, rollback and fork");
+    let src = "bench-snap";
+    put_agent(c, src, "Running").await?;
+    call(
+        c,
+        src,
+        "fs_write",
+        &json!({"path": "state.txt", "content": "v1"}),
+    )
+    .await?;
+    let take = |name: String| {
+        let c = c.clone();
+        async move {
+            c.send(
+                Method::POST,
+                &format!("{AGENTS}/{src}/snapshots"),
+                Some(&json!({"name": name})),
+            )
+            .await
+        }
+    };
+    let probe = take("s0".into()).await?;
+    if probe.status() == hyper::StatusCode::NOT_IMPLEMENTED {
+        say("  skipped: this daemon keeps no snapshots (configure [snapshots])");
+        delete(c, src).await;
+        return Ok(());
+    }
+    if !probe.status().is_success() {
+        bail!("snapshot failed: {}", probe.status());
+    }
+    let rounds = n.min(10);
+    let mut v = vec![];
+    for i in 1..=rounds {
+        let t = Instant::now();
+        let r = take(format!("s{i}")).await?;
+        if !r.status().is_success() {
+            bail!("snapshot failed: {}", r.status());
+        }
+        v.push(ms(t.elapsed()));
+        exec_true(c, src).await?;
+    }
+    latency.push(stat(
+        "snapshot",
+        "named snapshot of a running agent (memory too on gvisor), until it answers again",
+        v,
+    ));
+
+    let mut v = vec![];
+    for _ in 0..rounds {
+        call(
+            c,
+            src,
+            "fs_write",
+            &json!({"path": "state.txt", "content": "v2"}),
+        )
+        .await?;
+        let t = Instant::now();
+        c.json(
+            Method::POST,
+            &format!("{AGENTS}/{src}/rollback"),
+            Some(&json!({"snapshot": "s0"})),
+        )
+        .await?;
+        let out = call(
+            c,
+            src,
+            "exec",
+            &json!({"program": "cat", "args": ["state.txt"]}),
+        )
+        .await?;
+        v.push(ms(t.elapsed()));
+        if out["stdout"] != "v1" {
+            bail!("rollback did not bring the files back: {out}");
+        }
+    }
+    latency.push(stat(
+        "rollback",
+        "roll a running agent back to a snapshot + first exec",
+        v,
+    ));
+
+    let mut v = vec![];
+    for i in 0..rounds {
+        let fork = format!("bench-fork-{i}");
+        let body = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": fork},
+            "spec": {"class": CLASS, "from": {"agent": src, "snapshot": "s0"}}});
+        let t = Instant::now();
+        c.json(Method::PUT, &format!("{AGENTS}/{fork}"), Some(&body))
+            .await?;
+        let out = call(
+            c,
+            &fork,
+            "exec",
+            &json!({"program": "cat", "args": ["state.txt"]}),
+        )
+        .await?;
+        v.push(ms(t.elapsed()));
+        if out["stdout"] != "v1" {
+            bail!("the fork does not have the snapshot's files: {out}");
+        }
+        delete(c, &fork).await;
+    }
+    latency.push(stat(
+        "fork",
+        "new agent from a snapshot + first exec (resumes from its memory on gvisor)",
+        v,
+    ));
+
+    let mut v = vec![];
+    for i in 0..=rounds {
+        let t = Instant::now();
+        c.send(
+            Method::DELETE,
+            &format!("{AGENTS}/{src}/snapshots/s{i}"),
+            None,
+        )
+        .await?;
+        v.push(ms(t.elapsed()));
+    }
+    latency.push(stat("snapshot_delete", "delete a named snapshot", v));
+    delete(c, src).await;
+    Ok(())
+}
+
 pub async fn run(c: Client, opts: Options<'_>, as_json: bool) -> Result<()> {
     let (_, host) = c
         .json(Method::GET, "/doctor", None)
@@ -420,6 +552,8 @@ pub async fn run(c: Client, opts: Options<'_>, as_json: bool) -> Result<()> {
         v,
     ));
     delete(&c, parked).await;
+
+    lifecycle(&c, n, &mut latency, &say).await?;
 
     say("throughput: concurrent execs across agents");
     let pool: Vec<String> = (0..opts.concurrency.min(16))

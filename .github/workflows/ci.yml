@@ -99,7 +99,8 @@ jobs:
         run: |
           cargo build -q --release -p basera-cli -p basera-exec
           export PATH="$PWD/target/release:$PATH"
-          basera up --allow-without-cgroup >"$RUNNER_TEMP/up.log" 2>&1 &
+          # A local snapshot store, so snapshots, rollback and fork are measured too.
+          BASERA_SNAPSHOTS__KIND=local BASERA_SNAPSHOTS__DIR="$RUNNER_TEMP/snapshots" basera up --allow-without-cgroup >"$RUNNER_TEMP/up.log" 2>&1 &
           for _ in $(seq 100); do [ -S "$HOME/.basera/run/basera.sock" ] && break; sleep 0.1; done
           basera bench --density 200 | tee "$RUNNER_TEMP/bench.txt"
           basera bench --density 200 --json >"$RUNNER_TEMP/bench.json"

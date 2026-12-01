@@ -10,7 +10,8 @@ basera bench                # add --json for machine-readable output
 ```
 
 It creates and deletes `bench-*` agents. Pass `--density N` to start more agents at once, and
-`--concurrency N` for more parallel callers.
+`--concurrency N` for more parallel callers. With a snapshot store configured (`[snapshots]`) it
+also measures named snapshots, rollback and fork.
 
 ## Results
 
@@ -34,6 +35,14 @@ limits.
 | `interpreter` | Python cell on a warm interpreter | 0.60 | 0.88 | 0.90 | 1.79 |
 | `resume` | Suspended agent: new sandbox, first command, workspace intact | 4.93 | 5.53 | 7.91 | 9.98 |
 | thaw (runtime) | Frozen agent back to running, processes and memory intact (`light.rs`, `light_cgroup.rs`) | | | 0.046 (cgroup), 0.15 (signals) | |
+| `snapshot` | Named snapshot of a running agent, until it answers again (needs `[snapshots]`) | | | 3.36 | 4.62 |
+| `rollback` | Roll a running agent back to a snapshot, first command | | | 7.53 | 16.05 |
+| `fork` | New agent from a snapshot, first command | | | 7.64 | 8.68 |
+| `snapshot_delete` | Delete a named snapshot | | | 1.05 | 1.92 |
+
+`snapshot`, `rollback` and `fork` run when the daemon has a snapshot store (here a local one);
+otherwise bench skips them and says so. CI's x86_64 numbers for them come from its next bench
+run.
 
 ### Throughput and density
 
