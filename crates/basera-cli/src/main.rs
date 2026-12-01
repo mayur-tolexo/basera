@@ -11,6 +11,8 @@ mod mcp;
 #[cfg(unix)]
 mod router;
 #[cfg(unix)]
+mod shell;
+#[cfg(unix)]
 mod up;
 
 use basera_platform::{HostReport, ProbeStatus};
@@ -32,6 +34,7 @@ Run code in an agent:
   exec           Run a command and stream its output
   run            Copy a local script in and run it (python, node, bash, perl, C, ...)
   python         Run Python in the agent's persistent interpreter
+  shell          Open an interactive terminal in an agent
   start          Start a background process
   ps             List background processes
   logs           Show a background process's output
@@ -230,6 +233,25 @@ go to the script; `basera` exits with its exit code.",
         /// Arguments for the script, after `--`.
         #[arg(last = true)]
         args: Vec<String>,
+    },
+    /// Open an interactive terminal in an agent.
+    #[command(
+        long_about = "Open an interactive terminal in an agent: a shell by default, or the program after `--`. Keys like ^C and ^Z reach the remote program, and the terminal follows your window size. Piped input works too; the command then runs until it exits. `basera` exits with the remote program's exit code.",
+        after_help = "Examples:
+  basera shell demo
+  basera shell demo -- python3
+  basera shell demo -w src -- bash -l
+  printf 'echo hi\\nexit\\n' | basera shell demo"
+    )]
+    Shell {
+        /// The agent; created from the `default` class on first use.
+        agent: String,
+        /// Working directory, relative to /workspace or absolute inside it.
+        #[arg(short = 'w', long)]
+        cwd: Option<String>,
+        /// The program and its arguments, after `--`; a shell when absent.
+        #[arg(last = true)]
+        command: Vec<String>,
     },
     /// Run Python in the agent's persistent interpreter; variables and imports survive between calls.
     #[command(
@@ -766,6 +788,11 @@ async fn dispatch(
             timeout,
             command,
         } => agent::exec(&client, &agent, env, cwd, timeout, command).await,
+        Command::Shell {
+            agent,
+            cwd,
+            command,
+        } => shell::run(&client, &agent, command, cwd).await,
         Command::Python {
             agent,
             code,

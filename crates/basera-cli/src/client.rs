@@ -86,7 +86,89 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response<Incoming>> {
-        let mut sender = match &self.target {
+        let mut sender = self.connect(false).await?;
+        let bytes = match body {
+            Some(v) => Bytes::from(serde_json::to_vec(v)?),
+            None => Bytes::new(),
+        };
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "basera")
+            .header("content-type", "application/json");
+        if let Target::Tcp { token: Some(t), .. } = &self.target {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let req = req.body(Full::new(bytes))?;
+        Ok(sender.send_request(req).await?)
+    }
+
+    /// Opens a WebSocket at `path` over the same socket or TLS connection the API uses.
+    pub async fn websocket(
+        &self,
+        path: &str,
+    ) -> Result<tokio_tungstenite::WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>> {
+        use base64::Engine;
+        let mut sender = self.connect(true).await?;
+        let key: [u8; 16] = std::array::from_fn(|i| {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or_default();
+            (t >> (i % 4 * 8)) as u8 ^ (i as u8).wrapping_mul(151)
+        });
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("host", "basera")
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header(
+                "sec-websocket-key",
+                base64::engine::general_purpose::STANDARD.encode(key),
+            );
+        if let Target::Tcp { token: Some(t), .. } = &self.target {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        let mut resp = sender
+            .send_request(req.body(Full::new(Bytes::new()))?)
+            .await?;
+        if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await?.to_bytes();
+            match serde_json::from_slice::<ApiError>(&bytes) {
+                Ok(e) => bail!("{} ({})", e.message, e.code),
+                Err(_) => bail!("daemon returned {status}"),
+            }
+        }
+        let upgraded = hyper::upgrade::on(&mut resp).await?;
+        Ok(tokio_tungstenite::WebSocketStream::from_raw_socket(
+            TokioIo::new(upgraded),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await)
+    }
+
+    async fn connect(
+        &self,
+        upgrades: bool,
+    ) -> Result<hyper::client::conn::http1::SendRequest<Full<Bytes>>> {
+        macro_rules! handshake {
+            ($io:expr) => {{
+                let (sender, conn) = hyper::client::conn::http1::handshake($io).await?;
+                tokio::spawn(async move {
+                    if upgrades {
+                        let _ = conn.with_upgrades().await;
+                    } else {
+                        let _ = conn.await;
+                    }
+                });
+                sender
+            }};
+        }
+        let sender = match &self.target {
             Target::Unix(socket) => {
                 let stream = tokio::net::UnixStream::connect(socket)
                     .await
@@ -96,10 +178,7 @@ impl Client {
                             socket.display()
                         )
                     })?;
-                let (sender, conn) =
-                    hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-                tokio::spawn(conn);
-                sender
+                handshake!(TokioIo::new(stream))
             }
             Target::Tcp {
                 host, port, tls, ..
@@ -115,34 +194,13 @@ impl Client {
                             .connect(name, tcp)
                             .await
                             .context("TLS handshake")?;
-                        let (sender, conn) =
-                            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-                        tokio::spawn(conn);
-                        sender
+                        handshake!(TokioIo::new(stream))
                     }
-                    None => {
-                        let (sender, conn) =
-                            hyper::client::conn::http1::handshake(TokioIo::new(tcp)).await?;
-                        tokio::spawn(conn);
-                        sender
-                    }
+                    None => handshake!(TokioIo::new(tcp)),
                 }
             }
         };
-        let bytes = match body {
-            Some(v) => Bytes::from(serde_json::to_vec(v)?),
-            None => Bytes::new(),
-        };
-        let mut req = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "basera")
-            .header("content-type", "application/json");
-        if let Target::Tcp { token: Some(t), .. } = &self.target {
-            req = req.header("authorization", format!("Bearer {t}"));
-        }
-        let req = req.body(Full::new(bytes))?;
-        Ok(sender.send_request(req).await?)
+        Ok(sender)
     }
 
     /// Sends a request and returns the status and JSON body, turning API errors into messages.
@@ -188,6 +246,27 @@ pub async fn for_each_sse(
                 if let Some(d) = line.strip_prefix("data:") {
                     f(serde_json::from_str(d.trim())?)?;
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Yields each line of an NDJSON response as JSON.
+pub async fn for_each_line(
+    resp: Response<Incoming>,
+    mut f: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let mut body = resp.into_body();
+    let mut buf = Vec::new();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame?.into_data() {
+            buf.extend_from_slice(&data);
+        }
+        while let Some(end) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=end).collect();
+            if line.len() > 1 {
+                f(serde_json::from_slice(&line[..line.len() - 1])?)?;
             }
         }
     }

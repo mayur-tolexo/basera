@@ -269,10 +269,35 @@ fn wire_round_trip() {
         env: vec![("PATH".into(), "/usr/bin".into())],
         cwd: "/workspace".into(),
         stdin: false,
+        tty: None,
     };
     let text = serde_json::to_string(&spawn).unwrap();
     assert!(text.contains("\"op\":\"spawn\""), "{text}");
     assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), spawn);
+    // A request from before terminals parses without one.
+    let old = r#"{"op":"spawn","id":1,"argv":["sh"],"env":[],"cwd":"/workspace"}"#;
+    assert!(matches!(
+        serde_json::from_str::<wire::ToInit>(old).unwrap(),
+        wire::ToInit::Spawn { tty: None, .. }
+    ));
+    let pty = wire::ToInit::Spawn {
+        id: 8,
+        argv: vec!["sh".into()],
+        env: vec![],
+        cwd: "/workspace".into(),
+        stdin: false,
+        tty: Some(wire::TtySize { cols: 80, rows: 24 }),
+    };
+    let text = serde_json::to_string(&pty).unwrap();
+    assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), pty);
+    let resize = wire::ToInit::Resize {
+        id: 8,
+        cols: 120,
+        rows: 40,
+    };
+    let text = serde_json::to_string(&resize).unwrap();
+    assert!(text.contains("\"op\":\"resize\""), "{text}");
+    assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), resize);
     let ev: wire::FromInit =
         serde_json::from_str(r#"{"event":"exited","id":7,"code":137}"#).unwrap();
     assert_eq!(ev, wire::FromInit::Exited { id: 7, code: 137 });

@@ -2,7 +2,7 @@
 //! agent's pid 1 and routes its replies to whichever command they belong to.
 
 use basera_policy::fdpass;
-use basera_policy::wire::{FromInit, MAX_MESSAGE, ToInit};
+use basera_policy::wire::{FromInit, MAX_MESSAGE, ToInit, TtySize};
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -118,6 +118,31 @@ impl Control {
         cwd: std::path::PathBuf,
         stdio: [&OwnedFd; 3],
     ) -> io::Result<(u64, Events)> {
+        self.spawn_with(argv, env, cwd, stdio, None).await
+    }
+
+    /// Like [`Control::spawn`], with the three descriptors being a terminal's slave end: the
+    /// command becomes its session leader.
+    pub async fn spawn_tty(
+        &self,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: std::path::PathBuf,
+        slave: &OwnedFd,
+        size: TtySize,
+    ) -> io::Result<(u64, Events)> {
+        self.spawn_with(argv, env, cwd, [slave, slave, slave], Some(size))
+            .await
+    }
+
+    async fn spawn_with(
+        &self,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: std::path::PathBuf,
+        stdio: [&OwnedFd; 3],
+        tty: Option<TtySize>,
+    ) -> io::Result<(u64, Events)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
         self.pending
@@ -133,6 +158,7 @@ impl Control {
                     env,
                     cwd,
                     stdin: false,
+                    tty,
                 },
                 &fds,
             )

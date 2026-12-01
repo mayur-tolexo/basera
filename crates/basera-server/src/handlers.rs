@@ -829,3 +829,90 @@ pub async fn restore_snapshots(
         .await
         .map(Json)
 }
+
+// ---- exec, attach and file transfer (see crate::streams) ----
+
+#[derive(Debug, Deserialize)]
+pub struct AgentPath {
+    group: String,
+    version: String,
+    plural: String,
+    name: String,
+}
+
+/// Resolves a stream call's agent the way tool calls do.
+async fn stream_target(
+    s: &AppState,
+    p: &Principal,
+    o: &AgentPath,
+) -> Result<crate::streams::Target, ApiErr> {
+    held_here(s, p, &o.group, &o.version, &o.plural, &o.name).await?;
+    let mgr = agents_of(s, &o.group, &o.version, &o.plural)?;
+    let info = kind(s, &o.group, &o.version, &o.plural)?;
+    let tenant = tenant_for(p, &info)?;
+    Ok(crate::streams::Target {
+        mgr,
+        tenant,
+        agent: o.name.clone(),
+        principal: p.name.clone(),
+    })
+}
+
+pub async fn stream_exec(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    crate::streams::exec(stream_target(&s, &p, &o).await?, body).await
+}
+
+pub async fn stream_logs(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    crate::streams::process_logs(stream_target(&s, &p, &o).await?, body).await
+}
+
+pub async fn stream_raw_head(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    Query(q): Query<crate::streams::RawQuery>,
+) -> Result<Response, ApiErr> {
+    crate::streams::raw_head(stream_target(&s, &p, &o).await?, q).await
+}
+
+pub async fn stream_raw_read(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    Query(q): Query<crate::streams::RawQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiErr> {
+    crate::streams::raw_read(stream_target(&s, &p, &o).await?, q, &headers).await
+}
+
+pub async fn stream_raw_write(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    Query(q): Query<crate::streams::RawQuery>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> Result<Response, ApiErr> {
+    crate::streams::raw_write(stream_target(&s, &p, &o).await?, q, &headers, body).await
+}
+
+pub async fn stream_attach(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    query: axum::extract::RawQuery,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Result<Response, ApiErr> {
+    let q = crate::streams::attach_query(query.0.as_deref())?;
+    crate::streams::attach(stream_target(&s, &p, &o).await?, q, ws).await
+}

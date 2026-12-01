@@ -35,6 +35,8 @@ struct Fake {
     /// What a live resize applies, and every resize asked for.
     resizes: Resized,
     resized: Mutex<Vec<ResourceLimits>>,
+    /// Set when a `serve` program is signalled.
+    killed: std::sync::atomic::AtomicBool,
 }
 
 impl Fake {
@@ -58,6 +60,7 @@ impl Isolator for Fake {
             egress: false,
             freeze: self.can_freeze,
             images: self.can_image,
+            pty: true,
             checkpoint: if self.can_checkpoint {
                 Checkpoint::Memory
             } else {
@@ -120,7 +123,10 @@ impl Isolator for Fake {
                     let _ = s.send(Chunk::Stdout(b"listening\n".to_vec())).await;
                 }
                 tokio::select! {
-                    _ = async { match signals.as_mut() { Some(r) => { r.recv().await; } None => std::future::pending().await } } => Ok(ExecOutput { exit_code: 143, ..Default::default() }),
+                    _ = async { match signals.as_mut() { Some(r) => { r.recv().await; } None => std::future::pending().await } } => {
+                        self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(ExecOutput { exit_code: 143, ..Default::default() })
+                    }
                     _ = tokio::time::sleep(limits.timeout) => Ok(ExecOutput { timed_out: true, ..Default::default() }),
                 }
             }
@@ -158,6 +164,46 @@ impl Isolator for Fake {
         Ok(InterpreterOutput {
             stdout: format!("{ctx}:{code}\n"),
             ..Default::default()
+        })
+    }
+    /// Echoes input; `exit` ends the program with code 0, a signal with 128 + 15.
+    async fn pty(
+        &self,
+        _: &WorkerId,
+        spec: &ExecSpec,
+        size: PtySize,
+    ) -> Result<PtyHandle, PlatformError> {
+        if spec.program == "nope" {
+            return Err(PlatformError::NotFound("nope: not found".into()));
+        }
+        let (out_tx, output) = tokio::sync::mpsc::channel(16);
+        let (input, mut in_rx) = tokio::sync::mpsc::channel::<PtyInput>(16);
+        let (exit_tx, exit) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = out_tx
+                .send(format!("{}x{}$ ", size.cols, size.rows).into_bytes())
+                .await;
+            let code = loop {
+                match in_rx.recv().await {
+                    Some(PtyInput::Data(d)) if d.starts_with(b"exit") => break 0,
+                    Some(PtyInput::Data(d)) => {
+                        let _ = out_tx.send(d).await;
+                    }
+                    Some(PtyInput::Resize(s)) => {
+                        let _ = out_tx
+                            .send(format!("[{}x{}]", s.cols, s.rows).into_bytes())
+                            .await;
+                    }
+                    Some(PtyInput::Signal(_)) | None => break 143,
+                }
+            };
+            drop(out_tx);
+            let _ = exit_tx.send(code);
+        });
+        Ok(PtyHandle {
+            output,
+            input,
+            exit,
         })
     }
     async fn stop(&self, w: &WorkerId) -> Result<(), PlatformError> {
@@ -2265,4 +2311,639 @@ async fn disk_sizes_are_refused_where_they_cannot_be_enforced() {
     let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
     assert_eq!(out["code"], "disk_unsupported");
+}
+
+// ---- exec, attach and file transfer ----
+
+async fn raw(
+    e: &Env,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let mut req = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = e
+        .app
+        .clone()
+        .oneshot(req.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes.to_vec())
+}
+
+fn ndjson(body: &[u8]) -> Vec<Value> {
+    body.split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_slice(l).unwrap())
+        .collect()
+}
+
+/// stdout events, decoded and joined.
+fn stdout_of(events: &[Value]) -> String {
+    use base64::Engine;
+    events
+        .iter()
+        .filter_map(|e| e["stdout"].as_str())
+        .map(|s| {
+            String::from_utf8(base64::engine::general_purpose::STANDARD.decode(s).unwrap()).unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn exec_streams_ndjson_chunks_then_the_exit() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (status, headers, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/exec"),
+        &[("content-type", "application/json")],
+        json!({"program": "echo", "args": ["hello", "world"]})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/x-ndjson");
+    let events = ndjson(&body);
+    assert!(events.len() > 2, "chunks arrive as they come: {events:?}");
+    assert_eq!(stdout_of(&events), "hello world\n");
+    assert_eq!(events.last().unwrap(), &json!({"exit": 0}));
+}
+
+#[tokio::test]
+async fn exec_reports_a_program_that_never_started_as_an_error_event() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (_, _, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/exec"),
+        &[],
+        json!({"program": "nope"}).to_string().into_bytes(),
+    )
+    .await;
+    let events = ndjson(&body);
+    assert_eq!(events.last().unwrap()["error"]["code"], "exec_failed");
+}
+
+#[tokio::test]
+async fn exec_rejects_an_unknown_agent_before_streaming() {
+    let e = env().await;
+    let (status, _, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/ghost/exec"),
+        &[],
+        json!({"program": "echo"}).to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["code"], "not_found");
+}
+
+/// Reads the first line of a streamed response, then hangs up.
+async fn first_line_then_hang_up(e: &Env, uri: &str, body: Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = e.app.clone().oneshot(req).await.unwrap();
+    let mut body = resp.into_body();
+    let frame = body.frame().await.unwrap().unwrap();
+    assert!(frame.is_data());
+    drop(body);
+}
+
+#[tokio::test]
+async fn a_client_that_hangs_up_kills_its_exec() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    first_line_then_hang_up(&e, &format!("{A}/a/exec"), json!({"program": "serve"})).await;
+    for _ in 0..100 {
+        if e.fake.killed.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the exec outlived its client");
+}
+
+#[tokio::test]
+async fn a_detached_exec_outlives_its_client() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    first_line_then_hang_up(
+        &e,
+        &format!("{A}/a/exec"),
+        json!({"program": "serve", "detach": true, "timeout_ms": 300}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!e.fake.killed.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn process_logs_stream_and_follow_to_the_end() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (_, started) = tool(&e, "a", "process_start", json!({"program": "serve"})).await;
+    let id = started["process_id"].as_str().unwrap().to_owned();
+    // Let the background program write its first line.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, _, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/processes/logs"),
+        &[],
+        json!({"process_id": id}).to_string().into_bytes(),
+    )
+    .await;
+    let events = ndjson(&body);
+    assert_eq!(stdout_of(&events), "listening\n");
+    assert_eq!(events.last().unwrap()["state"], "running");
+    let follow = {
+        let app = e.app.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("{A}/a/processes/logs"))
+                .body(Body::from(
+                    json!({"process_id": id, "follow": true}).to_string(),
+                ))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            resp.into_body().collect().await.unwrap().to_bytes()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    tool(&e, "a", "process_kill", json!({"process_id": id})).await;
+    let body = tokio::time::timeout(Duration::from_secs(5), follow)
+        .await
+        .expect("follow ends when the process does")
+        .unwrap();
+    let events = ndjson(&body);
+    assert_eq!(stdout_of(&events), "listening\n");
+    assert_eq!(events.last().unwrap()["state"], "killed");
+}
+
+#[tokio::test]
+async fn raw_files_stream_both_ways() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let (s, _, body) = raw(
+        &e,
+        "PUT",
+        &format!("{A}/a/files/raw?path=bin/blob"),
+        &[],
+        data.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["size"], data.len());
+    let (s, h, back) = raw(
+        &e,
+        "GET",
+        &format!("{A}/a/files/raw?path=bin/blob"),
+        &[],
+        vec![],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["content-length"], data.len().to_string());
+    assert_eq!(back, data);
+    let (s, _, _) = raw(
+        &e,
+        "GET",
+        &format!("{A}/a/files/raw?path=missing"),
+        &[],
+        vec![],
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+/// The app on a real listener, for clients that need a socket (WebSockets).
+async fn listen(e: &Env) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let app = e.app.clone();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("ws://{addr}")
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn next_ws(ws: &mut Ws) -> tokio_tungstenite::tungstenite::Message {
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("a frame")
+        .expect("open")
+        .expect("valid")
+}
+
+/// Collects binary output until it contains `want`.
+async fn read_until(ws: &mut Ws, want: &str) -> String {
+    use tokio_tungstenite::tungstenite::Message;
+    let mut got = String::new();
+    while !got.contains(want) {
+        match next_ws(ws).await {
+            Message::Binary(b) => got.push_str(&String::from_utf8_lossy(&b)),
+            Message::Text(t) => got.push_str(&t),
+            _ => {}
+        }
+    }
+    got
+}
+
+#[tokio::test]
+async fn raw_reads_honour_a_range() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let u = format!("{A}/a/files/raw?path=r.txt");
+    raw(&e, "PUT", &u, &[], b"0123456789".to_vec()).await;
+    let (s, h, body) = raw(&e, "GET", &u, &[("range", "bytes=2-5")], vec![]).await;
+    assert_eq!(s, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(h["content-range"], "bytes 2-5/10");
+    assert_eq!(h["content-length"], "4");
+    assert_eq!(body, b"2345");
+    let (s, _, body) = raw(&e, "GET", &u, &[("range", "bytes=-3")], vec![]).await;
+    assert_eq!(s, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, b"789");
+    let (s, h, _) = raw(&e, "GET", &u, &[("range", "bytes=10-")], vec![]).await;
+    assert_eq!(s, StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(h["content-range"], "bytes */10");
+    let (s, h, body) = raw(&e, "GET", &u, &[("range", "bytes=0-1,3-4")], vec![]).await;
+    assert_eq!(s, StatusCode::OK, "several ranges get the whole file");
+    assert_eq!(h["accept-ranges"], "bytes");
+    assert_eq!(body, b"0123456789");
+}
+
+#[tokio::test]
+async fn an_interrupted_raw_upload_resumes_with_content_range() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let u = format!("{A}/a/files/raw?path=up/big.bin");
+    // An older, longer file at the path: a range from 0 starts afresh.
+    raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
+    let (s, _, body) = raw(
+        &e,
+        "PUT",
+        &u,
+        &[("content-range", "bytes 0-3/10")],
+        b"abcd".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["size"], 4);
+    // The client lost its connection and asks how much arrived.
+    let (s, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["content-length"], "4");
+    assert!(h.contains_key("last-modified"));
+    let (s, _, body) = raw(
+        &e,
+        "PUT",
+        &u,
+        &[("content-range", "bytes 6-9/10")],
+        b"ghij".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "a gap is refused");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["code"],
+        "offset_mismatch"
+    );
+    let (s, _, _) = raw(
+        &e,
+        "PUT",
+        &u,
+        &[("content-range", "bytes 4-9/10")],
+        b"ef".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a short body is refused");
+    let (_, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
+    assert_eq!(h["content-length"], "6", "what did arrive is kept");
+    let (s, _, body) = raw(
+        &e,
+        "PUT",
+        &u,
+        &[("content-range", "bytes 6-9/10")],
+        b"ghij".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["size"], 10);
+    let (_, _, back) = raw(&e, "GET", &u, &[], vec![]).await;
+    assert_eq!(back, b"abcdefghij");
+    let (s, _, _) = raw(
+        &e,
+        "PUT",
+        &format!("{A}/a/files/raw?path=new"),
+        &[("content-range", "bytes 5-9/10")],
+        b"12345".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "nothing to resume");
+    let (s, _, _) = raw(&e, "PUT", &u, &[("content-range", "bytes 9-3/10")], vec![]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = raw(&e, "HEAD", &format!("{A}/a/files/raw?path=up"), &[], vec![]).await;
+    assert_eq!(
+        s,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a directory has no bytes"
+    );
+    let (s, _, _) = raw(
+        &e,
+        "PUT",
+        &format!("{A}/a/files/raw?path=../x"),
+        &[],
+        vec![],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "paths stay in the workspace");
+}
+
+#[tokio::test]
+async fn raw_writes_refuse_what_cannot_fit_and_end_at_the_total() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let u = format!("{A}/a/files/raw?path=t.bin");
+    raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
+    let (s, _, _) = raw(&e, "PUT", &u, &[("content-length", "5000000000")], vec![]).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+    let (_, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
+    assert_eq!(
+        h["content-length"], "64",
+        "refused before the file was touched"
+    );
+    let (s, _, _) = raw(
+        &e,
+        "PUT",
+        &u,
+        &[("content-range", "bytes 0-1/4")],
+        b"abcd".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a body longer than its range");
+    raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
+    // A resume into a longer file: the last piece ends it at TOTAL.
+    let (s, _, body) = raw(
+        &e,
+        "PUT",
+        &u,
+        &[("content-range", "bytes 2-3/4")],
+        b"cd".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["size"], 4);
+    let (_, _, back) = raw(&e, "GET", &u, &[], vec![]).await;
+    assert_eq!(back, b"xxcd");
+    raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
+    let (s, _, _) = raw(
+        &e,
+        "PUT",
+        &u,
+        &[("content-range", "bytes 2-3/4")],
+        b"c".to_vec(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
+    assert_eq!(
+        h["content-length"], "64",
+        "a short last piece doesn't end the file"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fifo_in_the_workspace_is_refused_without_blocking() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    // A call waits for the agent, so its workspace exists.
+    tool(&e, "a", "fs_write", json!({"path": "x", "content": ""})).await;
+    let uid = call(&e, "GET", &format!("{A}/a"), None).await.1["metadata"]["uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fifo = e.state.path().join("workspaces/me").join(uid).join("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let u = format!("{A}/a/files/raw?path=pipe");
+    for method in ["HEAD", "GET", "PUT"] {
+        let (s, _, _) =
+            tokio::time::timeout(Duration::from_secs(5), raw(&e, method, &u, &[], vec![]))
+                .await
+                .expect("answered, not blocked on the FIFO");
+        // A write open of a FIFO with no reader fails (ENXIO) before the regular-file check.
+        assert!(s.is_client_error(), "{method}: {s}");
+    }
+}
+
+#[tokio::test]
+async fn a_head_over_http_keeps_the_size() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    raw(
+        &e,
+        "PUT",
+        &format!("{A}/a/files/raw?path=h.bin"),
+        &[],
+        vec![7; 1234],
+    )
+    .await;
+    let base = listen(&e).await;
+    let addr = base.trim_start_matches("ws://");
+    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+    c.write_all(
+        format!("HEAD {A}/a/files/raw?path=h.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut answer = String::new();
+    c.read_to_string(&mut answer).await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(
+        answer
+            .to_ascii_lowercase()
+            .contains("content-length: 1234\r\n"),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_session_echoes_resizes_and_reports_its_exit() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?cols=100&rows=30"))
+            .await
+            .unwrap();
+    let Message::Text(hello) = next_ws(&mut ws).await else {
+        panic!("session frame first")
+    };
+    let hello: Value = serde_json::from_str(&hello).unwrap();
+    assert_eq!(hello["type"], "session");
+    assert!(hello["id"].as_str().is_some_and(|s| !s.is_empty()));
+    read_until(&mut ws, "100x30$ ").await;
+    ws.send(Message::Binary(b"ping".to_vec().into()))
+        .await
+        .unwrap();
+    read_until(&mut ws, "ping").await;
+    ws.send(Message::Text(
+        json!({"type": "resize", "cols": 120, "rows": 40})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    read_until(&mut ws, "[120x40]").await;
+    ws.send(Message::Binary(b"exit".to_vec().into()))
+        .await
+        .unwrap();
+    let got = read_until(&mut ws, "\"exit\"").await;
+    assert!(
+        got.contains(&json!({"type": "exit", "code": 0}).to_string()),
+        "{got}"
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_that_ended_unwatched_reports_its_exit_on_reattach() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach"))
+        .await
+        .unwrap();
+    let Message::Text(hello) = next_ws(&mut ws).await else {
+        panic!()
+    };
+    let id = serde_json::from_str::<Value>(&hello).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ws.send(Message::Text(
+        json!({"type": "signal", "name": "TERM"}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?session={id}"))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), read_until(&mut ws, "\"exit\""))
+        .await
+        .expect("the exit frame, not a hang");
+    assert!(
+        got.contains(&json!({"type": "exit", "code": 143}).to_string()),
+        "{got}"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_terminal_is_reattached_with_its_recent_output() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach"))
+        .await
+        .unwrap();
+    let Message::Text(hello) = next_ws(&mut ws).await else {
+        panic!()
+    };
+    let id = serde_json::from_str::<Value>(&hello).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ws.send(Message::Binary(b"remember-me".to_vec().into()))
+        .await
+        .unwrap();
+    read_until(&mut ws, "remember-me").await;
+    drop(ws);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?session={id}"))
+        .await
+        .unwrap();
+    let Message::Text(hello) = next_ws(&mut ws).await else {
+        panic!()
+    };
+    assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["id"], id);
+    read_until(&mut ws, "remember-me").await;
+    ws.send(Message::Binary(b"exit".to_vec().into()))
+        .await
+        .unwrap();
+    read_until(&mut ws, "\"exit\"").await;
+    let (s, _) = call(&e, "GET", &format!("{A}/a/events"), None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_terminal_for_a_missing_program_is_refused() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?command=nope"))
+        .await
+        .unwrap();
+    let got = read_until(&mut ws, "\"error\"").await;
+    assert!(got.contains("not_found"), "{got}");
+}
+
+#[tokio::test]
+async fn the_gateway_serves_only_the_tool_protocol() {
+    let e = env_with(Fake::default(), owner("gateway"), Duration::from_secs(600)).await;
+    agent(&e, "box", json!({"class": "default"})).await;
+    let app = crate::gateway::router(
+        e.mgr.clone(),
+        crate::gateway::GatewayConfig {
+            tenant: "gateway".into(),
+            agent_header: "x-sandbox-id".into(),
+        },
+    );
+    for (method, uri) in [
+        ("POST", "/v1/exec"),
+        ("GET", "/v1/files/raw?path=x"),
+        ("GET", "/v1/attach"),
+        ("POST", "/v1/processes/logs"),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-sandbox-id", "box")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+    }
 }

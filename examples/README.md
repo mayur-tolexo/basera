@@ -9,6 +9,8 @@ Python and Node clients also reach a remote Basera when `BASERA_URL` and `BASERA
 | [python/basera_client.py](python/basera_client.py) | A complete Python client: agents, tools, typed errors and the journal. `python3 basera_client.py` runs a demo. |
 | [node/basera-client.mjs](node/basera-client.mjs) | The same from Node 18+, including a background process |
 | [manifests/data-agent.yaml](manifests/data-agent.yaml) | A tenant `Policy`, an `AgentClass` that narrows it, and an `Agent` of that class |
+| [terminal/attach.py](terminal/attach.py) | A terminal in an agent over the `attach` WebSocket, with the WebSocket framing written out ([GUIDE.md](../docs/GUIDE.md)) |
+| [protocol-adapter/](protocol-adapter) | A platform's own sandbox REST API served by mapping it onto Basera's tools, exec stream and ranged raw files |
 | [controller/](controller) | A custom `Notebook` kind and a ~60-line controller that runs each notebook in its own sandbox and reports to `/status` |
 
 ```sh
@@ -18,6 +20,8 @@ node examples/node/basera-client.mjs
 basera apply -f examples/manifests/data-agent.yaml && basera exec analyst -- python3 -V
 basera apply -f examples/controller/notebook.yaml
 python3 examples/controller/notebook_controller.py
+python3 examples/terminal/attach.py demo
+ADAPTER_KEY=secret python3 examples/protocol-adapter/adapter.py
 ```
 
 Against Basera on Kubernetes, install the [Helm chart](../deploy/helm/basera) and reach its

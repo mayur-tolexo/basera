@@ -696,8 +696,9 @@ fn serve(mut prepared: Prepared) -> ! {
             continue;
         };
         match req {
-            // Framed mode only (gVisor); this mode passes stdio as descriptors.
-            ToInit::Input { .. } | ToInit::CloseInput { .. } => {}
+            // Framed mode only (gVisor); this mode passes stdio as descriptors, and the daemon
+            // resizes a terminal through the master end it holds.
+            ToInit::Input { .. } | ToInit::CloseInput { .. } | ToInit::Resize { .. } => {}
             ToInit::Freeze { frozen } => {
                 // kill(-1) from pid 1 reaches every process in the namespace except pid 1.
                 // SAFETY: plain kill.
@@ -710,7 +711,12 @@ fn serve(mut prepared: Prepared) -> ! {
                 }
             }
             ToInit::Spawn {
-                id, argv, env, cwd, ..
+                id,
+                argv,
+                env,
+                cwd,
+                tty,
+                ..
             } => {
                 if received.len() != 3 || argv.is_empty() {
                     send(&FromInit::Failed {
@@ -726,16 +732,63 @@ fn serve(mut prepared: Prepared) -> ! {
                     });
                     continue;
                 }
+                // A terminal's caller learns at once whether the program started, so it never
+                // opens a session for a program that isn't there: execve closes this pipe, a
+                // failure writes to it first.
+                let status = match tty {
+                    Some(_) => match cloexec_pipe() {
+                        Ok(p) => Some(p),
+                        Err(f) => {
+                            send(&FromInit::Failed {
+                                id,
+                                failure: failure_of(f),
+                            });
+                            send(&FromInit::Exited {
+                                id,
+                                code: SETUP_FAILED,
+                            });
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 // SAFETY: pid 1 is single-threaded, so the child may run any code.
                 let pid = unsafe { libc::fork() };
                 if pid == 0 {
-                    let f = spawn_child(&mut prepared, &argv, &env, &cwd, &received);
-                    send(&FromInit::Failed {
-                        id,
-                        failure: failure_of(f),
-                    });
+                    let f = spawn_child(&mut prepared, &argv, &env, &cwd, &received, tty.is_some());
+                    let failure = failure_of(f);
+                    match &status {
+                        Some((_, w)) => {
+                            use std::os::fd::AsRawFd;
+                            let body = serde_json::to_vec(&failure).unwrap_or_default();
+                            // SAFETY: writes to the pipe this child holds.
+                            unsafe { libc::write(w.as_raw_fd(), body.as_ptr().cast(), body.len()) };
+                        }
+                        None => send(&FromInit::Failed { id, failure }),
+                    }
                     // SAFETY: exits the child without running pid 1's destructors.
                     unsafe { libc::_exit(SETUP_FAILED) }
+                }
+                if pid > 0
+                    && let Some((r, w)) = status
+                {
+                    drop(w);
+                    let mut body = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut std::fs::File::from(r), &mut body);
+                    if !body.is_empty() {
+                        let mut st = 0;
+                        // SAFETY: reaps our own child, so its exit isn't reported twice.
+                        unsafe { libc::waitpid(pid, &mut st, 0) };
+                        if let Ok(failure) = serde_json::from_slice(&body) {
+                            send(&FromInit::Failed { id, failure });
+                        }
+                        send(&FromInit::Exited {
+                            id,
+                            code: SETUP_FAILED,
+                        });
+                        drop(received);
+                        continue;
+                    }
                 }
                 if pid < 0 {
                     send(&FromInit::Failed {
@@ -756,6 +809,22 @@ fn serve(mut prepared: Prepared) -> ! {
     }
 }
 
+fn cloexec_pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 fills a two-element array.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(last_err("pipe"));
+    }
+    // SAFETY: both descriptors were just created and are owned by nobody else.
+    Ok(unsafe {
+        (
+            std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+            std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+        )
+    })
+}
+
 fn failure_of(f: Failure) -> SetupFailure {
     SetupFailure {
         stage: f.stage.into(),
@@ -772,6 +841,7 @@ fn spawn_child(
     env: &[(String, String)],
     cwd: &Path,
     stdio: &[std::os::fd::OwnedFd],
+    tty: bool,
 ) -> Failure {
     use std::os::fd::AsRawFd;
     // SAFETY: plain descriptor and signal-mask calls in a single-threaded child.
@@ -785,8 +855,20 @@ fn spawn_child(
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
-        // Own process group, so a timeout or kill reaches everything the program starts.
-        libc::setpgid(0, 0);
+        if tty {
+            // A terminal's session leader: the slave becomes the controlling terminal, so
+            // job control and ^C reach the foreground group. The session is a group too, so a
+            // kill still reaches everything the program starts.
+            if libc::setsid() < 0 {
+                return last_err("setsid");
+            }
+            if libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return last_err("ioctl(TIOCSCTTY)");
+            }
+        } else {
+            // Own process group, so a timeout or kill reaches everything the program starts.
+            libc::setpgid(0, 0);
+        }
     }
     if let Err(e) = std::env::set_current_dir(cwd) {
         return fail_at("chdir", e, cwd.display());

@@ -205,16 +205,27 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 env,
                 cwd,
                 stdin,
-            } => match spawn(&seccomp, (spec.uid, spec.gid), &argv, &env, &cwd, stdin) {
-                Ok((pid, out, err, input)) => {
-                    outputs.insert(out.as_raw_fd(), (id, 1, out));
-                    outputs.insert(err.as_raw_fd(), (id, 2, err));
+                tty,
+            } => match start(
+                &seccomp,
+                (spec.uid, spec.gid),
+                &argv,
+                &env,
+                &cwd,
+                stdin,
+                tty,
+            ) {
+                Ok(Started { pid, outs, input }) => {
+                    let open = outs.len();
+                    for (which, fd) in outs {
+                        outputs.insert(fd.as_raw_fd(), (id, which, fd));
+                    }
                     jobs.insert(
                         id,
                         Job {
                             id,
                             pid,
-                            open: 2,
+                            open,
                             exit: None,
                             stdin: input,
                         },
@@ -258,10 +269,150 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                     unsafe { libc::kill(-job.pid, signal) };
                 }
             }
+            ToInit::Resize { id, cols, rows } => {
+                // A terminal command's input end is its master, where the size lives.
+                if let Some(fd) = jobs.get(&id).and_then(|j| j.stdin.as_ref()) {
+                    set_size(fd.as_raw_fd(), wire::TtySize { cols, rows });
+                }
+            }
             // The gVisor driver freezes with runsc pause, outside the sandbox.
             ToInit::Freeze { .. } => {}
         }
     }
+}
+
+/// A started command: its output descriptors (1 or 2, and the descriptor) and its input.
+struct Started {
+    pid: i32,
+    outs: Vec<(u8, OwnedFd)>,
+    input: Option<OwnedFd>,
+}
+
+fn start(
+    seccomp: &[seccompiler::BpfProgram],
+    ids: (u32, u32),
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    with_stdin: bool,
+    tty: Option<wire::TtySize>,
+) -> Result<Started> {
+    if let Some(size) = tty {
+        let (pid, master, input) = spawn_tty(seccomp, ids, argv, env, cwd, size)?;
+        return Ok(Started {
+            pid,
+            outs: vec![(1, master)],
+            input: Some(input),
+        });
+    }
+    let (pid, out, err, input) = spawn(seccomp, ids, argv, env, cwd, with_stdin)?;
+    Ok(Started {
+        pid,
+        outs: vec![(1, out), (2, err)],
+        input,
+    })
+}
+
+fn set_size(fd: RawFd, size: wire::TtySize) {
+    let ws = libc::winsize {
+        ws_row: size.rows,
+        ws_col: size.cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCSWINSZ on a terminal descriptor we own, with a valid winsize.
+    unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
+}
+
+/// Opens a terminal pair in the sandbox's devpts: the master stays with pid 1, the slave's
+/// path goes to the child.
+fn open_pty(size: wire::TtySize) -> Result<(OwnedFd, std::ffi::CString)> {
+    // SAFETY: posix_openpt/grantpt/unlockpt/ptsname_r on the descriptor just opened.
+    unsafe {
+        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        if m < 0 {
+            return Err(last_err("posix_openpt"));
+        }
+        let master = OwnedFd::from_raw_fd(m);
+        if libc::grantpt(m) != 0 || libc::unlockpt(m) != 0 {
+            return Err(last_err("unlockpt"));
+        }
+        let mut name = [0 as libc::c_char; 128];
+        if libc::ptsname_r(m, name.as_mut_ptr(), name.len()) != 0 {
+            return Err(last_err("ptsname"));
+        }
+        set_size(m, size);
+        let path = std::ffi::CStr::from_ptr(name.as_ptr()).to_owned();
+        Ok((master, path))
+    }
+}
+
+/// Like [`spawn`], on a terminal: returns the pid, the master to read output from, and a
+/// second master descriptor for input and resizing.
+fn spawn_tty(
+    seccomp: &[seccompiler::BpfProgram],
+    ids: (u32, u32),
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    size: wire::TtySize,
+) -> Result<(i32, OwnedFd, OwnedFd)> {
+    if argv.is_empty() {
+        return Err(fail_msg("request", "empty argv"));
+    }
+    let (master, slave) = open_pty(size)?;
+    let input = master
+        .try_clone()
+        .map_err(|e| fail_at("dup", e, "terminal"))?;
+    let (st_r, st_w) = pipe()?;
+    // SAFETY: this pid 1 is single-threaded (the relay is a separate process).
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(last_err("fork"));
+    }
+    if pid == 0 {
+        drop((master, input));
+        let f = child_tty(seccomp, ids, argv, env, cwd, &slave);
+        report(&st_w, f);
+    }
+    drop(st_w);
+    wait_started(st_r, pid)?;
+    Ok((pid, master, input))
+}
+
+/// The child's side of a failure before execve: written to the status pipe, then exit.
+fn report(st_w: &OwnedFd, f: Failure) -> ! {
+    let body = serde_json::to_vec(&wire::SetupFailure {
+        stage: f.stage.into(),
+        errno: f.errno,
+        message: f.message,
+    })
+    .unwrap_or_default();
+    let mut st =
+        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(st_w.as_raw_fd()) });
+    let _ = st.write_all(&body);
+    // SAFETY: leaves the child without running pid 1's destructors.
+    unsafe { libc::_exit(SETUP_FAILED) }
+}
+
+/// Reads the status pipe: empty once execve closed it, a failure otherwise.
+fn wait_started(st_r: OwnedFd, pid: i32) -> Result<()> {
+    let mut status = Vec::new();
+    let _ = std::fs::File::from(st_r).read_to_end(&mut status);
+    if status.is_empty() {
+        return Ok(());
+    }
+    let f: wire::SetupFailure =
+        serde_json::from_slice(&status).map_err(|e| fail_msg("spawn", e.to_string()))?;
+    // The child already exited; reap it here so its exit isn't reported twice.
+    let mut st = 0;
+    // SAFETY: waits for our own child.
+    unsafe { libc::waitpid(pid, &mut st, 0) };
+    Err(Failure {
+        stage: leak(f.stage),
+        errno: f.errno,
+        message: f.message,
+    })
 }
 
 /// Forks and execs one command. A failure before execve comes back through a status pipe the
@@ -301,34 +452,10 @@ fn spawn(
             in_r.as_ref(),
             [&out_w, &err_w],
         );
-        let body = serde_json::to_vec(&wire::SetupFailure {
-            stage: f.stage.into(),
-            errno: f.errno,
-            message: f.message,
-        })
-        .unwrap_or_default();
-        let mut st =
-            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(st_w.as_raw_fd()) });
-        let _ = st.write_all(&body);
-        // SAFETY: leaves the child without running pid 1's destructors.
-        unsafe { libc::_exit(SETUP_FAILED) }
+        report(&st_w, f);
     }
     drop((out_w, err_w, in_r, st_w));
-    let mut status = Vec::new();
-    let _ = std::fs::File::from(st_r).read_to_end(&mut status);
-    if !status.is_empty() {
-        let f: wire::SetupFailure =
-            serde_json::from_slice(&status).map_err(|e| fail_msg("spawn", e.to_string()))?;
-        // The child already exited; reap it here so its exit isn't reported twice.
-        let mut st = 0;
-        // SAFETY: waits for our own child.
-        unsafe { libc::waitpid(pid, &mut st, 0) };
-        return Err(Failure {
-            stage: leak(f.stage),
-            errno: f.errno,
-            message: f.message,
-        });
-    }
+    wait_started(st_r, pid)?;
     Ok((pid, out_r, err_r, in_w))
 }
 
@@ -344,6 +471,40 @@ fn leak(s: String) -> &'static str {
         "setuid" => "setuid",
         _ => "spawn",
     }
+}
+
+/// The terminal child: a new session whose controlling terminal is the slave, then the same
+/// identity, privilege and seccomp steps as [`child`].
+fn child_tty(
+    seccomp: &[seccompiler::BpfProgram],
+    ids: (u32, u32),
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    slave: &std::ffi::CStr,
+) -> Failure {
+    // SAFETY: session, terminal and descriptor calls in a single-threaded child.
+    unsafe {
+        if libc::setsid() < 0 {
+            return last_err("setsid");
+        }
+        let fd = libc::open(slave.as_ptr(), libc::O_RDWR);
+        if fd < 0 {
+            return last_err("open terminal");
+        }
+        if libc::ioctl(fd, libc::TIOCSCTTY, 0) < 0 {
+            return last_err("ioctl(TIOCSCTTY)");
+        }
+        for target in 0..3 {
+            if libc::dup2(fd, target) < 0 {
+                return last_err("dup2");
+            }
+        }
+        if fd > 2 {
+            libc::close(fd);
+        }
+    }
+    finish_child(seccomp, ids, argv, env, cwd)
 }
 
 fn child(
@@ -370,10 +531,25 @@ fn child(
                 return last_err("dup2");
             }
         }
+        libc::setpgid(0, 0);
+    }
+    finish_child(seccomp, (uid, gid), argv, env, cwd)
+}
+
+/// Everything after stdio: signal mask, the agent's identity, no new privileges, cwd, seccomp,
+/// execve. Returns only on failure.
+fn finish_child(
+    seccomp: &[seccompiler::BpfProgram],
+    (uid, gid): (u32, u32),
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+) -> Failure {
+    // SAFETY: signal-mask and identity calls in a single-threaded child.
+    unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
-        libc::setpgid(0, 0);
         if uid != 0 {
             if libc::setgroups(0, std::ptr::null()) != 0 {
                 return last_err("setgroups");

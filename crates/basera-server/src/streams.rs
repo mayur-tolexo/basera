@@ -1,0 +1,1029 @@
+//! Exec, attach and file transfer beside the tool calls, in the spirit of `kubectl exec`,
+//! `attach` and `cp`: streamed exec, process logs, raw file bytes with ranges, and terminals over
+//! a WebSocket. A platform's own protocol (an SDK's REST surface, its terminal) is an adapter over
+//! these and the tools, outside Basera (ADR-045).
+//!
+//! Every handler takes an already-resolved [`Target`], so the resource API and routers serve the
+//! same behaviour. Streams are NDJSON: one JSON object per line, bytes base64.
+
+use crate::agents::files::{self, FsError};
+use crate::agents::tools;
+use crate::agents::{AgentManager, Live};
+use crate::error::ApiErr;
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use basera_platform::{Chunk, ExecSpec, PtyInput, PtySize, Signal};
+use basera_policy::Access;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio_stream::StreamExt as _;
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// Largest body one raw write takes; bigger files go up in pieces with `Content-Range`.
+const MAX_RAW_WRITE: u64 = 4 << 30;
+/// Output a detached terminal keeps for its next client.
+const RING: usize = 64 * 1024;
+/// How long a terminal waits for its client to come back.
+const REATTACH: Duration = Duration::from_secs(60);
+
+/// The agent a call acts on, and who is calling.
+#[derive(Clone)]
+pub struct Target {
+    pub mgr: Arc<AgentManager>,
+    pub tenant: String,
+    pub agent: String,
+    pub principal: String,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Target")
+            .field("tenant", &self.tenant)
+            .field("agent", &self.agent)
+            .field("principal", &self.principal)
+            .finish()
+    }
+}
+
+impl Target {
+    async fn live(&self) -> Result<Arc<Live>, ApiErr> {
+        self.mgr.live(&self.tenant, &self.agent).await
+    }
+
+    async fn journal(&self, live: &Live, kind: &'static str, payload: Value) {
+        self.mgr.journal(live, kind, &self.principal, payload).await;
+    }
+}
+
+fn body_json(body: &Bytes) -> Result<Value, ApiErr> {
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(body).map_err(|e| ApiErr::bad_request(format!("body: {e}")))
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(what: &str, v: Value) -> Result<T, ApiErr> {
+    serde_json::from_value(v)
+        .map_err(|e| ApiErr::invalid(format!("invalid {what} input"), vec![e.to_string()]))
+}
+
+/// A stream of JSON lines. Ends when the sender drops.
+fn ndjson(rx: mpsc::Receiver<Value>) -> Response {
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|v| {
+        let mut line = serde_json::to_vec(&v).unwrap_or_default();
+        line.push(b'\n');
+        Ok::<_, std::convert::Infallible>(Bytes::from(line))
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .header(header::CACHE_CONTROL, "no-cache")
+        // Proxies must not hold lines back.
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn chunk_event(c: Chunk) -> Value {
+    match c {
+        Chunk::Stdout(d) => json!({"stdout": B64.encode(d)}),
+        Chunk::Stderr(d) => json!({"stderr": B64.encode(d)}),
+    }
+}
+
+fn error_event(e: &ApiErr) -> Value {
+    json!({"error": {"code": e.1.code, "message": e.1.message}})
+}
+
+// ---- exec ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecReq {
+    program: String,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    /// Keep running if the client goes away; the output is then dropped.
+    #[serde(default)]
+    detach: bool,
+}
+
+/// `exec` as NDJSON: `{"stdout"|"stderr": base64}` as output arrives, then `{"exit": code}` or
+/// `{"error": {...}}`. A client that hangs up kills the program unless it asked to `detach`.
+pub async fn exec(t: Target, body: Bytes) -> Result<Response, ApiErr> {
+    let req: ExecReq = parse("exec", body_json(&body)?)?;
+    // An unknown agent or a stopped runtime is a plain error, before any stream starts.
+    t.live().await?;
+    let input = json!({
+        "program": req.program, "args": req.args, "env": req.env, "cwd": req.cwd,
+        "timeout_ms": req.timeout_ms,
+    });
+    let (tx, rx) = mpsc::channel(256);
+    let detach = req.detach;
+    tokio::spawn(async move {
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Chunk>(256);
+        let (sig_tx, sig_rx) = mpsc::channel::<Signal>(1);
+        let out = tx.clone();
+        let forward = tokio::spawn(async move {
+            let mut gone = false;
+            loop {
+                tokio::select! {
+                    c = chunk_rx.recv() => match c {
+                        Some(c) if !gone => {
+                            if out.send(chunk_event(c)).await.is_err() {
+                                gone = true;
+                                if !detach {
+                                    let _ = sig_tx.send(Signal::Kill).await;
+                                }
+                            }
+                        }
+                        Some(_) => {}
+                        None => return,
+                    },
+                    _ = out.closed(), if !gone => {
+                        gone = true;
+                        if !detach {
+                            let _ = sig_tx.send(Signal::Kill).await;
+                        }
+                    }
+                }
+            }
+        });
+        let result = tools::exec_stream(
+            &t.mgr,
+            &t.tenant,
+            &t.agent,
+            &t.principal,
+            input,
+            chunk_tx,
+            Some(sig_rx),
+        )
+        .await;
+        let _ = forward.await;
+        let last = match result {
+            Ok(v) => json!({"exit": v["exit_code"]}),
+            Err(e) => error_event(&e),
+        };
+        let _ = tx.send(last).await;
+    });
+    Ok(ndjson(rx))
+}
+
+// ---- process logs ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogsReq {
+    process_id: String,
+    #[serde(default)]
+    follow: bool,
+    /// The cursor a previous read ended at; 0 for everything still kept.
+    #[serde(default)]
+    since: u64,
+}
+
+/// A background process's output as NDJSON. Without `follow` it ends at what is there now with
+/// `{"cursor", "state"}`; with it, it carries on until the process ends.
+pub async fn process_logs(t: Target, body: Bytes) -> Result<Response, ApiErr> {
+    let req: LogsReq = parse("process logs", body_json(&body)?)?;
+    let live = t.live().await?;
+    let proc = live
+        .procs
+        .get(&req.process_id)
+        .ok_or_else(|| ApiErr::not_found(format!("no process {}", req.process_id)))?;
+    t.journal(
+        &live,
+        "tool_call",
+        json!({"tool": "process_logs", "input": {"process_id": req.process_id, "follow": req.follow}}),
+    )
+    .await;
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let mut cursor = req.since;
+        loop {
+            let (entries, next, dropped) = proc.read(cursor);
+            if dropped && tx.send(json!({"dropped": true})).await.is_err() {
+                return;
+            }
+            for e in entries {
+                if tx
+                    .send(json!({e.stream: B64.encode(e.data)}))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            cursor = next;
+            let (state, code) = proc.state();
+            let running = state == crate::agents::procs::State::Running;
+            if !req.follow || !running {
+                let mut end = json!({"cursor": cursor, "state": state});
+                if let Some(c) = code {
+                    end["exit"] = json!(c);
+                }
+                let _ = tx.send(end).await;
+                return;
+            }
+            tokio::select! {
+                _ = proc.wait() => {}
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                _ = tx.closed() => return,
+            }
+        }
+    });
+    Ok(ndjson(rx))
+}
+
+// ---- raw files ----
+
+#[derive(Debug, Deserialize)]
+pub struct RawQuery {
+    path: String,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// A single `Range: bytes=...` as an inclusive span of a `size`-byte file. `Ok(None)` means
+/// serve the whole file: no header, or one HTTP lets a server ignore (malformed, several ranges).
+fn byte_range(h: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = h
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().strip_prefix("bytes="))
+    else {
+        return Ok(None);
+    };
+    let Some((a, b)) = spec.split_once('-').filter(|_| !spec.contains(',')) else {
+        return Ok(None);
+    };
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        // A suffix: the last `b` bytes.
+        return match b.parse::<u64>() {
+            Ok(0) => Err(()),
+            Ok(_) if size == 0 => Err(()),
+            Ok(n) => Ok(Some((size.saturating_sub(n), size - 1))),
+            Err(_) => Ok(None),
+        };
+    }
+    let Ok(start) = a.parse::<u64>() else {
+        return Ok(None);
+    };
+    let end = match b {
+        "" => u64::MAX,
+        b => match b.parse::<u64>() {
+            Ok(e) if e >= start => e,
+            _ => return Ok(None),
+        },
+    };
+    if start >= size {
+        return Err(());
+    }
+    Ok(Some((start, end.min(size - 1))))
+}
+
+/// A `Content-Range: bytes start-end/total` on a write; `total` may be `*`.
+fn content_range(h: &HeaderValue) -> Result<(u64, u64, Option<u64>), ApiErr> {
+    let bad =
+        || ApiErr::bad_request("Content-Range must be bytes START-END/TOTAL (TOTAL may be *)");
+    let v = h.to_str().map_err(|_| bad())?.trim();
+    let (span, total) = v
+        .strip_prefix("bytes ")
+        .and_then(|r| r.split_once('/'))
+        .ok_or_else(bad)?;
+    let (a, b) = span.split_once('-').ok_or_else(bad)?;
+    let start: u64 = a.trim().parse().map_err(|_| bad())?;
+    let end: u64 = b.trim().parse().map_err(|_| bad())?;
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().map_err(|_| bad())?),
+    };
+    // `end == u64::MAX` would overflow the piece's length.
+    if end < start || end == u64::MAX || total.is_some_and(|t| end >= t) {
+        return Err(bad());
+    }
+    Ok((start, end, total))
+}
+
+fn http_date(t: SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(t)
+        .format("%a, %d %b %Y %H:%M:%S GMT")
+        .to_string()
+}
+
+/// A regular file, opened once so its size and bytes can't come from two different files when
+/// the agent replaces it by rename; with its length and modification time.
+fn open_file(
+    dir: &cap_std::fs::Dir,
+    rel: &std::path::Path,
+) -> files::Result<(cap_std::fs::File, u64, SystemTime)> {
+    // Windows can't open a directory as a file; checked again on the handle below.
+    regular(dir, rel)?;
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.read(true);
+    // A FIFO the agent made would block the open, and a blocking thread with it, forever.
+    #[cfg(unix)]
+    cap_std::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+    let f = dir.open_with(rel, &opts)?;
+    let m = f.metadata()?;
+    if !m.is_file() {
+        return Err(FsError::Invalid(format!(
+            "{} is not a regular file",
+            files::slash_path(rel)
+        )));
+    }
+    let modified = m
+        .modified()
+        .map(|t| t.into_std())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    Ok((f, m.len(), modified))
+}
+
+/// Refuses a path that exists and is not a regular file.
+fn regular(dir: &cap_std::fs::Dir, rel: &std::path::Path) -> files::Result<()> {
+    match dir.metadata(rel) {
+        Ok(m) if !m.is_file() => Err(FsError::Invalid(format!(
+            "{} is not a regular file",
+            files::slash_path(rel)
+        ))),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// `HEAD .../files/raw?path=`: the file's size (`Content-Length`) and `Last-Modified`, so a
+/// client can resume an interrupted upload or download.
+pub async fn raw_head(t: Target, q: RawQuery) -> Result<Response, ApiErr> {
+    let live = t.live().await?;
+    let rel = files::resolve(&q.path, q.cwd.as_deref()).map_err(tools::fs_err)?;
+    tools::check_fs(&t.mgr, &live, &t.principal, "fs_stat", &rel, Access::READ).await?;
+    let r2 = rel.clone();
+    let (_, size, modified) = tools::fs_blocking(&live, move |dir| open_file(dir, &r2)).await?;
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, size)
+        .header(header::LAST_MODIFIED, http_date(modified))
+        .header(header::ACCEPT_RANGES, "bytes")
+        .body(Body::empty())
+        .map_err(ApiErr::internal)
+}
+
+/// `GET .../files/raw?path=`: the file's bytes, streamed. A `Range: bytes=` header gets a 206
+/// with just that span.
+pub async fn raw_read(t: Target, q: RawQuery, headers: &HeaderMap) -> Result<Response, ApiErr> {
+    let live = t.live().await?;
+    let rel = files::resolve(&q.path, q.cwd.as_deref()).map_err(tools::fs_err)?;
+    tools::check_fs(&t.mgr, &live, &t.principal, "fs_read", &rel, Access::READ).await?;
+    let r2 = rel.clone();
+    let (file, size, modified) = tools::fs_blocking(&live, move |dir| {
+        let (f, size, modified) = open_file(dir, &r2)?;
+        Ok((f.into_std(), size, modified))
+    })
+    .await?;
+    let Ok(range) = byte_range(headers.get(header::RANGE), size) else {
+        let mut r = ApiErr::new(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "range_not_satisfiable",
+            format!("the file has {size} bytes"),
+        )
+        .into_response();
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+            r.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+        return Ok(r);
+    };
+    let (start, len) = match range {
+        Some((a, b)) => (a, b - a + 1),
+        None => (0, size),
+    };
+    t.journal(
+        &live,
+        "tool_call",
+        json!({"tool": "fs_read", "input": {"path": q.path, "raw": true, "offset": start}, "size": len}),
+    )
+    .await;
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file;
+        if let Err(e) = f.seek(SeekFrom::Start(start)) {
+            let _ = tx.blocking_send(Err(e));
+            return;
+        }
+        let mut f = f.take(len);
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => {
+                    if tx
+                        .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    return;
+                }
+            }
+        }
+    });
+    let mut resp = Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::LAST_MODIFIED, http_date(modified))
+        .header(header::ACCEPT_RANGES, "bytes");
+    if let Some((a, b)) = range {
+        resp = resp
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {a}-{b}/{size}"));
+    }
+    resp.body(Body::from_stream(
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+    ))
+    .map_err(ApiErr::internal)
+}
+
+/// Writes a request body into an open file, off the async threads. Returns the bytes written,
+/// which are on disk even when the body was cut short.
+async fn copy_body(body: Body, file: std::fs::File, limit: u64) -> Result<u64, ApiErr> {
+    let (tx, mut rx) = mpsc::channel::<Bytes>(8);
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        use std::io::Write;
+        let mut f = file;
+        let mut n = 0u64;
+        while let Some(b) = rx.blocking_recv() {
+            f.write_all(&b)?;
+            n += b.len() as u64;
+        }
+        f.sync_all()?;
+        Ok(n)
+    });
+    let mut stream = body.into_data_stream();
+    let mut total = 0u64;
+    let mut failure = None;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(b) => {
+                total += b.len() as u64;
+                if total > limit {
+                    failure = Some(ApiErr::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "too_large",
+                        format!("more than {limit} bytes"),
+                    ));
+                    break;
+                }
+                if tx.send(b).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                failure = Some(ApiErr::bad_request(format!("body cut short: {e}")));
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let written = writer
+        .await
+        .map_err(ApiErr::internal)?
+        .map_err(|e| ApiErr::new(StatusCode::BAD_REQUEST, "io_error", e.to_string()))?;
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(written),
+    }
+}
+
+/// `PUT .../files/raw?path=`: the body becomes the file; parents are created. With
+/// `Content-Range: bytes START-END/TOTAL` the body is written at START instead, which may not
+/// pass the file's end; a range from 0 starts the file afresh and the one ending at TOTAL ends
+/// it. Answers the size now on disk.
+pub async fn raw_write(
+    t: Target,
+    q: RawQuery,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Response, ApiErr> {
+    let range = headers
+        .get(header::CONTENT_RANGE)
+        .map(content_range)
+        .transpose()?;
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    // Refused before the file is opened, so an upload that can't fit never truncates it.
+    let piece = range.map(|(a, b, _)| b - a + 1);
+    if piece.or(declared).is_some_and(|n| n > MAX_RAW_WRITE) {
+        return Err(ApiErr::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            format!("more than {MAX_RAW_WRITE} bytes; send it in pieces with Content-Range"),
+        ));
+    }
+    let live = t.live().await?;
+    let rel = files::resolve(&q.path, q.cwd.as_deref()).map_err(tools::fs_err)?;
+    tools::check_fs(&t.mgr, &live, &t.principal, "fs_write", &rel, Access::WRITE).await?;
+    let r2 = rel.clone();
+    let start = range.map_or(0, |(a, _, _)| a);
+    let (file, had) = tools::fs_blocking(&live, move |dir| {
+        if let Some(parent) = r2.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            dir.create_dir_all(parent)?;
+            files::own_path(dir, parent)?;
+        }
+        regular(dir, &r2)?;
+        let mut opts = cap_std::fs::OpenOptions::new();
+        // Resuming needs the file to exist; a range from 0 starts it.
+        opts.write(true).create(start == 0).truncate(start == 0);
+        #[cfg(unix)]
+        cap_std::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+        let f = dir.open_with(&r2, &opts)?;
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(FsError::Invalid(format!(
+                "{} is not a regular file",
+                files::slash_path(&r2)
+            )));
+        }
+        let had = m.len();
+        Ok((f.into_std(), had))
+    })
+    .await?;
+    // A gap would leave bytes nobody sent; the client resumes from what HEAD reports.
+    if start > had {
+        return Err(ApiErr::new(
+            StatusCode::CONFLICT,
+            "offset_mismatch",
+            format!("the file has {had} bytes; resume at or before {had}"),
+        ));
+    }
+    let want = piece;
+    let file = {
+        use std::io::{Seek, SeekFrom};
+        let mut f = file;
+        f.seek(SeekFrom::Start(start))
+            .map_err(|e| ApiErr::new(StatusCode::BAD_REQUEST, "io_error", e.to_string()))?;
+        f
+    };
+    let wrote = copy_body(body, file, want.unwrap_or(MAX_RAW_WRITE)).await;
+    // The last piece ends the file: bytes past TOTAL (an older, longer file) go.
+    let last = match (range, &wrote) {
+        // Only a complete piece: set_len on a short one would pad the file with zeros.
+        (Some((start, end, Some(total))), Ok(n)) if end + 1 == total && *n == end - start + 1 => {
+            Some(total)
+        }
+        _ => None,
+    };
+    let r3 = rel.clone();
+    let size = tools::fs_blocking(&live, move |dir| {
+        if let Some(total) = last {
+            let mut opts = cap_std::fs::OpenOptions::new();
+            opts.write(true);
+            dir.open_with(&r3, &opts)?.set_len(total)?;
+        }
+        files::own_path(dir, &r3)?;
+        Ok(dir.metadata(&r3)?.len())
+    })
+    .await?;
+    let wrote = wrote.map_err(|e| match want {
+        None if e.0 == StatusCode::PAYLOAD_TOO_LARGE => ApiErr::new(
+            e.0,
+            &e.1.code,
+            format!("{}; send it in pieces with Content-Range", e.1.message),
+        ),
+        Some(w) if e.0 == StatusCode::PAYLOAD_TOO_LARGE => {
+            ApiErr::bad_request(format!("the body is longer than the range's {w} bytes"))
+        }
+        _ => e,
+    })?;
+    if want.is_some_and(|w| wrote != w) {
+        return Err(ApiErr::bad_request(format!(
+            "the body has {wrote} bytes, not the range's {}; the file has {size}",
+            want.unwrap_or_default()
+        )));
+    }
+    t.journal(
+        &live,
+        "tool_call",
+        json!({"tool": "fs_write", "input": {"path": q.path, "raw": true, "offset": start}, "size": wrote}),
+    )
+    .await;
+    Ok(axum::Json(json!({"path": files::slash_path(&rel), "size": size})).into_response())
+}
+
+// ---- terminals ----
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AttachQuery {
+    /// The program; a shell when absent.
+    command: Option<String>,
+    /// Arguments, repeated: `arg=-l&arg=-c`.
+    arg: Vec<String>,
+    cwd: Option<String>,
+    /// `KEY=VALUE`, repeated.
+    env: Vec<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    /// Reattach to a session whose client went away.
+    session: Option<String>,
+}
+
+fn url_decode(s: &str) -> Result<String, ApiErr> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .ok_or_else(|| ApiErr::bad_request("bad percent-encoding in the query"))?;
+                out.push(hex);
+                i += 2;
+            }
+            b'%' => return Err(ApiErr::bad_request("bad percent-encoding in the query")),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|_| ApiErr::bad_request("the query is not UTF-8"))
+}
+
+/// A terminal's query: `arg` and `env` may repeat, which a plain query extractor can't hold.
+pub fn attach_query(raw: Option<&str>) -> Result<AttachQuery, ApiErr> {
+    let mut q = AttachQuery::default();
+    for pair in raw.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let v = url_decode(v)?;
+        let num = |v: &str| {
+            v.parse::<u16>()
+                .map_err(|_| ApiErr::bad_request(format!("{k} must be a number")))
+        };
+        match url_decode(k)?.as_str() {
+            "command" => q.command = Some(v),
+            "arg" => q.arg.push(v),
+            "env" => q.env.push(v),
+            "cwd" => q.cwd = Some(v),
+            "cols" => q.cols = Some(num(&v)?),
+            "rows" => q.rows = Some(num(&v)?),
+            "session" => q.session = Some(v),
+            other => {
+                return Err(ApiErr::bad_request(format!(
+                    "unknown terminal option {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(q)
+}
+
+/// One terminal: its input, the output its next client replays, and how it ended.
+struct Session {
+    input: mpsc::Sender<PtyInput>,
+    ring: Mutex<VecDeque<u8>>,
+    live_out: broadcast::Sender<Bytes>,
+    exit: watch::Receiver<Option<i32>>,
+    attached: std::sync::atomic::AtomicBool,
+    /// Bumped on every attach, so an old client's grace timer can tell it was replaced.
+    attach_seq: std::sync::atomic::AtomicU64,
+}
+
+type Sessions = Mutex<HashMap<String, Arc<Session>>>;
+
+fn sessions() -> &'static Sessions {
+    static S: std::sync::OnceLock<Sessions> = std::sync::OnceLock::new();
+    S.get_or_init(Sessions::default)
+}
+
+fn session_key(t: &Target, id: &str) -> String {
+    format!("{}/{}/{id}", t.tenant, t.agent)
+}
+
+fn session_id() -> Result<String, ApiErr> {
+    let mut b = [0u8; 8];
+    getrandom::fill(&mut b).map_err(|e| ApiErr::internal(e.to_string()))?;
+    Ok(format!("{:016x}", u64::from_le_bytes(b)))
+}
+
+/// `GET .../attach` upgraded to a WebSocket. Binary frames carry the terminal's bytes both ways;
+/// text frames carry control: `{"type": "resize", "cols", "rows"}` and
+/// `{"type": "signal", "name": "INT"|"TERM"|"KILL"}` from the client, `{"type": "session", "id"}`
+/// first and `{"type": "exit", "code"}` last from the server. A client that drops can come back
+/// within a minute with `?session=` and gets the recent output replayed.
+pub async fn attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<Response, ApiErr> {
+    let live = t.live().await?;
+    if !live.runtime.capabilities().pty {
+        return Err(ApiErr::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "unsupported",
+            "terminals are not available on this agent's runtime",
+        ));
+    }
+    Ok(ws.on_upgrade(move |socket| async move {
+        serve_attach(t, live, q, socket).await;
+    }))
+}
+
+async fn send_text(ws: &mut WebSocket, v: Value) -> bool {
+    ws.send(Message::Text(v.to_string().into())).await.is_ok()
+}
+
+async fn serve_attach(t: Target, live: Arc<Live>, q: AttachQuery, mut ws: WebSocket) {
+    let (id, session) = match attach_or_start(&t, &live, &q).await {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = send_text(&mut ws, error_event(&e)).await;
+            let _ = ws.send(Message::Close(None)).await;
+            return;
+        }
+    };
+    let seq = session
+        .attach_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    session
+        .attached
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    if !send_text(&mut ws, json!({"type": "session", "id": id})).await {
+        detach(&t, &id, &session, seq);
+        return;
+    }
+    // Subscribe before replaying, so nothing written in between is lost.
+    let mut out = session.live_out.subscribe();
+    let replay: Vec<u8> = session
+        .ring
+        .lock()
+        .map(|r| r.iter().copied().collect())
+        .unwrap_or_default();
+    if !replay.is_empty() && ws.send(Message::Binary(replay.into())).await.is_err() {
+        detach(&t, &id, &session, seq);
+        return;
+    }
+    let mut exit = session.exit.clone();
+    // It ended while no client was attached: `changed` would never fire for this client.
+    let ended = *exit.borrow_and_update();
+    if let Some(code) = ended {
+        let _ = send_text(&mut ws, json!({"type": "exit", "code": code})).await;
+        let _ = ws.send(Message::Close(None)).await;
+        return;
+    }
+    loop {
+        tokio::select! {
+            b = out.recv() => match b {
+                Ok(b) => if ws.send(Message::Binary(b)).await.is_err() { break; },
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {}
+            },
+            _ = exit.changed() => {
+                // Drain what the program wrote before it ended.
+                while let Ok(b) = out.try_recv() {
+                    let _ = ws.send(Message::Binary(b)).await;
+                }
+                let code = (*exit.borrow()).unwrap_or(255);
+                // A client that missed this frame may reattach to read it.
+                session.attached.store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = send_text(&mut ws, json!({"type": "exit", "code": code})).await;
+                let _ = ws.send(Message::Close(None)).await;
+                return;
+            }
+            m = ws.recv() => match m {
+                Some(Ok(Message::Binary(b))) => {
+                    let _ = session.input.send(PtyInput::Data(b.to_vec())).await;
+                }
+                Some(Ok(Message::Text(txt))) => control(&session, &txt).await,
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break,
+            },
+        }
+    }
+    detach(&t, &id, &session, seq);
+}
+
+async fn control(session: &Session, text: &str) {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    let msg = match v["type"].as_str() {
+        Some("resize") => {
+            let (Some(cols), Some(rows)) = (v["cols"].as_u64(), v["rows"].as_u64()) else {
+                return;
+            };
+            PtyInput::Resize(PtySize {
+                cols: cols.clamp(1, 1000) as u16,
+                rows: rows.clamp(1, 1000) as u16,
+            })
+        }
+        Some("signal") => PtyInput::Signal(match v["name"].as_str() {
+            Some("TERM") => Signal::Term,
+            Some("KILL") => Signal::Kill,
+            _ => Signal::Int,
+        }),
+        // Text input for clients that can't send binary frames.
+        Some("input") => match v["data"].as_str() {
+            Some(d) => PtyInput::Data(d.as_bytes().to_vec()),
+            None => return,
+        },
+        _ => return,
+    };
+    let _ = session.input.send(msg).await;
+}
+
+/// The client went away: keep the session for [`REATTACH`], then end it.
+fn detach(t: &Target, id: &str, session: &Arc<Session>, seq: u64) {
+    session
+        .attached
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let key = session_key(t, id);
+    let s = session.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(REATTACH).await;
+        let replaced = s.attach_seq.load(std::sync::atomic::Ordering::SeqCst) != seq;
+        if replaced || s.attached.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut all) = sessions().lock() {
+            all.remove(&key);
+        }
+        // Dropping the last input sender hangs the terminal up.
+    });
+}
+
+async fn attach_or_start(
+    t: &Target,
+    live: &Arc<Live>,
+    q: &AttachQuery,
+) -> Result<(String, Arc<Session>), ApiErr> {
+    if let Some(id) = &q.session {
+        let found = sessions()
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&session_key(t, id)).cloned());
+        return match found {
+            Some(s) if !s.attached.load(std::sync::atomic::Ordering::SeqCst) => Ok((id.clone(), s)),
+            Some(_) => Err(ApiErr::new(
+                StatusCode::CONFLICT,
+                "session_attached",
+                format!("session {id} has a client"),
+            )),
+            None => Err(ApiErr::not_found(format!("no session {id}"))),
+        };
+    }
+    let size = PtySize {
+        cols: q.cols.unwrap_or(80).clamp(1, 1000),
+        rows: q.rows.unwrap_or(24).clamp(1, 1000),
+    };
+    let program = q.command.clone().unwrap_or_else(|| "/bin/sh".into());
+    let mut env = live.env();
+    env.extend(q.env.iter().cloned());
+    let spec = ExecSpec {
+        program: program.clone(),
+        args: q.arg.clone(),
+        env,
+        cwd: q.cwd.clone().map(Into::into),
+    };
+    let handle = live
+        .runtime
+        .pty(&live.worker, &spec, size)
+        .await
+        .map_err(tools::platform_err)?;
+    let id = session_id()?;
+    t.journal(live, "pty_open", json!({"session": id, "program": program, "args": q.arg, "cols": size.cols, "rows": size.rows})).await;
+    let (live_out, _) = broadcast::channel(256);
+    let (exit_tx, exit) = watch::channel(None);
+    let session = Arc::new(Session {
+        input: handle.input,
+        ring: Mutex::new(VecDeque::new()),
+        live_out,
+        exit,
+        attached: std::sync::atomic::AtomicBool::new(false),
+        attach_seq: std::sync::atomic::AtomicU64::new(0),
+    });
+    let key = session_key(t, &id);
+    if let Ok(mut all) = sessions().lock() {
+        all.insert(key.clone(), session.clone());
+    }
+    let (s, t2, live2, id2) = (session.clone(), t.clone(), live.clone(), id.clone());
+    let mut output = handle.output;
+    let exit_rx = handle.exit;
+    tokio::spawn(async move {
+        // An open terminal is activity: the agent isn't parked under it.
+        let _busy = live2.busy();
+        while let Some(b) = output.recv().await {
+            if let Ok(mut r) = s.ring.lock() {
+                r.extend(&b);
+                let over = r.len().saturating_sub(RING);
+                r.drain(..over);
+            }
+            let _ = s.live_out.send(Bytes::from(b));
+        }
+        let code = exit_rx.await.unwrap_or(255);
+        let _ = exit_tx.send(Some(code));
+        t2.journal(
+            &live2,
+            "pty_close",
+            json!({"session": id2, "exit_code": code}),
+        )
+        .await;
+        // Kept briefly so a client attaching now still sees how it ended.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Ok(mut all) = sessions().lock() {
+            all.remove(&key);
+        }
+    });
+    Ok((id, session))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn range(v: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
+        byte_range(Some(&HeaderValue::from_str(v).unwrap()), size)
+    }
+
+    #[test]
+    fn byte_ranges_follow_http() {
+        assert_eq!(byte_range(None, 10), Ok(None));
+        assert_eq!(range("bytes=0-4", 10), Ok(Some((0, 4))));
+        assert_eq!(range("bytes=5-", 10), Ok(Some((5, 9))));
+        assert_eq!(
+            range("bytes=8-100", 10),
+            Ok(Some((8, 9))),
+            "clamped to the end"
+        );
+        assert_eq!(range("bytes=-3", 10), Ok(Some((7, 9))), "a suffix");
+        assert_eq!(range("bytes=-30", 10), Ok(Some((0, 9))));
+        assert_eq!(range("bytes=10-", 10), Err(()), "past the end");
+        assert_eq!(range("bytes=-0", 10), Err(()));
+        assert_eq!(range("bytes=-1", 0), Err(()));
+        for ignored in [
+            "bytes=0-1,4-5",
+            "bytes=5-2",
+            "items=0-1",
+            "bytes=a-b",
+            "bytes=0",
+        ] {
+            assert_eq!(range(ignored, 10), Ok(None), "{ignored}");
+        }
+    }
+
+    #[test]
+    fn content_ranges_name_a_span_inside_the_total() {
+        let cr = |v: &str| content_range(&HeaderValue::from_str(v).unwrap());
+        assert_eq!(cr("bytes 0-99/1000").unwrap(), (0, 99, Some(1000)));
+        assert_eq!(cr("bytes 100-199/*").unwrap(), (100, 199, None));
+        for bad in [
+            "bytes 5-4/10",
+            "bytes 0-10/10",
+            "bytes 0-1",
+            "0-1/2",
+            "bytes x-1/2",
+            "bytes */10",
+        ] {
+            assert!(cr(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn terminal_queries_repeat_args_and_decode() {
+        let q = attach_query(Some(
+            "command=bash&arg=-l&arg=-c&arg=echo%20hi+there&env=A%3D1&cols=100&rows=30",
+        ))
+        .unwrap();
+        assert_eq!(q.command.as_deref(), Some("bash"));
+        assert_eq!(q.arg, ["-l", "-c", "echo hi there"]);
+        assert_eq!(q.env, ["A=1"]);
+        assert_eq!((q.cols, q.rows), (Some(100), Some(30)));
+        assert_eq!(attach_query(None).unwrap(), AttachQuery::default());
+        assert!(attach_query(Some("cols=wide")).is_err());
+        assert!(attach_query(Some("bogus=1")).is_err());
+        assert!(attach_query(Some("arg=%zz")).is_err());
+        assert!(attach_query(Some("arg=%4")).is_err());
+    }
+
+    #[test]
+    fn session_ids_differ() {
+        assert_ne!(session_id().unwrap(), session_id().unwrap());
+    }
+}

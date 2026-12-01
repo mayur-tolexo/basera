@@ -1,6 +1,6 @@
 //! Commands that act on an agent through its tools.
 
-use crate::client::{Client, for_each_sse};
+use crate::client::{Client, for_each_line};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use hyper::{Method, StatusCode};
@@ -45,7 +45,7 @@ pub async fn call(client: &Client, agent: &str, tool: &str, input: &Value) -> Re
     Ok(v)
 }
 
-async fn ensure(client: &Client, agent: &str) -> Result<()> {
+pub(crate) async fn ensure(client: &Client, agent: &str) -> Result<()> {
     let resp = client
         .send(Method::GET, &format!("{AGENTS}/{agent}"), None)
         .await?;
@@ -68,41 +68,44 @@ pub async fn exec(
         .split_first()
         .ok_or_else(|| anyhow!("no command given"))?;
     let input = json!({"program": program, "args": args, "env": env, "cwd": cwd, "timeout_ms": timeout * 1000});
-    let resp = client
-        .send(
-            Method::POST,
-            &format!("{AGENTS}/{agent}/tools/exec?stream=true"),
-            Some(&input),
-        )
-        .await?;
+    // Ending this process ends the request, and the daemon kills the program with it.
+    stream_events(client, &format!("{AGENTS}/{agent}/exec"), &input).await
+}
+
+/// Prints an exec or logs stream's output and returns its exit code.
+async fn stream_events(client: &Client, path: &str, input: &serde_json::Value) -> Result<i32> {
+    let resp = client.send(Method::POST, path, Some(input)).await?;
     if !resp.status().is_success() {
         // Errors before the stream starts (unknown agent, bad input) come back as plain JSON.
-        call(client, agent, "exec", &input).await?;
-        bail!("daemon returned {}", resp.status());
+        let status = resp.status();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await?
+            .to_bytes();
+        match serde_json::from_slice::<basera_api::ApiError>(&bytes) {
+            Ok(e) => bail!("{} ({})", e.message, e.code),
+            Err(_) => bail!("daemon returned {status}"),
+        }
     }
     let mut code = 0;
     let mut failure: Option<String> = None;
-    for_each_sse(resp, |m| {
-        match m["type"].as_str() {
-            Some("stdout") => {
-                let mut o = std::io::stdout().lock();
-                o.write_all(m["data"].as_str().unwrap_or("").as_bytes())?;
-                o.flush()?;
-            }
-            Some("stderr") => {
-                let mut e = std::io::stderr().lock();
-                e.write_all(m["data"].as_str().unwrap_or("").as_bytes())?;
-                e.flush()?;
-            }
-            Some("result") => code = m["output"]["exit_code"].as_i64().unwrap_or(1) as i32,
-            Some("error") => {
-                failure = Some(format!(
-                    "{} ({})",
-                    m["error"]["message"].as_str().unwrap_or("failed"),
-                    m["error"]["code"].as_str().unwrap_or("error")
-                ))
-            }
-            _ => {}
+    let b64 = base64::engine::general_purpose::STANDARD;
+    for_each_line(resp, |m| {
+        if let Some(d) = m["stdout"].as_str() {
+            let mut o = std::io::stdout().lock();
+            o.write_all(&b64.decode(d).unwrap_or_default())?;
+            o.flush()?;
+        } else if let Some(d) = m["stderr"].as_str() {
+            let mut e = std::io::stderr().lock();
+            e.write_all(&b64.decode(d).unwrap_or_default())?;
+            e.flush()?;
+        } else if let Some(c) = m["exit"].as_i64() {
+            code = c as i32;
+        } else if m["error"].is_object() {
+            failure = Some(format!(
+                "{} ({})",
+                m["error"]["message"].as_str().unwrap_or("failed"),
+                m["error"]["code"].as_str().unwrap_or("error")
+            ));
         }
         Ok(())
     })
@@ -268,6 +271,16 @@ pub async fn start(client: &Client, agent: &str, command: Vec<String>) -> Result
 }
 
 pub async fn logs(client: &Client, agent: &str, process: &str, follow: bool) -> Result<()> {
+    if follow {
+        // Streams until the process ends.
+        stream_events(
+            client,
+            &format!("{AGENTS}/{agent}/processes/logs"),
+            &json!({"process_id": process, "follow": true}),
+        )
+        .await?;
+        return Ok(());
+    }
     let mut cursor = 0;
     loop {
         let out = call(

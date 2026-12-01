@@ -11,10 +11,10 @@ use base64::Engine;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
-    PlatformError, Resized, ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats,
-    SetupFailure, Signal, WorkerId, kernel,
+    PlatformError, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits, RuntimeCapabilities,
+    SandboxSpec, SandboxStats, SetupFailure, Signal, WorkerId, kernel,
 };
-use basera_policy::wire::{self, FromInit, Mode, Request, SandboxInit};
+use basera_policy::wire::{self, FromInit, Mode, Request, SandboxInit, TtySize};
 use control::{Events, FramedControl};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -406,6 +406,7 @@ impl Isolator for GvisorRuntime {
             egress: true,
             freeze: true,
             images: true,
+            pty: true,
             checkpoint: Checkpoint::Memory,
             unavailable: self.unavailable.clone(),
         }
@@ -483,6 +484,103 @@ impl Isolator for GvisorRuntime {
                 errno: f.errno,
                 message: f.message,
             }),
+        })
+    }
+
+    async fn pty(
+        &self,
+        worker: &WorkerId,
+        spec: &ExecSpec,
+        size: PtySize,
+    ) -> Result<PtyHandle, PlatformError> {
+        let w = self.worker(worker)?;
+        let cwd = resolve_cwd(spec.cwd.as_deref())?;
+        let mut argv = vec![spec.program.clone()];
+        argv.extend(spec.args.iter().cloned());
+        let tty = TtySize {
+            cols: size.cols,
+            rows: size.rows,
+        };
+        let (id, mut events) = w
+            .control
+            .spawn_tty(argv, base_env(&crate::tty_env(&spec.env)), cwd, tty)
+            .await
+            .map_err(driver)?;
+        let mut early = Vec::new();
+        loop {
+            match events.recv().await {
+                Some(FromInit::Started { .. }) => break,
+                Some(FromInit::Failed { failure, .. }) => {
+                    return Err(crate::setup_error(&spec.program, failure));
+                }
+                Some(FromInit::Output { data, .. }) => {
+                    early.push(B64.decode(data).unwrap_or_default())
+                }
+                Some(FromInit::Exited { code, .. }) => {
+                    return Err(driver(format!(
+                        "{} exited with {code} before it started",
+                        spec.program
+                    )));
+                }
+                None => return Err(driver("the agent's sandbox stopped")),
+            }
+        }
+        let (out_tx, output) = tokio::sync::mpsc::channel(64);
+        let (input, mut in_rx) = tokio::sync::mpsc::channel::<PtyInput>(64);
+        let (exit_tx, exit) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            for chunk in early {
+                let _ = out_tx.send(chunk).await;
+            }
+            let code = loop {
+                match events.recv().await {
+                    Some(FromInit::Output { data, .. }) => {
+                        // A gone reader still waits for the exit, so the code is reported.
+                        let _ = out_tx.send(B64.decode(data).unwrap_or_default()).await;
+                    }
+                    Some(FromInit::Exited { code, .. }) => break code,
+                    Some(_) => {}
+                    None => break 128 + libc::SIGKILL,
+                }
+            };
+            drop(out_tx);
+            let _ = exit_tx.send(code);
+        });
+        let control = w.control.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = in_rx.recv().await {
+                match msg {
+                    PtyInput::Data(d) => {
+                        let _ = control.input(id, &d).await;
+                    }
+                    PtyInput::Resize(s) => {
+                        control
+                            .resize(
+                                id,
+                                TtySize {
+                                    cols: s.cols,
+                                    rows: s.rows,
+                                },
+                            )
+                            .await
+                    }
+                    PtyInput::Signal(s) => {
+                        let n = match s {
+                            Signal::Term => libc::SIGTERM,
+                            Signal::Int => libc::SIGINT,
+                            Signal::Kill => libc::SIGKILL,
+                        };
+                        control.signal(id, n).await;
+                    }
+                }
+            }
+            // The client went away: hang the session up, as closing a terminal does.
+            control.signal(id, libc::SIGHUP).await;
+        });
+        Ok(PtyHandle {
+            output,
+            input,
+            exit,
         })
     }
 

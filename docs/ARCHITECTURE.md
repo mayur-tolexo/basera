@@ -8,8 +8,8 @@ Diagram colours are the same throughout:
 
 | Colour | Meaning |
 |---|---|
-| Indigo | Control plane: the daemon's API, the manager and its decisions |
-| Teal | Data plane: sandboxes and the processes inside them |
+| Indigo | Management: the daemon's API, the manager and its decisions |
+| Teal | Agents at work: sandboxes and the processes inside them |
 | Gold | External, or the one critical hop in a flow |
 | Slate | Persistent state |
 
@@ -251,6 +251,14 @@ flowchart LR
 | `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process keeps its agent from being parked. |
 | `interpreter_run` | In the sandbox | A persistent `python3` per `context_id`. A timeout resets the context and bumps its `generation`. |
 | `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`, `fs_remove`, `fs_move` | In the daemon | Through a `cap-std` handle on the workspace, so `..`, absolute paths and symlinks can't leave it. Checked against the agent's effective policy first. |
+
+Beside the tools, a running agent serves exec, attach and file transfer (ADR-045, and
+[GUIDE.md](GUIDE.md#working-with-a-running-agent)): `exec` and process logs streamed as NDJSON, `attach` (a terminal over a
+WebSocket), and `files/raw` (bytes with `Range`, `Content-Range` and `HEAD`, so transfers resume).
+Exec and logs go through the same journal and policy as the tools; `files/raw` uses the same
+`cap-std` handle and policy check; a terminal is a program started with a pty (the daemon's on
+Light, the sandbox's devpts on gVisor). A platform's own SDK protocol is an adapter over these
+and the tools, outside Basera.
 
 Errors use one shape, `{code, message, details}`, and the codes are stable: `policy_denied`,
 `outside_workspace`, `exec_failed`, `deadline_exceeded`, `agent_suspended`,
