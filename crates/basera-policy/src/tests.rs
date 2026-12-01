@@ -259,6 +259,7 @@ fn wire_round_trip() {
             layers: layers(vec![rule("/workspace", &[Read])], None, None),
             min_landlock_abi: 1,
             egress_socket: None,
+            ports_socket: Some("/var/lib/basera/ports/a.sock".into()),
         }),
     };
     let back: wire::Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
@@ -381,4 +382,25 @@ fn frames_round_trip() {
     assert_eq!(wire::read_frame::<wire::FromInit>(&mut r).unwrap(), a);
     assert_eq!(wire::read_frame::<wire::FromInit>(&mut r).unwrap(), b);
     assert!(wire::read_frame::<wire::FromInit>(&mut r).is_err(), "EOF");
+}
+
+#[test]
+fn connect_and_its_hello_round_trip() {
+    let c = wire::ToInit::Connect { id: 9, port: 8000 };
+    let text = serde_json::to_string(&c).unwrap();
+    assert!(text.contains("\"op\":\"connect\""), "{text}");
+    assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), c);
+    let ok: wire::IngressHello = serde_json::from_str(r#"{"id":9}"#).unwrap();
+    assert_eq!(ok, wire::IngressHello { id: 9, error: None });
+    let refused = wire::IngressHello {
+        id: 9,
+        error: Some("connection refused".into()),
+    };
+    let back: wire::IngressHello =
+        serde_json::from_str(&serde_json::to_string(&refused).unwrap()).unwrap();
+    assert_eq!(back, refused);
+    // A spec from before ports still parses.
+    let old: wire::SandboxInit =
+        serde_json::from_str(r#"{"control":"/run/basera/control.sock","egress":true}"#).unwrap();
+    assert_eq!(old.ports, None);
 }

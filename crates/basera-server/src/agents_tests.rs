@@ -37,6 +37,8 @@ struct Fake {
     resized: Mutex<Vec<ResourceLimits>>,
     /// Set when a `serve` program is signalled.
     killed: std::sync::atomic::AtomicBool,
+    /// What listens inside: port → a host address standing in for it.
+    ports: Mutex<HashMap<u16, std::net::SocketAddr>>,
 }
 
 impl Fake {
@@ -61,6 +63,7 @@ impl Isolator for Fake {
             freeze: self.can_freeze,
             images: self.can_image,
             pty: true,
+            ports: true,
             checkpoint: if self.can_checkpoint {
                 Checkpoint::Memory
             } else {
@@ -206,6 +209,15 @@ impl Isolator for Fake {
             exit,
         })
     }
+    async fn connect_port(
+        &self,
+        _: &WorkerId,
+        port: u16,
+    ) -> Result<Box<dyn PortStream>, PlatformError> {
+        let addr = self.ports.lock().unwrap().get(&port).copied();
+        let addr = addr.ok_or_else(|| PlatformError::Refused(format!("port {port}")))?;
+        Ok(Box::new(tokio::net::TcpStream::connect(addr).await?))
+    }
     async fn stop(&self, w: &WorkerId) -> Result<(), PlatformError> {
         self.stopped.lock().unwrap().push(w.0.clone());
         Ok(())
@@ -324,6 +336,7 @@ async fn env_build(
             snapshot_sink,
             router,
             snapshots,
+            preview_domain: Some("preview.test".into()),
         },
     );
     mgr.run_background();
@@ -1114,6 +1127,7 @@ async fn restart_marks_running_agents_suspended() {
             snapshot_sink: None,
             router: None,
             snapshots: None,
+            preview_domain: None,
         },
     );
     fresh.recover().await;
@@ -1217,6 +1231,7 @@ async fn restart_marks_frozen_agents_suspended() {
             snapshot_sink: None,
             router: None,
             snapshots: None,
+            preview_domain: None,
         },
     );
     fresh.recover().await;
@@ -2946,4 +2961,294 @@ async fn the_gateway_serves_only_the_tool_protocol() {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
     }
+}
+
+// ---- preview ports ----
+
+/// A server "inside" the agent: echoes what reached it as JSON, and echoes WebSocket frames
+/// at `/ws`. Returns its address.
+async fn upstream() -> std::net::SocketAddr {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    async fn echo(req: axum::extract::Request) -> axum::Json<Value> {
+        let h = |k: &str| {
+            req.headers()
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        axum::Json(json!({
+            "method": req.method().as_str(),
+            "uri": req.uri().to_string(),
+            "host": h("host"),
+            "forwarded_host": h("x-forwarded-host"),
+            "authorization": h("authorization"),
+        }))
+    }
+    let app = axum::Router::new()
+        .route(
+            "/ws",
+            axum::routing::get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut s| async move {
+                    while let Some(Ok(m)) = s.recv().await {
+                        if let Message::Text(t) = m
+                            && s.send(Message::Text(format!("echo {t}").into()))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                })
+            }),
+        )
+        .fallback(echo);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    addr
+}
+
+async fn send(app: &Router, req: Request<Body>) -> (StatusCode, Value) {
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn host_get(host: &str, path: &str) -> Request<Body> {
+    Request::builder()
+        .uri(path)
+        .header("host", host)
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// Writes `name` with these `spec.ports`, the one way to expose ports.
+async fn with_ports(e: &Env, name: &str, ports: Value) -> (StatusCode, Value) {
+    put(e, &format!("{A}/{name}"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": name}, "spec": {"class": "default", "ports": ports}})).await
+}
+
+#[tokio::test]
+async fn ports_are_exposed_through_the_spec_with_unique_slugs() {
+    let e = env().await;
+    let (code, obj) = with_ports(
+        &e,
+        "web",
+        json!([{"port": 8000}, {"port": 3000, "slug": "docs", "public": true}]),
+    )
+    .await;
+    assert!(code.is_success(), "{obj}");
+    let slug = obj["spec"]["ports"][0]["slug"].as_str().unwrap().to_owned();
+    assert!(
+        slug.starts_with("web-8000-"),
+        "the write fills in a slug: {obj}"
+    );
+    let (_, read) = call(&e, "GET", &format!("{A}/web"), None).await;
+    assert_eq!(
+        read["status"]["ports"],
+        json!([
+            {"port": 8000, "slug": slug, "public": false, "url": format!("https://{slug}.preview.test")},
+            {"port": 3000, "slug": "docs", "public": true, "url": "https://docs.preview.test"},
+        ]),
+        "{read}"
+    );
+    let (code, list) = call(&e, "GET", &format!("{A}/web/ports"), None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(list["items"], read["status"]["ports"]);
+    let (code, taken) = with_ports(&e, "other", json!([{"port": 80, "slug": "docs"}])).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{taken}");
+    let (code, bad) = with_ports(&e, "other", json!([{"port": 3128}])).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    let (code, bad) = with_ports(&e, "other", json!([{"port": 81, "slug": "No"}])).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    let (code, _) = with_ports(&e, "web", json!([{"port": 8000, "slug": slug}])).await;
+    assert!(code.is_success());
+    let (code, p) = with_ports(&e, "other", json!([{"port": 80, "slug": "docs"}])).await;
+    assert!(code.is_success(), "a revoked slug is free again: {p}");
+    let types = journal_types(&e, "web").await;
+    assert_eq!(
+        types.iter().filter(|t| *t == "port_exposed").count(),
+        2,
+        "{types:?}"
+    );
+    assert_eq!(
+        types.iter().filter(|t| *t == "port_revoked").count(),
+        1,
+        "{types:?}"
+    );
+    assert!(
+        e.fake.created.lock().unwrap().is_empty(),
+        "exposing never starts the agent"
+    );
+}
+
+#[tokio::test]
+async fn a_slug_or_a_path_reaches_the_server_inside_and_wakes_the_agent() {
+    let e = env().await;
+    let up = upstream().await;
+    e.fake.ports.lock().unwrap().insert(8000, up);
+    with_ports(
+        &e,
+        "web",
+        json!([{"port": 8000, "slug": "docs"}, {"port": 9000, "slug": "quiet"}]),
+    )
+    .await;
+    let (code, v) = send(&e.app, host_get("docs.preview.test", "/a/b?x=1")).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["uri"], "/a/b?x=1");
+    assert_eq!(v["method"], "GET");
+    assert_eq!(v["forwarded_host"], "docs.preview.test");
+    assert_eq!(
+        e.fake.created.lock().unwrap().len(),
+        1,
+        "the request started the agent"
+    );
+    let (code, v) = send(
+        &e.app,
+        host_get("localhost", &format!("{A}/web/ports/8000/proxy/x?y=2")),
+    )
+    .await;
+    assert_eq!(
+        (code, v["uri"].as_str()),
+        (StatusCode::OK, Some("/x?y=2")),
+        "{v}"
+    );
+    let (code, v) = send(
+        &e.app,
+        host_get("localhost", &format!("{A}/web/ports/8000/proxy")),
+    )
+    .await;
+    assert_eq!(
+        (code, v["uri"].as_str()),
+        (StatusCode::OK, Some("/")),
+        "{v}"
+    );
+    // Exposed with nothing listening, not exposed, unknown slug, a path that climbs.
+    let (code, v) = send(&e.app, host_get("quiet.preview.test", "/")).await;
+    assert_eq!(
+        (code, v["code"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("port_closed")),
+        "{v}"
+    );
+    let (code, _) = send(
+        &e.app,
+        host_get("localhost", &format!("{A}/web/ports/7000/proxy/")),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _) = send(&e.app, host_get("nope.preview.test", "/")).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _) = send(&e.app, host_get("docs.preview.test", "/a/%2e%2e/b")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    // Other hosts are the API as before.
+    let (code, _) = send(&e.app, host_get("preview.test", A)).await;
+    assert_eq!(code, StatusCode::OK);
+    let types = journal_types(&e, "web").await;
+    assert!(types.contains(&"port_opened".to_owned()), "{types:?}");
+    for _ in 0..50 {
+        if journal_types(&e, "web")
+            .await
+            .contains(&"port_closed".to_owned())
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no port_closed entry: {:?}", journal_types(&e, "web").await);
+}
+
+#[tokio::test]
+async fn slugs_need_a_token_of_the_agents_tenant_unless_public() {
+    let e = env().await;
+    let up = upstream().await;
+    e.fake.ports.lock().unwrap().insert(8000, up);
+    with_ports(
+        &e,
+        "web",
+        json!([{"port": 8000, "slug": "private"}, {"port": 8001, "slug": "open", "public": true}]),
+    )
+    .await;
+    let up = upstream().await;
+    e.fake.ports.lock().unwrap().insert(8001, up);
+    let app = crate::routes_remote(e.store.clone(), Some(e.mgr.clone()), None).unwrap();
+    let token = |tenant: &str| {
+        let t = format!("bsr_{tenant}id_{}", "s".repeat(40));
+        crate::auth::register_admin(&e.store, &t, tenant).unwrap();
+        t
+    };
+    let (mine, theirs) = (token("me"), token("globex"));
+    let with = |host: &str, token: Option<&str>| {
+        let mut b = Request::builder().uri("/").header("host", host);
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    let (code, _) = send(&app, with("private.preview.test", None)).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    let (code, _) = send(&app, with("private.preview.test", Some(&theirs))).await;
+    assert_eq!(
+        code,
+        StatusCode::NOT_FOUND,
+        "another tenant's slug does not exist for it"
+    );
+    let (code, v) = send(&app, with("private.preview.test", Some(&mine))).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["authorization"],
+        Value::Null,
+        "the Basera token never reaches the agent"
+    );
+    let (code, v) = send(&app, with("open.preview.test", Some("app-token"))).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["authorization"], "Bearer app-token",
+        "a public port gets its own auth"
+    );
+    let (code, v) = send(&app, with("open.preview.test", Some(&mine))).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["authorization"],
+        Value::Null,
+        "not even a public port gets a Basera token"
+    );
+    let by_path = Request::builder()
+        .uri(format!("{A}/web/ports/8001/proxy/?next=%2Fhome"))
+        .header("authorization", format!("Bearer {mine}"))
+        .body(Body::empty())
+        .unwrap();
+    let (code, v) = send(&app, by_path).await;
+    assert_eq!(
+        (code, v["uri"].as_str()),
+        (StatusCode::OK, Some("/?next=%2Fhome")),
+        "{v}"
+    );
+    assert_eq!(
+        v["authorization"],
+        Value::Null,
+        "the token that authenticated the call stays here"
+    );
+}
+
+#[tokio::test]
+async fn websockets_reach_the_server_inside_by_slug() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let e = env().await;
+    let up = upstream().await;
+    e.fake.ports.lock().unwrap().insert(8000, up);
+    with_ports(&e, "web", json!([{"port": 8000, "slug": "live"}])).await;
+    let base = listen(&e).await;
+    let mut req = format!("{base}/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("host", "live.preview.test".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    ws.send(Message::Text("hi".into())).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("echo hi".into())
+    );
 }

@@ -56,6 +56,7 @@ pub fn config() -> RouterConfig {
         lost_after: Duration::from_millis(300),
         controller_every: Duration::from_millis(100),
         capacity_wait: Duration::ZERO,
+        preview_domain: Some("preview.test".into()),
     }
 }
 
@@ -522,6 +523,61 @@ async fn stream_attach(
     })
 }
 
+/// The agent's server on a port: echoes what reached it as JSON, or WebSocket text frames
+/// prefixed with the chunk's id.
+async fn port_proxy(
+    State(f): State<Arc<Fake>>,
+    Path(params): Path<HashMap<String, String>>,
+    h: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let name = params["name"].clone();
+    if !f
+        .agents
+        .lock()
+        .unwrap()
+        .contains_key(&(tenant.clone(), name))
+    {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    let id = f.id.clone();
+    if h.contains_key("upgrade") {
+        use axum::extract::FromRequest;
+        let ws = axum::extract::ws::WebSocketUpgrade::from_request(req, &())
+            .await
+            .unwrap();
+        return ws.on_upgrade(move |mut s| async move {
+            use axum::extract::ws::Message;
+            while let Some(Ok(m)) = s.recv().await {
+                if let Message::Text(t) = m
+                    && s.send(Message::Text(format!("{id}: {t}").into()))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+    let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    axum::Json(serde_json::json!({
+        "chunk": id,
+        "tenant": tenant,
+        "principal": header(basera_core::cluster::NAME),
+        "port": params["port"],
+        "uri": req.uri().to_string(),
+        "method": req.method().as_str(),
+        "forwarded_host": header("x-forwarded-host"),
+        "forwarded_authorization": header("x-forwarded-authorization"),
+        "authorization": header("authorization"),
+    }))
+    .into_response()
+}
+
 async fn restore(
     State(f): State<Arc<Fake>>,
     Path(name): Path<String>,
@@ -610,6 +666,18 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
             get(stream_raw).put(stream_raw),
         )
         .route(&format!("{g}/{{name}}/attach"), get(stream_attach))
+        .route(
+            &format!("{g}/{{name}}/ports/{{port}}/proxy"),
+            axum::routing::any(port_proxy),
+        )
+        .route(
+            &format!("{g}/{{name}}/ports/{{port}}/proxy/"),
+            axum::routing::any(port_proxy),
+        )
+        .route(
+            &format!("{g}/{{name}}/ports/{{port}}/proxy/{{*rest}}"),
+            axum::routing::any(port_proxy),
+        )
         .route("/cluster/v1/agents/{name}/restore", post(restore))
         .route(
             "/apis/{g}/{v}/{plural}/{name}",
@@ -790,6 +858,9 @@ impl ClusterStore for ToggleStore {
     }
     async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError> {
         fwd!(self, self.inner.running_agents())
+    }
+    async fn port(&self, slug: &str) -> Result<Option<PortRow>, StoreError> {
+        fwd!(self, self.inner.port(slug))
     }
     async fn events_after(
         &self,

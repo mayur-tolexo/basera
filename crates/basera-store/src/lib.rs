@@ -135,6 +135,15 @@ fn row_to_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<TokenRecord> {
     })
 }
 
+/// Where a slug leads: one exposed port of one agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortRoute {
+    pub tenant: String,
+    pub name: String,
+    pub port: u16,
+    pub public: bool,
+}
+
 const TOKEN_COLUMNS: &str =
     "id, name, tenant, platform_admin, secret_sha256, created_at, expires_at, revoked_at";
 
@@ -428,6 +437,7 @@ impl Store {
             "DELETE FROM resources WHERE tenant=?1 AND api_group=?2 AND kind=?3 AND name=?4",
             params![key.tenant, key.group, key.kind, key.name],
         )?;
+        sync_ports(&tx, key, &Value::Null)?;
         tx.commit()?;
         obj.metadata.resource_version = Some(ev.seq.to_string());
         let _ = self.events.send(ev);
@@ -527,6 +537,23 @@ impl Store {
             conn.prepare_cached(&format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id=?1"))?;
         let mut rows = stmt.query_map(params![id], row_to_token)?;
         Ok(rows.next().transpose()?)
+    }
+
+    /// The exposed port `slug` names, from any tenant's agents.
+    pub fn port(&self, slug: &str) -> Result<Option<PortRoute>> {
+        let conn = self.read()?;
+        let mut stmt =
+            conn.prepare_cached("SELECT tenant, name, port, public FROM ports WHERE slug=?1")?;
+        Ok(stmt
+            .query_row(params![slug], |r| {
+                Ok(PortRoute {
+                    tenant: r.get(0)?,
+                    name: r.get(1)?,
+                    port: r.get(2)?,
+                    public: r.get::<_, i64>(3)? != 0,
+                })
+            })
+            .optional()?)
     }
 
     pub fn tokens(&self) -> Result<Vec<TokenRecord>> {
@@ -808,6 +835,40 @@ fn upsert(tx: &Transaction<'_>, key: Key<'_>, obj: &Object, rv: i64) -> Result<(
             ts(m.updated_at.unwrap_or_else(Utc::now)),
         ],
     )?;
+    sync_ports(tx, key, &obj.spec)
+}
+
+/// Makes the `ports` table match an agent's `spec.ports`. Slugs are filled in by the server
+/// before a write; a slug another agent holds fails the whole write.
+fn sync_ports(tx: &Transaction<'_>, key: Key<'_>, spec: &Value) -> Result<()> {
+    if key.group != basera_api::GROUP || key.kind != "Agent" {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM ports WHERE tenant=?1 AND name=?2",
+        params![key.tenant, key.name],
+    )?;
+    for p in spec["ports"].as_array().into_iter().flatten() {
+        let (Some(slug), Some(port)) = (p["slug"].as_str(), p["port"].as_u64()) else {
+            continue;
+        };
+        let public = p["public"].as_bool().unwrap_or(false);
+        match tx.execute(
+            "INSERT INTO ports (slug, tenant, name, port, public) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![slug, key.tenant, key.name, port as i64, public as i64],
+        ) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                return Err(StoreError::Conflict(format!(
+                    "slug {slug:?} is taken by another agent"
+                )));
+            }
+            r => {
+                r?;
+            }
+        }
+    }
     Ok(())
 }
 

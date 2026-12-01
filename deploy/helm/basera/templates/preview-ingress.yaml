@@ -1,0 +1,30 @@
+{{- if and .Values.preview.domain .Values.preview.ingress.enabled (ne .Values.mode "pool") }}
+# Every <slug>.<domain> to the API Service, which routes it by its Host.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "basera.fullname" . }}-preview
+  labels: {{- include "basera.labels" . | nindent 4 }}
+  {{- with .Values.preview.ingress.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.preview.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.preview.ingress.tlsSecretName }}
+  tls:
+    - hosts: ["*.{{ $.Values.preview.domain }}"]
+      secretName: {{ . }}
+  {{- end }}
+  rules:
+    - host: "*.{{ .Values.preview.domain }}"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "basera.fullname" . }}
+                port: {name: api}
+{{- end }}

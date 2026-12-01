@@ -6,7 +6,9 @@
 //! The control socket is reconnected whenever it ends: after a checkpoint is restored, the old
 //! connection reads EOF while every process, interpreter and pipe in here carries on.
 
-use super::{Failure, Result, SETUP_FAILED, fail_at, fail_msg, last_err, seccomp, start_relay};
+use super::{
+    Failure, Result, SETUP_FAILED, fail_at, fail_msg, last_err, seccomp, start_ingress, start_relay,
+};
 use base64::Engine;
 use basera_policy::wire::{self, FromInit, SandboxInit, ToInit};
 use std::collections::HashMap;
@@ -277,6 +279,11 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             }
             // The gVisor driver freezes with runsc pause, outside the sandbox.
             ToInit::Freeze { .. } => {}
+            ToInit::Connect { id, port } => {
+                if let Some(ports) = &spec.ports {
+                    start_ingress(id, port, ports);
+                }
+            }
         }
     }
 }

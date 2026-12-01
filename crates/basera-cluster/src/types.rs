@@ -101,6 +101,15 @@ pub struct AgentRow {
     pub failure_reason: Option<String>,
 }
 
+/// Where a slug leads: one exposed port of one agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortRow {
+    pub tenant: String,
+    pub name: String,
+    pub port: u16,
+    pub public: bool,
+}
+
 /// An agent a chunk holds, as the cluster sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assignment {
@@ -268,7 +277,8 @@ pub struct Event {
     pub name: String,
     pub uid: String,
     pub epoch: i64,
-    /// `created`, `starting`, `running`, `paused`, `suspended`, `failed`, `moved` or `deleted`.
+    /// `created`, `starting`, `running`, `paused`, `suspended`, `failed`, `moved`, `deleted`, or
+    /// `ports` when a running agent's exposed ports change.
     pub kind: String,
     pub phase: Option<String>,
     pub chunk: Option<String>,

@@ -43,6 +43,8 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
         tenant: &str,
         name: &str,
     ) -> Result<Option<SharedObject>, StoreError>;
+    /// The exposed port `slug` names, in any tenant.
+    async fn port(&self, slug: &str) -> Result<Option<PortRow>, StoreError>;
     /// Every Running agent with a chunk, in every tenant: the route feed's snapshot.
     async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError>;
     /// Creates the agent on `chunk_id` and reserves its room there, in one transaction.

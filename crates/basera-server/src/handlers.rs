@@ -263,6 +263,7 @@ pub async fn put_one(
     }
 
     let mut obj = obj;
+    let mut old_spec = Value::Null;
     if matches!(
         info.builtin,
         Some(Builtin::Agent) | Some(Builtin::RegistryCredential)
@@ -272,6 +273,7 @@ pub async fn put_one(
         let old = blocking(move || Ok(store.get(store_key(&info2, &tenant2, &name2))?)).await?;
         basera_api::secrets::keep_stored(&info.kind, &mut obj.spec, old.as_ref().map(|o| &o.spec))
             .map_err(|e| ApiErr::invalid(format!("invalid {}", info.kind), vec![e]))?;
+        old_spec = old.map(|o| o.spec).unwrap_or_default();
     }
     if info.builtin == Some(Builtin::Agent) {
         check_env(&obj.spec)?;
@@ -300,6 +302,7 @@ pub async fn put_one(
     }
     if info.builtin == Some(Builtin::Agent) {
         check_agent_quota(&s.store, &tenant, &o.name).await?;
+        crate::ports::normalize_spec(&tenant, &o.name, &mut obj.spec)?;
     }
 
     let mut new_kind = None;
@@ -338,6 +341,9 @@ pub async fn put_one(
     if let Some(k) = new_kind {
         s.registry.register(k).map_err(ApiErr::internal)?;
     }
+    if info.builtin == Some(Builtin::Agent) {
+        journal_ports(&s, &p, &saved, &old_spec).await;
+    }
     let code = if outcome == Outcome::Created {
         StatusCode::CREATED
     } else {
@@ -346,7 +352,45 @@ pub async fn put_one(
     Ok((code, Json(reveal(&p, saved))).into_response())
 }
 
-/// A running agent's `status.resources`: what its sandbox has, and what waits for a restart.
+/// Journals the ports an agent write exposed or revoked. Exposure is configuration, so it is
+/// kept whatever `journal_sync` says; a failure is logged, the write already stands.
+async fn journal_ports(s: &AppState, p: &Principal, saved: &Object, old: &Value) {
+    let changes = crate::ports::changes(old, &saved.spec);
+    if changes.is_empty() {
+        return;
+    }
+    let (store, principal) = (s.store.clone(), p.name.clone());
+    let tenant = saved.metadata.tenant.clone().unwrap_or_default();
+    let (name, uid) = (
+        saved.metadata.name.clone(),
+        saved.metadata.uid.clone().unwrap_or_default(),
+    );
+    let r = blocking(move || {
+        let key = Key {
+            tenant: &tenant,
+            group: basera_api::GROUP,
+            kind: crate::agents::AGENT,
+            name: &name,
+        };
+        for (kind, payload) in &changes {
+            store.append(basera_store::NewEvent {
+                key,
+                uid: &uid,
+                event_type: kind,
+                principal: &principal,
+                payload,
+            })?;
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(e) = r {
+        tracing::warn!(error = %e.1.message, "could not journal a port change");
+    }
+}
+
+/// A running agent's `status.resources`: what its sandbox has, and what waits for a restart;
+/// and any agent's `status.ports`: its exposed ports with their slugs and URLs.
 fn live_status(s: &AppState, mut o: Object) -> Object {
     if o.kind == crate::agents::AGENT
         && let (Some(m), Some(uid)) = (&s.agents, o.metadata.uid.as_deref())
@@ -354,6 +398,13 @@ fn live_status(s: &AppState, mut o: Object) -> Object {
         && let (Ok(v), Some(st)) = (serde_json::to_value(r), o.status.as_object_mut())
     {
         st.insert("resources".into(), v);
+    }
+    if o.kind == crate::agents::AGENT
+        && let Some(m) = &s.agents
+        && let Some(ports) = crate::ports::status(m, &o.spec)
+        && let Some(st) = o.status.as_object_mut()
+    {
+        st.insert("ports".into(), ports);
     }
     o
 }
@@ -915,4 +966,48 @@ pub async fn stream_attach(
 ) -> Result<Response, ApiErr> {
     let q = crate::streams::attach_query(query.0.as_deref())?;
     crate::streams::attach(stream_target(&s, &p, &o).await?, q, ws).await
+}
+
+/// Resolves a port call's agent the way tool calls do.
+async fn port_target(
+    s: &AppState,
+    p: &Principal,
+    o: &PortPath,
+) -> Result<crate::streams::Target, ApiErr> {
+    let path = AgentPath {
+        group: o.group.clone(),
+        version: o.version.clone(),
+        plural: o.plural.clone(),
+        name: o.name.clone(),
+    };
+    stream_target(s, p, &path).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PortPath {
+    group: String,
+    version: String,
+    plural: String,
+    name: String,
+    port: u16,
+}
+
+pub async fn ports_list(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+) -> Result<Response, ApiErr> {
+    crate::ports::list(stream_target(&s, &p, &o).await?).await
+}
+
+/// `.../ports/{port}/proxy/...`: the rest of the path, as sent, goes to the agent's server.
+pub async fn port_proxy(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<PortPath>,
+    req: axum::extract::Request,
+) -> Result<Response, ApiErr> {
+    let t = port_target(&s, &p, &o).await?;
+    let pq = crate::ports::rest_of(&req, 8);
+    crate::ports::proxy(t, o.port, req, &pq).await
 }

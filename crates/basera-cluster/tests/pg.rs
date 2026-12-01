@@ -1380,3 +1380,64 @@ async fn a_resize_takes_room_on_its_chunk_or_changes_nothing() {
     );
     assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 1 << 30);
 }
+
+#[tokio::test]
+async fn exposed_ports_follow_the_spec_and_a_slug_is_unique() {
+    let Some(s) = store().await else {
+        return eprintln!("BASERA_TEST_PG unset: skipped");
+    };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let mut a = agent("acme", "web", 1);
+    a.spec = serde_json::json!({"state": "Running", "ports": [{"port": 8000, "slug": "docs"}]});
+    assert!(matches!(
+        s.place(&a, "c1").await.unwrap(),
+        Placed::Created(_)
+    ));
+    s.set_phase("acme", "web", &[Phase::Starting], Phase::Running, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.port("docs").await.unwrap(),
+        Some(PortRow {
+            tenant: "acme".into(),
+            name: "web".into(),
+            port: 8000,
+            public: false
+        })
+    );
+    // Another agent can't take the slug, at create or by an update.
+    let mut b = agent("globex", "web", 1);
+    b.spec = a.spec.clone();
+    assert!(matches!(
+        s.place(&b, "c1").await,
+        Err(StoreError::Conflict(_))
+    ));
+    b.spec = serde_json::json!({"state": "Running"});
+    s.place(&b, "c1").await.unwrap();
+    let need = b.need;
+    let taken = s.update_spec("globex", "web", &a.spec, need).await;
+    assert!(matches!(taken, Err(StoreError::Conflict(_))), "{taken:?}");
+    // A change of ports on a running agent is an event, so the route feed sees it.
+    let ports = serde_json::json!({"state": "Running", "ports": [{"port": 3000, "slug": "app", "public": true}]});
+    s.update_spec("acme", "web", &ports, need).await.unwrap();
+    assert_eq!(s.port("docs").await.unwrap(), None);
+    assert!(s.port("app").await.unwrap().unwrap().public);
+    let kinds: Vec<String> = s
+        .events_after(0, Some("acme"), 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(kinds.last().map(String::as_str), Some("ports"), "{kinds:?}");
+    // The same spec again is no event.
+    s.update_spec("acme", "web", &ports, need).await.unwrap();
+    assert_eq!(
+        s.events_after(0, Some("acme"), 100).await.unwrap().len(),
+        kinds.len()
+    );
+    s.delete_agent("acme", "web").await.unwrap();
+    assert_eq!(s.port("app").await.unwrap(), None);
+}

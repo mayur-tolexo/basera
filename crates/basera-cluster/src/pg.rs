@@ -207,7 +207,7 @@ impl PgStore {
         loop {
             let r = c
                 .batch_execute(
-                    "truncate agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors, pool_scaling;
+                    "truncate ports, agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors, pool_scaling;
                      delete from pools where id <> 'default';
                      insert into pools (id, tenancy) values ('default', 'shared')
                        on conflict (id) do update set tenancy = 'shared', tenant = null, tiers = '{}'",
@@ -412,6 +412,23 @@ impl ClusterStore for PgStore {
                 })
             })
             .transpose()
+    }
+
+    async fn port(&self, slug: &str) -> Result<Option<PortRow>, StoreError> {
+        let c = self.client().await?;
+        let st = c
+            .prepare_cached("select tenant, name, port, public from ports where slug = $1")
+            .await
+            .map_err(db)?;
+        Ok(c.query_opt(&st, &[&slug])
+            .await
+            .map_err(db)?
+            .map(|r| PortRow {
+                tenant: r.get(0),
+                name: r.get(1),
+                port: u16::try_from(r.get::<_, i32>(2)).unwrap_or_default(),
+                public: r.get(3),
+            }))
     }
 
     async fn running_agents(&self) -> Result<Vec<AgentRow>, StoreError> {

@@ -9,7 +9,8 @@ pub mod stub;
 pub use driver::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, FsPolicy, FsPolicyCapabilities,
     InterpreterError, InterpreterOutput, Isolator, NetPolicy, NetPolicyCapabilities, PlatformError,
-    PtyHandle, PtyInput, PtySize, Resized, ResourceLimits, RuntimeCapabilities, SandboxImage,
-    SandboxSpec, SandboxStats, SetupFailure, Signal, SnapshotRef, Snapshotter, WorkerId,
+    PortStream, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits, RuntimeCapabilities,
+    SandboxImage, SandboxSpec, SandboxStats, SetupFailure, Signal, SnapshotRef, Snapshotter,
+    WorkerId,
 };
 pub use probe::{HostReport, Probe, ProbeStatus};

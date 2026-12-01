@@ -8,6 +8,8 @@ basera="$bin/basera"
 export HOME="${E2E_HOME:-$(mktemp -d)}"
 mkdir -p "$HOME"
 export BASERA_SOCKET="$HOME/.basera/run/basera.sock"
+# Exposed ports answer at <slug>.preview.localhost; curl names the host, so no DNS is needed.
+export BASERA_PREVIEW__DOMAIN=preview.localhost
 pass=0
 fail=0
 
@@ -184,6 +186,26 @@ check   "adapter command"       '{"stdout": "a,b"' ad -N "$as/commands" -d '{"cm
 check   "adapter auth"          "401"       curl -sS -o /dev/null -w '%{http_code}' "$as/files/list"
 kill $adapter 2>/dev/null || true
 
+echo "== preview ports"
+printf 'served from inside\n' >"$HOME/index.html"
+"$basera" cp "$HOME/index.html" demo:site/index.html >/dev/null
+"$basera" cp "$(dirname "$0")/ws-echo.py" demo:ws-echo.py >/dev/null
+"$basera" start demo -- python3 -m http.server 8000 --bind 127.0.0.1 --directory site >/dev/null
+"$basera" start demo -- python3 ws-echo.py serve 8001 >/dev/null
+check   "expose"                "https://site.preview.localhost" "$basera" ports demo expose 8000 --slug site
+check   "expose a WebSocket"    "https://live.preview.localhost" "$basera" ports demo expose 8001 --slug live
+check   "listed"                "live"      "$basera" ports demo
+for _ in $(seq 50); do acurl -sf -H 'Host: site.preview.localhost' http://basera/ >/dev/null 2>&1 && break; sleep 0.1; done
+check   "through the slug"      "served from inside" acurl -H 'Host: site.preview.localhost' http://basera/index.html
+check   "through the path"      "served from inside" acurl "$ag/demo/ports/8000/proxy/index.html"
+check   "WebSocket echo"        "echo hi"   python3 "$(dirname "$0")/ws-echo.py" client "$BASERA_SOCKET" live.preview.localhost /
+check   "unexposed port"        "not exposed" acurl "$ag/demo/ports/9999/proxy/"
+"$basera" ports demo expose 8002 --slug quiet >/dev/null
+check   "nothing listening"     "port_closed" acurl -H 'Host: quiet.preview.localhost' http://basera/
+check   "connections journalled" "port_opened" "$basera" events demo
+"$basera" ports demo rm 8000 >/dev/null
+check   "revoked"               "no port is exposed as site" acurl -H 'Host: site.preview.localhost' http://basera/
+
 if [[ "${E2E_GVISOR:-}" == 1 ]]; then
   echo "== gVisor tier: freeze, checkpoint, restore with memory"
   cat >"$HOME/gv.yaml" <<'YAML'
@@ -218,6 +240,10 @@ YAML
   check   "suspended to a checkpoint" '"snapshot"' "$basera" get agents gva -o json
   check   "memory restored"         "survives checkpoints" "$basera" python gva -c 'print(secret)'
   check   "terminal in gVisor"      "/dev/pts/"   sh -c "printf 'tty\nstty size\nexit\n' | $basera shell gva"
+  "$basera" start gva -- python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null
+  "$basera" ports gva expose 8000 --slug gv-site >/dev/null
+  for _ in $(seq 100); do curl -sf --unix-socket "$BASERA_SOCKET" -H 'Host: gv-site.preview.localhost' http://basera/ >/dev/null 2>&1 && break; sleep 0.1; done
+  check   "port in gVisor"          "Directory listing" curl -sS --unix-socket "$BASERA_SOCKET" -H 'Host: gv-site.preview.localhost' http://basera/
   check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
 

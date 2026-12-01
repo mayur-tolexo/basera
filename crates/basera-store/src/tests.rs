@@ -389,3 +389,74 @@ fn journal_entries_leave_secrets_out() {
     assert_eq!(evs[0].payload["spec"]["env"], json!([{"name": "TOKEN"}]));
     assert!(!evs.iter().any(|e| e.payload.to_string().contains("s3cret")));
 }
+
+#[test]
+fn exposed_ports_are_found_by_slug_and_a_slug_names_one_port() {
+    let s = Store::open_in_memory().unwrap();
+    let ports = |list: Value| json!({"class": "py", "ports": list});
+    apply(
+        &s,
+        key("acme", "web"),
+        ports(
+            json!([{"port": 8000, "slug": "docs"}, {"port": 3000, "slug": "app", "public": true}]),
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        s.port("docs").unwrap(),
+        Some(PortRoute {
+            tenant: "acme".into(),
+            name: "web".into(),
+            port: 8000,
+            public: false
+        })
+    );
+    assert!(s.port("app").unwrap().unwrap().public);
+    let taken = apply(
+        &s,
+        key("globex", "web"),
+        ports(json!([{"port": 80, "slug": "docs"}])),
+        None,
+    );
+    assert!(
+        matches!(taken, Err(StoreError::Conflict(ref m)) if m.contains("docs")),
+        "{taken:?}"
+    );
+    assert!(
+        s.get(key("globex", "web")).unwrap().is_none(),
+        "the refused agent is not written"
+    );
+    // Dropping a port frees its slug; deleting the agent frees the rest.
+    apply(
+        &s,
+        key("acme", "web"),
+        ports(json!([{"port": 3000, "slug": "app"}])),
+        None,
+    )
+    .unwrap();
+    assert_eq!(s.port("docs").unwrap(), None);
+    assert!(!s.port("app").unwrap().unwrap().public);
+    apply(
+        &s,
+        key("globex", "web"),
+        ports(json!([{"port": 80, "slug": "docs"}])),
+        None,
+    )
+    .unwrap();
+    s.delete(key("acme", "web"), None, "test").unwrap();
+    assert_eq!(s.port("app").unwrap(), None);
+    // Other kinds never claim slugs.
+    let other = Key {
+        kind: "Thing",
+        ..key("acme", "t")
+    };
+    apply(
+        &s,
+        other,
+        ports(json!([{"port": 1, "slug": "thing"}])),
+        None,
+    )
+    .unwrap();
+    assert_eq!(s.port("thing").unwrap(), None);
+}

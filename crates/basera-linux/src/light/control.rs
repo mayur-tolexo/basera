@@ -177,6 +177,11 @@ impl Control {
         let _ = self.send(&ToInit::Signal { id, signal }, &[]).await;
     }
 
+    /// Asks pid 1 to connect to `port` inside the agent and dial the ports socket back.
+    pub async fn connect(&self, id: u64, port: u16) -> io::Result<()> {
+        self.send(&ToInit::Connect { id, port }, &[]).await
+    }
+
     /// Stops or continues every process of the agent except pid 1.
     pub async fn freeze(&self, frozen: bool) -> io::Result<()> {
         self.send(&ToInit::Freeze { frozen }, &[]).await

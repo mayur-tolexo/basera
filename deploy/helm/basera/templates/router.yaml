@@ -51,6 +51,9 @@ spec:
             - --gateway-tenant={{ .Values.gateway.tenant }}
             - --gateway-agent-header={{ .Values.gateway.agentHeader }}
             {{- end }}
+            {{- with .Values.preview.domain }}
+            - --preview-domain={{ . }}
+            {{- end }}
             {{- if .Values.cluster.quickstartPool.enabled }}
             - --pool=shared:{{ .Values.cluster.quickstartPool.name }}
             {{- with .Values.cluster.quickstartPool.scaling }}

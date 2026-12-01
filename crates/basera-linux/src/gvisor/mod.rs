@@ -50,6 +50,10 @@ struct Kernel {
 struct Worker {
     cid: String,
     control: Arc<FramedControl>,
+    /// Gone with the worker, which removes its socket.
+    ingress: Arc<crate::ingress::Ingress>,
+    /// False when restored from a checkpoint whose pid 1 predates ports.
+    ports: std::sync::atomic::AtomicBool,
     kernels: tokio::sync::Mutex<HashMap<String, Kernel>>,
 }
 
@@ -59,6 +63,10 @@ struct Worker {
 struct Parked {
     kernels: Vec<(String, u64)>,
     next_id: u64,
+    /// Its pid 1 understands `Connect`. A checkpoint from before ports restores a pid 1 that
+    /// would take the frame for a broken connection and drop its control socket.
+    #[serde(default)]
+    ports: bool,
 }
 
 /// Kept with the checkpoint, so a daemon that restarted can reattach the interpreters too.
@@ -265,6 +273,7 @@ impl GvisorRuntime {
             mode: Mode::Sandbox(SandboxInit {
                 control: Path::new(wire::SANDBOX_RUN_DIR).join("control.sock"),
                 egress: spec.egress_socket.is_some(),
+                ports: Some(Path::new(wire::SANDBOX_RUN_DIR).join("ports.sock")),
                 uid: wire::SANDBOX_UID,
                 gid: wire::SANDBOX_UID,
             }),
@@ -311,7 +320,9 @@ impl GvisorRuntime {
             )));
         }
         std::fs::create_dir_all(self.root()).map_err(driver)?;
-        let (dir, _run, listener) = self.prepare(agent, workspace, spec)?;
+        let (dir, run, listener) = self.prepare(agent, workspace, spec)?;
+        // In the run directory, which the sandbox sees at /run/basera.
+        let ingress = crate::ingress::Ingress::bind(&run.join("ports.sock")).map_err(driver)?;
         let cid = format!("basera-{}", agent.uid);
         let bundle = dir.to_string_lossy().into_owned();
         let log = dir.join("runsc.log").to_string_lossy().into_owned();
@@ -380,6 +391,8 @@ impl GvisorRuntime {
         let w = Arc::new(Worker {
             cid,
             control,
+            ingress,
+            ports: std::sync::atomic::AtomicBool::new(true),
             kernels: tokio::sync::Mutex::new(HashMap::new()),
         });
         Ok((w, next_id))
@@ -407,6 +420,7 @@ impl Isolator for GvisorRuntime {
             freeze: true,
             images: true,
             pty: true,
+            ports: true,
             checkpoint: Checkpoint::Memory,
             unavailable: self.unavailable.clone(),
         }
@@ -658,6 +672,27 @@ impl Isolator for GvisorRuntime {
         }
     }
 
+    async fn connect_port(
+        &self,
+        worker: &WorkerId,
+        port: u16,
+    ) -> Result<Box<dyn basera_platform::PortStream>, PlatformError> {
+        let w = self.worker(worker)?;
+        if !w.ports.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(PlatformError::Unsupported {
+                what: "ports",
+                platform: "a sandbox restored from a checkpoint taken before ports existed",
+                hint: "suspend and resume the agent once it can restart cleanly",
+            });
+        }
+        let control = w.control.clone();
+        let stream = w
+            .ingress
+            .connect(port, |id| async move { control.connect(id, port).await })
+            .await?;
+        Ok(Box::new(stream))
+    }
+
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError> {
         let w = self
             .workers
@@ -745,6 +780,7 @@ impl Isolator for GvisorRuntime {
         let parked = Parked {
             kernels,
             next_id: w.control.next_id(),
+            ports: w.ports.load(std::sync::atomic::Ordering::Relaxed),
         };
         if let Ok(json) = serde_json::to_vec(&parked) {
             std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
@@ -784,6 +820,10 @@ impl Isolator for GvisorRuntime {
             .lock()
             .ok()
             .and_then(|mut p| p.remove(&agent.uid));
+        w.ports.store(
+            parked.as_ref().is_some_and(|p| p.ports),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let Some(parked) = parked {
             let mut kernels = w.kernels.lock().await;
             for (ctx, id) in parked.kernels {

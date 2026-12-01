@@ -254,6 +254,73 @@ pub async fn ps(client: &Client, agent: &str) -> Result<()> {
     Ok(())
 }
 
+pub async fn ports(client: &Client, agent: &str, action: Option<crate::PortsAction>) -> Result<()> {
+    use crate::PortsAction;
+    let path = format!("{AGENTS}/{agent}/ports");
+    let show = |p: &Value| {
+        let slug = p["slug"].as_str().unwrap_or("-");
+        let url = p["url"].as_str().unwrap_or("-");
+        let public = if p["public"] == true { "yes" } else { "no" };
+        println!(
+            "{:<6} {:<40} {:<7} {url}",
+            p["port"].to_string(),
+            slug,
+            public
+        );
+    };
+    match action.unwrap_or(PortsAction::Ls) {
+        PortsAction::Ls => {
+            let (_, v) = client.json(Method::GET, &path, None).await?;
+            println!("{:<6} {:<40} {:<7} URL", "PORT", "SLUG", "PUBLIC");
+            for p in v["items"].as_array().cloned().unwrap_or_default() {
+                show(&p);
+            }
+        }
+        PortsAction::Expose { port, slug, public } => {
+            ensure(client, agent).await?;
+            let mut entry = json!({"port": port});
+            if let Some(slug) = slug {
+                entry["slug"] = json!(slug);
+            }
+            if public {
+                entry["public"] = json!(true);
+            }
+            edit_ports(client, agent, |ports| {
+                ports.retain(|p| p["port"] != port);
+                ports.push(entry);
+                Ok(())
+            })
+            .await?;
+            let (_, v) = client.json(Method::GET, &path, None).await?;
+            let p = v["items"]
+                .as_array()
+                .and_then(|i| i.iter().find(|p| p["port"] == port))
+                .cloned()
+                .unwrap_or_default();
+            match p["url"].as_str() {
+                Some(url) => println!("{url}"),
+                None => println!(
+                    "port {port} exposed as {}; with no preview domain set, reach it at {path}/{port}/proxy/",
+                    p["slug"].as_str().unwrap_or("?")
+                ),
+            }
+        }
+        PortsAction::Rm { port } => {
+            edit_ports(client, agent, |ports| {
+                let before = ports.len();
+                ports.retain(|p| p["port"] != port);
+                if ports.len() == before {
+                    bail!("port {port} is not exposed");
+                }
+                Ok(())
+            })
+            .await?;
+            println!("port {port} no longer exposed");
+        }
+    }
+    Ok(())
+}
+
 pub async fn start(client: &Client, agent: &str, command: Vec<String>) -> Result<()> {
     ensure(client, agent).await?;
     let (program, args) = command
@@ -569,6 +636,21 @@ fn applied_summary(status: &Value) -> Option<String> {
         out.push_str(&format!(" ({} at the next start)", pending.join(", ")));
     }
     Some(out)
+}
+
+/// Changes the agent's `spec.ports` and writes the agent back: ports have no API of their own.
+async fn edit_ports(
+    client: &Client,
+    agent: &str,
+    f: impl FnOnce(&mut Vec<Value>) -> Result<()>,
+) -> Result<()> {
+    let path = format!("{AGENTS}/{agent}");
+    let (_, mut a) = client.json(Method::GET, &path, None).await?;
+    let mut ports = a["spec"]["ports"].as_array().cloned().unwrap_or_default();
+    f(&mut ports)?;
+    a["spec"]["ports"] = json!(ports);
+    client.json(Method::PUT, &path, Some(&a)).await?;
+    Ok(())
 }
 
 async fn set_state(client: &Client, agent: &str, state: &str) -> Result<Value> {

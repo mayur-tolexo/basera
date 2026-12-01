@@ -26,6 +26,7 @@ Points marked *cluster* exist only in cluster mode, where routers place agents o
 | Placement (*cluster*) | Which chunk an agent runs on | `spread` (default) or `pack` (default for scaled pools); `placement.selector` matches chunk `labels` | Config: `[placement] strategy`, `[cluster] labels` on chunks, `placement.selector` on agents or classes | [section 8](#8-cluster-plugins-and-webhooks) |
 | Pool scaling (*cluster*) | How many chunks a pool has | The Kubernetes scaler, keeping `headroom` empty chunks between `min` and `max` | HTTP: a scale webhook answering a `ScaleRequest` (`--pool-scale pool=webhook:url`). Config: an HPA or KEDA on the router's capacity metrics (`--metrics-listen`) | [scale-webhook](../examples/scale-webhook) |
 | Lifecycle event sinks (*cluster*) | Where agent lifecycle changes go | Signed webhooks (`--event-webhook`); a stream tenants read (`GET /cluster/v1/events?watch=true`) | HTTP: any receiver. Rust: `EventSink` | [event-receiver](../examples/event-receiver) |
+| Shared-port edges (*cluster*) | Who carries traffic for an agent's shared ports | Routers serve `<slug>.<preview domain>` and `.../ports/{port}/proxy/` | HTTP: an edge proxy that follows the route feed (`GET /cluster/v1/routes`, each route listing its ports) and sends slug hosts straight to chunks | [Share a port](GUIDE.md#share-a-port-from-an-agent) |
 | Snapshot stores | Where suspended agents are kept between machines | A local directory; S3-compatible storage | Config: `[snapshots]`, or `--snapshots-kind` on routers. Rust: `SnapshotStore` in `basera-snapshot` | [INSTALL](INSTALL.md#snapshots-and-disk-housekeeping) |
 | Runtimes | How an agent is isolated | Light (namespaces, Landlock, seccomp); gVisor | Rust: `Isolator` in `basera-platform`, registered under a `RuntimeClass` | [custom-runtime](../examples/custom-runtime) |
 | Custom kinds and controllers | New resource types with their own lifecycle | `ResourceDefinition`: validation, storage, journal, watch, `/status` | Config: the definition. HTTP: a controller in any language that watches it | [controller](../examples/controller) |
@@ -174,6 +175,13 @@ and curl, and specifies the protocol exactly.
 A platform with its own sandbox SDK, REST API or terminal protocol serves it from a protocol
 adapter that maps it onto the tools and the calls above. [GUIDE.md](GUIDE.md#protocol-adapters)
 has the mapping for a typical SDK, the authentication pattern and a runnable example.
+
+### Share a port from an agent
+
+A server an agent runs (a web app, a notebook) can be shared without opening the sandbox's
+network: list it in `spec.ports`, then reach it at `https://SLUG.PREVIEW_DOMAIN` or through
+`/apis/basera.dev/v1alpha1/agents/{name}/ports/{port}/proxy/...`. The
+[guide](GUIDE.md#share-a-port-from-an-agent) walks through it, with the exact fields and errors.
 
 ## 2. MCP for agent frameworks
 

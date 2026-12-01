@@ -58,6 +58,8 @@ pub struct AgentsConfig {
     /// Where a single daemon keeps each suspended agent's snapshot. `None` keeps none; a
     /// cluster chunk leaves it `None` and uses `snapshot_sink`.
     pub snapshots: Option<Arc<dyn basera_snapshot::SnapshotStore>>,
+    /// Exposed ports answer at `<slug>.<preview_domain>`; `None` serves them by path only.
+    pub preview_domain: Option<String>,
 }
 
 pub use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
@@ -225,6 +227,18 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// Like [`Busy`], owning its agent: for work that outlives the call that started it, such as
+/// a proxied connection's body or upgrade.
+#[derive(Debug)]
+pub struct OwnedBusy(Arc<Live>);
+
+impl Drop for OwnedBusy {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl Live {
     /// The environment new commands get.
     pub fn env(&self) -> Vec<String> {
@@ -240,6 +254,12 @@ impl Live {
         if let Ok(mut a) = self.env.agent.lock() {
             *a = env;
         }
+    }
+
+    pub fn busy_owned(self: &Arc<Self>) -> OwnedBusy {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        self.touch();
+        OwnedBusy(self.clone())
     }
 
     fn touch(&self) {
@@ -947,6 +967,10 @@ impl AgentManager {
         &self.store
     }
 
+    pub fn preview_domain(&self) -> Option<&str> {
+        self.cfg.preview_domain.as_deref()
+    }
+
     fn get_live(&self, uid: &str) -> Option<Arc<Live>> {
         self.live.lock().ok()?.get(uid).cloned()
     }
@@ -1306,6 +1330,7 @@ impl AgentManager {
             resources,
             min_landlock_abi: min_abi,
             egress_socket: gateway.as_ref().map(|g| g.socket.clone()),
+            ports_socket: Some(self.cfg.state_dir.join("ports").join(format!("{uid}.sock"))),
             image: match &image {
                 Some(i) => {
                     let overlay = self.cfg.state_dir.join("overlays").join(tenant).join(&uid);
@@ -1623,6 +1648,28 @@ impl AgentManager {
         self.journal
             .phase(tenant, name, phase, worker, message, true)
             .await;
+    }
+
+    /// Like [`Self::journal`], without waiting for the disk: for entries nothing depends on
+    /// having been written first, such as a proxied connection opening.
+    pub async fn journal_queued(
+        &self,
+        live: &Live,
+        event_type: &'static str,
+        principal: &str,
+        payload: Value,
+    ) {
+        let write = Write::Event {
+            tenant: live.tenant.clone(),
+            name: live.name.clone(),
+            uid: live.uid.clone(),
+            event_type,
+            principal: principal.to_owned(),
+            payload,
+        };
+        if self.journal.sync != JournalSync::Off {
+            self.journal.submit(write, false).await;
+        }
     }
 
     /// Appends to an agent's journal. The uid comes from the running agent, never a caller.

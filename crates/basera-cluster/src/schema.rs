@@ -160,4 +160,37 @@ end $$;
 create trigger agents_snapshot_staleness before update on agents
   for each row execute function basera_snapshot_staleness();
 "#,
+    // Exposed ports by slug, kept from each agent's spec.ports by trigger, so every path that
+    // writes a spec claims its slugs (a slug held elsewhere fails the write). A change on a
+    // running agent is a `ports` event, so the route feed carries it.
+    r#"
+create table ports (
+  slug text primary key,
+  tenant text not null,
+  name text not null,
+  port int not null,
+  public boolean not null default false,
+  foreign key (tenant, name) references agents (tenant, name) on delete cascade
+);
+create index ports_agent on ports (tenant, name);
+create function basera_agent_ports() returns trigger language plpgsql as $$
+begin
+  if tg_op = 'UPDATE' and new.spec->'ports' is not distinct from old.spec->'ports' then
+    return null;
+  end if;
+  delete from ports where tenant = new.tenant and name = new.name;
+  insert into ports (slug, tenant, name, port, public)
+    select p->>'slug', new.tenant, new.name, (p->>'port')::int, coalesce((p->>'public')::boolean, false)
+    from jsonb_array_elements(coalesce(new.spec->'ports', '[]')) p
+    where p->>'slug' is not null;
+  if tg_op = 'UPDATE' and new.phase = 'Running' then
+    insert into outbox (tenant, name, uid, epoch, kind, phase, chunk_id, pool_id, reason)
+      values (new.tenant, new.name, new.uid, new.epoch, 'ports', new.phase, new.chunk_id,
+              new.pool_id, new.failure_reason);
+  end if;
+  return null;
+end $$;
+create trigger agents_ports after insert or update of spec on agents
+  for each row execute function basera_agent_ports();
+"#,
 ];

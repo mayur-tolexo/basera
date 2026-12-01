@@ -50,6 +50,7 @@ Manage agents:
   resume         Resume an agent and wait until it answers
   rm             Delete agents
   events         Show an agent's journal: everything it did
+  ports          Expose an agent's server ports by slug or path
 
 Any resource (YAML, like kubectl):
   apply          Create or update objects from a YAML file
@@ -123,6 +124,28 @@ pub enum Output {
     Table,
     Yaml,
     Json,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PortsAction {
+    /// List the agent's exposed ports (the default).
+    Ls,
+    /// Expose a port the agent listens on (127.0.0.1 inside is enough).
+    Expose {
+        /// The port inside the agent.
+        port: u16,
+        /// A DNS label for `<slug>.<preview domain>`; derived from the agent and port if omitted.
+        #[arg(long)]
+        slug: Option<String>,
+        /// Reachable without a Basera token (the app does its own auth).
+        #[arg(long)]
+        public: bool,
+    },
+    /// Stop exposing a port.
+    Rm {
+        /// The port inside the agent.
+        port: u16,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -319,6 +342,18 @@ Use --context for separate sessions in one agent. Other languages run through `b
         /// Keep following the output until the process exits.
         #[arg(short, long)]
         follow: bool,
+    },
+    /// List, expose or revoke the ports an agent serves to callers outside it.
+    #[command(after_help = "Examples:
+  basera ports demo                              # list
+  basera ports demo expose 8000                  # https://<slug>.<preview domain>
+  basera ports demo expose 3000 --slug docs --public
+  basera ports demo rm 3000")]
+    Ports {
+        /// The agent.
+        agent: String,
+        #[command(subcommand)]
+        action: Option<PortsAction>,
     },
     /// Signal a background process (TERM by default).
     #[command(after_help = "Examples:
@@ -657,6 +692,9 @@ pub struct RouterArgs {
     /// answers 507 at once.
     #[arg(long, env = "BASERA_ROUTER_CAPACITY_WAIT", default_value_t = 20)]
     pub capacity_wait: u64,
+    /// Serve exposed ports at `<slug>.<domain>` (point `*.<domain>` at the routers).
+    #[arg(long, env = "BASERA_PREVIEW_DOMAIN")]
+    pub preview_domain: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -804,6 +842,7 @@ async fn dispatch(
             destination,
         } => agent::cp(&client, &source, &destination).await.map(|_| 0),
         Command::Ps { agent } => agent::ps(&client, &agent).await.map(|_| 0),
+        Command::Ports { agent, action } => agent::ports(&client, &agent, action).await.map(|_| 0),
         Command::Start { agent, command } => {
             agent::start(&client, &agent, command).await.map(|_| 0)
         }
@@ -983,6 +1022,27 @@ mod tests {
             }
         }
         walk(&Cli::command(), "basera");
+    }
+
+    #[test]
+    fn ports_parse_with_ls_as_the_default() {
+        let c = Cli::try_parse_from([
+            "basera", "ports", "web", "expose", "8000", "--slug", "docs", "--public",
+        ])
+        .unwrap();
+        match c.command {
+            Command::Ports {
+                agent,
+                action: Some(PortsAction::Expose { port, slug, public }),
+            } => assert_eq!(
+                (agent.as_str(), port, slug.as_deref(), public),
+                ("web", 8000, Some("docs"), true)
+            ),
+            other => panic!("{other:?}"),
+        }
+        let c = Cli::try_parse_from(["basera", "ports", "web"]).unwrap();
+        assert!(matches!(c.command, Command::Ports { action: None, .. }));
+        assert!(Cli::try_parse_from(["basera", "ports", "web", "rm", "x"]).is_err());
     }
 
     #[test]

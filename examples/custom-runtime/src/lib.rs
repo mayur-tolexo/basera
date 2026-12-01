@@ -76,6 +76,8 @@ impl Isolator for ExampleRuntime {
             images: false,
             // false: agents get no terminal (`attach`).
             pty: false,
+            // false: an agent's shared ports answer 501 (`connect_port` is never called).
+            ports: false,
             checkpoint: Checkpoint::None,
             // YOUR ISOLATION (1 of 4): probe the host and return None once it works here.
             unavailable: Some(
@@ -176,6 +178,7 @@ mod tests {
             resources: ResourceLimits::default(),
             min_landlock_abi: 0,
             egress_socket: None,
+            ports_socket: None,
             image: None,
         }
     }

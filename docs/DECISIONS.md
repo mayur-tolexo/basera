@@ -1,3 +1,7 @@
+  port gets the caller's other `Authorization` (through routers as `X-Forwarded-Authorization`).
+- **Platform edges.** The gateway listener stays tool calls only. An edge that logs its users in
+  itself calls the API path with a Basera token for the tenant, or follows the route feed and
+  sends slug hosts straight to chunks, checking users itself for ports that aren't public.
 # Decisions
 
 Short ADRs. Each records what was decided, why, and what would reopen it. Assumptions taken
@@ -754,3 +758,48 @@ bring their own SDKs, each with its own REST surface, terminal protocol and uplo
   with room; without one the resize is 507 and nothing changes. If the snapshot isn't stored
   within 60 s the agent stays suspended with its new size (202) and wakes on the next call.
 
+## ADR-048 Preview ports: an agent's servers by slug or path (2026-12-01)
+Agents run dev servers, notebooks and previews; callers outside need to reach them without
+opening the sandbox's network.
+- **One model: `spec.ports`.** An agent lists its shared ports as `[{port, slug?, public?}]`.
+  There is no separate write API: `basera ports` edits the spec, and a manifest can carry ports.
+  They travel with the agent through suspends, restores and moves. Reads show them in
+  `status.ports` and `GET .../ports`, with a URL where the node has a preview domain. A slug is a
+  DNS label, unique per daemon or cluster; omitted, the write fills in `<name>-<port>-<hash>` of
+  tenant, agent and port, which every node derives alike. At most 32 ports; the in-sandbox egress
+  proxy's port is refused.
+- **Uniqueness by the store.** SQLite keeps a `ports` table by slug in the agent's write
+  transaction; Postgres keeps one from `agents.spec` by trigger, so every path that writes a spec
+  (create, update, wake, move) claims its slugs and a taken slug fails the write (409). A router
+  checks a manifest's slugs before its chunk hears of them.
+- **Inbound without a network.** Light keeps its private network namespace and gVisor its
+  `--network=none`. Each agent gets a ports socket next to the egress socket (Light: bind-mounted
+  at `/run/basera/ports.sock`; gVisor: in the run directory, a host UDS). For each request the
+  daemon sends pid 1 `Connect{id, port}`; pid 1 forks a child that connects to
+  `127.0.0.1:port` inside, dials the ports socket back and writes `{"id"}` (or `{"id","error"}`)
+  before splicing bytes. Forking keeps pid 1 single-threaded; the child closes every descriptor
+  it inherited (a held stdin pipe would keep a command from seeing end of input) and dies with
+  pid 1. One connection per request, no pool: a whole GET to `python3 -m http.server` through
+  the socket measured p50 0.8 ms on Light (privileged container) and 3.9 ms on gVisor (CI
+  runner). A gVisor sandbox restored from a checkpoint taken before ports has a pid 1 that can't read `Connect`, so its ports answer 501 until it restarts.
+- **Proxy.** Daemons serve `Host: <slug>.<preview.domain>` on their API listeners and
+  `.../agents/{name}/ports/{port}/proxy/...` on the API. Routers serve slug hosts on their API
+  listener and route them as agent calls to the proxy path, so waking, stale-route
+  repair and WebSocket splicing are the existing ones. HTTP/1.1 to the agent, bodies and upgrades
+  streamed unbuffered; `Host` becomes `localhost:<port>` (dev servers check it), with the caller's
+  in `X-Forwarded-Host`. Paths that climb with `..` (also encoded) are refused before forwarding,
+  since the HTTP client would resolve them into another agent route.
+- **Errors.** 404 for an unknown slug, an unexposed port, or another tenant's slug; 502
+  `port_closed` when nothing listens; 503 while the agent's chunk is unavailable or it is waking
+  elsewhere. A request to a suspended agent wakes it.
+- **Auth.** A slug needs a token of the agent's tenant unless the port is `public`. Basera tokens
+  (`Bearer bsr_...`) and `X-Basera-*` headers never reach the agent, public port or not; a public
+  port gets the caller's other `Authorization` (through routers as `X-Forwarded-Authorization`). A platform edge that does its
+  own authentication calls the gateway listener with the trusted agent header (or a slug host
+  there), which checks no credentials and serves only its tenant.
+- **Route feed.** Each route lists the agent's ports with the chunk path to send them to; a
+  change of ports on a running agent is a `ports` lifecycle event, so the feed upserts it.
+- **Journal.** `port_exposed` and `port_revoked` always; `port_opened` and `port_closed` per
+  connection, queued without waiting for the disk and following `journal_sync`.
+- **Not built:** HTTP/2 to the agent, raw TCP ports (only HTTP and WebSocket), per-port rate
+  limits, and a cache of slug lookups at routers (one indexed query per request).

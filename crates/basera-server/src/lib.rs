@@ -9,6 +9,7 @@ mod error;
 pub mod gateway;
 mod handlers;
 pub mod metrics;
+mod ports;
 mod principal;
 mod registry;
 mod streams;
@@ -64,7 +65,22 @@ pub fn routes_with_agents(
     agents: Option<Arc<agents::AgentManager>>,
 ) -> Result<Router, ServerError> {
     let (router, state) = api(store, agents)?;
-    Ok(router.layer(axum::Extension(principal)).with_state(state))
+    let hosts = state.agents.clone().map(|mgr| ports::Hosts {
+        mgr,
+        callers: ports::Callers::Local(principal.clone()),
+    });
+    Ok(with_hosts(
+        router.layer(axum::Extension(principal)).with_state(state),
+        hosts,
+    ))
+}
+
+/// Serves `<slug>.<preview domain>` in front of `router` when the daemon runs agents.
+fn with_hosts(router: Router, hosts: Option<ports::Hosts>) -> Router {
+    match hosts {
+        Some(h) => router.layer(axum::middleware::from_fn_with_state(h, ports::by_host)),
+        None => router,
+    }
 }
 
 /// The same routes for a network listener: every request must carry a bearer token, which
@@ -76,12 +92,19 @@ pub fn routes_remote(
 ) -> Result<Router, ServerError> {
     let (router, mut state) = api(store, agents)?;
     state.cluster = cluster;
-    Ok(router
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth::bearer,
-        ))
-        .with_state(state))
+    let hosts = state.agents.clone().map(|mgr| ports::Hosts {
+        mgr,
+        callers: ports::Callers::Tokens,
+    });
+    Ok(with_hosts(
+        router
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth::bearer,
+            ))
+            .with_state(state),
+        hosts,
+    ))
 }
 
 fn api(
@@ -138,6 +161,23 @@ fn api(
         .route(
             "/apis/{group}/{version}/{plural}/{name}/attach",
             get(handlers::stream_attach),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/ports",
+            get(handlers::ports_list),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/ports/{port}/proxy",
+            axum::routing::any(handlers::port_proxy),
+        )
+        // A wildcard never matches an empty rest, so `proxy/` is a route of its own.
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/ports/{port}/proxy/",
+            axum::routing::any(handlers::port_proxy),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/ports/{port}/proxy/{*rest}",
+            axum::routing::any(handlers::port_proxy),
         )
         .route("/tokens", get(auth::list).post(auth::create))
         .route("/tokens/{id}", axum::routing::delete(auth::revoke))

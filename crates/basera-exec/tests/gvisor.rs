@@ -51,6 +51,7 @@ fn spec(tenant: Option<Vec<FsRule>>) -> SandboxSpec {
         resources: Default::default(),
         min_landlock_abi: 0,
         egress_socket: None,
+        ports_socket: None,
         image: None,
     }
 }
@@ -369,4 +370,77 @@ async fn oci_images_are_the_root_with_writes_on_local_disk() {
         "wrote into the shared image"
     );
     rt.stop(&w).await.unwrap();
+}
+
+/// One HTTP/1.0 GET through the runtime's ports socket; the answer, or the error kind.
+async fn get_port(
+    rt: &GvisorRuntime,
+    w: &WorkerId,
+    port: u16,
+    path: &str,
+) -> Result<String, basera_platform::PlatformError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = rt.connect_port(w, port).await?;
+    s.write_all(format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut got = String::new();
+    s.read_to_string(&mut got).await.unwrap();
+    Ok(got)
+}
+
+#[tokio::test]
+async fn a_server_inside_is_reached_through_its_port_before_and_after_a_restore() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("index.html"), "from gvisor").unwrap();
+    let a = agent("gvports");
+    let sp = spec(None);
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    let out = sh(
+        &rt,
+        &w,
+        "cd /workspace && (python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &)",
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let body = loop {
+        match get_port(&rt, &w, 8000, "/index.html").await {
+            Ok(b) => break b,
+            Err(basera_platform::PlatformError::Refused(_)) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("connect_port: {e}"),
+        }
+    };
+    assert!(body.ends_with("from gvisor"), "{body}");
+    let mut took = vec![];
+    for _ in 0..20 {
+        let t = Instant::now();
+        get_port(&rt, &w, 8000, "/index.html").await.unwrap();
+        took.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    took.sort_by(f64::total_cmp);
+    let err = get_port(&rt, &w, 9, "/").await.expect_err("refused");
+    assert!(
+        matches!(err, basera_platform::PlatformError::Refused(_)),
+        "{err}"
+    );
+    let img = state.path().join("img");
+    rt.checkpoint(&w, &img).await.unwrap();
+    let w2 = rt.restore(&a, ws.path(), &sp, &img).await.unwrap();
+    let after = get_port(&rt, &w2, 8000, "/index.html").await.unwrap();
+    assert!(
+        after.ends_with("from gvisor"),
+        "the server is restored with the agent: {after}"
+    );
+    eprintln!(
+        "MEASURE gvisor port_get_p50_ms={:.2} p90_ms={:.2}",
+        took[10], took[18]
+    );
+    rt.stop(&w2).await.unwrap();
 }

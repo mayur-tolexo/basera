@@ -69,6 +69,10 @@ pub struct AgentSpec {
     /// Where a cluster may place the agent, overriding the class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
+    /// Ports the agent listens on that callers may reach from outside, as
+    /// `<slug>.<preview domain>` or through the gateway's `/v1/ports/{port}/`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<PortSpec>,
     /// Environment for this agent's commands, after the class's. Values are never journalled
     /// and are left out of reads by anyone but a platform admin; an entry written without a
     /// value keeps the value already stored.
@@ -100,6 +104,24 @@ pub struct RegistryCredentialSpec {
     /// A password or token. Written without one, the stored password is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+}
+
+/// A port inside the agent, reachable from outside.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PortSpec {
+    pub port: u16,
+    /// A DNS label, unique on the daemon or cluster. Derived from tenant, agent and port when
+    /// omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// Reachable without credentials. For a platform edge that does its own authentication.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub public: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 /// Where a cluster places agents, within the tenant's pools.
