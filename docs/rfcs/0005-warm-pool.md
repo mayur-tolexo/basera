@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed |
+| Status | Implemented per daemon (`warmPool`, `[agents] warm_concurrency`); not yet: router placement on free slots, pools for classes with `root` |
 | Builds on | RFC-0003 (gVisor tier), RFC-0004 (cluster mode) |
 
 ## Summary
@@ -78,6 +78,9 @@ The chunk keeps `warmPool` slots per class it serves, counted against its capaci
 background, never competing with an agent's start for the start gate.
 
 ### Claim
+
+As built, a slot is booted under a uid chosen for it, and a new eligible agent is created with that uid, so every path keyed by the uid is already the agent's: no rename is needed. The slot's sandbox hostname is its placeholder name.
+
 
 When a create for an eligible agent reaches a chunk with a free slot of its class, under the
 agent's start gate:

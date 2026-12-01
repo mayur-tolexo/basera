@@ -373,6 +373,7 @@ async fn env_build(
             snapshot_secret,
             root_image: Some(ROOT_IMAGE.into()),
             presets: Default::default(),
+            warm_concurrency: 2,
         },
     );
     mgr.run_background();
@@ -1221,6 +1222,7 @@ async fn restart_marks_running_agents_suspended() {
             snapshot_secret: None,
             root_image: None,
             presets: Default::default(),
+            warm_concurrency: 2,
         },
     );
     fresh.recover().await;
@@ -1328,6 +1330,7 @@ async fn restart_marks_frozen_agents_suspended() {
             snapshot_secret: None,
             root_image: None,
             presets: Default::default(),
+            warm_concurrency: 2,
         },
     );
     fresh.recover().await;
@@ -4818,4 +4821,134 @@ async fn reads_say_which_image_a_running_agent_runs_on() {
         after["status"]["image"], "host",
         "no image: the host's directories"
     );
+}
+
+async fn warm_class(e: &Env, name: &str, size: u32) {
+    let (code, body) = put(e, &format!("/apis/basera.dev/v1alpha1/agentclasses/{name}"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": name}, "spec": {"runtimeClass": "fake", "warmPool": size}})).await;
+    assert!(code.is_success(), "{body}");
+}
+
+fn warm_slots(e: &Env) -> Vec<String> {
+    e.fake
+        .created
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|n| n.starts_with("warm-"))
+        .cloned()
+        .collect()
+}
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..300 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn a_warm_pool_hands_new_agents_a_booted_sandbox_and_refills() {
+    let e = env().await;
+    warm_class(&e, "warm", 2).await;
+    until("two slots", || warm_slots(&e).len() == 2).await;
+
+    agent(&e, "a", json!({"class": "warm", "state": "Running"})).await;
+    wait_phase(&e, "a", "Running").await;
+    let uid = uid_of(&e, "a").await;
+    assert!(
+        !e.fake.created.lock().unwrap().contains(&"a".to_string()),
+        "the agent was not booted: it took a slot"
+    );
+    assert!(
+        e.fake.deaths.lock().unwrap().contains_key(&uid),
+        "it runs the slot's sandbox, under its uid"
+    );
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo", "args": ["hi"]})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["stdout"], "hi\n");
+
+    until("the pool refilled", || warm_slots(&e).len() == 3).await;
+}
+
+#[tokio::test]
+async fn agents_that_set_boot_time_settings_boot_their_own_sandbox() {
+    let e = env().await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    agent(
+        &e,
+        "b",
+        json!({"class": "warm", "state": "Running", "resources": {"cpu": "1"}}),
+    )
+    .await;
+    wait_phase(&e, "b", "Running").await;
+    assert!(e.fake.created.lock().unwrap().contains(&"b".to_string()));
+    assert_eq!(warm_slots(&e).len(), 1, "the slot is still there");
+}
+
+#[tokio::test]
+async fn shrinking_a_pool_stops_its_extra_slots() {
+    let e = env().await;
+    warm_class(&e, "warm", 2).await;
+    until("two slots", || warm_slots(&e).len() == 2).await;
+    warm_class(&e, "warm", 0).await;
+    until("both stopped", || e.fake.stopped.lock().unwrap().len() == 2).await;
+}
+
+#[tokio::test]
+async fn a_slot_promised_to_an_agent_deleted_before_it_started_is_stopped() {
+    let e = env().await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    // No state: the agent waits for its first call, holding the slot.
+    agent(&e, "c", json!({"class": "warm"})).await;
+    let uid = uid_of(&e, "c").await;
+    assert!(
+        e.fake.deaths.lock().unwrap().contains_key(&uid),
+        "the agent was given the slot's uid"
+    );
+    let (code, _) = call(&e, "DELETE", &format!("{A}/c"), None).await;
+    assert!(code.is_success());
+    until("its slot stopped", || {
+        e.fake.stopped.lock().unwrap().contains(&uid)
+    })
+    .await;
+    until("the pool refilled", || warm_slots(&e).len() == 2).await;
+}
+
+#[tokio::test]
+async fn an_agent_created_suspended_never_takes_a_slot() {
+    // A fork or restore is created asleep and given its snapshot: it must restore, not claim.
+    let e = env().await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    agent(&e, "s", json!({"class": "warm", "state": "Suspended"})).await;
+    let uid = uid_of(&e, "s").await;
+    assert!(
+        !e.fake.deaths.lock().unwrap().contains_key(&uid),
+        "no slot's uid"
+    );
+    assert_eq!(warm_slots(&e).len(), 1, "the slot is still free");
+}
+
+#[tokio::test]
+async fn suspending_an_agent_before_it_started_frees_its_slot() {
+    let e = env().await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    agent(&e, "p", json!({"class": "warm"})).await;
+    let uid = uid_of(&e, "p").await;
+    assert!(
+        e.fake.deaths.lock().unwrap().contains_key(&uid),
+        "promised a slot"
+    );
+    agent(&e, "p", json!({"class": "warm", "state": "Suspended"})).await;
+    until("its slot stopped", || {
+        e.fake.stopped.lock().unwrap().contains(&uid)
+    })
+    .await;
+    until("the pool refilled", || warm_slots(&e).len() == 2).await;
 }

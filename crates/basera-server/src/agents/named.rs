@@ -342,6 +342,7 @@ impl AgentManager {
                 initial_status: json!({}),
                 expected_rv: None,
                 principal: CONTROLLER,
+                uid: None,
             })?;
             Ok(o)
         })
