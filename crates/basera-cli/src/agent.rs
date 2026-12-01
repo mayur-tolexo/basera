@@ -563,7 +563,8 @@ pub async fn status(client: &Client, agent: &str, output: crate::Output) -> Resu
     row("Message", s(&st["message"]));
     row("State", s(&spec["state"]).or(Some("Running".into())));
     row("Class", s(&spec["class"]));
-    row("Image", s(&spec["image"]));
+    // What it runs on when running (`host` without an image); otherwise what it asks for.
+    row("Image", s(&st["image"]).or_else(|| s(&spec["image"])));
     if let Some(r) = spec["resources"].as_object() {
         let parts: Vec<String> = r
             .iter()

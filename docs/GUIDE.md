@@ -877,10 +877,16 @@ agent eating a node.
 basera status researcher
 # Name:          researcher
 # Phase:         Running
+# Image:         host
 # ...
 # Usage:         cpu 1.5s, memory 48.0 MiB, network in 2.3 MiB out 0.1 MiB
 # Last active:   12s ago
 ```
+
+`Image` (and `status.image` on reads) is what a running agent's root filesystem is:
+`reference@digest` of its image, or `host` when it runs on the host's directories (no `image` on
+the agent or its class). For an agent that isn't running, `basera status` shows the image its spec
+asks for.
 
 ### Over the API
 

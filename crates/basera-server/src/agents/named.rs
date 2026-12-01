@@ -584,6 +584,7 @@ impl AgentManager {
         let status = AgentStatus {
             phase: Phase::Suspended,
             resources: None,
+            image: None,
             worker: None,
             snapshot: kept.then(|| ckpt.to_string_lossy().into_owned()),
             message: Some(message.into()),
@@ -690,6 +691,7 @@ impl AgentManager {
             snapshot: memory.then(|| ckpt.to_string_lossy().into_owned()),
             message: Some(message),
             resources: None,
+            image: None,
         };
         self.journal.status(tenant, name, status, true).await;
         installed?;
@@ -841,6 +843,7 @@ impl AgentManager {
         let status = AgentStatus {
             phase: Phase::Suspended,
             resources: None,
+            image: None,
             worker: None,
             snapshot: memory.then(|| ckpt.to_string_lossy().into_owned()),
             message: Some(format!("forked from {agent}/{snapshot}")),
