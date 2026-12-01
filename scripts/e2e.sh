@@ -282,6 +282,12 @@ YAML
   "$basera" python gva -c 'forked = "changed"' >/dev/null
   check   "rollback with memory"    "files+memory" "$basera" rollback gva warm
   check   "memory rolled back"      "copied with memory" "$basera" python gva -c 'print(forked)'
+  # Forked as it is now, with no named snapshot: memory and running processes come along.
+  check   "fork a running agent"    "forked from gva " "$basera" fork gva gva-now
+  check   "running fork keeps memory" "copied with memory" "$basera" python gva-now -c 'print(forked)'
+  check   "running fork keeps processes" "Directory listing" "$basera" exec gva-now -- python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8000/").read().decode())'
+  refuses "no temporary snapshot left" sh -c "\"$basera\" snapshots ls gva | grep -q fork-gva-now"
+  check   "source runs on"          "copied with memory" "$basera" python gva -c 'print(forked)'
   check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
 
