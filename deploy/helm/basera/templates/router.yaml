@@ -19,6 +19,9 @@ spec:
         checksum/plugins: {{ .Values.cluster.plugins | sha256sum }}
     spec:
       serviceAccountName: {{ include "basera.fullname" . }}-router
+      {{- with include "basera.controlPlacement" . | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
       containers:
         - name: router
           image: {{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}
