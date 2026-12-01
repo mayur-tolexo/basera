@@ -265,7 +265,7 @@ spec:
 | `root` | Commands run as root in the sandbox, on a root filesystem of the agent's own that keeps installs (gVisor; see the guide) |
 | `restartPolicy` | When a sandbox dies: `OnDemand` (default, on the next call), `Always` (at once, with backoff) or `Never` |
 | `wakeOnCall` | In a cluster, whether a call wakes a suspended agent (default `true`) |
-| `placement.selector` | In a cluster, labels a chunk must carry, e.g. `{accel: gpu}` |
+| `placement.selector` | In a cluster, labels a chunk must carry, e.g. `{accel: gpu}`. Chunks on x86 also label themselves `basera.dev/virtualized: "true"` or `"false"`, so `{basera.dev/virtualized: "false"}` keeps agents on bare metal, where gVisor runs several times faster |
 | `resources` | `cpu` (`500m`, `2`) and `memory` (`512Mi`, `2Gi`). These need a delegated cgroup; an agent that asks for limits on a host without one is refused rather than run unlimited. |
 
 An agent's own `spec.policy` replaces the class policy as the agent layer. Neither can widen the

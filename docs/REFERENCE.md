@@ -158,6 +158,7 @@ agent_header = "x-sandbox-id" # the header naming the agent
 pool = "default"
 # endpoint = "10.0.0.5:7878"  # where routers reach this chunk
 # labels = { accel = "gpu" }  # for placement selectors
+                              # chunks add basera.dev/virtualized = "true"/"false" on x86 (yours win)
 # tenant = "org-a"            # a dedicated pool's tenant; others are refused
 # secret_file = "/etc/basera/pool-secret"   # from basera pool-secret
 # capacity_dir = "/etc/basera/capacity"     # downward API: cpu_millicores, memory_bytes
