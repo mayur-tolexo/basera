@@ -11,6 +11,6 @@ pub use driver::{
     InterpreterError, InterpreterOutput, Isolator, NetPolicy, NetPolicyCapabilities, PlatformError,
     PortStream, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits, RuntimeCapabilities,
     SandboxImage, SandboxSpec, SandboxStats, SetupFailure, Signal, SnapshotRef, Snapshotter,
-    WorkerId,
+    TraceEvent, WorkerId,
 };
 pub use probe::{HostReport, Probe, ProbeStatus};

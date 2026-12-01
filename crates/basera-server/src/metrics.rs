@@ -1,6 +1,7 @@
 //! Prometheus metrics. One registry for the daemon; `GET /metrics` serves it in the OpenMetrics
-//! text format. Labels are low-cardinality by design: tools, outcomes, runtimes and phases,
-//! never agent names or tenants (those belong in the journal and in traces).
+//! text format. Labels are low-cardinality by design: tools, outcomes, runtimes and phases.
+//! The one exception is the `basera_agent_*` family: per agent by intent, capped by
+//! `metrics.agent_series_max`, and turned off with `metrics.agent_series = false`.
 
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::metrics::counter::Counter;
@@ -76,6 +77,24 @@ pub struct KindLabel {
     pub kind: String,
 }
 
+/// One agent's series. Opt-out and capped (`metrics.agent_series`), since every agent adds one.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct AgentLabels {
+    pub tenant: String,
+    pub agent: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct AgentNetLabels {
+    pub tenant: String,
+    pub agent: String,
+    /// `rx` or `tx`, from the agent's side.
+    pub direction: String,
+}
+
+pub type FloatCounter = Counter<f64, std::sync::atomic::AtomicU64>;
+pub type FloatGauge = Gauge<f64, std::sync::atomic::AtomicU64>;
+
 type Hist<L> = Family<L, Histogram, fn() -> Histogram>;
 
 fn latency() -> Histogram {
@@ -108,6 +127,11 @@ pub struct Metrics {
     pub snapshot_uploads: Family<OutcomeLabel, Counter>,
     pub janitor_removed: Family<KindLabel, Counter>,
     pub janitor_bytes: Family<KindLabel, Counter>,
+    pub agent_last_activity: Family<AgentLabels, FloatGauge>,
+    pub agent_cpu: Family<AgentLabels, FloatCounter>,
+    pub agent_memory: Family<AgentLabels, Gauge>,
+    pub agent_network: Family<AgentNetLabels, Counter>,
+    pub agent_series_dropped: Counter,
 }
 
 impl Metrics {
@@ -132,6 +156,11 @@ impl Metrics {
             snapshot_uploads: Family::default(),
             janitor_removed: Family::default(),
             janitor_bytes: Family::default(),
+            agent_last_activity: Family::default(),
+            agent_cpu: Family::default(),
+            agent_memory: Family::default(),
+            agent_network: Family::default(),
+            agent_series_dropped: Counter::default(),
             registry: Registry::default(),
         };
         let r = &mut registry;
@@ -220,6 +249,31 @@ impl Metrics {
             "janitor_reclaimed_bytes",
             "Bytes the janitor reclaimed, by kind",
             m.janitor_bytes.clone(),
+        );
+        r.register(
+            "agent_last_activity_timestamp_seconds",
+            "When each agent last did work: a call, a running process or an open session",
+            m.agent_last_activity.clone(),
+        );
+        r.register(
+            "agent_cpu_seconds",
+            "CPU each agent used, across its sandbox's restarts",
+            m.agent_cpu.clone(),
+        );
+        r.register(
+            "agent_memory_bytes",
+            "Each running agent's memory",
+            m.agent_memory.clone(),
+        );
+        r.register(
+            "agent_network_bytes",
+            "Bytes each agent received (rx) and sent (tx) through its egress gateway",
+            m.agent_network.clone(),
+        );
+        r.register(
+            "agent_series_dropped",
+            "Samples not exported because metrics.agent_series_max was reached",
+            m.agent_series_dropped.clone(),
         );
         Self { registry, ..m }
     }

@@ -153,6 +153,7 @@ fn token_row(r: &Row) -> Result<TokenRow, StoreError> {
         created_at: r.try_get("created_at").map_err(db)?,
         expires_at: r.try_get("expires_at").map_err(db)?,
         revoked_at: r.try_get("revoked_at").map_err(db)?,
+        labels: serde_json::from_value(r.try_get("labels").map_err(db)?).unwrap_or_default(),
     })
 }
 
@@ -207,7 +208,7 @@ impl PgStore {
         loop {
             let r = c
                 .batch_execute(
-                    "truncate ports, agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors, pool_scaling;
+                    "truncate ports, agents, chunks, shared_objects, tokens, tenants, outbox, sink_cursors, pool_scaling, journal;
                      delete from pools where id <> 'default';
                      insert into pools (id, tenancy) values ('default', 'shared')
                        on conflict (id) do update set tenancy = 'shared', tenant = null, tiers = '{}'",
@@ -231,6 +232,58 @@ impl PgStore {
     ) -> Result<u64, StoreError> {
         let c = self.client().await?;
         c.execute(sql, params).await.map_err(db)
+    }
+}
+
+impl PgStore {
+    /// The newest id kept in `table`; with none kept, the last one handed out, once every
+    /// transaction that could still commit an earlier one has ended.
+    async fn max_id(&self, table: &str) -> Result<i64, StoreError> {
+        let c = self.client().await?;
+        // With nothing kept, ids already handed out are still never reused. One of them may
+        // belong to a transaction still open: wait for every transaction open now to end.
+        let row = c
+            .query_one(
+                &format!(
+                    "select coalesce(max(id), pg_sequence_last_value('{table}_id_seq'), 0),
+                        count(*) = 0,
+                        array(select pid from pg_stat_activity
+                              where datname = current_database() and pid <> pg_backend_pid()
+                                and backend_xid is not null),
+                        array(select xact_start from pg_stat_activity
+                              where datname = current_database() and pid <> pg_backend_pid()
+                                and backend_xid is not null)
+                 from {table}"
+                ),
+                &[],
+            )
+            .await
+            .map_err(db)?;
+        let id: i64 = row.try_get(0).map_err(db)?;
+        let kept: bool = !row.try_get::<_, bool>(1).map_err(db)?;
+        if kept {
+            return Ok(id);
+        }
+        let pids: Vec<i32> = row.try_get(2).map_err(db)?;
+        let starts: Vec<chrono::DateTime<chrono::Utc>> = row.try_get(3).map_err(db)?;
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(15) {
+            let open: i64 = c
+                .query_one(
+                    "select count(*) from pg_stat_activity a
+                       join unnest($1::int[], $2::timestamptz[]) t(pid, at) on a.pid = t.pid
+                      where a.xact_start = t.at",
+                    &[&pids, &starts],
+                )
+                .await
+                .map_err(db)?
+                .get(0);
+            if open == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(id)
     }
 }
 
@@ -785,12 +838,13 @@ impl ClusterStore for PgStore {
     async fn put_token(&self, t: &TokenRow) -> Result<(), StoreError> {
         let c = self.client().await?;
         c.execute(
-            "insert into tokens (id, name, tenant, platform_admin, secret_sha256, created_at, expires_at, revoked_at)
-             values ($1, $2, $3, $4, $5, $6, $7, $8)
+            "insert into tokens (id, name, tenant, platform_admin, secret_sha256, created_at, expires_at, revoked_at, labels)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              on conflict (id) do update set name = excluded.name, tenant = excluded.tenant,
                platform_admin = excluded.platform_admin, secret_sha256 = excluded.secret_sha256,
-               expires_at = excluded.expires_at, revoked_at = excluded.revoked_at",
-            &[&t.id, &t.name, &t.tenant, &t.platform_admin, &t.secret_sha256, &t.created_at, &t.expires_at, &t.revoked_at],
+               expires_at = excluded.expires_at, revoked_at = excluded.revoked_at,
+               labels = excluded.labels",
+            &[&t.id, &t.name, &t.tenant, &t.platform_admin, &t.secret_sha256, &t.created_at, &t.expires_at, &t.revoked_at, &serde_json::json!(t.labels)],
         )
         .await
         .map_err(db)?;
@@ -1223,49 +1277,7 @@ impl ClusterStore for PgStore {
     }
 
     async fn max_event_id(&self) -> Result<i64, StoreError> {
-        let c = self.client().await?;
-        // With nothing kept, ids already handed out are still never reused. One of them may
-        // belong to a transaction still open: wait for every transaction open now to end.
-        let row = c
-            .query_one(
-                "select coalesce(max(id), pg_sequence_last_value('outbox_id_seq'), 0),
-                        count(*) = 0,
-                        array(select pid from pg_stat_activity
-                              where datname = current_database() and pid <> pg_backend_pid()
-                                and backend_xid is not null),
-                        array(select xact_start from pg_stat_activity
-                              where datname = current_database() and pid <> pg_backend_pid()
-                                and backend_xid is not null)
-                 from outbox",
-                &[],
-            )
-            .await
-            .map_err(db)?;
-        let id: i64 = row.try_get(0).map_err(db)?;
-        let kept: bool = !row.try_get::<_, bool>(1).map_err(db)?;
-        if kept {
-            return Ok(id);
-        }
-        let pids: Vec<i32> = row.try_get(2).map_err(db)?;
-        let starts: Vec<chrono::DateTime<chrono::Utc>> = row.try_get(3).map_err(db)?;
-        let started = std::time::Instant::now();
-        while started.elapsed() < Duration::from_secs(15) {
-            let open: i64 = c
-                .query_one(
-                    "select count(*) from pg_stat_activity a
-                       join unnest($1::int[], $2::timestamptz[]) t(pid, at) on a.pid = t.pid
-                      where a.xact_start = t.at",
-                    &[&pids, &starts],
-                )
-                .await
-                .map_err(db)?
-                .get(0);
-            if open == 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        Ok(id)
+        self.max_id("outbox").await
     }
 
     async fn oldest_event_id(&self) -> Result<Option<i64>, StoreError> {
@@ -1310,6 +1322,132 @@ impl ClusterStore for PgStore {
         // An event a sink hasn't had yet stays, however old.
         c.execute(
             "delete from outbox where at < now() - make_interval(secs => $1)
+               and id <= coalesce((select min(coalesce(c.last_id, 0)) from unnest($2::text[]) s(name)
+                                   left join sink_cursors c on c.sink = s.name), 9223372036854775807)",
+            &[&older_than.as_secs_f64(), &sinks],
+        )
+        .await
+        .map_err(db)
+    }
+
+    async fn insert_journal(
+        &self,
+        entries: &[JournalEntry],
+        pool: &str,
+    ) -> Result<u64, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let st = tx
+            .prepare_cached(
+                "insert into journal (tenant, agent, uid, seq, entry_at, type, principal, detail, pool_id, cluster_uid)
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict (uid, seq) do nothing",
+            )
+            .await
+            .map_err(db)?;
+        let mut added = 0;
+        for e in entries {
+            added += tx
+                .execute(
+                    &st,
+                    &[
+                        &e.tenant,
+                        &e.agent,
+                        &e.uid,
+                        &e.seq,
+                        &e.at,
+                        &e.kind,
+                        &e.principal,
+                        &e.detail,
+                        &pool,
+                        &e.cluster_uid,
+                    ],
+                )
+                .await
+                .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        Ok(added)
+    }
+
+    async fn journal_after(
+        &self,
+        after: i64,
+        tenant: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<JournalEntry>, StoreError> {
+        let c = self.client().await?;
+        let st = c
+            .prepare_cached(
+                "select * from journal where id > $1 and ($2::text is null or tenant = $2)
+                 order by id limit $3",
+            )
+            .await
+            .map_err(db)?;
+        c.query(&st, &[&after, &tenant, &limit])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| {
+                Ok(JournalEntry {
+                    tenant: r.try_get("tenant").map_err(db)?,
+                    agent: r.try_get("agent").map_err(db)?,
+                    uid: r.try_get("uid").map_err(db)?,
+                    seq: r.try_get("seq").map_err(db)?,
+                    at: r.try_get("entry_at").map_err(db)?,
+                    kind: r.try_get("type").map_err(db)?,
+                    principal: r.try_get("principal").map_err(db)?,
+                    detail: r.try_get("detail").map_err(db)?,
+                    cursor: r.try_get("id").map_err(db)?,
+                    cluster_uid: r.try_get("cluster_uid").map_err(db)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn journal_ids_after(&self, after: i64, limit: i64) -> Result<EventIds, StoreError> {
+        let c = self.client().await?;
+        let st = c
+            .prepare_cached("select id, at from journal where id > $1 order by id limit $2")
+            .await
+            .map_err(db)?;
+        let ids = c
+            .query(&st, &[&after, &limit])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let now = c
+            .query_one("select clock_timestamp()", &[])
+            .await
+            .map_err(db)?
+            .try_get(0)
+            .map_err(db)?;
+        Ok((ids, now))
+    }
+
+    async fn max_journal_id(&self) -> Result<i64, StoreError> {
+        self.max_id("journal").await
+    }
+
+    async fn oldest_journal_id(&self) -> Result<Option<i64>, StoreError> {
+        let c = self.client().await?;
+        c.query_one("select min(id) from journal", &[])
+            .await
+            .map_err(db)?
+            .try_get(0)
+            .map_err(db)
+    }
+
+    async fn prune_journal(
+        &self,
+        older_than: Duration,
+        sinks: &[String],
+    ) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        // An entry a sink hasn't had yet stays, however old.
+        c.execute(
+            "delete from journal where at < now() - make_interval(secs => $1)
                and id <= coalesce((select min(coalesce(c.last_id, 0)) from unnest($2::text[]) s(name)
                                    left join sink_cursors c on c.sink = s.name), 9223372036854775807)",
             &[&older_than.as_secs_f64(), &sinks],

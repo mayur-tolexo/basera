@@ -4,6 +4,7 @@
 //! pluggable runs on a tool call except the authenticator, which answers from cache.
 
 use basera_cluster::Need;
+use basera_core::audit::Principal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -325,6 +326,23 @@ pub struct OidcConfig {
     /// A platform admin carries `admin_value` in `admin_claim` (a string or a list).
     pub admin_claim: Option<String>,
     pub admin_value: Option<String>,
+    /// Claims copied into the principal's `extra`, so audit events carry them.
+    pub audit_claims: Vec<String>,
+}
+
+/// A claim as an audit detail: strings as they are, lists of strings joined with commas,
+/// numbers and booleans as text; anything else is left out.
+fn claim_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(_) | Value::Bool(_) => Some(v.to_string()),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .map(|v| v.join(",")),
+        _ => None,
+    }
 }
 
 type Keys = HashMap<String, (jsonwebtoken::DecodingKey, jsonwebtoken::Algorithm)>;
@@ -515,7 +533,14 @@ impl Authenticator for OidcAuth {
             .map(|s| Duration::from_secs(s.max(0) as u64));
         Ok(Some(Authenticated {
             principal: crate::state::Principal {
-                name: format!("oidc:{}", c["sub"].as_str().unwrap_or("unknown")),
+                name: Principal::named(&format!("oidc:{}", c["sub"].as_str().unwrap_or("unknown")))
+                    .with_extra(
+                        self.cfg
+                            .audit_claims
+                            .iter()
+                            .filter_map(|k| claim_text(&c[k]).map(|v| (k, v))),
+                    )
+                    .encode(),
                 tenant,
                 platform_admin: admin,
             },
@@ -525,7 +550,8 @@ impl Authenticator for OidcAuth {
 }
 
 /// A verify webhook: POST `{apiVersion, kind: "TokenReview", request: {token}}`, answered with
-/// `{apiVersion, kind, response: {authenticated, tenant, name, platformAdmin}}`. Fail closed
+/// `{apiVersion, kind, response: {authenticated, tenant, name, platformAdmin, extra?}}`, where
+/// `extra` (string to string) reaches the principal's audit details. Fail closed
 /// answers 503; fail open passes the token on (and, if nothing else knows it, 401).
 #[derive(Debug)]
 pub struct WebhookAuth {
@@ -590,7 +616,18 @@ impl Authenticator for WebhookAuth {
             .ok_or_else(|| AuthFailure::Invalid("the verify webhook named no tenant".into()))?;
         Ok(Some(Authenticated {
             principal: crate::state::Principal {
-                name: format!("hook:{}", r["name"].as_str().unwrap_or("unknown")),
+                name: Principal::named(&format!(
+                    "hook:{}",
+                    r["name"].as_str().unwrap_or("unknown")
+                ))
+                .with_extra(
+                    r["extra"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(k, v)| v.as_str().map(|v| (k, v))),
+                )
+                .encode(),
                 tenant: tenant.to_owned(),
                 platform_admin: r["platformAdmin"] == true,
             },
@@ -656,6 +693,8 @@ struct OidcFile {
     tenant_claim: String,
     admin_claim: Option<String>,
     admin_value: Option<String>,
+    #[serde(default)]
+    audit_claims: Vec<String>,
 }
 
 fn default_tenant_claim() -> String {
@@ -717,6 +756,7 @@ impl Plugins {
                 tenant_claim: o.tenant_claim,
                 admin_claim: o.admin_claim,
                 admin_value: o.admin_value,
+                audit_claims: o.audit_claims,
             })?));
         }
         for w in f.auth.webhook {

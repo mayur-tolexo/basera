@@ -89,6 +89,24 @@ fn claims(over: Value) -> Value {
     c
 }
 
+/// Who the chunk was told made a tool call on agent `a` with `token`.
+async fn principal_seen(h: &common::Harness, token: &str) -> basera_core::audit::Principal {
+    let r = h
+        .http
+        .post(format!(
+            "{}/apis/basera.dev/v1alpha1/agents/a/tools/exec",
+            h.base
+        ))
+        .bearer_auth(token)
+        .json(&json!({"program": "true"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    basera_core::audit::Principal::decode(v["principal"].as_str().unwrap())
+}
+
 async fn list_as(h: &common::Harness, token: &str) -> reqwest::StatusCode {
     h.http
         .get(format!("{}/apis/basera.dev/v1alpha1/agents", h.base))
@@ -116,6 +134,7 @@ async fn oidc_tokens_are_verified_against_the_jwks() {
                 tenant_claim: "tenant".into(),
                 admin_claim: Some("groups".into()),
                 admin_value: Some("platform".into()),
+                audit_claims: vec!["email".into(), "groups".into(), "missing".into()],
             })
             .unwrap(),
         ));
@@ -137,6 +156,17 @@ async fn oidc_tokens_are_verified_against_the_jwks() {
         .unwrap();
     assert_eq!(r.status(), 201);
     assert_eq!(h.store_agents("acme").await, 1);
+    // The claims named in audit_claims reach the chunk with the caller, for its audit trail.
+    let with_claims = token(
+        KEY,
+        "k1",
+        claims(json!({"email": "alice@example.com", "groups": ["dev", "ops"]})),
+    );
+    let p = principal_seen(&h, &with_claims).await;
+    assert_eq!(p.kind, "oidc");
+    assert_eq!(p.extra["email"], "alice@example.com");
+    assert_eq!(p.extra["groups"], "dev,ops");
+    assert!(!p.extra.contains_key("missing"));
     for (why, bad) in [
         (
             "issuer",
@@ -226,7 +256,8 @@ async fn verifier(delay: Duration) -> String {
             let t = v["request"]["token"].as_str().unwrap_or("").to_owned();
             let resp = match t.strip_prefix("good-") {
                 Some(tenant) => {
-                    json!({"authenticated": true, "tenant": tenant, "name": "hook-user"})
+                    json!({"authenticated": true, "tenant": tenant, "name": "hook-user",
+                           "extra": {"team": "red", "ignored": 7}})
                 }
                 None => json!({"authenticated": false}),
             };
@@ -263,6 +294,20 @@ async fn a_verify_webhook_names_the_caller() {
     };
     assert_eq!(list_as(&h, "good-globex").await, 200);
     assert_eq!(list_as(&h, "bad").await, 401);
+    // What the webhook adds in `extra` reaches the chunk with the caller.
+    let r = h
+        .http
+        .put(h.url("a"))
+        .bearer_auth("good-globex")
+        .json(&json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "spec": {"state": "Running"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let p = principal_seen(&h, "good-globex").await;
+    assert_eq!((p.id.as_str(), p.kind.as_str()), ("hook:hook-user", "hook"));
+    assert_eq!(p.extra.get("team").map(String::as_str), Some("red"));
+    assert!(!p.extra.contains_key("ignored"), "only strings");
 }
 
 #[tokio::test]
@@ -307,6 +352,7 @@ async fn two_issuers_and_a_webhook_share_the_chain() {
                 tenant_claim: "tenant".into(),
                 admin_claim: None,
                 admin_value: None,
+                audit_claims: vec![],
             })
             .unwrap(),
         )
@@ -397,4 +443,44 @@ async fn a_token_refused_later_is_not_revived_by_an_outage() {
         503,
         "an outage doesn't bring it back"
     );
+}
+
+#[tokio::test]
+async fn a_tokens_labels_reach_its_callers_audit_details() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    let made: Value = h
+        .http
+        .post(format!("{}/tokens", h.base))
+        .bearer_auth(&h.tokens["admin"])
+        .json(&json!({"name": "ci", "tenant": "acme", "labels": {"team": "red"}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = made["token"].as_str().unwrap_or_else(|| panic!("{made}"));
+    assert_eq!(made["labels"]["team"], "red");
+    assert_eq!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        201
+    );
+    let p = principal_seen(&h, token).await;
+    assert_eq!((p.id.as_str(), p.kind.as_str()), ("token:ci", "token"));
+    assert_eq!(p.extra["team"], "red");
+    let too_many: serde_json::Map<String, Value> =
+        (0..17).map(|i| (format!("k{i}"), json!("v"))).collect();
+    let r = h
+        .http
+        .post(format!("{}/tokens", h.base))
+        .bearer_auth(&h.tokens["admin"])
+        .json(&json!({"name": "ci2", "tenant": "acme", "labels": too_many}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
 }

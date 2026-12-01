@@ -106,6 +106,7 @@ runsc = "/usr/local/bin/runsc"
 cgroups = true              # each sandbox gets its own cgroup: resources are enforced
 # platform = "kvm"          # where /dev/kvm is available; systrap otherwise
 # ignore_cgroups = true     # only where runsc can't manage cgroups at all
+# trace = true              # journal programs run, exits and connects, as gVisor sees them
 ```
 
 Without `cgroups = true`, agents' `resources` are not enforced on the gVisor tier: Basera logs a
@@ -444,12 +445,19 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
 
 - **Lifecycle events** (`cluster.events.webhooks`). Every lifecycle change (created, starting,
   running, paused, suspended, failed, moved, deleted) is written in the same transaction as the
-  change, then POSTed as `{"events": [...]}` to each webhook in order, at least once; drop
-  duplicates by event `id`. With `cluster.events.secretName` each body carries
-  `X-Basera-Signature: sha256=<hmac>`. A webhook that is down delays only itself: its cursor
-  stays until it accepts. Tenants read their own as `GET /cluster/v1/events?after=<id>`
-  (`&watch=true` streams NDJSON); `410 resync` means events after that id are no longer kept
-  (7 days).
+  change, then POSTed to each webhook as a batch of CloudEvents
+  (`application/cloudevents-batch+json`) in order, at least once; drop duplicates by event `id`.
+  With `cluster.events.secretName` each request is signed the Standard Webhooks way
+  (`webhook-id`, `webhook-timestamp`, `webhook-signature`). A webhook that is down delays only
+  itself: its cursor stays until it accepts. Tenants read their own as
+  `GET /cluster/v1/events?after=<id>` (`&watch=true` streams NDJSON); `410 resync` means events
+  after that id are no longer kept (7 days).
+- **Audit trail** (`cluster.audit`). Chunks ship every agent's journal to the routers, which keep
+  it in Postgres: `GET /cluster/v1/audit?after=<cursor>` reads it as CloudEvents (NDJSON with
+  `&watch=true`), and with `cluster.events.audit` it also goes to the event webhooks, signed the
+  same way; drop duplicates by event `id`. An entry a router has acknowledged survives its chunk.
+  Kept as long as lifecycle events. `cluster.clusterName` names the cluster in each event's
+  `source`. See [Send the audit trail to your system](GUIDE.md#send-the-audit-trail-to-your-system).
 - **Route feed.** `GET /cluster/v1/routes[?since=<version>]` (platform admin) streams where
   running agents are: a `sync` line, then `upsert` and `delete` lines. Each route carries the
   headers its chunk expects, so an edge (an Envoy filter, a custom proxy) can send calls for

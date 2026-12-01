@@ -70,8 +70,15 @@ cluster:
   # cursors, so keep them stable.
   events:
     webhooks: []          # - {name: audit, url: https://audit.example.com/basera}
-    # A Secret with key "secret" that signs every body (X-Basera-Signature: sha256=<hmac>).
+    # A Secret with key "secret" that signs every body the Standard Webhooks way (webhook-id,
+    # webhook-timestamp, webhook-signature). "whsec_<base64>" is decoded; anything else is used as is.
     secretName: ""
+    audit: false          # also send the audit trail to the webhooks, as CloudEvents (turns on cluster.audit)
+
+  # Keep every agent's audit trail in Postgres, readable at /cluster/v1/audit.
+  audit: false
+  # Names the cluster in events' source: basera://<clusterName>/<tenant>/<agent>.
+  clusterName: basera
 
   # Plugins, as the router's plugins file (TOML): placement strategy, OIDC/JWT and verify-webhook
   # authenticators, admission webhooks. Every hook names its timeout, fail_mode and cache_ttl.

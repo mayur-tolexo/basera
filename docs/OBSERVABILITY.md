@@ -27,8 +27,8 @@ and Jaeger receiving traces.
 ## Metrics
 
 All names start with `basera_`. Labels are low-cardinality on purpose: tools, outcomes, runtimes,
-phases and layers. Agent names and tenants never become label values; they're in traces and the
-journal.
+phases and layers. Agent names and tenants never become label values, except in the per-agent
+family below, which is capped; otherwise they're in traces and the journal.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -50,6 +50,35 @@ journal.
 | `snapshot_uploads_total` | counter | `outcome` | A single daemon's snapshot uploads after a suspend: `saved`, `failed`, or `skipped` (a newer suspend, a deleted agent, or one that started while being packed) |
 | `janitor_removed_total` | counter | `kind` | What the janitor removed: `orphan`, `checkpoint`, `image` or `snapshot` |
 | `janitor_reclaimed_bytes_total` | counter | `kind` | Bytes those removals freed (not counted for store snapshots) |
+
+### Per-agent activity and usage
+
+A platform that pauses idle agents or bills by use reads these. They are labelled `tenant` and
+`agent`, so every agent adds a series: they are on by default, capped at
+`[metrics] agent_series_max` agents (1000; agents past the cap still answer `/stats` and count in
+`agent_series_dropped_total`), and `agent_series = false` turns the family off where agent names
+must not reach a scraper. At 1000 agents that is 5,000 series per daemon. On the token-checked
+API a tenant's `/metrics` keeps only its own agents' series; the `[metrics] listen` scraper port
+has no tokens, so bind it where only the scraper reaches it.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `agent_last_activity_timestamp_seconds` | gauge | `tenant`, `agent` | Last tool or API call, running supervised process, or open session (stream, terminal) |
+| `agent_cpu_seconds_total` | counter | `tenant`, `agent` | CPU used, across the sandbox's restarts on this node |
+| `agent_memory_bytes` | gauge | `tenant`, `agent` | Memory of a running sandbox |
+| `agent_network_bytes_total` | counter | `tenant`, `agent`, `direction` | Bytes through the agent's egress gateway: `rx` received, `tx` sent |
+| `agent_series_dropped_total` | counter | | Samples not exported because the cap was reached |
+
+Running agents are sampled every `[metrics] sample_interval` (10 s; at most 15 s): Light and
+gVisor with a cgroup read it, gVisor without one asks `runsc events --stats`, and network bytes
+come from the egress gateway's counters. While an agent is suspended its memory, CPU and network
+series stop; `last_activity` stays. Code serving an agent outside a tool call marks it active
+with `AgentManager::touch`.
+
+The same numbers for one agent, read on the spot: `basera status AGENT`, `GET
+.../agents/AGENT/stats`, or the gateway's `GET /v1/stats`. [See what an agent is
+using](GUIDE.md#see-what-an-agent-is-using) has the fields and PromQL for idle agents, per-tenant
+CPU and egress.
 
 ### Cluster routers
 
@@ -151,3 +180,20 @@ basera events my-agent              # tool calls, results, denials, egress decis
                                     # and sandbox_exited with its reason (OOMKilled, exited)
 basera events my-agent -f           # follow live
 ```
+
+### The audit trail
+
+The journal is also the audit trail other systems read: every entry as a CloudEvent 1.0
+(`id` = `uid:seq`, `type` = `dev.basera.agent.<kind>`, `data.principal` = who acted, with the
+details their sign-in carried). Read it at `GET /audit` on a daemon or `GET /cluster/v1/audit` on
+routers, or have it sent to a signed webhook, a JSON-lines file or stdout (`[audit] sinks`; on
+routers `--event-webhook-audit`). [Send the audit trail to your
+system](GUIDE.md#send-the-audit-trail-to-your-system) has the setup, the signature check and the
+pull API; [Add your own identity details to audit](GUIDE.md#add-your-own-identity-details-to-audit)
+shows how OIDC claims, verify webhooks and token labels reach it.
+
+### Process trace
+
+With `[light] trace = true`, the journal records the commands Basera starts in a Light agent and
+their exits (`trace_exec`, `trace_exit`). See [Trace the commands an agent
+runs](GUIDE.md#trace-the-commands-an-agent-runs). A gVisor trace is next.

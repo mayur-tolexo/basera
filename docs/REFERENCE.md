@@ -63,7 +63,7 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 | Command | Does |
 |---|---|
 | `basera mcp [--agent NAME]` | Serve an agent's tools over MCP on stdio |
-| `basera token create NAME --tenant T [--admin] [--ttl 30d]` | Issue an API token (`list`, `revoke ID`) |
+| `basera token create NAME --tenant T [--admin] [--ttl 30d] [--label K=V]...` | Issue an API token (`list`, `revoke ID`); labels go into its callers' audit events |
 | `basera snapshots restore [--all \| AGENT...] [--dry-run]` | Recreate agents from `[snapshots]` after losing `basera.db`, as Suspended; never overwrites (admins) |
 | `basera metrics [FILTER]` | The daemon's Prometheus metrics |
 | `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, throughput and density |
@@ -90,6 +90,7 @@ cgroups = true                # use a delegated cgroup v2 subtree for per-agent 
 allow_without_cgroup = false  # run agents without limits when no cgroup is delegated
 # exec_path = "/usr/libexec/basera-exec"   # defaults to the one next to baserad
 allow_root = false            # let a root daemon run Light agents (as the host's root)
+trace = false                 # journal each command pid 1 starts and its exit (trace_exec/exit)
 
 [api]
 # listen = "0.0.0.0:7878"     # network API, bearer tokens required
@@ -100,6 +101,9 @@ allow_root = false            # let a root daemon run Light agents (as the host'
 
 [metrics]
 # listen = "0.0.0.0:9464"     # also serve /metrics over TCP for Prometheus
+agent_series = true           # basera_agent_* series labelled tenant and agent
+agent_series_max = 1000       # agents that get series; the rest still answer /stats
+sample_interval = "10s"       # how often running agents' usage is read; at most 15s
 
 [tracing]
 # otlp_endpoint = "http://otel-collector:4318"   # OpenTelemetry traces over OTLP/HTTP
@@ -115,6 +119,16 @@ runsc = "runsc"               # looked up on PATH
 cgroups = false               # true: each sandbox gets its own cgroup, so resources are enforced
 # platform = "kvm"            # runsc --platform; systrap when unset
 # ignore_cgroups = true       # only where runsc can't manage cgroups at all
+trace = false                 # gVisor reports programs run, exits and connects to the journal
+
+[audit]                       # the audit trail; the journal always keeps it, GET /audit reads it
+# name = "node-1"             # source: basera://<name>/<tenant>/<agent>; the host name when unset
+batch = 500                   # events per delivery (a chunk ships at most 1000 to its router)
+# [[audit.sinks]]             # zero or more; each delivers at least once, in order
+# kind = "webhook"            # or "file" (path = "...") or "stdout"
+# url = "https://audit.example.com/basera"
+# secret_file = "/etc/basera/audit.secret"   # Standard Webhooks signature
+# name = "siem"               # keeps its place across restarts; defaults to the kind
 
 [images]                      # spec.image (gVisor tier)
 registries = ["docker.io", "ghcr.io", "quay.io", "registry.k8s.io", "public.ecr.aws", "mcr.microsoft.com", "gcr.io"]
@@ -165,3 +179,51 @@ dry_run = false               # log what would go, remove nothing
 Each call waits for two fsyncs, about 10 ms on a drive without power-loss protection. With
 `interval`, the journal is written in the background every `journal_interval`. Calls don't wait,
 and a crash loses at most that window. A clean stop flushes everything.
+
+**Usage and activity.** `GET .../agents/AGENT/stats` (and a gateway's `GET /v1/stats`) answers
+`{last_activity, cpu_seconds, memory_bytes, net_rx, net_tx, sampled_at, running}`, `404` for an
+unknown agent; it never starts one. The metrics are in [OBSERVABILITY.md](OBSERVABILITY.md).
+
+## Audit trail
+
+Every journal entry, read or delivered as a CloudEvent 1.0 in structured JSON mode.
+
+| Field | Value |
+|---|---|
+| `specversion` | `"1.0"` |
+| `id` | `<uid>:<seq>`, the same on every delivery |
+| `source` | `basera://<name>/<tenant>/<agent>`: `[audit] name` on a daemon, `--cluster-name` on routers |
+| `type` | `dev.basera.agent.<kind>`; a status change is `phase_changed` |
+| `subject` | The agent's name |
+| `time` | When the entry was written (RFC 3339, microseconds, UTC) |
+| `datacontenttype` | `"application/json"` |
+| `cursor` | Its place in the journal it was read from: pass it as `after` |
+| `data.agent`, `data.tenant` | The agent |
+| `data.uid`, `data.seq` | The agent's uid where the entry was written, and the entry's gapless number for that uid |
+| `data.cluster_uid` | In a cluster, the agent's uid across moves |
+| `data.principal` | `{id, kind, extra}`: who acted. `kind` is `token`, `oidc`, `hook`, `local`, `system`, or what a trusted caller named |
+| `data.detail` | The entry's own fields |
+
+`principal.extra` holds at most 16 entries, keys up to 64 characters and values up to 256.
+
+Lifecycle events on routers' webhooks use the same envelope: `id` is the event id, `type` is
+`dev.basera.agent.<created|starting|running|paused|suspended|failed|moved|deleted|ports>`, and
+`data` is `{id, at, tenant, name, uid, epoch, kind, phase, chunk, pool, reason}`.
+
+| Endpoint | Answers |
+|---|---|
+| `GET /audit?after=N[&tenant=T][&limit=L]` (daemon) | `{"events": [...], "cursor": N}`, up to 1000 |
+| `GET /audit?after=N&watch=true` | NDJSON, one event per line, `{"type": "keepalive", "cursor": N}` every 15 s |
+| `GET /cluster/v1/audit?after=N[&watch=true][&tenant=T]` (routers, with `--audit`) | The same; `404 audit_off` without `--audit`, `410 resync` past retention |
+| `403 forbidden` | A tenant naming another tenant |
+
+**Webhook deliveries.** `POST` with `content-type: application/cloudevents-batch+json`, a JSON
+array of events. Any 2xx is delivered; anything else is retried with backoff. Headers, per
+[Standard Webhooks](https://www.standardwebhooks.com): `webhook-id` (the batch's id),
+`webhook-timestamp` (Unix seconds), and with a secret `webhook-signature: v1,<base64 HMAC-SHA256
+of "id.timestamp.body">`. The key is the secret file's content, base64-decoded when written
+`whsec_<base64>`. Scale requests are signed the same way.
+
+**`X-Basera-Principal`.** A name (`user:alice`, 1 to 256 printable characters) or JSON
+`{"id", "kind"?, "extra"?}` within the limits above. Accepted from platform admins and gateway
+callers; anyone else gets `403 principal_not_allowed`, a header past the limits `400`.

@@ -4,10 +4,7 @@ Signatures follow the Standard Webhooks spec (https://www.standardwebhooks.com):
 `webhook-id`, `webhook-timestamp` (Unix seconds) and `webhook-signature`, a space-separated list
 of `v1,<base64 HMAC-SHA256 of "id.timestamp.body">`. A secret written `whsec_<base64>` is decoded
 as the spec says; any other secret is used as its raw bytes, the way Basera's secret files hold it.
-
-Today's routers sign with `X-Basera-Signature: sha256=<hex HMAC-SHA256 of the body>` instead,
-which carries no timestamp and so no protection against a replayed request; `verify` accepts
-both, so the examples work before and after routers move to Standard Webhooks.
+Basera signs every webhook it sends this way: lifecycle events, the audit trail, scale requests.
 """
 
 import base64
@@ -51,24 +48,18 @@ def verify(secret, headers, body, now=None):
     `headers` is any mapping with case-insensitive `get`, such as `http.server`'s.
     """
     sig = headers.get("webhook-signature")
-    if sig is not None:
-        msg_id, ts = headers.get("webhook-id"), headers.get("webhook-timestamp")
-        if not msg_id or not ts or not (ts.isascii() and ts.isdigit()):
-            raise InvalidSignature("webhook-id or webhook-timestamp missing")
-        if abs((time.time() if now is None else now) - int(ts)) > TOLERANCE_SECONDS:
-            raise InvalidSignature("webhook-timestamp is too old or in the future")
-        want = sign(secret, msg_id, ts, body).encode()
-        # Several signatures are allowed so a sender can rotate its secret.
-        if any(hmac.compare_digest(want, s.encode("latin-1")) for s in sig.split()):
-            return
-        raise InvalidSignature("no signature matches")
-    legacy = headers.get("x-basera-signature")
-    if legacy is not None:
-        want = ("sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()).encode()
-        if hmac.compare_digest(want, legacy.encode("latin-1")):
-            return
-        raise InvalidSignature("x-basera-signature does not match")
-    raise InvalidSignature("the request is not signed")
+    if sig is None:
+        raise InvalidSignature("the request is not signed")
+    msg_id, ts = headers.get("webhook-id"), headers.get("webhook-timestamp")
+    if not msg_id or not ts or not (ts.isascii() and ts.isdigit()):
+        raise InvalidSignature("webhook-id or webhook-timestamp missing")
+    if abs((time.time() if now is None else now) - int(ts)) > TOLERANCE_SECONDS:
+        raise InvalidSignature("webhook-timestamp is too old or in the future")
+    want = sign(secret, msg_id, ts, body).encode()
+    # Several signatures are allowed so a sender can rotate its secret.
+    if any(hmac.compare_digest(want, s.encode("latin-1")) for s in sig.split()):
+        return
+    raise InvalidSignature("no signature matches")
 
 
 def json_server(handle, port, host="127.0.0.1"):

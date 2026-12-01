@@ -217,28 +217,20 @@ impl Router {
                 let body = json!({"apiVersion": crate::plugins::PROTOCOL, "kind": "ScaleRequest",
                     "pool": s.pool, "replicas": plan.replicas, "add": add, "remove": plan.remove});
                 let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-                let mut req = self
-                    .http()
-                    .post(url)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .timeout(Duration::from_secs(10));
                 // Signed like event webhooks: a scale request names chunks to delete.
-                if let Some(secret) = &self.config().scale_secret {
-                    req = req.header(
-                        "x-basera-signature",
-                        crate::events::signature(secret, &bytes),
-                    );
-                }
-                let resp = req
-                    .body(bytes)
-                    .send()
+                let id = format!("scale-{}", uuid::Uuid::now_v7());
+                let send = crate::events::post_signed(
+                    self.http(),
+                    url,
+                    self.config().scale_secret.as_deref(),
+                    &id,
+                    "application/json",
+                    bytes,
+                );
+                tokio::time::timeout(Duration::from_secs(10), send)
                     .await
-                    .map_err(|e| e.without_url().to_string())?;
-                if resp.status().is_success() {
-                    Ok(())
-                } else {
-                    Err(format!("scale webhook: {}", resp.status()))
-                }
+                    .map_err(|_| "scale webhook: timed out".to_owned())?
+                    .map_err(|e| format!("scale webhook: {e}"))
             }
         }
     }

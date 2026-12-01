@@ -1,5 +1,5 @@
-"""Webhooks for the cluster e2e: events are appended, with their signature, as lines; /admit
-answers admission reviews."""
+"""Webhooks for the cluster e2e: each delivery (a CloudEvents batch) is appended as a line with its
+Standard Webhooks headers; /admit answers admission reviews."""
 import http.server
 import json
 import sys
@@ -24,7 +24,9 @@ class Hook(http.server.BaseHTTPRequestHandler):
             self.wfile.write(out_body)
             return
         with open(out, "a") as f:
-            f.write(json.dumps({"sig": self.headers.get("x-basera-signature"),
+            f.write(json.dumps({"id": self.headers.get("webhook-id"),
+                                "ts": self.headers.get("webhook-timestamp"),
+                                "sig": self.headers.get("webhook-signature"),
                                 "body": body.decode()}) + "\n")
         self.send_response(200)
         self.end_headers()

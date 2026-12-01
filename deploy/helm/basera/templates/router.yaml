@@ -46,6 +46,13 @@ spec:
             {{- if .Values.cluster.events.secretName }}
             - --event-webhook-secret-file=/etc/basera/events/secret
             {{- end }}
+            {{- if .Values.cluster.audit }}
+            - --audit
+            {{- end }}
+            {{- if .Values.cluster.events.audit }}
+            - --event-webhook-audit
+            {{- end }}
+            - --cluster-name={{ .Values.cluster.clusterName }}
             {{- if .Values.gateway.enabled }}
             - --gateway-listen=0.0.0.0:{{ .Values.gateway.port }}
             - --gateway-tenant={{ .Values.gateway.tenant }}

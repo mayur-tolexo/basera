@@ -16,6 +16,7 @@ uses only standard libraries. The Python and Node clients also reach a remote Ba
 | [admission-webhook/](admission-webhook) | An admission webhook: holds each tenant to a per-agent size and a list of classes |
 | [scale-webhook/](scale-webhook) | A scale webhook: verifies a `ScaleRequest` and runs your command to add or remove chunks |
 | [event-receiver/](event-receiver) | A lifecycle event receiver: verifies, drops duplicates, prints and stores each event |
+| [audit-receiver/](audit-receiver) | An audit trail receiver: verifies, drops duplicates, adds your own fields, stores and forwards |
 | [custom-runtime/](custom-runtime) | A skeleton sandbox driver (the `Isolator` trait), built and tested with the workspace |
 
 ```sh

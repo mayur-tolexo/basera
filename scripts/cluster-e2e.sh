@@ -126,18 +126,33 @@ direct() { # secret tenant
 "${compose[@]}" exec -T org-b-1 sh -c 'env; ls /etc/basera' | grep -qiE 'postgres|s3-credentials|router-key' \
   && fail "a chunk can see cluster credentials"
 
-echo "== lifecycle events reach the webhook, signed and in order"
+echo "== lifecycle events reach the webhook as CloudEvents, signed and in order"
+# Each line is one delivery: a batch of CloudEvents; lifecycle batches have ids "events-...".
+lifecycle='[.[] | select((.id // "") | startswith("events-")) | .body | fromjson | .[].data]'
 for _ in $(seq 1 30); do
-  [ -s "$hooks/events.ndjson" ] && jq -s '[.[].body | fromjson | .events[]] | map(select(.name == "a1")) | length' "$hooks/events.ndjson" | grep -qv '^[0-3]$' && break
+  [ -s "$hooks/events.ndjson" ] && jq -s "$lifecycle"' | map(select(.name == "a1")) | length' "$hooks/events.ndjson" | grep -qv '^[0-3]$' && break
   sleep 1
 done
-kinds=$(jq -rs '[.[].body | fromjson | .events[]] | map(select(.tenant == "default" and .name == "a1")) | map(.kind) | join(",")' "$hooks/events.ndjson")
+kinds=$(jq -rs "$lifecycle"' | map(select(.tenant == "default" and .name == "a1")) | map(.kind) | join(",")' "$hooks/events.ndjson")
 case "$kinds" in created,running,suspended,starting,running*) ;; *) fail "a1's events: $kinds" ;; esac
-ids=$(jq -s '[.[].body | fromjson | .events[].id]' "$hooks/events.ndjson")
+ids=$(jq -s "$lifecycle"' | map(.id)' "$hooks/events.ndjson")
 [ "$(echo "$ids" | jq '. == (. | sort) and (. | length) == (. | unique | length)')" = true ] || fail "events out of order or repeated: $ids"
 line=$(head -1 "$hooks/events.ndjson")
-want=$(printf '%s' "$(echo "$line" | jq -j .body)" | openssl dgst -sha256 -hmac "$(cat "$secrets/hook-secret")" -r | cut -d' ' -f1)
-[ "$(echo "$line" | jq -r .sig)" = "sha256=$want" ] || fail "webhook signature does not verify"
+# Standard Webhooks: base64 HMAC-SHA256 of "id.timestamp.body" with the secret's bytes.
+want=$(printf '%s.%s.%s' "$(echo "$line" | jq -j .id)" "$(echo "$line" | jq -j .ts)" "$(echo "$line" | jq -j .body)" \
+  | openssl dgst -sha256 -hmac "$(cat "$secrets/hook-secret")" -binary | base64)
+[ "$(echo "$line" | jq -r .sig)" = "v1,$want" ] || fail "webhook signature does not verify"
+
+echo "== the audit trail reaches the webhook: a1's tool calls, as CloudEvents"
+audit='[.[] | select((.id // "") | startswith("audit-")) | .body | fromjson | .[]]'
+n=0
+for _ in $(seq 1 30); do
+  n=$(jq -s "$audit"' | map(select(.subject == "a1" and .type == "dev.basera.agent.tool_call")) | length' "$hooks/events.ndjson")
+  [ "${n:-0}" -gt 0 ] && break
+  sleep 1
+done
+[ "${n:-0}" -gt 0 ] || fail "no audit events for a1"
+[ "$(api GET "/cluster/v1/audit?after=0")" = 200 ] && body | jq -e '.events | length > 0' >/dev/null || fail "audit trail: $(body)"
 [ "$(api GET "/cluster/v1/events?after=0")" = 200 ] && body | jq -e '.events | length > 0' >/dev/null || fail "event stream: $(body)"
 
 echo "== the route feed lists running agents with their chunk"

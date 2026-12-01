@@ -16,12 +16,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn runtime() -> Option<Arc<LightRuntime>> {
+    runtime_with(false)
+}
+
+fn runtime_with(trace: bool) -> Option<Arc<LightRuntime>> {
     let mut cfg = LightConfig::new(PathBuf::from(env!("CARGO_BIN_EXE_basera-exec")));
     // These tests must not move the test process between cgroups; light_cgroup.rs covers limits.
     cfg.cgroups = false;
     cfg.allow_without_cgroup = true;
     // These tests also run as root in a privileged container, on purpose.
     cfg.allow_root = true;
+    cfg.trace = trace;
     let rt = LightRuntime::new(cfg);
     match rt.capabilities().unavailable {
         Some(why) => {
@@ -148,6 +153,38 @@ async fn runs_programs_with_output_and_exit_code() {
     assert_eq!(
         std::fs::read_to_string(a.workspace.path().join("from-agent")).unwrap(),
         "out\n"
+    );
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn a_trace_reports_each_command_and_its_exit() {
+    let Some(rt) = runtime_with(true) else { return };
+    let a = Agent::start(&rt, "traced", None, None, None).await;
+    let mut trace = rt.take_trace(&a.id).expect("a trace");
+    assert!(rt.take_trace(&a.id).is_none(), "taken once");
+    a.sh("exit 4").await;
+    let next = |ev: Option<basera_platform::TraceEvent>| ev.expect("an event");
+    let exec = next(
+        tokio::time::timeout(Duration::from_secs(5), trace.recv())
+            .await
+            .unwrap(),
+    );
+    let basera_platform::TraceEvent::Exec { pid, program, args } = exec else {
+        panic!("{exec:?}")
+    };
+    assert_eq!(
+        (program.as_str(), args),
+        ("sh", vec!["-c".to_owned(), "exit 4".to_owned()])
+    );
+    let exit = next(
+        tokio::time::timeout(Duration::from_secs(5), trace.recv())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        exit,
+        basera_platform::TraceEvent::Exit { pid, exit_code: 4 }
     );
     a.stop().await;
 }

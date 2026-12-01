@@ -115,7 +115,9 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             .with_context(|| format!("--event-webhook {w:?}: use <name>=<url>"))?;
         sinks.push(Arc::new(
             basera_router::events::WebhookSink::new(name, url, hook_secret.clone())
-                .map_err(anyhow::Error::msg)?,
+                .map_err(anyhow::Error::msg)?
+                .with_journal(a.event_webhook_audit)
+                .with_origin(&a.cluster_name),
         ));
     }
     let need = Need {
@@ -172,6 +174,8 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
                 .as_deref()
                 .map(read)
                 .transpose()?,
+            audit: a.audit || a.event_webhook_audit,
+            cluster_name: a.cluster_name.clone(),
             capacity_wait: Duration::from_secs(a.capacity_wait),
             preview_domain: a.preview_domain.clone().filter(|d| !d.is_empty()),
         },

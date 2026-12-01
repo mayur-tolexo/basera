@@ -34,13 +34,18 @@ pub struct RouterConfig {
     pub scale_every: Duration,
     /// The Kubernetes API, for pools a Deployment scales.
     pub kube: Option<Arc<crate::scale::KubeApi>>,
-    /// Signs scale webhook requests (`X-Basera-Signature`).
+    /// Signs scale webhook requests (Standard Webhooks).
     pub scale_secret: Option<String>,
     /// How long a placement with no room waits for a scaled pool below its max to grow; zero
     /// answers 507 at once.
     pub capacity_wait: Duration,
     /// Exposed ports answer at `<slug>.<preview_domain>`; `None` serves them by path only.
     pub preview_domain: Option<String>,
+    /// Keep chunks' agent journals: readable at `/cluster/v1/audit`, and delivered to sinks
+    /// that take them.
+    pub audit: bool,
+    /// Names this cluster in events' `source`.
+    pub cluster_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -106,6 +111,7 @@ struct Inner {
     waited_refresh: tokio::sync::Mutex<Option<Instant>>,
     /// Every event up to this id can be read without skipping one still being committed.
     frontier: tokio::sync::watch::Sender<i64>,
+    journal_frontier: tokio::sync::watch::Sender<i64>,
 }
 
 #[derive(Clone)]
@@ -170,12 +176,17 @@ impl Router {
             waited_refresh: tokio::sync::Mutex::new(None),
             // -1 until the first read of the outbox.
             frontier: tokio::sync::watch::Sender::new(-1),
+            journal_frontier: tokio::sync::watch::Sender::new(-1),
         }));
         Ok(r)
     }
 
     pub(crate) fn frontier(&self) -> &tokio::sync::watch::Sender<i64> {
         &self.0.frontier
+    }
+
+    pub(crate) fn journal_frontier(&self) -> &tokio::sync::watch::Sender<i64> {
+        &self.0.journal_frontier
     }
 
     pub(crate) fn leading_flag(&self) -> &std::sync::atomic::AtomicBool {
@@ -199,6 +210,7 @@ impl Router {
         self.spawn_controller();
         self.spawn_scaler();
         self.spawn_events();
+        self.spawn_journal();
         let r = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(r.0.cfg.refresh);
@@ -534,7 +546,9 @@ impl Router {
         let left = rec.expires_at.and_then(|e| (e - Utc::now()).to_std().ok());
         Ok((
             Principal {
-                name: format!("token:{}", rec.name),
+                name: basera_core::audit::Principal::named(&format!("token:{}", rec.name))
+                    .with_extra(&rec.labels)
+                    .encode(),
                 tenant: rec.tenant,
                 platform_admin: rec.platform_admin,
             },

@@ -12,7 +12,7 @@ use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
     PlatformError, ProbeStatus, PtyHandle, PtySize, Resized, ResourceLimits, RuntimeCapabilities,
-    SandboxSpec, SandboxStats, SetupFailure, Signal, WorkerId, kernel,
+    SandboxSpec, SandboxStats, SetupFailure, Signal, TraceEvent, WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, InitSpec, Mode, Request, TtySize};
 use control::{Control, Events};
@@ -26,7 +26,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::net::unix::pipe;
 use tokio::process::Child;
 
-pub use cgroup::{Cgroups, oom_killed};
+pub use cgroup::{Cgroups, oom_killed, stats as cgroup_stats};
 
 /// Inside the sandbox the agent sees these host directories read-only and nothing else.
 pub const DEFAULT_RO_BINDS: &[&str] =
@@ -44,6 +44,8 @@ pub struct LightConfig {
     /// Allow a root daemon to run Light agents. Off by default: the agent's uid 0 would be the
     /// host's root, so it could read every root-only file its grants cover (such as /etc/shadow).
     pub allow_root: bool,
+    /// Report every command the agent's pid 1 starts and its exit, as a runtime trace.
+    pub trace: bool,
 }
 
 impl LightConfig {
@@ -54,6 +56,7 @@ impl LightConfig {
             cgroups: true,
             allow_without_cgroup: false,
             allow_root: false,
+            trace: false,
         }
     }
 }
@@ -73,7 +76,11 @@ struct Worker {
     ingress: Option<Arc<crate::ingress::Ingress>>,
     cgroup: Option<PathBuf>,
     kernels: tokio::sync::Mutex<HashMap<String, Kernel>>,
+    trace: Mutex<Option<tokio::sync::mpsc::Receiver<TraceEvent>>>,
 }
+
+/// Trace events waiting for the daemon before more are counted as dropped.
+const TRACE_BUFFER: usize = 1024;
 
 /// A close-on-exec pipe: (read end, write end).
 fn os_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
@@ -375,7 +382,14 @@ impl Isolator for LightRuntime {
                 )));
             }
         };
-        let control = Control::start(ours)?;
+        let (trace_tx, trace_rx) = match self.cfg.trace {
+            true => {
+                let (tx, rx) = tokio::sync::mpsc::channel(TRACE_BUFFER);
+                (Some(tx), Some(rx))
+            }
+            false => (None, None),
+        };
+        let control = Control::start(ours, trace_tx)?;
         let w = Arc::new(Worker {
             init_pid,
             init: tokio::sync::Mutex::new(Some(child)),
@@ -383,6 +397,7 @@ impl Isolator for LightRuntime {
             ingress,
             cgroup,
             kernels: tokio::sync::Mutex::new(HashMap::new()),
+            trace: Mutex::new(trace_rx),
         });
         self.workers
             .lock()
@@ -623,6 +638,10 @@ impl Isolator for LightRuntime {
             c.remove(dir);
         }
         Ok(())
+    }
+
+    fn take_trace(&self, worker: &WorkerId) -> Option<tokio::sync::mpsc::Receiver<TraceEvent>> {
+        self.worker(worker).ok()?.trace.lock().ok()?.take()
     }
 
     fn exited(&self, worker: &WorkerId) -> Option<tokio::sync::watch::Receiver<bool>> {

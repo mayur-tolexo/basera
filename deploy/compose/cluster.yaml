@@ -67,6 +67,7 @@ services:
       - --s3-credentials-file=/etc/basera/secrets/s3-credentials
       - --event-webhook=e2e=http://hooks:8080/events
       - --event-webhook-secret-file=/etc/basera/secrets/hook-secret
+      - --event-webhook-audit
       - --gateway-listen=0.0.0.0:44772
       - --gateway-tenant=default
       - --plugins=/etc/basera/plugins.toml

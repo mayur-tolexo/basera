@@ -39,6 +39,8 @@ struct Fake {
     killed: std::sync::atomic::AtomicBool,
     /// What listens inside: port → a host address standing in for it.
     ports: Mutex<HashMap<u16, std::net::SocketAddr>>,
+    /// Trace events the next sandbox reports.
+    trace: Mutex<Vec<TraceEvent>>,
 }
 
 impl Fake {
@@ -99,6 +101,17 @@ impl Isolator for Fake {
         } else {
             "exited"
         }
+    }
+    fn take_trace(&self, _: &WorkerId) -> Option<tokio::sync::mpsc::Receiver<TraceEvent>> {
+        let events = std::mem::take(&mut *self.trace.lock().unwrap());
+        if events.is_empty() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(events.len().max(1));
+        for e in events {
+            tx.try_send(e).unwrap();
+        }
+        Some(rx)
     }
     async fn exec(
         &self,
@@ -223,7 +236,11 @@ impl Isolator for Fake {
         Ok(())
     }
     async fn stats(&self, _: &WorkerId) -> Result<SandboxStats, PlatformError> {
-        Ok(SandboxStats::default())
+        Ok(SandboxStats {
+            cpu_usage_usec: 1_500_000,
+            memory_bytes: 4096,
+            pids: 1,
+        })
     }
     async fn freeze(&self, w: &WorkerId) -> Result<(), PlatformError> {
         self.frozen.lock().unwrap().push(w.0.clone());
@@ -402,6 +419,35 @@ async fn call(e: &Env, method: &str, uri: &str, body: Option<Value>) -> (StatusC
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
+        .body(
+            body.map(|b| Body::from(b.to_string()))
+                .unwrap_or_else(Body::empty),
+        )
+        .unwrap();
+    let resp = e.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn call_h(
+    e: &Env,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = req
         .body(
             body.map(|b| Body::from(b.to_string()))
                 .unwrap_or_else(Body::empty),
@@ -3251,4 +3297,393 @@ async fn websockets_reach_the_server_inside_by_slug() {
         ws.next().await.unwrap().unwrap(),
         Message::Text("echo hi".into())
     );
+}
+
+#[tokio::test]
+async fn stats_report_usage_and_activity_without_starting_the_agent() {
+    let e = env().await;
+    agent(&e, "st", json!({"class": "default"})).await;
+    let (code, st) = call(&e, "GET", &format!("{A}/st/stats"), None).await;
+    assert_eq!(code, StatusCode::OK, "{st}");
+    assert_eq!(st["running"], false);
+    assert!(st["last_activity"].is_null(), "{st}");
+    assert_eq!(
+        phase(&e, "st").await,
+        "Created",
+        "stats never start an agent"
+    );
+
+    let (code, _) = tool(&e, "st", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, st) = call(&e, "GET", &format!("{A}/st/stats"), None).await;
+    assert_eq!(st["running"], true, "{st}");
+    assert_eq!(st["cpu_seconds"], 1.5);
+    assert_eq!(st["memory_bytes"], 4096);
+    assert!(st["last_activity"].is_string(), "{st}");
+    assert!(st["sampled_at"].is_string(), "{st}");
+    let active = st["last_activity"].clone();
+
+    agent(&e, "st", json!({"class": "default", "state": "Suspended"})).await;
+    wait_phase(&e, "st", "Suspended").await;
+    let (_, st) = call(&e, "GET", &format!("{A}/st/stats"), None).await;
+    assert_eq!(st["running"], false, "{st}");
+    assert_eq!(st["memory_bytes"], 0, "no memory while suspended");
+    assert_eq!(st["cpu_seconds"], 1.5, "usage kept");
+    assert_eq!(st["last_activity"], active, "last activity kept");
+    assert_eq!(phase(&e, "st").await, "Suspended");
+
+    let (code, _) = call(&e, "GET", &format!("{A}/nope/stats"), None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn activity_is_a_call_an_open_session_or_a_touch_and_never_starts_an_agent() {
+    let e = env().await;
+    agent(&e, "act", json!({"class": "default"})).await;
+    e.mgr.touch("me", "act");
+    let (_, st) = call(&e, "GET", &format!("{A}/act/stats"), None).await;
+    assert!(st["last_activity"].is_null(), "{st}");
+    assert_eq!(phase(&e, "act").await, "Created", "a touch never starts");
+
+    let active_ms = |st: &Value| {
+        chrono::DateTime::parse_from_rfc3339(st["last_activity"].as_str().unwrap())
+            .unwrap()
+            .timestamp_millis()
+    };
+    tool(&e, "act", "exec", json!({"program": "echo"})).await;
+    let (_, st) = call(&e, "GET", &format!("{A}/act/stats"), None).await;
+    let after_call = active_ms(&st);
+
+    // A session held open (a stream, a terminal) counts while it lasts, not just when it began.
+    let live = e.mgr.live("me", "act").await.unwrap();
+    let session = live.busy();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (_, st) = call(&e, "GET", &format!("{A}/act/stats"), None).await;
+    let during = active_ms(&st);
+    assert!(during >= after_call + 30, "{during} vs {after_call}");
+    drop(session);
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    e.mgr.touch("me", "act");
+    let (_, st) = call(&e, "GET", &format!("{A}/act/stats"), None).await;
+    assert!(active_ms(&st) >= during + 30, "{st}");
+}
+
+#[tokio::test]
+async fn a_tenant_sees_only_its_own_agent_series() {
+    let metrics = |app: Router| async move {
+        let req = Request::builder()
+            .uri("/metrics")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap()
+    };
+    let other = env_with(Fake::default(), owner("other"), Duration::from_secs(600)).await;
+    agent(&other, "theirs", json!({"class": "default"})).await;
+    tool(&other, "theirs", "exec", json!({"program": "echo"})).await;
+    call(&other, "GET", &format!("{A}/theirs/stats"), None).await;
+    let e = env().await;
+    agent(&e, "mine", json!({"class": "default"})).await;
+    tool(&e, "mine", "exec", json!({"program": "echo"})).await;
+    call(&e, "GET", &format!("{A}/mine/stats"), None).await;
+
+    let tenant = Principal {
+        name: "token:dev".into(),
+        tenant: Some(TenantId::new("me").unwrap()),
+        platform_admin: false,
+        cluster: false,
+    };
+    let text =
+        metrics(routes_with_agents(e.store.clone(), tenant, Some(e.mgr.clone())).unwrap()).await;
+    let agent_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("basera_agent_") && l.contains("tenant="))
+        .collect();
+    assert!(
+        agent_lines.iter().any(|l| l.contains(r#"agent="mine""#)),
+        "{text}"
+    );
+    assert!(
+        agent_lines.iter().all(|l| l.contains(r#"tenant="me""#)),
+        "{agent_lines:?}"
+    );
+    assert!(text.contains("basera_tool_calls_total"), "the rest stays");
+    let all = metrics(e.app.clone()).await;
+    assert!(
+        all.contains(r#"tenant="other",agent="theirs""#),
+        "an admin sees every tenant's"
+    );
+}
+
+#[tokio::test]
+async fn a_named_principal_is_journalled_for_admins_only() {
+    let e = env().await;
+    agent(&e, "pr", json!({"class": "default"})).await;
+    let (code, _) = call_h(
+        &e,
+        "POST",
+        &format!("{A}/pr/tools/exec"),
+        Some(json!({"program": "echo"})),
+        &[("x-basera-principal", "user:alice")],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, evs) = call(&e, "GET", &format!("{A}/pr/events?limit=1000"), None).await;
+    let call_by: Vec<&str> = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["type"] == "tool_call")
+        .map(|x| x["principal"].as_str().unwrap())
+        .collect();
+    assert_eq!(call_by, ["user:alice"]);
+    let long = "x".repeat(300);
+    let (code, body) = call_h(
+        &e,
+        "POST",
+        &format!("{A}/pr/tools/exec"),
+        Some(json!({"program": "echo"})),
+        &[("x-basera-principal", long.as_str())],
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+
+    let tenant = env_with(
+        Fake::default(),
+        Principal {
+            name: "token:dev".into(),
+            tenant: Some(TenantId::new("me").unwrap()),
+            platform_admin: false,
+            cluster: false,
+        },
+        Duration::from_secs(600),
+    )
+    .await;
+    let (code, body) = call_h(
+        &tenant,
+        "GET",
+        &format!("{A}/pr/stats"),
+        None,
+        &[("x-basera-principal", "user:mallory")],
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "principal_not_allowed");
+}
+
+#[tokio::test]
+async fn the_gateway_serves_stats_and_records_the_named_principal() {
+    let e = env().await;
+    agent(&e, "sb-2", json!({"class": "default"})).await;
+    let gw = crate::gateway::router(
+        e.mgr.clone(),
+        crate::gateway::GatewayConfig {
+            tenant: "me".into(),
+            agent_header: "x-sandbox-id".into(),
+        },
+    );
+    let send = |method: &'static str,
+                uri: &'static str,
+                headers: Vec<(&'static str, &'static str)>,
+                body: Option<Value>| {
+        let gw = gw.clone();
+        async move {
+            let mut req = Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let body = body
+                .map(|b| Body::from(b.to_string()))
+                .unwrap_or_else(Body::empty);
+            let resp = gw.oneshot(req.body(body).unwrap()).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (code, out) = send(
+        "POST",
+        "/v1/tools/call",
+        vec![("x-sandbox-id", "sb-2"), ("x-basera-principal", "user:bob")],
+        Some(json!({"tool": "exec", "args": {"program": "echo"}})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let (code, st) = send("GET", "/v1/stats", vec![("x-sandbox-id", "sb-2")], None).await;
+    assert_eq!(code, StatusCode::OK, "{st}");
+    assert_eq!(st["running"], true);
+    assert_eq!(st["cpu_seconds"], 1.5);
+    let (code, _) = send("GET", "/v1/stats", vec![("x-sandbox-id", "nope")], None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (_, evs) = call(&e, "GET", &format!("{A}/sb-2/events?limit=1000"), None).await;
+    assert!(
+        evs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["type"] == "tool_call" && x["principal"] == "user:bob"),
+        "{evs}"
+    );
+}
+
+#[tokio::test]
+async fn the_audit_trail_reads_as_cloud_events_in_a_page_or_a_live_stream() {
+    let e = env().await;
+    agent(&e, "jr", json!({"class": "default"})).await;
+    let (code, _) = call_h(
+        &e,
+        "POST",
+        &format!("{A}/jr/tools/exec"),
+        Some(json!({"program": "echo"})),
+        &[(
+            "x-basera-principal",
+            r#"{"id":"user:7","kind":"user","extra":{"team":"red"}}"#,
+        )],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, page) = call(&e, "GET", "/audit?after=0", None).await;
+    assert_eq!(code, StatusCode::OK, "{page}");
+    let events = page["events"].as_array().unwrap();
+    let call_ev = events
+        .iter()
+        .find(|x| x["type"] == "dev.basera.agent.tool_call")
+        .unwrap_or_else(|| panic!("{page}"));
+    assert_eq!(call_ev["specversion"], "1.0");
+    assert_eq!(call_ev["subject"], "jr");
+    assert_eq!(
+        call_ev["id"],
+        format!(
+            "{}:{}",
+            call_ev["data"]["uid"].as_str().unwrap(),
+            call_ev["data"]["seq"]
+        )
+    );
+    assert_eq!(call_ev["source"], "basera://basera/me/jr");
+    assert_eq!(call_ev["data"]["principal"]["id"], "user:7");
+    assert_eq!(call_ev["data"]["principal"]["extra"]["team"], "red");
+    let cursor = page["cursor"].as_i64().unwrap();
+    assert!(cursor > 0);
+
+    // A live stream from the cursor delivers what happens next.
+    let req = Request::builder()
+        .uri(format!("/audit?after={cursor}&watch=true"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = e.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut body = resp.into_body().into_data_stream();
+    let (code, _) = tool(
+        &e,
+        "jr",
+        "fs_write",
+        json!({"path": "x.txt", "content": "hi"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let mut seen = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !seen.contains("tool_call") && tokio::time::Instant::now() < deadline {
+        use futures_util::StreamExt;
+        if let Ok(Some(Ok(chunk))) = tokio::time::timeout(Duration::from_secs(5), body.next()).await
+        {
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    assert!(seen.contains("\"fs_write\""), "{seen}");
+
+    let tenant = env_with(
+        Fake::default(),
+        Principal {
+            name: "token:dev".into(),
+            tenant: Some(TenantId::new("me").unwrap()),
+            platform_admin: false,
+            cluster: false,
+        },
+        Duration::from_secs(600),
+    )
+    .await;
+    let (code, _) = call(&tenant, "GET", "/audit?tenant=other", None).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let (code, _) = call(&tenant, "GET", "/audit", None).await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_runtime_trace_lands_in_the_journal() {
+    let fake = Fake::default();
+    // What the sandbox runs is its own choice: a huge command line must not become a huge entry.
+    let mut args = vec![
+        "curl".to_owned(),
+        "https://example.com".to_owned(),
+        "é".repeat(5000),
+    ];
+    args.extend(std::iter::repeat_n("-v".to_owned(), 100));
+    *fake.trace.lock().unwrap() = vec![
+        TraceEvent::Exec {
+            pid: 5,
+            program: "/usr/bin/curl".into(),
+            args,
+        },
+        TraceEvent::Connect {
+            pid: 5,
+            program: "curl".into(),
+            dst: "93.184.216.34:443".into(),
+            result: -111,
+        },
+        TraceEvent::Exit {
+            pid: 5,
+            exit_code: 7,
+        },
+        TraceEvent::Dropped { count: 2 },
+    ];
+    let e = env_with(fake, owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "tr", json!({"class": "default"})).await;
+    let (code, _) = tool(&e, "tr", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK);
+    let mut seen = vec![];
+    for _ in 0..100 {
+        let (_, evs) = call(&e, "GET", &format!("{A}/tr/events?limit=1000"), None).await;
+        seen = evs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|x| x["type"].as_str().unwrap().starts_with("trace_"))
+            .cloned()
+            .collect();
+        if seen.len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let types: Vec<&str> = seen.iter().map(|x| x["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        types,
+        ["trace_exec", "trace_connect", "trace_exit", "trace_dropped"]
+    );
+    assert!(seen.iter().all(|x| x["principal"] == "runtime"));
+    assert_eq!(seen[0]["payload"]["program"], "/usr/bin/curl");
+    let kept = seen[0]["payload"]["args"].as_array().unwrap();
+    assert_eq!(
+        (kept[0].as_str(), kept[1].as_str()),
+        (Some("curl"), Some("https://example.com"))
+    );
+    assert!(kept.len() <= 16, "{}", kept.len());
+    assert!(kept.iter().all(|a| a.as_str().unwrap().len() <= 256));
+    assert_eq!(seen[1]["payload"]["dst"], "93.184.216.34:443");
+    assert_eq!(seen[2]["payload"]["exit_code"], 7);
 }

@@ -25,9 +25,10 @@ curl -s localhost:8081 -d '{"apiVersion":"basera.dev/v1","kind":"TokenReview","r
 
 An unknown token gets `"authenticated": false`, and the router answers the caller `401`.
 
-`extra` is a map of string attributes about the caller, such as a team or a plan. Routers record
-it with the caller in audit events once that support lands; until then they ignore the field, so
-the same answer works either way.
+`extra` is a map of string attributes about the caller, such as a team or a plan. The router keeps
+it with the caller, and every audit event of their calls carries it as `data.principal.extra`
+(at most 16 entries; keys up to 64 and values up to 256 characters; the rest are dropped). See
+[Add your own identity details to audit](../../docs/GUIDE.md#add-your-own-identity-details-to-audit).
 
 ## Plug it into a cluster
 

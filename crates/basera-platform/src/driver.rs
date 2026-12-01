@@ -201,6 +201,34 @@ pub struct SandboxStats {
     pub pids: u32,
 }
 
+/// Something a runtime saw a sandbox do, from outside it: programs it ran (including ones its
+/// own processes started), their exits, and the connections they tried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TraceEvent {
+    Exec {
+        pid: i32,
+        program: String,
+        args: Vec<String>,
+    },
+    Exit {
+        pid: i32,
+        exit_code: i32,
+    },
+    Connect {
+        pid: i32,
+        program: String,
+        /// `ip:port`, `[ip]:port` or a Unix socket path.
+        dst: String,
+        /// 0, or the negated errno the connect failed with.
+        result: i64,
+    },
+    /// The runtime dropped this many points it couldn't deliver.
+    Dropped {
+        count: u64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotRef {
     pub tenant: TenantId,
@@ -325,6 +353,11 @@ pub trait Isolator: Send + Sync {
     /// Why an exited sandbox stopped, as far as the runtime can tell: `OOMKilled` or `exited`.
     fn exit_reason(&self, _worker: &WorkerId) -> &'static str {
         "exited"
+    }
+
+    /// The sandbox's runtime trace, once, if the runtime records one.
+    fn take_trace(&self, _worker: &WorkerId) -> Option<tokio::sync::mpsc::Receiver<TraceEvent>> {
+        None
     }
 
     async fn freeze(&self, _worker: &WorkerId) -> Result<(), PlatformError> {

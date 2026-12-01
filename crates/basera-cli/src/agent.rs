@@ -589,6 +589,15 @@ pub async fn status(client: &Client, agent: &str, output: crate::Output) -> Resu
         "Age",
         s(&a["metadata"]["createdAt"]).map(|t| age(t, chrono::Utc::now())),
     );
+    // An older daemon has no stats: the status reads the same without the two rows.
+    if let Ok((_, stats)) = client
+        .json(Method::GET, &format!("{AGENTS}/{agent}/stats"), None)
+        .await
+    {
+        let (usage, active) = usage_summary(&stats, chrono::Utc::now());
+        row("Usage", usage);
+        row("Last active", active);
+    }
     let events = crate::commands::all_pages(client, |t| {
         format!("{AGENTS}/{agent}/events?since={}", t.unwrap_or("0"))
     })
@@ -607,6 +616,27 @@ pub async fn status(client: &Client, agent: &str, output: crate::Output) -> Resu
         }
     }
     Ok(())
+}
+
+/// CPU, memory and network from `GET .../stats`, and how long ago the agent last did work.
+fn usage_summary(
+    stats: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (Option<String>, Option<String>) {
+    let mib = |b: &Value| b.as_f64().unwrap_or(0.0) / (1 << 20) as f64;
+    let usage = stats.get("cpu_seconds").map(|_| {
+        format!(
+            "cpu {:.1}s, memory {:.1} MiB, network in {:.1} MiB out {:.1} MiB",
+            stats["cpu_seconds"].as_f64().unwrap_or(0.0),
+            mib(&stats["memory_bytes"]),
+            mib(&stats["net_rx"]),
+            mib(&stats["net_tx"]),
+        )
+    });
+    let active = stats["last_activity"]
+        .as_str()
+        .map(|t| format!("{} ago", age(t.to_owned(), now)));
+    (usage, active)
 }
 
 /// Env names only: values are secrets, even where the daemon would show them.
@@ -741,6 +771,22 @@ mod tests {
             Some("TOKEN MODE (values hidden)")
         );
         assert_eq!(env_summary(&json!({})), None);
+    }
+
+    #[test]
+    fn status_shows_usage_and_last_activity() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:05:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let stats = json!({"last_activity": "2026-12-01T10:00:00Z", "cpu_seconds": 1.5,
+            "memory_bytes": 3 << 20, "net_rx": 1 << 20, "net_tx": 0, "running": true});
+        let (usage, active) = usage_summary(&stats, now);
+        assert_eq!(
+            usage.as_deref(),
+            Some("cpu 1.5s, memory 3.0 MiB, network in 1.0 MiB out 0.0 MiB")
+        );
+        assert_eq!(active.as_deref(), Some("5m ago"));
+        assert_eq!(usage_summary(&json!({}), now), (None, None));
     }
 
     #[test]
