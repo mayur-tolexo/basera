@@ -171,6 +171,9 @@ acurl() { curl -sS --unix-socket "$BASERA_SOCKET" "$@"; }
 # The terminal echoes input, so only the shell can print the computed pty-42.
 check   "attach"                "pty-42"    sh -c "printf 'echo pty-\$((40+2))\nexit\n' | $basera shell demo"
 check   "attach exit code"      "exit=3"    sh -c "printf 'exit 3\n' | $basera shell demo; echo exit=\$?"
+check   "exec -it"              "it-42 V=7" sh -c "printf 'echo it-\$((40+2)) V=\$V\nexit\n' | $basera exec -it -e V=7 demo -- sh"
+check   "exec -t is a terminal" "terminal"  "$basera" exec -t demo -- sh -c 'test -t 0 && test -t 1 && echo terminal'
+refuses "exec -i needs -t"      "$basera" exec -i demo -- cat
 check   "streamed exec"         '{"exit":0}' acurl -X POST "$ag/demo/exec" -d '{"program":"echo","args":["streamed"]}'
 acurl -X PUT "$ag/demo/files/raw?path=up/resume.txt" -H 'Content-Range: bytes 0-5/11' --data-binary 'hello ' >/dev/null
 check   "upload resumes"        "content-length: 6" acurl -I "$ag/demo/files/raw?path=up/resume.txt"

@@ -256,6 +256,17 @@ with the program's exit code. Piped input works too:
 printf 'echo hi\nexit 3\n' | basera shell demo; echo $?      # hi, then 3
 ```
 
+`basera exec` takes Docker's flags for the same terminal, with `-e` and `-w` as usual:
+
+```sh
+basera exec -it demo -- bash               # same as basera shell demo -- bash
+basera exec -it -e DEBUG=1 demo -- python3
+basera exec -t demo -- top -b -n 1         # a terminal for output only; your keyboard isn't sent
+```
+
+`-i` needs `-t`: input reaches a command only through a terminal, and the streamed `exec` without
+`-t` has no input. `--timeout` applies only without `-t`.
+
 A terminal is a **WebSocket**: one HTTP request that both sides then keep open and use to send
 messages, called frames, in either direction. Keystrokes and output travel as binary frames;
 control messages (resize, signal, exit) as small JSON text frames. The exact frames are in the

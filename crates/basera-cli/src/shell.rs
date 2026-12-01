@@ -64,7 +64,12 @@ fn enc(s: &str) -> String {
 }
 
 /// The terminal's query string.
-pub fn query(command: &[String], cwd: Option<&str>, size: Option<(u16, u16)>) -> String {
+pub fn query(
+    command: &[String],
+    cwd: Option<&str>,
+    env: &[String],
+    size: Option<(u16, u16)>,
+) -> String {
     let mut q = Vec::new();
     if let Some((program, args)) = command.split_first() {
         q.push(format!("command={}", enc(program)));
@@ -73,31 +78,36 @@ pub fn query(command: &[String], cwd: Option<&str>, size: Option<(u16, u16)>) ->
     if let Some(c) = cwd {
         q.push(format!("cwd={}", enc(c)));
     }
+    q.extend(env.iter().map(|e| format!("env={}", enc(e))));
     if let Some((cols, rows)) = size {
         q.push(format!("cols={cols}&rows={rows}"));
     }
     q.join("&")
 }
 
+/// A terminal running `command` (a shell when empty); `stdin` sends the keyboard to it.
 pub async fn run(
     client: &Client,
     agent: &str,
     command: Vec<String>,
     cwd: Option<String>,
+    env: Vec<String>,
+    stdin: bool,
 ) -> Result<i32> {
     crate::agent::ensure(client, agent).await?;
-    let q = query(&command, cwd.as_deref(), window());
+    let q = query(&command, cwd.as_deref(), &env, window());
     let mut ws = client
         .websocket(&format!("{AGENTS}/{agent}/attach?{q}"))
         .await?;
-    let raw = Raw::enter();
-    let mut stdin = tokio::io::stdin();
+    // Without stdin the local terminal stays as it is, so ^C ends basera itself.
+    let raw = if stdin { Raw::enter() } else { None };
+    let mut input = tokio::io::stdin();
     let mut buf = vec![0u8; 8192];
-    let mut stdin_open = true;
+    let mut stdin_open = stdin;
     let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let code = loop {
         tokio::select! {
-            n = stdin.read(&mut buf), if stdin_open => match n {
+            n = input.read(&mut buf), if stdin_open => match n {
                 // Piped input ended: the program keeps running until it exits.
                 Ok(0) | Err(_) => stdin_open = false,
                 Ok(n) => ws.send(Message::Binary(buf[..n].to_vec().into())).await?,
@@ -143,14 +153,15 @@ mod tests {
 
     #[test]
     fn queries_carry_the_command_and_size() {
-        assert_eq!(query(&[], None, None), "");
+        assert_eq!(query(&[], None, &[], None), "");
         assert_eq!(
             query(
                 &["bash".into(), "-lc".into(), "echo hi".into()],
                 Some("src"),
+                &["A=1 2".into()],
                 Some((100, 30))
             ),
-            "command=bash&arg=-lc&arg=echo%20hi&cwd=src&cols=100&rows=30"
+            "command=bash&arg=-lc&arg=echo%20hi&cwd=src&env=A%3D1%202&cols=100&rows=30"
         );
     }
 }
