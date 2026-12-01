@@ -302,6 +302,29 @@ fn build_root(spec: &InitSpec) -> Result<()> {
         }
     }
 
+    // The daemon's own files under a bound directory: an empty tmpfs over a directory, /dev/null
+    // over a file.
+    for h in &spec.hidden {
+        let under = sources
+            .iter()
+            .any(|(src, kind)| matches!(kind, Src::Bind(..)) && h.starts_with(src));
+        let dst = root.join(h.strip_prefix("/").unwrap_or(h));
+        if !under || !dst.exists() {
+            continue;
+        }
+        if dst.is_dir() {
+            mount(
+                Some(Path::new("tmpfs")),
+                &dst,
+                Some("tmpfs"),
+                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                Some("size=4k,mode=0755"),
+            )?;
+        } else {
+            bind_from(Path::new("/dev/null"), &dst, false)?;
+        }
+    }
+
     let dev = root.join("dev");
     mk(&dev)?;
     for d in DEVICES {

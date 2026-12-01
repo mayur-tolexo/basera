@@ -425,6 +425,10 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   snapshots through the routers as its pool, and moves snapshots through URLs presigned for one
   key. A dedicated pool's chunks refuse every other tenant (403 `tenant_not_in_pool`), and a
   NetworkPolicy lets only routers reach them.
+- **Agents never see Basera's files.** `/etc/basera` and every secret file named in the config are
+  hidden inside sandboxes, and the chart mounts Secrets `0440`. Keep other secrets out of `/usr`,
+  `/bin`, `/lib*` and `/etc` of the chunk image, which agents without an image see read-only
+  (ADR-050).
 - **Resources the scheduler sees.** A chunk is a pod whose requests equal its limits
   (`chunk.resources`, 4 CPU and 16 GiB by default). It offers exactly that to agents and refuses
   a start that doesn't fit (507 `insufficient_capacity`). More capacity is

@@ -925,3 +925,24 @@ opening the sandbox's network.
 - **Not yet.** Forking at a journal position (needs replay, M10), journal blobs and their
   retention. After `basera snapshots restore` rebuilds a lost database, named snapshots stay in
   the store but are not listed again. Snapshot writes have no tenant quota.
+
+## ADR-050 Sandboxes never see the daemon's own files (2026-12-01)
+- **Why.** Agents without an image see the host's `/usr`, `/bin`, `/lib*` and `/etc` read-only,
+  mounted recursively. In a chunk pod `/etc` holds Basera's own Secrets (`/etc/basera/pool`,
+  `tls`, `registries`, and on a single daemon `admin`), mounted by Kubernetes readable by every
+  uid, so an agent could read them; on a shared pool that is another tenant's way to the pool
+  secret and registry logins. Reproduced on real gVisor and Light before the fix.
+- **Decision.** The daemon hides `/etc/basera` and every file its config reads secrets from
+  (`[api] tls_cert`, `tls_key`, `admin_token_file`, `[cluster] secret_file`, `[snapshots]
+  s3_credentials_file`, `[images] credentials_file`, audit webhook `secret_file`) and a local
+  audit file. Each runtime covers a hidden path wherever a bound host directory would show it:
+  an empty read-only tmpfs over a directory, an empty read-only file (gVisor) or `/dev/null`
+  (Light) over a file. Paths outside every bind need nothing. gVisor settles which hidden paths
+  exist when the daemon starts, so a checkpoint and its restore always have the same mounts. Images bring their own `/etc`, so
+  image agents never saw these.
+- **Helm.** Secret volumes are mounted `0440`: root and the pod's `fsGroup` (the daemon) only.
+  On gVisor, agents run as uid 1000 and can't read them even if a path were missed.
+- **Not covered.** A config file given with `--config` outside `/etc/basera`, and secrets an
+  operator places under a bound directory without naming them in the config. Agents that will
+  get root inside the sandbox (for installs) build on this; their root comes from an image or a
+  base root rather than the host's `/etc`.

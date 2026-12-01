@@ -615,6 +615,34 @@ impl Default for DaemonConfig {
 pub struct ConfigError(#[from] Box<figment::Error>);
 
 impl Config {
+    /// Host paths no sandbox may see even where its grants reach: the daemon's config
+    /// directory and every secret file it reads, plus a local audit file.
+    pub fn hidden_paths(&self) -> Vec<PathBuf> {
+        let mut out = vec![PathBuf::from("/etc/basera")];
+        let api = [
+            &self.api.tls_cert,
+            &self.api.tls_key,
+            &self.api.admin_token_file,
+        ];
+        out.extend(api.into_iter().flatten().cloned());
+        out.extend(self.cluster.secret_file.clone());
+        out.extend(self.snapshots.s3_credentials_file.clone());
+        out.extend(self.images.credentials_file.clone());
+        for s in &self.audit.sinks {
+            match s {
+                AuditSink::Webhook {
+                    secret_file: Some(f),
+                    ..
+                } => out.push(f.clone()),
+                AuditSink::File { path, .. } => out.push(path.clone()),
+                _ => {}
+            }
+        }
+        out.retain(|p| p.has_root());
+        out.dedup();
+        out
+    }
+
     /// Defaults, then the TOML file if it exists, then `BASERA_*` variables (ADR-008).
     /// An explicit path that does not exist is an error; the default path is optional.
     /// `self` with `BASERA_<SECTION>__<KEY>` variables applied on top: how `basera up` takes the
@@ -659,6 +687,57 @@ impl Config {
 mod tests {
     use super::*;
     use figment::Jail;
+
+    #[test]
+    fn sandboxes_never_see_the_daemons_secrets() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "s.toml",
+                r#"
+                [api]
+                tls_cert = "/srv/tls/crt"
+                tls_key = "/srv/tls/key"
+                admin_token_file = "/srv/admin"
+                [cluster]
+                secret_file = "/srv/pool"
+                [snapshots]
+                s3_credentials_file = "/srv/s3"
+                [images]
+                credentials_file = "/srv/registries.json"
+                [[audit.sinks]]
+                kind = "webhook"
+                url = "https://audit.example.com"
+                secret_file = "/srv/audit"
+                [[audit.sinks]]
+                kind = "file"
+                path = "/var/log/basera/audit.jsonl"
+                "#,
+            )?;
+            let c = Config::load(Some(Path::new("s.toml"))).unwrap();
+            let hidden = c.hidden_paths();
+            for p in [
+                "/etc/basera",
+                "/srv/tls/crt",
+                "/srv/tls/key",
+                "/srv/admin",
+                "/srv/pool",
+                "/srv/s3",
+                "/srv/registries.json",
+                "/srv/audit",
+                "/var/log/basera/audit.jsonl",
+            ] {
+                assert!(
+                    hidden.contains(&PathBuf::from(p)),
+                    "{p} not hidden: {hidden:?}"
+                );
+            }
+            assert_eq!(
+                Config::default().hidden_paths(),
+                [PathBuf::from("/etc/basera")]
+            );
+            Ok(())
+        });
+    }
 
     #[test]
     fn file_then_env() {
