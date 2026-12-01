@@ -134,6 +134,7 @@ pub async fn upgrade(
         Ok(s) => s,
         Err(e) => return unavailable(format!("chunk {}: {e}", to.endpoint)),
     };
+    let _ = stream.set_nodelay(true);
     let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
     {
         Ok(x) => x,

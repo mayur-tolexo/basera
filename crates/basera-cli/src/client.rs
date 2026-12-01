@@ -186,6 +186,7 @@ impl Client {
                 let tcp = tokio::net::TcpStream::connect((host.as_str(), *port))
                     .await
                     .with_context(|| format!("connect to {host}:{port}"))?;
+                let _ = tcp.set_nodelay(true);
                 match tls {
                     Some(cfg) => {
                         let name = rustls::pki_types::ServerName::try_from(host.clone())
