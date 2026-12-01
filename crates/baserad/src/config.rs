@@ -39,6 +39,39 @@ pub struct Config {
     pub preview: PreviewSection,
     #[serde(default)]
     pub audit: AuditSection,
+    #[serde(default)]
+    pub policy: PolicySection,
+}
+
+/// Platform-wide policy settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySection {
+    /// Your own `policy.net` presets: a name for hosts agents may reach, as `host:port`
+    /// (`*.example.com:443`, or `*:443` for any host), e.g. `artifacts = ["repo.example.com:443"]`.
+    #[serde(default)]
+    pub presets: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl PolicySection {
+    /// The presets, checked: every entry is `host:port`, and no built-in name is replaced.
+    pub fn presets(&self) -> anyhow::Result<basera_policy::Presets> {
+        let mut out = basera_policy::Presets::new();
+        for (name, entries) in &self.presets {
+            if basera_policy::is_builtin_preset(name) {
+                anyhow::bail!(
+                    "policy.presets.{name}: {name} is a built-in preset; pick another name"
+                );
+            }
+            let hosts = entries
+                .iter()
+                .map(|e| basera_policy::parse_preset_entry(e))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| anyhow::anyhow!("policy.presets.{name}: {e}"))?;
+            out.insert(name.clone(), hosts);
+        }
+        Ok(out)
+    }
 }
 
 /// Exposed ports by host name: `<slug>.<domain>` reaches the port with that slug. Point a
@@ -552,6 +585,14 @@ pub struct AgentsSection {
     pub journal_sync: String,
     #[serde(default = "default_journal_interval")]
     pub journal_interval: String,
+    /// The root filesystem of agents with `root: true` and no image: by default the official
+    /// image of this release, which has what agents without root see (python3, node, gcc).
+    #[serde(default = "default_root_image")]
+    pub root_image: String,
+}
+
+fn default_root_image() -> String {
+    format!("ghcr.io/mayur-tolexo/basera:{}", env!("CARGO_PKG_VERSION"))
 }
 
 fn default_suspend_after() -> String {
@@ -573,6 +614,7 @@ impl Default for AgentsSection {
             suspend_after: default_suspend_after(),
             journal_sync: default_journal_sync(),
             journal_interval: default_journal_interval(),
+            root_image: default_root_image(),
         }
     }
 }
@@ -691,6 +733,32 @@ impl Config {
 mod tests {
     use super::*;
     use figment::Jail;
+
+    #[test]
+    fn presets_of_your_own_are_checked() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "p.toml",
+                r#"
+                [policy.presets]
+                artifacts = ["artifactory.example.com:443", "*.jfrog.io:443", "*:8443"]
+                "#,
+            )?;
+            let c = Config::load(Some(Path::new("p.toml"))).unwrap();
+            let p = c.policy.presets().unwrap();
+            assert_eq!(p["artifacts"].len(), 3);
+            assert_eq!(p["artifacts"][2], (None, 8443));
+            for bad in [
+                "[policy.presets]\npypi = [\"x.example.com:443\"]",
+                "[policy.presets]\nx = [\"nope\"]",
+            ] {
+                jail.create_file("bad.toml", bad)?;
+                let c = Config::load(Some(Path::new("bad.toml"))).unwrap();
+                assert!(c.policy.presets().is_err(), "{bad}");
+            }
+            Ok(())
+        });
+    }
 
     #[test]
     fn sandboxes_never_see_the_daemons_secrets() {

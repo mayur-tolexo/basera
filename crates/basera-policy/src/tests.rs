@@ -144,6 +144,7 @@ fn ports_and_hosts_intersect() {
         proto: NetProto::Tcp,
         port: Some(port),
         host: host.map(Into::into),
+        preset: None,
     };
     let l = validate(&PolicyLayers {
         platform: PolicyLayer {
@@ -404,4 +405,110 @@ fn connect_and_its_hello_round_trip() {
     let old: wire::SandboxInit =
         serde_json::from_str(r#"{"control":"/run/basera/control.sock","egress":true}"#).unwrap();
     assert_eq!(old.ports, None);
+}
+
+#[test]
+fn presets_stand_for_a_package_registrys_hosts() {
+    let rules: Vec<NetRule> =
+        serde_json::from_value(serde_json::json!([{"preset": "pypi"}, {"preset": "npm"}])).unwrap();
+    let l = validate(&PolicyLayers {
+        platform: PolicyLayer::default(),
+        tenant: PolicyLayer::default(),
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(rules),
+        },
+    })
+    .unwrap();
+    let net = effective(&l).net;
+    assert!(egress_allowed(&net, "pypi.org", 443));
+    assert!(egress_allowed(&net, "files.pythonhosted.org", 443));
+    assert!(egress_allowed(&net, "registry.npmjs.org", 443));
+    assert!(!egress_allowed(&net, "example.com", 443));
+    // A tenant that allows only pypi keeps an agent's npm preset out.
+    let pypi: Vec<NetRule> =
+        serde_json::from_value(serde_json::json!([{"preset": "pypi"}])).unwrap();
+    let both: Vec<NetRule> =
+        serde_json::from_value(serde_json::json!([{"preset": "pypi"}, {"preset": "npm"}])).unwrap();
+    let l = validate(&PolicyLayers {
+        platform: PolicyLayer::default(),
+        tenant: PolicyLayer {
+            fs: None,
+            net: Some(pypi),
+        },
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(both),
+        },
+    })
+    .unwrap();
+    let net = effective(&l).net;
+    assert!(egress_allowed(&net, "pypi.org", 443));
+    assert!(!egress_allowed(&net, "registry.npmjs.org", 443));
+    // Unknown presets, and presets with their own port or host, are refused.
+    for bad in [
+        serde_json::json!([{"preset": "nope"}]),
+        serde_json::json!([{"preset": "pypi", "port": 22}]),
+    ] {
+        let rules: Vec<NetRule> = serde_json::from_value(bad).unwrap();
+        assert!(
+            validate(&PolicyLayers {
+                platform: PolicyLayer::default(),
+                tenant: PolicyLayer::default(),
+                agent: PolicyLayer {
+                    fs: None,
+                    net: Some(rules)
+                },
+            })
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn the_internet_preset_and_presets_of_your_own() {
+    let rules = |v: serde_json::Value| -> Vec<NetRule> { serde_json::from_value(v).unwrap() };
+    let agent = |net| PolicyLayers {
+        platform: PolicyLayer::default(),
+        tenant: PolicyLayer::default(),
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(net),
+        },
+    };
+    let l = validate(&agent(rules(serde_json::json!([{"preset": "internet"}])))).unwrap();
+    let net = effective(&l).net;
+    assert!(egress_allowed(&net, "example.com", 443));
+    assert!(egress_allowed(&net, "example.org", 80));
+    assert!(!egress_allowed(&net, "example.com", 22), "web ports only");
+
+    let mut mine = Presets::new();
+    mine.insert(
+        "artifacts".into(),
+        vec![
+            parse_preset_entry("artifactory.example.com:443").unwrap(),
+            parse_preset_entry("*.jfrog.io:443").unwrap(),
+        ],
+    );
+    let l = validate_with(
+        &agent(rules(serde_json::json!([{"preset": "artifacts"}]))),
+        &mine,
+    )
+    .unwrap();
+    let net = effective(&l).net;
+    assert!(egress_allowed(&net, "artifactory.example.com", 443));
+    assert!(egress_allowed(&net, "acme.jfrog.io", 443));
+    assert!(!egress_allowed(&net, "pypi.org", 443));
+    assert!(
+        validate(&agent(rules(serde_json::json!([{"preset": "artifacts"}])))).is_err(),
+        "not defined here"
+    );
+    assert_eq!(
+        parse_preset_entry("*:443").unwrap(),
+        (None, 443),
+        "* is any host"
+    );
+    for bad in ["nohost", "h:notaport", "h:0", ":443"] {
+        assert!(parse_preset_entry(bad).is_err(), "{bad}");
+    }
 }

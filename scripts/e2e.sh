@@ -329,6 +329,30 @@ YAML
   check   "image: overlay restored"  "kept"      "$basera" exec imga -- cat /var/tmp/k
   check   "image: cached second use" "again"     "$basera" exec imga -- echo again
 
+  echo "== gVisor tier: root agents install packages"
+  cat >"$HOME/root.yaml" <<'YAML'
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: rootie}
+spec:
+  class: img
+  root: true
+  policy:
+    net:
+      - {preset: ubuntu}
+YAML
+  "$basera" apply -f "$HOME/root.yaml" >/dev/null
+  check   "root: uid 0"              "0"         "$basera" exec rootie -- id -u
+  check   "root: apt-get install"    "jq-1."     "$basera" exec rootie --timeout 300 -- sh -c 'apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq jq >/dev/null 2>&1; jq --version'
+  check   "root: chunk files absent" "absent"    "$basera" exec rootie -- sh -c 'test -e /etc/basera/e2e-token || echo absent'
+  "$basera" snapshot rootie with-jq >/dev/null
+  "$basera" fork rootie rootie-fork --snapshot with-jq >/dev/null
+  check   "root: fork has the package" "jq-1."   "$basera" exec rootie-fork -- jq --version
+  sed 's/  root: true/  root: true\n  state: Suspended/' "$HOME/root.yaml" | "$basera" apply -f - >/dev/null
+  for _ in $(seq 100); do "$basera" get agents rootie -o json | grep -q '"phase": "Suspended"' && break; sleep 0.2; done
+  "$basera" apply -f "$HOME/root.yaml" >/dev/null
+  check   "root: kept across suspend" "jq-1."    "$basera" exec rootie -- jq --version
+
   echo "== gVisor tier: crashes, restart policies, clean restarts"
   # The over-limit allocation above killed lim's whole sandbox.
   check   "OOM kill reported"        "OOMKilled" "$basera" get agents lim -o json

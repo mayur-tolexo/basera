@@ -178,7 +178,12 @@ impl Uploader {
             let Ok(_permit) = self.0.permits.acquire().await else {
                 return;
             };
-            let (ws, ck, out) = (a.workspace.clone(), a.checkpoint.clone(), tar.clone());
+            let (ws, ck, layer, out) = (
+                a.workspace.clone(),
+                a.checkpoint.clone(),
+                a.layer.clone(),
+                tar.clone(),
+            );
             tokio::task::spawn_blocking(move || {
                 if let Some(parent) = out.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -186,6 +191,9 @@ impl Uploader {
                 let mut parts = vec![("workspace", ws.as_path())];
                 if let Some(ck) = &ck {
                     parts.push(("checkpoint", ck.as_path()));
+                }
+                if let Some(l) = &layer {
+                    parts.push((basera_snapshot::LAYER, l.as_path()));
                 }
                 basera_snapshot::pack(&parts, &out).map_err(std::io::Error::other)
             })

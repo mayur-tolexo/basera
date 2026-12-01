@@ -66,6 +66,12 @@ pub struct AgentSpec {
     /// overriding the class. Runtimes that can't run images refuse it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Commands run as root inside the sandbox, on a root filesystem of their own that keeps
+    /// what they install across suspends, moves, snapshots and forks. Overrides the class.
+    /// Needs a runtime that runs images (gvisor); without `image` the daemon's root image is
+    /// used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<bool>,
     /// Where a cluster may place the agent, overriding the class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
@@ -252,6 +258,10 @@ pub struct AgentClassSpec {
     /// An OCI image as the root filesystem of this class's agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// This class's agents run commands as root on a root filesystem of their own that keeps
+    /// what they install (see `AgentSpec.root`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<bool>,
     /// What happens when an agent's sandbox dies (crash, OOM kill): `OnDemand` (the default)
     /// starts it again on the next call, `Always` restarts it at once with backoff, `Never`
     /// leaves it `Failed` until the agent is updated.

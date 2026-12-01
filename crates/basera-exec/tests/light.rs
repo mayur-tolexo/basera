@@ -98,6 +98,7 @@ impl Agent {
             egress_socket: None,
             ports_socket: Some(run.path().join("ports.sock")),
             image: None,
+            root: false,
         };
         let id = rt
             .create(&agent_ref, workspace.path(), &spec)
@@ -259,6 +260,7 @@ async fn cannot_connect_to_ungranted_port() {
         proto: NetProto::Tcp,
         port: Some(8080),
         host: None,
+        preset: None,
     }];
     let a = Agent::start(&rt, "ports", None, None, Some(net)).await;
     let script = r#"

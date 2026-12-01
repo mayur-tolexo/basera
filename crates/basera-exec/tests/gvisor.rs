@@ -54,6 +54,7 @@ fn spec(tenant: Option<Vec<FsRule>>) -> SandboxSpec {
         egress_socket: None,
         ports_socket: None,
         image: None,
+        root: false,
     }
 }
 
@@ -490,4 +491,91 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
         !out.stdout.contains("secret") && !out.stdout.contains("token"),
         "{out:?}"
     );
+}
+
+#[tokio::test]
+async fn root_agents_keep_what_they_install_across_stops_restores_and_moves() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let store = basera_image::ImageStore::new(
+        state.path().join("images"),
+        basera_image::ImagePolicy::default(),
+        true,
+    );
+    let image = match store
+        .ensure("docker.io/library/debian:bookworm-slim", None)
+        .await
+    {
+        Ok(i) => i,
+        Err(e) => return eprintln!("SKIP: cannot pull debian: {e}"),
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let overlay = state.path().join("overlay-a");
+    std::fs::create_dir_all(&overlay).unwrap();
+    let mut s = spec(None);
+    s.root = true;
+    s.image = Some(basera_platform::SandboxImage {
+        rootfs: image.rootfs.clone(),
+        overlay: overlay.clone(),
+    });
+    let a = agent("rooty");
+    let w = rt.create(&a, ws.path(), &s).await.unwrap();
+    let out = sh(
+        &rt,
+        &w,
+        "id -u; printf '#!/bin/sh\\necho tool-v1\\n' > /usr/local/bin/tool && chmod +x /usr/local/bin/tool && chown 70:70 /usr/local/bin/tool && rm /usr/bin/yes && echo installed",
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    assert!(
+        out.stdout.starts_with("0\n") && out.stdout.contains("installed"),
+        "{out:?}"
+    );
+    let host_tool = overlay.join("upper/usr/local/bin/tool");
+    assert!(
+        host_tool.is_file(),
+        "the install is a plain file in the agent's upper layer"
+    );
+    assert!(
+        !image.rootfs.join("usr/local/bin/tool").exists(),
+        "the shared image is untouched"
+    );
+
+    // Stopped and started cold: the install is still there, the deletion still hides yes.
+    rt.stop(&w).await.unwrap();
+    assert!(host_tool.is_file(), "stopping never deletes the layer");
+    let w = rt.create(&a, ws.path(), &s).await.unwrap();
+    let out = sh(&rt, &w, "tool; test -e /usr/bin/yes || echo yes-gone").await;
+    assert_eq!(out.stdout, "tool-v1\nyes-gone\n", "{out:?}");
+
+    // Checkpointed and restored: same.
+    let ck = state.path().join("ck");
+    rt.checkpoint(&w, &ck).await.unwrap();
+    let w = rt.restore(&a, ws.path(), &s, &ck).await.unwrap();
+    assert_eq!(sh(&rt, &w, "tool").await.stdout, "tool-v1\n");
+    let ck2 = state.path().join("ck2");
+    rt.checkpoint(&w, &ck2).await.unwrap();
+    rt.stop(&w).await.unwrap();
+
+    // Moved: the layer goes through a snapshot to another directory, and restores there.
+    let tar = state.path().join("layer.tar");
+    basera_snapshot::pack(&[(basera_snapshot::LAYER, &overlay.join("upper"))], &tar).unwrap();
+    let moved = state.path().join("overlay-b");
+    basera_snapshot::unpack(&tar, &moved).unwrap();
+    s.image = Some(basera_platform::SandboxImage {
+        rootfs: image.rootfs.clone(),
+        overlay: moved.clone(),
+    });
+    let b = agent("rooty-moved");
+    let w = rt.restore(&b, ws.path(), &s, &ck2).await.unwrap();
+    let out = sh(
+        &rt,
+        &w,
+        "tool; stat -c %u /usr/local/bin/tool; test -e /usr/bin/yes || echo yes-gone",
+    )
+    .await;
+    assert_eq!(out.stdout, "tool-v1\n70\nyes-gone\n", "{out:?}");
+    rt.stop(&w).await.unwrap();
 }

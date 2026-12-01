@@ -45,6 +45,7 @@ async fn memory_cpu_and_pid_limits_hold() {
         egress_socket: None,
         ports_socket: None,
         image: None,
+        root: false,
     };
     let agent = AgentRef {
         tenant: TenantId::new("me").unwrap(),

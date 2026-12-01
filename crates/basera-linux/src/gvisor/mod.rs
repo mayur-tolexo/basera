@@ -115,6 +115,73 @@ fn own_workspace(ws: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A root agent's root filesystem: an overlay of the shared image and the agent's own upper
+/// layer (`<overlay>/upper`, with `<overlay>/work` beside it), whose files persist as is.
+mod layer {
+    use std::ffi::CString;
+    use std::path::Path;
+
+    fn c(p: &Path) -> std::io::Result<CString> {
+        CString::new(p.as_os_str().as_encoded_bytes()).map_err(std::io::Error::other)
+    }
+
+    /// Mounts the overlay at `at`, replacing one left there (a restart, or a restore).
+    pub fn mount(lower: &Path, overlay: &Path, at: &Path) -> std::io::Result<()> {
+        let (upper, work) = (overlay.join("upper"), overlay.join("work"));
+        for d in [&upper, &work, &at.to_path_buf()] {
+            std::fs::create_dir_all(d)?;
+        }
+        unmount(at)?;
+        let opts = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            lower.display(),
+            upper.display(),
+            work.display()
+        );
+        let (src, target, fs, data) = (
+            c(Path::new("overlay"))?,
+            c(at)?,
+            c(Path::new("overlay"))?,
+            CString::new(opts)?,
+        );
+        // SAFETY: valid C strings; the data is overlayfs's option string.
+        let r = unsafe {
+            libc::mount(
+                src.as_ptr(),
+                target.as_ptr(),
+                fs.as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                data.as_ptr().cast(),
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// Unmounts whatever is mounted at `at`; nothing there, or no such directory, is fine.
+    pub fn unmount(at: &Path) -> std::io::Result<()> {
+        if !at.exists() {
+            return Ok(());
+        }
+        let target = c(at)?;
+        loop {
+            // SAFETY: a valid path.
+            if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } != 0 {
+                let e = std::io::Error::last_os_error();
+                // EINVAL: not a mount point (any more).
+                return if e.raw_os_error() == Some(libc::EINVAL) {
+                    Ok(())
+                } else {
+                    Err(e)
+                };
+            }
+        }
+    }
+}
+
 /// `runsc events --stats` output: `{"type":"stats","data":{"cpu":{"usage":{"total":ns}},
 /// "memory":{"usage":{"usage":bytes}},"pids":{"current":n}}}`.
 fn runsc_stats(out: &[u8]) -> Option<SandboxStats> {
@@ -259,6 +326,11 @@ impl GvisorRuntime {
         let dir = self.cfg.state_dir.join("agents").join(&agent.uid);
         let run = dir.join("run");
         let rootfs = match &spec.image {
+            Some(i) if spec.root => {
+                let r = dir.join("rootfs");
+                layer::mount(&i.rootfs, &i.overlay, &r).map_err(driver)?;
+                r
+            }
             Some(i) => i.rootfs.clone(),
             None => {
                 let r = dir.join("rootfs");
@@ -298,8 +370,8 @@ impl GvisorRuntime {
                 control: Path::new(wire::SANDBOX_RUN_DIR).join("control.sock"),
                 egress: spec.egress_socket.is_some(),
                 ports: Some(Path::new(wire::SANDBOX_RUN_DIR).join("ports.sock")),
-                uid: wire::SANDBOX_UID,
-                gid: wire::SANDBOX_UID,
+                uid: if spec.root { 0 } else { wire::SANDBOX_UID },
+                gid: if spec.root { 0 } else { wire::SANDBOX_UID },
             }),
         };
         std::fs::write(
@@ -321,6 +393,7 @@ impl GvisorRuntime {
             spec::Host {
                 cgroups_path: cgroups_path.as_deref(),
                 image_root: spec.image.is_some(),
+                root: spec.root,
                 hidden: &self.hidden,
                 empty_file: Some(&empty),
             },
@@ -361,9 +434,12 @@ impl GvisorRuntime {
             "--host-uds=open".into(),
         ];
         // An image root is shared and read-only; this agent's writes go to its own directory on
-        // local disk, which a checkpoint refers to and restore reopens.
-        if let Some(i) = &spec.image {
-            args.push(format!("--overlay2=root:dir={}", i.overlay.display()));
+        // local disk, which a checkpoint refers to and restore reopens. A root agent's root is
+        // already an overlay of its own, written through as plain files.
+        match &spec.image {
+            Some(_) if spec.root => args.push("--overlay2=none".into()),
+            Some(i) => args.push(format!("--overlay2=root:dir={}", i.overlay.display())),
+            None => {}
         }
         match image {
             None => args.extend([
@@ -734,8 +810,12 @@ impl Isolator for GvisorRuntime {
                 .await;
         }
         // Also for an agent with no live sandbox (suspended, then deleted): its bundle and the
-        // ids of its checkpointed interpreters.
-        let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("agents").join(&worker.0));
+        // ids of its checkpointed interpreters. A root agent's overlay is unmounted first, so
+        // removing the bundle never reaches into its layer.
+        let dir = self.cfg.state_dir.join("agents").join(&worker.0);
+        if layer::unmount(&dir.join("rootfs")).is_ok() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
         if let Some(c) = self.cgroups.clone() {
             let leaf = c.dir(&format!("agent-{}", worker.0));
             if leaf.exists() {

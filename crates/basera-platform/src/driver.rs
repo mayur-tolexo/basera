@@ -192,6 +192,10 @@ pub struct SandboxSpec {
     /// An unpacked OCI image to use as the root filesystem instead of the host's.
     #[serde(default)]
     pub image: Option<SandboxImage>,
+    /// Commands run as root, and the image is the lower layer of a root filesystem whose
+    /// writes go to `image.overlay` as plain files (`upper/`), kept across stops.
+    #[serde(default)]
+    pub root: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

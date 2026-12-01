@@ -900,7 +900,8 @@ opening the sandbox's network.
   and restored in place under the same worker id; it pauses for the checkpoint, the packing and
   the restore. Each in-place restore bumps a sandbox generation, so the watcher of the stopped
   sandbox doesn't record a death, and a suspend or delete arriving meanwhile waits for the restore
-  (both take the agent's park lock), so no sandbox outlives its agent. That wait runs in its own
+  (both take the agent's park lock), so no sandbox outlives its agent. A suspend also holds the
+  agent's start gate, so a call arriving mid-suspend waits and then resumes from what it kept. That wait runs in its own
   task, so other agents' events and the idle reaper never wait on it; the reaper skips an agent
   whose park lock is held. A start that waited on the gate reads the agent again, so it never
   starts a deleted agent or misses a checkpoint a fork or rollback just installed. A restore that fails leaves
@@ -961,3 +962,28 @@ opening the sandbox's network.
   operator places under a bound directory without naming them in the config. Agents that will
   get root inside the sandbox (for installs) build on this; their root comes from an image or a
   base root rather than the host's `/etc`.
+
+## ADR-051 Root agents that keep what they install (2026-12-01)
+- **Why.** Agents need tools the sandbox lacks. They ran as uid 1000 on a read-only root, and the
+  writable root that images had was runsc's own overlay (`--overlay2=root:...`), which lives in the
+  sandbox's memory: a checkpoint carried it, but a stop, a move without memory or a fork did not.
+- **Decision.** `root: true` on an agent or class (gVisor; Light refuses it, sharing the host
+  kernel). The daemon mounts an overlayfs on the node, lower the image (or `[agents]
+  root_image`, by default the official image of the release), upper and work under
+  `overlays/<tenant>/<uid>/`, and gives it to runsc as `/` with `--overlay2=none`, so writes go
+  through the gofer to plain files. Commands run as uid 0 with a container root's default
+  capabilities; the sandbox still mounts no node directory but the workspace and its run
+  directory. The overlay is unmounted before the agent's bundle is removed.
+- **Snapshots.** The upper layer is a snapshot part (`upper/`) in suspend snapshots, named
+  snapshots and cluster uploads, so installs follow the agent to any chunk, into forks and back
+  on rollback. The tar keeps owners, and stores the layer's deletions and opaque directories as
+  OCI layers do (`.wh.<name>`, `.wh..wh..opq`), so it stays plain files, directories and links;
+  unpacking turns them back into overlay whiteouts and the opaque attribute. Verified on real runsc:
+  a checkpoint restored over the overlay keeps memory and files, also at a new path after a move.
+- **Egress presets.** `{preset: NAME}` in `policy.net` stands for a set of hosts and ports: the
+  package registries, `internet` (any host on 80 and 443), and the operator's own under
+  `[policy.presets]`, which can't replace a built-in name. It intersects like the hosts would;
+  the gateway's refusal of private, loopback and link-local addresses still applies.
+- **Not covered.** Light agents keep installs in `/workspace` only. The upper layer counts toward
+  no disk quota yet (`spec.resources.disk` covers the workspace).
+

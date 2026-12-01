@@ -65,6 +65,10 @@ pub struct AgentsConfig {
     pub preview_domain: Option<String>,
     /// Seals env values in snapshot records; without it records keep only their names.
     pub snapshot_secret: Option<sealed::SnapshotSecret>,
+    /// The root filesystem of root agents that name no image.
+    pub root_image: Option<String>,
+    /// The operator's own `policy.net` presets.
+    pub presets: basera_policy::Presets,
 }
 
 pub use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
@@ -86,6 +90,8 @@ pub struct SuspendedAgent {
     pub cluster_uid: Option<String>,
     pub workspace: PathBuf,
     pub checkpoint: Option<PathBuf>,
+    /// A root agent's upper layer: what it installed outside its workspace.
+    pub layer: Option<PathBuf>,
 }
 
 /// Receives suspends. Must not block: the suspend has already happened and won't wait.
@@ -977,7 +983,8 @@ impl AgentManager {
             crate::metrics::get().transition("Running", "thaw");
             if let Err(e) = thawed {
                 drop(park);
-                self.suspend(&l.uid, "thaw failed").await;
+                // A caller may hold the start gate here.
+                self.suspend_now(&l.uid, "thaw failed").await;
                 return Err(ApiErr::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "thaw_failed",
@@ -1310,11 +1317,14 @@ impl AgentManager {
             .clone()
             .or(class.policy.clone())
             .unwrap_or_default();
-        let layers = basera_policy::validate(&PolicyLayers {
-            platform: basera_policy::platform_default(),
-            tenant: tenant_layer,
-            agent: agent_layer,
-        })
+        let layers = basera_policy::validate_with(
+            &PolicyLayers {
+                platform: basera_policy::platform_default(),
+                tenant: tenant_layer,
+                agent: agent_layer,
+            },
+            &self.cfg.presets,
+        )
         .map_err(|e| ApiErr::invalid("invalid policy", vec![e.to_string()]))?;
         let effective = basera_policy::effective(&layers);
         let wants_ports = effective.net.as_ref().is_some_and(|n| !n.is_empty())
@@ -1356,7 +1366,28 @@ impl AgentManager {
             restored_checkpoint = ckpt.exists().then_some(ckpt);
         }
 
-        let image_ref = spec.image.as_deref().or(class.image.as_deref());
+        let root = spec.root.or(class.root).unwrap_or(false);
+        if root && !caps.images {
+            return Err(ApiErr::invalid(
+                format!(
+                    "root needs a runtime that runs images; runtime {} doesn't: use the gvisor runtime",
+                    class.runtime_class
+                ),
+                vec![],
+            ));
+        }
+        let own_image = spec.image.as_deref().or(class.image.as_deref());
+        let image_ref = match (own_image, root) {
+            (Some(r), _) => Some(r),
+            (None, true) => Some(self.cfg.root_image.as_deref().ok_or_else(|| {
+                ApiErr::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no_root_image",
+                    "root agents without an image need [agents] root_image on this daemon",
+                )
+            })?),
+            (None, false) => None,
+        };
         let image = match image_ref {
             Some(_) if !caps.images => {
                 return Err(ApiErr::invalid(
@@ -1385,7 +1416,11 @@ impl AgentManager {
                 ));
             }
             Some(r) => {
-                let credential = self.pull_credential(tenant, &spec, r).await?;
+                // The daemon's root image is pulled with the platform's credentials.
+                let credential = match own_image {
+                    Some(_) => self.pull_credential(tenant, &spec, r).await?,
+                    None => None,
+                };
                 Some(
                     self.images
                         .ensure(r, credential.as_ref())
@@ -1496,7 +1531,7 @@ impl AgentManager {
             ports_socket: Some(self.cfg.state_dir.join("ports").join(format!("{uid}.sock"))),
             image: match &image {
                 Some(i) => {
-                    let overlay = self.cfg.state_dir.join("overlays").join(tenant).join(&uid);
+                    let overlay = self.overlay_dir(tenant, &uid);
                     std::fs::create_dir_all(&overlay).map_err(ApiErr::internal)?;
                     Some(basera_platform::SandboxImage {
                         rootfs: i.rootfs.clone(),
@@ -1505,6 +1540,7 @@ impl AgentManager {
                 }
                 None => None,
             },
+            root,
         };
         // A suspended agent with a checkpoint comes back with its processes and memory; if that
         // fails it starts fresh over the same files.
@@ -1918,9 +1954,25 @@ impl AgentManager {
             .await;
     }
 
-    /// Stops a running agent's sandbox and records Running → Suspending → Suspended.
-    #[tracing::instrument(name = "agent_suspend", skip(self))]
+    /// Stops a running agent's sandbox and records Running → Suspending → Suspended. Holds the
+    /// agent's start gate meanwhile, so a call that arrives waits and then resumes from what the
+    /// suspend kept, instead of starting a second sandbox beside the one being stopped.
     pub async fn suspend(&self, uid: &str, reason: &str) {
+        let gate = self
+            .starting
+            .lock()
+            .ok()
+            .map(|mut s| s.entry(uid.to_owned()).or_default().clone());
+        let _held = match &gate {
+            Some(g) => Some(g.lock().await),
+            None => None,
+        };
+        self.suspend_now(uid, reason).await;
+    }
+
+    /// [`Self::suspend`] for a caller already holding the start gate.
+    #[tracing::instrument(name = "agent_suspend", skip(self))]
+    async fn suspend_now(&self, uid: &str, reason: &str) {
         let Some(current) = self.get_live(uid) else {
             return;
         };
@@ -1995,6 +2047,7 @@ impl AgentManager {
                 cluster_uid,
                 workspace: self.workspace_dir(&live.tenant, &live.uid),
                 checkpoint: checkpoint.exists().then_some(checkpoint),
+                layer: Some(self.layer_dir(&live.tenant, &live.uid)).filter(|l| l.is_dir()),
                 tenant: live.tenant.clone(),
                 name: live.name.clone(),
                 uid: live.uid.clone(),
@@ -2214,6 +2267,16 @@ impl AgentManager {
         self.cfg.state_dir.join("workspaces").join(tenant).join(uid)
     }
 
+    /// The agent's own directory beside its image: a root agent's upper layer is `upper/`.
+    fn overlay_dir(&self, tenant: &str, uid: &str) -> PathBuf {
+        self.cfg.state_dir.join("overlays").join(tenant).join(uid)
+    }
+
+    /// What a root agent wrote outside its workspace (packages it installed), as plain files.
+    fn layer_dir(&self, tenant: &str, uid: &str) -> PathBuf {
+        self.overlay_dir(tenant, uid).join(basera_snapshot::LAYER)
+    }
+
     /// Replaces a not-running agent's workspace and checkpoint with the snapshot at `url` (a
     /// presigned download, or a path on this chunk's router), leaving it Suspended so the next
     /// start resumes from them.
@@ -2322,7 +2385,13 @@ impl AgentManager {
                 unpacked.join("checkpoint"),
                 self.checkpoint_dir(tenant, uid),
             ),
+            (
+                unpacked.join(basera_snapshot::LAYER),
+                self.layer_dir(tenant, uid),
+            ),
         ];
+        // An old layer's overlay work directory belongs to the layer being replaced.
+        let _ = std::fs::remove_dir_all(self.overlay_dir(tenant, uid).join("work"));
         // The tar is tenant data: each part must be a real directory, never a link.
         for (from, _) in &parts {
             match std::fs::symlink_metadata(from) {

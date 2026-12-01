@@ -85,6 +85,8 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             snapshots,
             preview_domain: config.preview.domain.clone(),
             snapshot_secret,
+            root_image: Some(config.agents.root_image.clone()).filter(|r| !r.is_empty()),
+            presets: config.policy.presets()?,
         },
     );
     if let Some((every, cfg)) = janitor {

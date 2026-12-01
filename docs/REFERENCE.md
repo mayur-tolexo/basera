@@ -118,6 +118,10 @@ idle_timeout = "1m"           # freeze agents (processes and memory kept) after 
 suspend_after = "1h"          # then release their memory after this long frozen
 journal_sync = "always"       # or "interval": calls don't wait for the disk (see below)
 journal_interval = "5ms"      # with interval: how much journal a crash can lose
+root_image = "ghcr.io/mayur-tolexo/basera:<release>"   # root agents without an image; "" refuses them
+
+[policy.presets]              # your own policy.net presets, beside the built-in ones
+# artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # host:port; "*:443" is any host
 
 [gvisor]
 runsc = "runsc"               # looked up on PATH
