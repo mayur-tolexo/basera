@@ -178,10 +178,15 @@ pub fn ensure(workspace: &Path, image: &Path, bytes: u64) -> Result<(), DiskErro
 
 /// Unmounts an agent's disk, if it has one, and deletes its image.
 pub fn remove(workspace: &Path, image: &Path) {
-    if mounted_from(workspace).is_some() {
-        let _ = run(Command::new("umount").arg("-l").arg(workspace));
-    }
+    unmount(workspace);
     let _ = std::fs::remove_file(image);
+}
+
+/// Detaches whatever is mounted on `dir`, so deleting under it can't reach into a disk image.
+pub fn unmount(dir: &Path) {
+    if mounted_from(dir).is_some() {
+        let _ = run(Command::new("umount").arg("-l").arg(dir));
+    }
 }
 
 #[cfg(test)]

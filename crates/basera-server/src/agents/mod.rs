@@ -12,6 +12,7 @@ pub mod files;
 mod housekeeping;
 mod named;
 pub mod procs;
+pub mod sealed;
 pub mod tools;
 pub mod usage;
 
@@ -62,11 +63,14 @@ pub struct AgentsConfig {
     pub snapshots: Option<Arc<dyn basera_snapshot::SnapshotStore>>,
     /// Exposed ports answer at `<slug>.<preview_domain>`; `None` serves them by path only.
     pub preview_domain: Option<String>,
+    /// Seals env values in snapshot records; without it records keep only their names.
+    pub snapshot_secret: Option<sealed::SnapshotSecret>,
 }
 
 pub use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
 pub use housekeeping::{
-    JanitorConfig, JanitorReport, Record, RestoreReport, RestoreRequest, Skipped, snapshot_key,
+    JanitorConfig, JanitorReport, Record, RestoreReport, RestoreRequest, Skipped, Warning,
+    snapshot_key,
 };
 pub use named::{ForkSource, check_snapshot_name, fork_snapshot_name};
 
@@ -1345,6 +1349,9 @@ impl AgentManager {
             && let housekeeping::Fetched::Restored =
                 self.fetch_snapshot(tenant, &name, &uid).await?
         {
+            // The snapshot is now the truth: a disk image that outlived the workspace goes, and
+            // a fresh one at the spec's size is made below with the restored files moved in.
+            let _ = std::fs::remove_file(self.disk_image(tenant, &uid));
             let ckpt = self.checkpoint_dir(tenant, &uid);
             restored_checkpoint = ckpt.exists().then_some(ckpt);
         }

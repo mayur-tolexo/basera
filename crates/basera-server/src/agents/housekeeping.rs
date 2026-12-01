@@ -41,10 +41,20 @@ const MANIFEST_MAX: u64 = 4 << 20;
 /// agent: the Agent object (uid included), its class and its tenant's policy as they were.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Record {
+    /// 1 kept env values in `agent`; from 2 they are only ever in `env_sealed`.
     pub version: u32,
     pub agent: basera_api::Object,
     pub class: Option<basera_api::Object>,
     pub policy: Option<basera_api::Object>,
+    /// The agent's env values by name, sealed with `[snapshots] secret_key_file`; absent
+    /// without a key, so the store never holds them in the clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_sealed: Option<String>,
+}
+
+/// What a sealed record is bound to: its agent.
+fn sealed_for(tenant: &str, uid: &str) -> String {
+    format!("{tenant}/{uid}")
 }
 
 /// Upload bookkeeping, per agent uid.
@@ -255,17 +265,35 @@ impl AgentManager {
         name: &str,
         uid: &str,
     ) -> Result<Vec<u8>, ApiErr> {
-        let agent = self
+        let mut agent = self
             .get(tenant, AGENT, name)
             .await?
             .filter(|a| a.metadata.uid.as_deref() == Some(uid))
             .ok_or_else(|| ApiErr::not_found(format!("agent {name}")))?;
         let class_name = agent.spec["class"].as_str().unwrap_or("default").to_owned();
+        let values: BTreeMap<&str, &str> = agent.spec["env"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Some((e["name"].as_str()?, e["value"].as_str()?)))
+            .collect();
+        let env_sealed = match &self.cfg.snapshot_secret {
+            Some(key) if !values.is_empty() => Some(
+                key.seal(
+                    &serde_json::to_vec(&values).map_err(ApiErr::internal)?,
+                    &sealed_for(tenant, uid),
+                )
+                .map_err(ApiErr::internal)?,
+            ),
+            _ => None,
+        };
+        basera_api::secrets::redact_spec(AGENT, &mut agent.spec);
         let record = Record {
-            version: 1,
+            version: 2,
             class: self.get(tenant, "AgentClass", &class_name).await?,
             policy: self.get(tenant, "Policy", "default").await?,
             agent,
+            env_sealed,
         };
         serde_json::to_vec_pretty(&record).map_err(ApiErr::internal)
     }
@@ -506,8 +534,17 @@ impl AgentManager {
             return report;
         };
         let root = &self.cfg.state_dir;
-        // Files of agents that no longer exist.
-        let mut orphans: Vec<(String, PathBuf)> = Vec::new();
+        // Files of agents that no longer exist. Disk images first: a workspace is only removed
+        // once nothing is mounted on it.
+        let mut orphans: Vec<(String, PathBuf)> = per_tenant(&root.join("disks"))
+            .into_iter()
+            .filter_map(|(file, path)| {
+                // `<uid>.ext4`, and `<uid>.mnt` where a crash interrupted moving files in.
+                let (uid, ext) = file.rsplit_once('.')?;
+                (matches!(ext, "ext4" | "mnt") && !known.contains_key(uid))
+                    .then(|| (uid.to_owned(), path))
+            })
+            .collect();
         for dir in ["workspaces", "checkpoints", "overlays"] {
             orphans.extend(
                 per_tenant(&root.join(dir))
@@ -549,6 +586,10 @@ impl AgentManager {
             for (uid, path) in orphans {
                 if fresh.contains_key(&uid) || self.get_live(&uid).is_some() {
                     continue;
+                }
+                #[cfg(target_os = "linux")]
+                if !cfg.dry_run {
+                    self.unmount_disk(&uid, &path);
                 }
                 self.reclaim(&mut report, "orphan", &path, cfg.dry_run);
             }
@@ -595,6 +636,18 @@ impl AgentManager {
             tracing::info!(dry_run = cfg.dry_run, report = ?report.by_kind, "janitor pass");
         }
         report
+    }
+
+    /// Detaches a gone agent's disk before its files go: whatever is mounted on `path` (a
+    /// workspace, or an interrupted move), and for its image, the workspace it backs.
+    #[cfg(target_os = "linux")]
+    fn unmount_disk(&self, uid: &str, path: &Path) {
+        super::disk::unmount(path);
+        if path.extension().is_some_and(|x| x == "ext4")
+            && let Some(tenant) = path.parent().and_then(Path::file_name)
+        {
+            super::disk::unmount(&self.workspace_dir(&tenant.to_string_lossy(), uid));
+        }
     }
 
     fn reclaim(&self, report: &mut JanitorReport, kind: &'static str, path: &Path, dry_run: bool) {
@@ -669,6 +722,14 @@ pub struct RestoreReport {
     /// Classes and policies recreated for them, as `TENANT/Kind/NAME`.
     pub objects: Vec<String>,
     pub skipped: Vec<Skipped>,
+    /// Agents restored without something, such as env values the record could not supply.
+    pub warnings: Vec<Warning>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct Warning {
+    pub agent: String,
+    pub message: String,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -808,6 +869,15 @@ impl AgentManager {
                 });
                 continue;
             }
+            let mut agent = record.agent;
+            if let Some(message) =
+                self.unseal_env(&mut agent, record.env_sealed.as_deref(), &tenant, &uid)
+            {
+                report.warnings.push(Warning {
+                    agent: label.clone(),
+                    message,
+                });
+            }
             if req.dry_run {
                 report.restored.push(label);
                 continue;
@@ -819,7 +889,6 @@ impl AgentManager {
                         .push(format!("{tenant}/{}/{}", obj.kind, obj.metadata.name));
                 }
             }
-            let mut agent = record.agent;
             let ckpt = self.checkpoint_dir(&tenant, &uid);
             agent.status = json!({
                 "phase": Phase::Suspended,
@@ -855,6 +924,62 @@ impl AgentManager {
         }
         report.restored.sort();
         Ok(report)
+    }
+
+    /// Puts the sealed env values back into `agent`; says why when some can't come back. The
+    /// agent is restored either way: a start runs without the variables that have no value.
+    fn unseal_env(
+        &self,
+        agent: &mut basera_api::Object,
+        sealed: Option<&str>,
+        tenant: &str,
+        uid: &str,
+    ) -> Option<String> {
+        let env = agent.spec.get_mut("env").and_then(|e| e.as_array_mut())?;
+        if env.iter().all(|e| e.get("value").is_some()) {
+            return None;
+        }
+        let Some(sealed) = sealed else {
+            return Some("env values not stored; re-apply them".into());
+        };
+        let Some(key) = &self.cfg.snapshot_secret else {
+            return Some(
+                "env values are encrypted and this daemon has no [snapshots] secret_key_file; \
+                 set it to the key they were saved with, or re-apply them"
+                    .into(),
+            );
+        };
+        let values: BTreeMap<String, String> = match key
+            .open(sealed, &sealed_for(tenant, uid))
+            .and_then(|p| serde_json::from_slice(&p).map_err(|e| e.to_string()))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(format!(
+                    "env values could not be decrypted ({e}); re-apply them"
+                ));
+            }
+        };
+        let mut missing = Vec::new();
+        for e in env.iter_mut() {
+            let Some(o) = e.as_object_mut() else { continue };
+            if o.contains_key("value") {
+                continue;
+            }
+            let name = o.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+            match values.get(name) {
+                Some(v) => {
+                    o.insert("value".into(), json!(v));
+                }
+                None => missing.push(name.to_owned()),
+            }
+        }
+        (!missing.is_empty()).then(|| {
+            format!(
+                "env values not stored for {}; re-apply them",
+                missing.join(", ")
+            )
+        })
     }
 
     /// Writes `obj` under `tenant` exactly as recorded, unless something has its key.

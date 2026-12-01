@@ -326,6 +326,7 @@ struct Keeping {
     sink: Option<Arc<dyn crate::agents::SnapshotSink>>,
     router: Option<String>,
     snapshots: Option<Arc<dyn basera_snapshot::SnapshotStore>>,
+    snapshot_secret: Option<crate::agents::sealed::SnapshotSecret>,
 }
 
 async fn env_build(
@@ -340,6 +341,7 @@ async fn env_build(
         sink: snapshot_sink,
         router,
         snapshots,
+        snapshot_secret,
     } = keep;
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = tempfile::tempdir().unwrap();
@@ -362,6 +364,7 @@ async fn env_build(
             router,
             snapshots,
             preview_domain: Some("preview.test".into()),
+            snapshot_secret,
         },
     );
     mgr.run_background();
@@ -412,7 +415,7 @@ async fn env_cluster(
         Keeping {
             sink,
             router,
-            snapshots: None,
+            ..Default::default()
         },
     )
     .await
@@ -1182,6 +1185,7 @@ async fn restart_marks_running_agents_suspended() {
             router: None,
             snapshots: None,
             preview_domain: None,
+            snapshot_secret: None,
         },
     );
     fresh.recover().await;
@@ -1286,6 +1290,7 @@ async fn restart_marks_frozen_agents_suspended() {
             router: None,
             snapshots: None,
             preview_domain: None,
+            snapshot_secret: None,
         },
     );
     fresh.recover().await;
@@ -1683,12 +1688,17 @@ async fn chunks_accept_cluster_fields_on_classes_and_agents() {
 }
 
 async fn suspend_and_save(e: &Env, name: &str) {
+    suspend_and_save_as(e, name, json!({"class": "default", "state": "Suspended"})).await;
+}
+
+/// Suspends with `spec` (which must say `"state": "Suspended"`) and waits for a new snapshot.
+async fn suspend_and_save_as(e: &Env, name: &str, spec: Value) {
     let n0 = journal_types(e, name)
         .await
         .iter()
         .filter(|t| *t == "snapshot_saved")
         .count();
-    agent(e, name, json!({"class": "default", "state": "Suspended"})).await;
+    agent(e, name, spec).await;
     wait_phase(e, name, "Suspended").await;
     for _ in 0..200 {
         let n = journal_types(e, name)
@@ -4343,4 +4353,294 @@ async fn a_start_waiting_behind_a_snapshot_rereads_the_agent() {
         !e.fake.created.lock().unwrap().contains(&"a".to_string()),
         "no sandbox for a deleted agent"
     );
+}
+
+#[tokio::test]
+async fn janitor_reclaims_disk_images_of_gone_agents_only() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "fs_write", json!({"path": "keep", "content": "x"})).await;
+    let uid = uid_of(&e, "a").await;
+    let disks = e.state.path().join("disks/me");
+    std::fs::create_dir_all(disks.join("ghost.mnt")).unwrap();
+    std::fs::write(disks.join("ghost.ext4"), b"12345").unwrap();
+    std::fs::write(disks.join(format!("{uid}.ext4")), b"live").unwrap();
+    std::fs::write(disks.join("notes.txt"), b"not ours").unwrap();
+    let dry = e
+        .mgr
+        .janitor_pass(&crate::agents::JanitorConfig {
+            dry_run: true,
+            ..janitor()
+        })
+        .await;
+    assert_eq!(dry.removed("orphan"), 2);
+    assert!(disks.join("ghost.ext4").exists());
+    let r = e.mgr.janitor_pass(&janitor()).await;
+    assert_eq!(r.removed("orphan"), 2);
+    assert!(!disks.join("ghost.ext4").exists() && !disks.join("ghost.mnt").exists());
+    assert!(
+        disks.join(format!("{uid}.ext4")).exists(),
+        "a live agent's disk stays"
+    );
+    assert!(
+        disks.join("notes.txt").exists(),
+        "only images and their moves"
+    );
+}
+
+#[tokio::test]
+async fn a_restore_discards_a_disk_image_that_outlived_the_workspace() {
+    let (e, _store, _dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(
+        &e,
+        "a",
+        "fs_write",
+        json!({"path": "notes.txt", "content": "kept"}),
+    )
+    .await;
+    let uid = uid_of(&e, "a").await;
+    suspend_and_save(&e, "a").await;
+    lose_local_state(&e, &uid);
+    let image = e.state.path().join("disks/me").join(format!("{uid}.ext4"));
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&image, b"stale").unwrap();
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    let (code, out) = tool(&e, "a", "fs_read", json!({"path": "notes.txt"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["content"], "kept");
+    assert!(!image.exists(), "the stale image is gone");
+}
+
+/// Mounts a disk image on a fresh directory for `f`, as root.
+#[cfg(target_os = "linux")]
+fn with_mounted(image: &std::path::Path, f: impl FnOnce(&std::path::Path)) {
+    let dir = tempfile::tempdir().unwrap();
+    let ok = std::process::Command::new("mount")
+        .args(["-o", "loop"])
+        .arg(image)
+        .arg(dir.path())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "mount {}", image.display());
+    f(dir.path());
+    std::process::Command::new("umount")
+        .arg(dir.path())
+        .status()
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_lost_workspace_on_a_disk_comes_back_on_a_fresh_disk_of_the_spec_size() {
+    if !crate::agents::disk_supported() {
+        return eprintln!("skipped: needs root with CAP_SYS_ADMIN, e2fsprogs and util-linux");
+    }
+    let (e, _store, _dir) = env_snapshots(Fake::default()).await;
+    let spec = |state: &str, disk: &str| json!({"class": "default", "state": state, "resources": {"disk": disk}});
+    agent(&e, "a", spec("Running", "64Mi")).await;
+    let (code, out) = tool(
+        &e,
+        "a",
+        "fs_write",
+        json!({"path": "notes.txt", "content": "kept"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let uid = uid_of(&e, "a").await;
+    suspend_and_save_as(&e, "a", spec("Suspended", "64Mi")).await;
+    // The workspace goes, but its image stays behind, and changes after the snapshot.
+    let ws = e.state.path().join("workspaces/me").join(&uid);
+    let image = e.state.path().join("disks/me").join(format!("{uid}.ext4"));
+    assert!(
+        std::process::Command::new("umount")
+            .arg(&ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+    lose_local_state(&e, &uid);
+    with_mounted(&image, |m| {
+        std::fs::write(m.join("stale.txt"), "old").unwrap()
+    });
+    agent(&e, "a", spec("Running", "128Mi")).await;
+    let (code, out) = tool(&e, "a", "fs_read", json!({"path": "notes.txt"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["content"], "kept");
+    let (_, out) = tool(&e, "a", "fs_exists", json!({"path": "stale.txt"})).await;
+    assert_eq!(out["exists"], false, "nothing of the stale image");
+    assert_eq!(std::fs::metadata(&image).unwrap().len(), 128 << 20);
+    call(&e, "DELETE", &format!("{A}/a"), None).await;
+}
+
+/// A daemon over `store`, with `secret` sealing env values in records.
+async fn env_sealing(
+    store: &basera_snapshot::LocalStore,
+    secret: Option<crate::agents::sealed::SnapshotSecret>,
+) -> Env {
+    env_build(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            snapshots: Some(Arc::new(store.clone())),
+            snapshot_secret: secret,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+fn secret(byte: u8) -> crate::agents::sealed::SnapshotSecret {
+    crate::agents::sealed::SnapshotSecret::from_file_contents(&[byte; 32]).unwrap()
+}
+
+/// Saves agent `a` with `TOKEN=s3cret` in its env; the raw snapshot must never hold the value.
+async fn saved_with_a_secret(
+    store: &basera_snapshot::LocalStore,
+    dir: &std::path::Path,
+    key: Option<u8>,
+) {
+    let old = env_sealing(store, key.map(secret)).await;
+    let env = json!([{"name": "TOKEN", "value": "s3cret"}, {"name": "MODE", "value": "x"}]);
+    agent(&old, "a", json!({"class": "default", "env": env})).await;
+    tool(&old, "a", "fs_write", json!({"path": "f", "content": "x"})).await;
+    // Written back without values, as `basera suspend` does: the stored ones are kept.
+    suspend_and_save_as(
+        &old,
+        "a",
+        json!({"class": "default", "state": "Suspended", "env": [{"name": "TOKEN"}, {"name": "MODE"}]}),
+    )
+    .await;
+    for r in store.list("tenants/").await.unwrap().unwrap() {
+        let raw = std::fs::read(dir.join(r.0.strip_prefix("local:").unwrap())).unwrap();
+        assert!(
+            !raw.windows(6).any(|w| w == b"s3cret"),
+            "the store never holds an env value in the clear"
+        );
+    }
+}
+
+/// Restores agent `a` and runs `env` in it. Without values to keep, the names can't be
+/// written back (a variable needs a value), so it is set running without them.
+async fn restored_env(e: &Env, values_back: bool) -> (Value, Vec<String>) {
+    let (code, out) = call(e, "POST", "/snapshots/restore", Some(json!({"all": true}))).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["restored"], json!(["me/a"]), "{out}");
+    let env = if values_back {
+        json!([{"name": "TOKEN"}, {"name": "MODE"}])
+    } else {
+        json!([])
+    };
+    agent(
+        e,
+        "a",
+        json!({"class": "default", "state": "Running", "env": env}),
+    )
+    .await;
+    let (_, run) = tool(e, "a", "exec", json!({"program": "env"})).await;
+    let lines = run["stdout"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (out["warnings"].clone(), lines)
+}
+
+#[tokio::test]
+async fn snapshot_records_seal_env_values_and_restore_them_with_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = basera_snapshot::LocalStore::new(dir.path());
+    saved_with_a_secret(&store, dir.path(), Some(7)).await;
+    let (warnings, lines) = restored_env(&env_sealing(&store, Some(secret(7))).await, true).await;
+    assert_eq!(warnings, json!([]));
+    assert!(lines.contains(&"TOKEN=s3cret".to_string()), "{lines:?}");
+    assert!(lines.contains(&"MODE=x".to_string()), "{lines:?}");
+}
+
+#[tokio::test]
+async fn sealed_env_values_need_the_same_key_to_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = basera_snapshot::LocalStore::new(dir.path());
+    saved_with_a_secret(&store, dir.path(), Some(7)).await;
+    let (warnings, lines) = restored_env(&env_sealing(&store, None).await, false).await;
+    assert!(
+        warnings[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("secret_key_file"),
+        "{warnings}"
+    );
+    assert!(!lines.iter().any(|l| l.starts_with("TOKEN=")), "{lines:?}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = basera_snapshot::LocalStore::new(dir.path());
+    saved_with_a_secret(&store, dir.path(), Some(7)).await;
+    let (warnings, _) = restored_env(&env_sealing(&store, Some(secret(8))).await, false).await;
+    assert!(
+        warnings[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be decrypted"),
+        "{warnings}"
+    );
+}
+
+#[tokio::test]
+async fn without_a_key_records_keep_env_names_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = basera_snapshot::LocalStore::new(dir.path());
+    saved_with_a_secret(&store, dir.path(), None).await;
+    let e = env_sealing(&store, None).await;
+    let (warnings, lines) = restored_env(&e, false).await;
+    assert_eq!(
+        warnings,
+        json!([{"agent": "me/a", "message": "env values not stored; re-apply them"}])
+    );
+    assert!(!lines.iter().any(|l| l.starts_with("TOKEN=")), "{lines:?}");
+    // Re-applying the values brings them back.
+    agent(&e, "a", json!({"class": "default", "env": [{"name": "TOKEN", "value": "s3cret"}, {"name": "MODE", "value": "x"}]})).await;
+    wait_for(async || {
+        let (_, run) = tool(&e, "a", "exec", json!({"program": "env"})).await;
+        run["stdout"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("TOKEN=s3cret")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn named_snapshots_never_hold_env_values_in_the_clear() {
+    for key in [Some(secret(7)), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = basera_snapshot::LocalStore::new(dir.path());
+        let e = env_sealing(&store, key).await;
+        agent(
+            &e,
+            "a",
+            json!({"class": "default", "env": [{"name": "TOKEN", "value": "s3cret-value"}]}),
+        )
+        .await;
+        let (code, out) = snapshot(&e, "a", "s1").await;
+        assert_eq!(code, StatusCode::CREATED, "{out}");
+        let uid = uid_of(&e, "a").await;
+        let refs = store
+            .list(&format!("named/me/{uid}/"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refs.len(), 1);
+        let tar = dir.path().join("got.tar");
+        store.get(&refs[0], &tar).await.unwrap();
+        let bytes = std::fs::read(&tar).unwrap();
+        assert!(
+            !bytes.windows(12).any(|w| w == b"s3cret-value"),
+            "the value is sealed or left out"
+        );
+    }
 }
