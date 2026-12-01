@@ -59,6 +59,12 @@ pub const CONTROL_FD: i32 = 5;
 /// Largest request a client may send; a command's argv and environment must fit.
 pub const MAX_MESSAGE: usize = 192 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtySize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum ToInit {
@@ -71,7 +77,14 @@ pub enum ToInit {
         /// Framed mode only: give the command a stdin pipe fed by `Input`.
         #[serde(default)]
         stdin: bool,
+        /// Run the command on a terminal of this size, as its session leader. In descriptor
+        /// mode the three descriptors are the terminal's slave end; in framed mode pid 1 opens
+        /// the terminal and frames it like any output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tty: Option<TtySize>,
     },
+    /// Framed mode: a terminal command's window size changed.
+    Resize { id: u64, cols: u16, rows: u16 },
     /// Signal a running command's whole process group.
     Signal { id: u64, signal: i32 },
     /// Stop (true) or continue (false) every process of the agent but pid 1: the freezer for

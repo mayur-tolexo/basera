@@ -36,7 +36,7 @@ fn parse<T: for<'de> Deserialize<'de>>(tool: &str, input: Value) -> Result<T, Ap
         .map_err(|e| ApiErr::invalid(format!("invalid {tool} input"), vec![e.to_string()]))
 }
 
-fn platform_err(e: PlatformError) -> ApiErr {
+pub(crate) fn platform_err(e: PlatformError) -> ApiErr {
     match e {
         PlatformError::PolicyDenied { action, target } => ApiErr::forbidden(
             "policy_denied",
@@ -57,7 +57,7 @@ fn platform_err(e: PlatformError) -> ApiErr {
     }
 }
 
-fn fs_err(e: FsError) -> ApiErr {
+pub(crate) fn fs_err(e: FsError) -> ApiErr {
     match e {
         FsError::Outside(m) => ApiErr::forbidden("outside_workspace", m),
         FsError::NotFound(m) => ApiErr::not_found(m),
@@ -199,7 +199,7 @@ async fn call_inner(
         json!({"tool": tool, "input": redact(tool, &input)}),
     )
     .await;
-    let result = dispatch(mgr, &live, principal, tool, input.clone(), None).await;
+    let result = dispatch(mgr, &live, principal, tool, input.clone(), None, None).await;
     // A path outside the workspace is refused before any policy layer sees it; it is still a
     // denial Basera observed.
     if let Err(e) = &result
@@ -222,7 +222,8 @@ async fn call_inner(
     result
 }
 
-/// `exec` with output streamed to `sink` as it arrives.
+/// `exec` with output streamed to `sink` as it arrives, and `signals` reaching the program while
+/// it runs.
 pub async fn exec_stream(
     mgr: &Arc<AgentManager>,
     tenant: &str,
@@ -230,9 +231,10 @@ pub async fn exec_stream(
     principal: &str,
     input: Value,
     sink: mpsc::Sender<Chunk>,
+    signals: Option<mpsc::Receiver<Signal>>,
 ) -> Result<Value, ApiErr> {
     let started = std::time::Instant::now();
-    let result = exec_stream_inner(mgr, tenant, name, principal, input, sink).await;
+    let result = exec_stream_inner(mgr, tenant, name, principal, input, sink, signals).await;
     crate::metrics::get().tool("exec", outcome(&result), started.elapsed());
     result
 }
@@ -244,6 +246,7 @@ async fn exec_stream_inner(
     principal: &str,
     input: Value,
     sink: mpsc::Sender<Chunk>,
+    signals: Option<mpsc::Receiver<Signal>>,
 ) -> Result<Value, ApiErr> {
     let live = mgr.live(tenant, name).await?;
     if !live.runtime.capabilities().exec {
@@ -261,7 +264,7 @@ async fn exec_stream_inner(
         json!({"tool": "exec", "input": input}),
     )
     .await;
-    let result = dispatch(mgr, &live, principal, "exec", input, Some(sink)).await;
+    let result = dispatch(mgr, &live, principal, "exec", input, Some(sink), signals).await;
     let summary = match &result {
         Ok(v) => json!({"tool": "exec", "ok": true, "output": summarize("exec", v)}),
         Err(e) => json!({"tool": "exec", "ok": false, "error": e.1.code, "message": e.1.message}),
@@ -311,7 +314,7 @@ fn summarize(tool: &str, out: &Value) -> Value {
     }
 }
 
-async fn check_fs(
+pub(crate) async fn check_fs(
     mgr: &AgentManager,
     live: &Live,
     principal: &str,
@@ -346,7 +349,7 @@ async fn check_fs(
     ))
 }
 
-async fn fs_blocking<T: Send + 'static>(
+pub(crate) async fn fs_blocking<T: Send + 'static>(
     live: &Live,
     f: impl FnOnce(&cap_std::fs::Dir) -> files::Result<T> + Send + 'static,
 ) -> Result<T, ApiErr> {
@@ -367,6 +370,7 @@ async fn dispatch(
     tool: &str,
     input: Value,
     sink: Option<mpsc::Sender<Chunk>>,
+    signals: Option<mpsc::Receiver<Signal>>,
 ) -> Result<Value, ApiErr> {
     match tool {
         "exec" => {
@@ -382,15 +386,7 @@ async fn dispatch(
             let spec = exec_spec(i.program, i.args, i.env, i.cwd, &live.env());
             let out = live
                 .runtime
-                .exec(
-                    &live.worker,
-                    &spec,
-                    limits,
-                    ExecIo {
-                        sink,
-                        signals: None,
-                    },
-                )
+                .exec(&live.worker, &spec, limits, ExecIo { sink, signals })
                 .await
                 .map_err(platform_err)?;
             if out.timed_out {

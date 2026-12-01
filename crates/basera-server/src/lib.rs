@@ -11,6 +11,7 @@ mod handlers;
 pub mod metrics;
 mod principal;
 mod registry;
+mod streams;
 mod watch;
 
 use axum::Router;
@@ -119,6 +120,24 @@ fn api(
         .route(
             "/apis/{group}/{version}/{plural}/{name}/tools/{tool}",
             axum::routing::post(handlers::call_tool),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/exec",
+            axum::routing::post(handlers::stream_exec),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/processes/logs",
+            axum::routing::post(handlers::stream_logs),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/files/raw",
+            get(handlers::stream_raw_read)
+                .head(handlers::stream_raw_head)
+                .put(handlers::stream_raw_write),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/attach",
+            get(handlers::stream_attach),
         )
         .route("/tokens", get(auth::list).post(auth::create))
         .route("/tokens/{id}", axum::routing::delete(auth::revoke))

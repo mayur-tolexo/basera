@@ -234,9 +234,10 @@ pub fn exec_stream(
                 }
             }
         });
-        let result =
-            crate::agents::tools::exec_stream(&mgr, &tenant, &name, &principal, input, chunk_tx)
-                .await;
+        let result = crate::agents::tools::exec_stream(
+            &mgr, &tenant, &name, &principal, input, chunk_tx, None,
+        )
+        .await;
         let _ = forward.await;
         let last = match result {
             Ok(out) => serde_json::json!({"type": "result", "output": out}),

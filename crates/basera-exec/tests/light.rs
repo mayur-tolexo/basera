@@ -535,3 +535,114 @@ async fn exec_returns_when_a_background_child_holds_the_pipes() {
     );
     a.stop().await;
 }
+
+/// Reads terminal output until it contains `want`, or fails after a few seconds.
+async fn pty_until(h: &mut basera_platform::PtyHandle, want: &str) -> String {
+    let mut got = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !got.contains(want) {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, h.output.recv()).await {
+            Ok(Some(b)) => got.push_str(&String::from_utf8_lossy(&b)),
+            Ok(None) => panic!("terminal closed before {want:?}: {got:?}"),
+            Err(_) => panic!("no {want:?} in time: {got:?}"),
+        }
+    }
+    got
+}
+
+#[tokio::test]
+async fn terminals_echo_resize_and_report_the_exit() {
+    use basera_platform::{PtyInput, PtySize};
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "pty", None, None, None).await;
+    let spec = ExecSpec {
+        program: "sh".into(),
+        args: vec![],
+        env: vec![],
+        cwd: None,
+    };
+    let mut h = rt
+        .pty(
+            &a.id,
+            &spec,
+            PtySize {
+                cols: 100,
+                rows: 30,
+            },
+        )
+        .await
+        .expect("terminal");
+    h.input
+        .send(PtyInput::Data(
+            b"[ -t 0 ] && echo is-a-tty; stty size; echo pty-$((1+2))\n".to_vec(),
+        ))
+        .await
+        .unwrap();
+    let got = pty_until(&mut h, "pty-3").await;
+    assert!(
+        got.contains("30 100"),
+        "the size reached the terminal: {got:?}"
+    );
+    // A real terminal, though Light mounts no devpts, so ttyname(3) finds no path for it.
+    assert!(got.contains("is-a-tty\r\n"), "a real terminal: {got:?}");
+    h.input
+        .send(PtyInput::Resize(PtySize {
+            cols: 120,
+            rows: 40,
+        }))
+        .await
+        .unwrap();
+    h.input
+        .send(PtyInput::Data(b"stty size\n".to_vec()))
+        .await
+        .unwrap();
+    pty_until(&mut h, "40 120").await;
+    // ^C reaches the foreground job through the terminal, not as a signal we send.
+    h.input
+        .send(PtyInput::Data(b"sleep 30\n".to_vec()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.input.send(PtyInput::Data(vec![3])).await.unwrap();
+    h.input
+        .send(PtyInput::Data(b"echo after-int\n".to_vec()))
+        .await
+        .unwrap();
+    pty_until(&mut h, "after-int").await;
+    h.input
+        .send(PtyInput::Data(b"exit 7\n".to_vec()))
+        .await
+        .unwrap();
+    while h.output.recv().await.is_some() {}
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), h.exit)
+            .await
+            .unwrap()
+            .unwrap(),
+        7
+    );
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn a_terminal_for_a_missing_program_is_refused_up_front() {
+    use basera_platform::PtySize;
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "ptymissing", None, None, None).await;
+    let spec = ExecSpec {
+        program: "/no/such/program".into(),
+        args: vec![],
+        env: vec![],
+        cwd: None,
+    };
+    let err = rt
+        .pty(&a.id, &spec, PtySize { cols: 80, rows: 24 })
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(err, basera_platform::PlatformError::NotFound(_)),
+        "{err:?}"
+    );
+    a.stop().await;
+}

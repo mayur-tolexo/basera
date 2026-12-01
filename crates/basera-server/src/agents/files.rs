@@ -221,6 +221,11 @@ pub fn write(
     Ok(bytes.len() as u64)
 }
 
+/// Gives `rel` and its parents the workspace's owner, for files written outside the tools.
+pub fn own_path(dir: &Dir, rel: &Path) -> Result<()> {
+    own(dir, rel)
+}
+
 /// Gives `rel` and its parents the workspace's owner. A root daemon (the gVisor tier) would
 /// otherwise leave them root's, and the agent's unprivileged user couldn't change them.
 #[cfg(unix)]

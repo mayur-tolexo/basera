@@ -54,6 +54,16 @@ pub fn api(r: Router) -> axum::Router {
         .route(&format!("{AGENTS}/{{name}}/status"), put(agent_call))
         .route(&format!("{AGENTS}/{{name}}/events"), get(agent_call))
         .route(&format!("{AGENTS}/{{name}}/tools"), get(agent_call))
+        .route(&format!("{AGENTS}/{{name}}/exec"), post(agent_call))
+        .route(
+            &format!("{AGENTS}/{{name}}/processes/logs"),
+            post(agent_call),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/files/raw"),
+            get(agent_call).put(agent_call),
+        )
+        .route(&format!("{AGENTS}/{{name}}/attach"), get(agent_call))
         .route(
             &format!("{AGENTS}/{{name}}/tools/{{tool}}"),
             post(agent_call),
@@ -797,6 +807,14 @@ pub(crate) async fn agent_call(
         }
         Err(resp) => return *resp,
     };
+    if forward::is_upgrade(req.headers()) {
+        let resp = forward::upgrade(&r, (&route).into(), &p, req).await;
+        // An upgrade can't be resent, but the next attempt must not reuse a stale route.
+        if resp.status() == StatusCode::MISDIRECTED_REQUEST {
+            r.forget(&p.tenant, &name);
+        }
+        return resp;
+    }
     let (parts, body) = req.into_parts();
     let pq = parts
         .uri

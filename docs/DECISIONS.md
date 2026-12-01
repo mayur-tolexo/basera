@@ -453,7 +453,7 @@ variable.
   `suspend_after = "off"` leave pausing to the platform. A call then costs a header read, an
   in-memory agent lookup and the fork in the sandbox.
 
-## ADR-037 Cluster mode: chunks, a data-plane router, Postgres (2026-11-30)
+## ADR-037 Cluster mode: chunks, a router in the call path, Postgres (2026-11-30)
 - **Decision.** Implements part 1 of [RFC-0004](rfcs/0004-cluster-mode.md). A chunk is a Basera
   daemon of a fixed size that admits agents against it (`[cluster] cpu`/`memory`, or a downward
   API directory). `basera router` is stateless; Postgres holds chunks, agents, shared kinds and
@@ -668,6 +668,51 @@ variable.
   whole snapshot to find its record; a record object of its own would save the download if
   stores grow large. The Helm chart's single mode keeps the database and workspaces on one
   volume, so it doesn't offer `[snapshots]`.
+
+## ADR-045 Exec, attach and file transfer for running agents; platform protocols are adapters (2026-12-01)
+Tools are request/response. Some work isn't: output as it arrives, an interactive terminal, a
+large file moved as a plain body and resumed after a drop. Platforms built on sandboxes also
+bring their own SDKs, each with its own REST surface, terminal protocol and upload scheme.
+- **Decision.** Basera's core offers a few generic calls, in the spirit of `kubectl exec`,
+  `attach` and `cp`, on the resource API (`/apis/basera.dev/v1alpha1/agents/{name}/...`) with
+  normal API auth: `POST exec` (an NDJSON stream), `GET attach` (a terminal over a WebSocket),
+  `POST processes/logs` (with `follow`), and `GET`/`HEAD`/`PUT files/raw?path=` (bytes, with
+  `Range` and `Content-Range`). Everything else, file operations included, stays a tool. A
+  platform's own protocol lives in an adapter outside Basera that maps its API onto these
+  (GUIDE.md, "Protocol adapters"; `examples/protocol-adapter/`).
+- **Why not mirror an SDK.** One platform's REST surface in the core would be a second API for
+  every operation the tools already have, versioned to someone else's release cycle, and every
+  other platform would want theirs. Small general calls compose: an SDK's file write is
+  `fs_write` or a raw `PUT`, its command run is `exec`, its terminal is `attach`. The adapter owns its users,
+  its auth and its quirks; Basera owns isolation, policy and the journal.
+- **Routers.** They forward the four paths like tool calls, waking a suspended agent first,
+  stream bodies unbuffered, and splice the WebSocket upgrade to the agent's chunk over a raw
+  HTTP/1.1 upgrade. A `HEAD` keeps its `Content-Length`. The gateway listener serves only the
+  tool protocol (`/v1/tools/call`, `/v1/tools/list`): these calls need a token on the resource API.
+- **Streamed answers are NDJSON**, one object per line, bytes base64: `{"stdout"}`, `{"stderr"}`, then
+  `{"exit"}` or `{"error"}`. An error before the stream starts (unknown agent, bad input) is an
+  ordinary JSON error. A client that hangs up kills its exec unless it asked to `detach`.
+- **Documented for users.** GUIDE.md, "Working with a running agent", covers each call from the
+  CLI and curl, the exact protocol, and protocol adapters, with runnable examples
+  (`examples/terminal/`, `examples/protocol-adapter/`).
+- **Ranged files instead of an upload protocol.** `GET` honours one `Range` (206, or 416 past the
+  end). `PUT` with `Content-Range: bytes START-END/TOTAL` writes at START, which may not pass the
+  file's end (409 otherwise); a range from 0 starts the file afresh and the one ending at TOTAL
+  ends it. `HEAD` answers the size and `Last-Modified`, so a client resumes from the size after a
+  drop. Nothing is kept beside the file, so there is no upload state to expire, and what arrived
+  survives a suspend because it is the file; the cost is that a partial file is visible at its
+  path until the last piece (an adapter that minds uploads to a temporary name and moves it). A
+  plain `PUT` takes up to 4 GiB, refused up front when `Content-Length` says more; bigger files go
+  in pieces.
+- **Terminals.** A `tty` option on `Spawn` and a `Resize` message. On Light the daemon opens the
+  pty on the host and passes the slave as the command's stdio; pid 1 makes it the controlling
+  terminal of a new session and reports an exec failure before replying, so a missing program
+  never opens a session. On gVisor pid 1 opens the pty in the sandbox's devpts and frames it like
+  any output. Light mounts no devpts, so `ttyname(3)` finds no path for the terminal while
+  `isatty` and job control work. Sessions survive a dropped client for a minute and replay their
+  last 64 KiB; an open terminal is activity, so the agent isn't parked under it.
+- **Not built:** stdin for streamed exec, a change watch (an adapter can poll `fs_list`), and
+  a version report beside `RuntimeClass` capabilities, which already say what a runtime can do.
 
 ## ADR-046 Agent env, private registries, disk sizes and live resize (2026-12-01)
 - **`spec.env`.** `[{name, value}]` on the Agent, after the class's `env` and before the egress

@@ -145,6 +145,45 @@ check "initialize"      '"serverInfo"'      echo "$mcp_out"
 check "tools/list"      '"process_start"'   echo "$mcp_out"
 check "tools/call"      'via mcp'           echo "$mcp_out"
 
+echo "== exec, attach and file transfer"
+ag=http://basera/apis/basera.dev/v1alpha1/agents
+acurl() { curl -sS --unix-socket "$BASERA_SOCKET" "$@"; }
+# The terminal echoes input, so only the shell can print the computed pty-42.
+check   "attach"                "pty-42"    sh -c "printf 'echo pty-\$((40+2))\nexit\n' | $basera shell demo"
+check   "attach exit code"      "exit=3"    sh -c "printf 'exit 3\n' | $basera shell demo; echo exit=\$?"
+check   "streamed exec"         '{"exit":0}' acurl -X POST "$ag/demo/exec" -d '{"program":"echo","args":["streamed"]}'
+acurl -X PUT "$ag/demo/files/raw?path=up/resume.txt" -H 'Content-Range: bytes 0-5/11' --data-binary 'hello ' >/dev/null
+check   "upload resumes"        "content-length: 6" acurl -I "$ag/demo/files/raw?path=up/resume.txt"
+acurl -X PUT "$ag/demo/files/raw?path=up/resume.txt" -H 'Content-Range: bytes 6-10/11' --data-binary 'world' >/dev/null
+check   "upload in place"       "hello world" "$basera" exec demo -- cat up/resume.txt
+check   "ranged read"           "world 206" acurl -w ' %{http_code}' -H 'Range: bytes=6-' "$ag/demo/files/raw?path=up/resume.txt"
+p=$("$basera" start demo -- sh -c 'echo first; sleep 1; echo last')
+check   "logs follow to the end" "last"     "$basera" logs -f demo "$p"
+# The example client: only the remote shell can print the computed py-42.
+pyattach() { printf 'echo py-$((40+2))\nexit 4\n' | python3 "$(dirname "$0")/../examples/terminal/attach.py" demo; echo "exit=$?"; }
+out=$(pyattach 2>&1)
+check   "attach from Python"    "py-42"     echo "$out"
+check   "its exit code"         "exit=4"    echo "$out"
+# Suspending stops the agent's programs: an open exec stream ends with its last event.
+"$basera" exec susp -- true >/dev/null
+acurl -N -X POST "$ag/susp/exec" -d '{"program":"sleep","args":["30"]}' >"$HOME/susp.out" 2>&1 &
+sleep 1
+"$basera" suspend susp >/dev/null
+for _ in $(seq 50); do grep -q '{"e' "$HOME/susp.out" && break; sleep 0.2; done
+check   "exec ends on suspend"  '{"e'       cat "$HOME/susp.out"
+
+echo "== a protocol adapter"
+ADAPTER_KEY=k ADAPTER_LISTEN=127.0.0.1:18088 python3 "$(dirname "$0")/../examples/protocol-adapter/adapter.py" &
+adapter=$!
+ad() { curl -sS -H 'Authorization: Bearer k' "$@"; }
+for _ in $(seq 50); do ad -o /dev/null http://127.0.0.1:18088/ 2>/dev/null && break; sleep 0.1; done
+as=http://127.0.0.1:18088/sandboxes/demo
+ad -X PUT --data-binary 'a,b' "$as/files?path=ad/data.csv" >/dev/null
+check   "adapter files"         '"data.csv"' ad "$as/files/list?path=ad"
+check   "adapter command"       '{"stdout": "a,b"' ad -N "$as/commands" -d '{"cmd":"cat ad/data.csv"}'
+check   "adapter auth"          "401"       curl -sS -o /dev/null -w '%{http_code}' "$as/files/list"
+kill $adapter 2>/dev/null || true
+
 if [[ "${E2E_GVISOR:-}" == 1 ]]; then
   echo "== gVisor tier: freeze, checkpoint, restore with memory"
   cat >"$HOME/gv.yaml" <<'YAML'
@@ -178,6 +217,7 @@ YAML
   for _ in $(seq 100); do "$basera" get agents gva -o json | grep -q '"snapshot"' && break; sleep 0.2; done
   check   "suspended to a checkpoint" '"snapshot"' "$basera" get agents gva -o json
   check   "memory restored"         "survives checkpoints" "$basera" python gva -c 'print(secret)'
+  check   "terminal in gVisor"      "/dev/pts/"   sh -c "printf 'tty\nstty size\nexit\n' | $basera shell gva"
   check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
 

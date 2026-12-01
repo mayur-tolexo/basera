@@ -93,6 +93,30 @@ pub enum Signal {
     Kill,
 }
 
+/// A terminal's window size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtySize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// What a client sends a running terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyInput {
+    Data(Vec<u8>),
+    Resize(PtySize),
+    Signal(Signal),
+}
+
+/// A program running on a terminal. `output` ends when the program and everything holding the
+/// terminal has gone; `exit` then carries the exit code (128 + signal when killed).
+#[derive(Debug)]
+pub struct PtyHandle {
+    pub output: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    pub input: tokio::sync::mpsc::Sender<PtyInput>,
+    pub exit: tokio::sync::oneshot::Receiver<i32>,
+}
+
 /// Where output goes and how to signal the program while it runs.
 #[derive(Debug, Default)]
 pub struct ExecIo {
@@ -196,6 +220,9 @@ pub struct RuntimeCapabilities {
     /// Can use an OCI image as the root filesystem (`spec.image`).
     #[serde(default)]
     pub images: bool,
+    /// Can run a program on a terminal (`pty`).
+    #[serde(default)]
+    pub pty: bool,
     pub checkpoint: Checkpoint,
     /// Why the runtime cannot run on this host, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +271,19 @@ pub trait Isolator: Send + Sync {
         code: &str,
         timeout: Duration,
     ) -> Result<InterpreterOutput, PlatformError>;
+    /// Runs a program on a new terminal of `size`. Only called when `capabilities().pty`.
+    async fn pty(
+        &self,
+        _worker: &WorkerId,
+        _spec: &ExecSpec,
+        _size: PtySize,
+    ) -> Result<PtyHandle, PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "terminals",
+            platform: "this runtime",
+            hint: "use exec or process_start",
+        })
+    }
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError>;
     async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError>;
     /// Pauses every process of the sandbox, keeping its memory. Only called when

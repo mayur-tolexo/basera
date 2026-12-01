@@ -1,7 +1,7 @@
 //! The daemon's end of a gVisor agent's control socket: framed requests out, framed replies
 //! routed to the command they belong to.
 
-use basera_policy::wire::{self, FromInit, ToInit};
+use basera_policy::wire::{self, FromInit, ToInit, TtySize};
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,6 +120,39 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         stdin: bool,
     ) -> io::Result<(u64, Events)> {
+        self.spawn_with(argv, env, cwd, stdin, None).await
+    }
+
+    /// Runs a command on a terminal pid 1 opens in the sandbox; its output comes back framed
+    /// as fd 1, and `input` and `resize` reach the terminal.
+    pub async fn spawn_tty(
+        &self,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: std::path::PathBuf,
+        size: TtySize,
+    ) -> io::Result<(u64, Events)> {
+        self.spawn_with(argv, env, cwd, false, Some(size)).await
+    }
+
+    pub async fn resize(&self, id: u64, size: TtySize) {
+        let _ = self
+            .send(&ToInit::Resize {
+                id,
+                cols: size.cols,
+                rows: size.rows,
+            })
+            .await;
+    }
+
+    async fn spawn_with(
+        &self,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: std::path::PathBuf,
+        stdin: bool,
+        tty: Option<TtySize>,
+    ) -> io::Result<(u64, Events)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let rx = self.subscribe(id)?;
         if let Err(e) = self
@@ -129,6 +162,7 @@ impl FramedControl {
                 env,
                 cwd,
                 stdin,
+                tty,
             })
             .await
         {

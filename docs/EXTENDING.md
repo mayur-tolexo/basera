@@ -41,6 +41,7 @@ flowchart LR
 | You want to | Use | Code in Basera |
 |---|---|---|
 | Drive agents from your app or agent loop | The HTTP API (1) or MCP (2) | None |
+| Serve your platform's own SDK, REST or terminal protocol | A [protocol adapter](GUIDE.md#protocol-adapters) (1) | None |
 | Give a team a standard sandbox: network, env, limits | `AgentClass` and `Policy` (3) | None |
 | Model your own concept (notebooks, evals, jobs) with lifecycle and audit | `ResourceDefinition` plus a controller (4) | None |
 | Add a capability every agent gets | A tool (5) | A few dozen lines |
@@ -125,7 +126,22 @@ The listener speaks the sandbox-daemon tool protocol:
 - `X-Protocol-Version` 1 to 3.
 
 The platform manages agents through the normal API with a token: create, set `spec.state` to
-pause or resume, and delete.
+pause or resume, and delete. The listener serves only the tool protocol; exec, attach and file
+transfer are on the resource API.
+
+### Exec, attach and file transfer
+
+Besides tool calls, a running agent serves streamed commands (`POST exec`), terminals
+(`GET attach`), followed process logs (`POST processes/logs`) and file transfer that resumes
+(`GET`/`HEAD`/`PUT files/raw`). The guide's
+[Working with a running agent](GUIDE.md#working-with-a-running-agent) shows each from the CLI
+and curl, and specifies the protocol exactly.
+
+### Your own SDK or protocol
+
+A platform with its own sandbox SDK, REST API or terminal protocol serves it from a protocol
+adapter that maps it onto the tools and the calls above. [GUIDE.md](GUIDE.md#protocol-adapters)
+has the mapping for a typical SDK, the authentication pattern and a runnable example.
 
 ## 2. MCP for agent frameworks
 

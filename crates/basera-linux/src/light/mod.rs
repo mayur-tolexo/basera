@@ -5,15 +5,16 @@
 mod cgroup;
 mod control;
 mod helper;
+mod pty;
 
 use async_trait::async_trait;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
-    PlatformError, ProbeStatus, Resized, ResourceLimits, RuntimeCapabilities, SandboxSpec,
-    SandboxStats, SetupFailure, Signal, WorkerId, kernel,
+    PlatformError, ProbeStatus, PtyHandle, PtySize, Resized, ResourceLimits, RuntimeCapabilities,
+    SandboxSpec, SandboxStats, SetupFailure, Signal, WorkerId, kernel,
 };
-use basera_policy::wire::{self, FromInit, InitSpec, Mode, Request};
+use basera_policy::wire::{self, FromInit, InitSpec, Mode, Request, TtySize};
 use control::{Control, Events};
 use std::collections::HashMap;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -267,6 +268,7 @@ impl Isolator for LightRuntime {
             egress: true,
             freeze: true,
             images: false,
+            pty: true,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: self.unavailable.clone(),
         }
@@ -457,6 +459,35 @@ impl Isolator for LightRuntime {
                 message: f.message,
             }),
         })
+    }
+
+    async fn pty(
+        &self,
+        worker: &WorkerId,
+        spec: &ExecSpec,
+        size: PtySize,
+    ) -> Result<PtyHandle, PlatformError> {
+        let w = self.worker(worker)?;
+        let cwd = resolve_cwd(spec.cwd.as_deref())?;
+        let mut argv = vec![spec.program.clone()];
+        argv.extend(spec.args.iter().cloned());
+        let (master, slave) = pty::open(size)?;
+        let (id, events) = w
+            .control
+            .spawn_tty(
+                argv,
+                base_env(&crate::tty_env(&spec.env)),
+                cwd,
+                &slave,
+                TtySize {
+                    cols: size.cols,
+                    rows: size.rows,
+                },
+            )
+            .await?;
+        // pid 1 holds its own copy; ours would keep the terminal open after the command ends.
+        drop(slave);
+        pty::start(master, w.control.clone(), id, events, &spec.program).await
     }
 
     async fn interpreter_run(

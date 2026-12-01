@@ -419,6 +419,109 @@ async fn tool(
     axum::Json(serde_json::json!({"chunk": f.id})).into_response()
 }
 
+/// An exec stream: one line now, the next a second later, so a buffering proxy shows.
+async fn stream_exec(
+    State(f): State<Arc<Fake>>,
+    Path(name): Path<String>,
+    h: HeaderMap,
+) -> Response {
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !f.agents.lock().unwrap().contains_key(&(tenant, name)) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    let id = f.id.clone();
+    let stream = async_stream_lines(id);
+    Response::builder()
+        .header("content-type", "application/x-ndjson")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap()
+}
+
+fn async_stream_lines(
+    id: String,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::convert::Infallible>> {
+    futures_util::stream::unfold(0, move |n| {
+        let id = id.clone();
+        async move {
+            match n {
+                0 => Some((Ok(Bytes::from(format!("{{\"chunk\":\"{id}\"}}\n"))), 1)),
+                1 => {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Some((Ok(Bytes::from_static(b"{\"exit\":0}\n")), 2))
+                }
+                _ => None,
+            }
+        }
+    })
+}
+
+/// A ten-byte file: HEAD gives its size, GET honours `Range`, PUT echoes its `Content-Range`.
+async fn stream_raw(
+    State(f): State<Arc<Fake>>,
+    Path(name): Path<String>,
+    method: axum::http::Method,
+    h: HeaderMap,
+) -> Response {
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !f.agents.lock().unwrap().contains_key(&(tenant, name)) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    let data = b"0123456789";
+    match method.as_str() {
+        "HEAD" => Response::builder()
+            .header("content-length", data.len())
+            .body(axum::body::Body::empty())
+            .unwrap(),
+        "PUT" => axum::Json(serde_json::json!({
+            "content_range": h.get("content-range").and_then(|v| v.to_str().ok()),
+            "chunk": f.id,
+        }))
+        .into_response(),
+        _ => match h.get("range").and_then(|v| v.to_str().ok()) {
+            Some("bytes=4-") => Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header("content-range", "bytes 4-9/10")
+                .body(axum::body::Body::from(&data[4..]))
+                .unwrap(),
+            _ => data.to_vec().into_response(),
+        },
+    }
+}
+
+/// Echoes binary frames, after the same checks as any chunk call.
+async fn stream_attach(
+    State(f): State<Arc<Fake>>,
+    Path(name): Path<String>,
+    h: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !f.agents.lock().unwrap().contains_key(&(tenant, name)) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    let id = f.id.clone();
+    ws.on_upgrade(move |mut s| async move {
+        use axum::extract::ws::Message;
+        let _ = s.send(Message::Text(id.into())).await;
+        while let Some(Ok(m)) = s.recv().await {
+            if let Message::Binary(b) = m
+                && s.send(Message::Binary(b)).await.is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
 async fn restore(
     State(f): State<Arc<Fake>>,
     Path(name): Path<String>,
@@ -501,6 +604,12 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
             put(put_agent).get(get_agent).delete(delete_agent),
         )
         .route(&format!("{g}/{{name}}/tools/{{tool}}"), post(tool))
+        .route(&format!("{g}/{{name}}/exec"), post(stream_exec))
+        .route(
+            &format!("{g}/{{name}}/files/raw"),
+            get(stream_raw).put(stream_raw),
+        )
+        .route(&format!("{g}/{{name}}/attach"), get(stream_attach))
         .route("/cluster/v1/agents/{name}/restore", post(restore))
         .route(
             "/apis/{g}/{v}/{plural}/{name}",

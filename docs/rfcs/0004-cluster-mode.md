@@ -15,7 +15,7 @@ and without adding cost to a tool call.
   16 GiB). On Kubernetes it is a pod whose requests equal its limits, so the scheduler and the
   cluster autoscaler see real reservations. Many agents share a chunk, and the chunk admits them
   against its size, as a node does today.
-- **A data-plane router wakes, creates and places.** Calls for a running agent go straight to its
+- **A router in the call path wakes, creates and places.** Calls for a running agent go straight to its
   chunk. Calls for a paused, suspended or new agent go to `basera-router`. It places the agent
   on a chunk, restores or starts it, holds the request, and forwards it once the agent is ready.
 - **Pools set the tenant boundary.** Chunks belong to a pool. A dedicated pool holds one tenant's
@@ -377,7 +377,7 @@ How each overhead is removed:
 | Redis as the store | It holds routes and capacity well, but loses acknowledged writes on failover, so placement and fencing need a durable store anyway |
 | No central store: chunks report, routers merge | Placement races, and suspended agents need durable manifests elsewhere: an object-store write on every create |
 | Embedded Raft in the routers | No external database, but Basera would own a consensus system. It can come later behind `ClusterStore` if adopters ask |
-| A router in the control plane on every call | An extra hop and a store lookup per call. Calls already belong in the data plane |
+| A management service consulted on every call | An extra hop and a store lookup per call. Calls should go straight to the agent |
 | Shared chunks for every tenant (this RFC's first version) | Best density, but tenants share a daemon that handles their files as root: one daemon bug crosses tenants, and per-tenant quotas, NetworkPolicy and metering must be rebuilt inside Basera. Kept as an explicit `shared` pool, not the default |
 | One elastic Basera pod per tenant, resized in place | Tenant-isolated and dense while it works, but every growth waits on a kubelet resize that can be refused, and scale-to-zero brings back pod starts. Pools with headroom give the same isolation with predictable latency |
 | Cluster credentials on chunks (database DSN, object-storage keys, one cluster secret) | Simpler wiring, but a compromised chunk could read every agent row, every snapshot, and impersonate a router to every chunk |
@@ -398,9 +398,9 @@ adds lease-based loss detection, epoch fencing, and a route feed so an edge can 
 - **Rolling upgrades.** The store schema migrates forward only, and each release reads the
   previous release's rows. Router and chunk protocol versions are planned; today both sides must
   run compatible releases.
-- **Helm.** `mode: single` renders as today. `mode: cluster` installs the control plane (routers,
+- **Helm.** `mode: single` renders as today. `mode: cluster` installs the routers and their store (routers,
   Postgres or an external DSN). A pool is installed separately, into its namespace, with its
-  tenancy; a quickstart installs one shared pool next to the control plane.
+  tenancy; a quickstart installs one shared pool next to the routers.
 - **Chunks built before pools.** The first implementation registered chunks with a database DSN
   and a cluster-wide secret. Cluster mode had not been released, so chunks move to the router's
   chunk-facing API in one step, with no compatibility path.

@@ -23,10 +23,15 @@ router.
 | `basera exec AGENT [-e K=V] [-w DIR] [--timeout S] -- CMD...` | Run any command, stream its output, exit with its code |
 | `basera run AGENT FILE [--with PROG] [-e K=V] [-- ARGS...]` | Copy a local script into /workspace and run it, choosing the interpreter by extension (`.py` `.js` `.ts` `.sh` `.pl` `.rb` `.php` `.go` `.lua` `.c` `.cpp`) |
 | `basera python AGENT [-c CODE \| FILE] [--context NAME]` | Run Python in the agent's persistent interpreter: variables and imports survive between calls |
+| `basera shell AGENT [-w DIR] [-- CMD...]` | An interactive terminal: a shell, or CMD; ^C reaches the remote program and the size follows your window |
 | `basera start AGENT -- CMD...` | Start a background process; prints its id |
 | `basera ps AGENT`, `logs AGENT PROCESS [-f]`, `kill AGENT PROCESS [-s N]` | List, follow and signal background processes |
 | `basera cp SRC DST` | Copy files in or out: `app.py demo:app.py` or `demo:out.csv .` |
 | `basera tool AGENT TOOL [JSON]` | Call any of the 14 tools directly |
+
+`exec`, `shell` and `logs -f` stream: output arrives as it is written (see
+[Working with a running agent](GUIDE.md#working-with-a-running-agent)). Ctrl-C ends the remote
+program of `exec` and `shell`; for `logs -f` it only stops following.
 
 The official image has `python3`, `node` 20, `bash`, `perl` and `gcc`/`g++`; other languages need an
 image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
