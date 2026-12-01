@@ -21,6 +21,7 @@ router.
 | Command | Does |
 |---|---|
 | `basera exec AGENT [-e K=V] [-w DIR] [--timeout S] -- CMD...` | Run any command, stream its output, exit with its code |
+| `basera exec -it AGENT [-e K=V] [-w DIR] -- CMD...` | Run CMD in a terminal with your keyboard, as `basera shell` does; `-t` alone sends no input; `-i` needs `-t` |
 | `basera run AGENT FILE [--with PROG] [-e K=V] [-- ARGS...]` | Copy a local script into /workspace and run it, choosing the interpreter by extension (`.py` `.js` `.ts` `.sh` `.pl` `.rb` `.php` `.go` `.lua` `.c` `.cpp`) |
 | `basera python AGENT [-c CODE \| FILE] [--context NAME]` | Run Python in the agent's persistent interpreter: variables and imports survive between calls |
 | `basera shell AGENT [-w DIR] [-- CMD...]` | An interactive terminal: a shell, or CMD; ^C reaches the remote program and the size follows your window |

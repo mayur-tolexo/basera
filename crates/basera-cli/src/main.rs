@@ -204,9 +204,17 @@ agent is created from the `default` class if it does not exist. Put the command 
   basera exec demo -- python3 -c 'print(6 * 7)'
   basera exec demo -- node -e 'console.log(process.version)'
   basera exec demo -w src -e DEBUG=1 -- make test
-  basera exec demo --timeout 10 -- sh -c 'echo $HOSTNAME; ls -la'"
+  basera exec demo --timeout 10 -- sh -c 'echo $HOSTNAME; ls -la'
+  basera exec -it demo -- bash              # an interactive terminal, like docker exec -it
+  basera exec -t demo -- top -b -n 1        # a terminal for output, no keyboard"
     )]
     Exec {
+        /// Send your keyboard (stdin) to the program; needs -t.
+        #[arg(short, long)]
+        interactive: bool,
+        /// Run the program in a terminal (colours, ^C, window size), like `basera shell`.
+        #[arg(short, long)]
+        tty: bool,
         /// The agent; created from the `default` class on first use.
         agent: String,
         /// Extra environment, KEY=VALUE (repeatable).
@@ -215,9 +223,9 @@ agent is created from the `default` class if it does not exist. Put the command 
         /// Working directory, relative to /workspace or absolute inside it.
         #[arg(short = 'w', long)]
         cwd: Option<String>,
-        /// Kill the command after this many seconds.
-        #[arg(long, default_value_t = 300)]
-        timeout: u64,
+        /// Kill the command after this many seconds (default 300); not with -t.
+        #[arg(long)]
+        timeout: Option<u64>,
         /// The program and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -834,17 +842,26 @@ async fn dispatch(
             .await
             .map(|_| 0),
         Command::Exec {
+            interactive,
+            tty,
             agent,
             env,
             cwd,
             timeout,
             command,
-        } => agent::exec(&client, &agent, env, cwd, timeout, command).await,
+        } => match exec_mode(interactive, tty, timeout)? {
+            ExecMode::Stream { timeout } => {
+                agent::exec(&client, &agent, env, cwd, timeout, command).await
+            }
+            ExecMode::Terminal { stdin } => {
+                shell::run(&client, &agent, command, cwd, env, stdin).await
+            }
+        },
         Command::Shell {
             agent,
             cwd,
             command,
-        } => shell::run(&client, &agent, command, cwd).await,
+        } => shell::run(&client, &agent, command, cwd, Vec::new(), true).await,
         Command::Python {
             agent,
             code,
@@ -960,6 +977,30 @@ fn write_text(out: &mut impl Write, r: &HostReport) -> std::io::Result<()> {
     Ok(())
 }
 
+/// How `basera exec` runs its command.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum ExecMode {
+    /// Streamed output, separate stdout and stderr, killed after `timeout` seconds.
+    Stream { timeout: u64 },
+    /// In a terminal on the agent's PTY; `stdin` sends the keyboard.
+    Terminal { stdin: bool },
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn exec_mode(interactive: bool, tty: bool, timeout: Option<u64>) -> anyhow::Result<ExecMode> {
+    match (interactive, tty, timeout) {
+        (true, false, _) => anyhow::bail!(
+            "-i needs -t: input reaches a command only through a terminal (basera exec -it AGENT -- CMD)"
+        ),
+        (_, true, Some(_)) => anyhow::bail!("--timeout applies only without -t"),
+        (_, true, None) => Ok(ExecMode::Terminal { stdin: interactive }),
+        (false, false, t) => Ok(ExecMode::Stream {
+            timeout: t.unwrap_or(300),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1057,6 +1098,43 @@ mod tests {
         let c = Cli::try_parse_from(["basera", "ports", "web"]).unwrap();
         assert!(matches!(c.command, Command::Ports { action: None, .. }));
         assert!(Cli::try_parse_from(["basera", "ports", "web", "rm", "x"]).is_err());
+    }
+
+    #[test]
+    fn exec_it_opens_a_terminal() {
+        let c = Cli::try_parse_from(["basera", "exec", "-it", "demo", "--", "bash"]).unwrap();
+        match c.command {
+            Command::Exec {
+                interactive,
+                tty,
+                timeout,
+                ..
+            } => {
+                assert!(interactive && tty);
+                assert_eq!(
+                    exec_mode(interactive, tty, timeout).unwrap(),
+                    ExecMode::Terminal { stdin: true }
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            exec_mode(false, true, None).unwrap(),
+            ExecMode::Terminal { stdin: false }
+        );
+        assert_eq!(
+            exec_mode(false, false, None).unwrap(),
+            ExecMode::Stream { timeout: 300 }
+        );
+        assert_eq!(
+            exec_mode(false, false, Some(5)).unwrap(),
+            ExecMode::Stream { timeout: 5 }
+        );
+        assert!(exec_mode(true, false, None).is_err(), "-i needs -t");
+        assert!(
+            exec_mode(true, true, Some(5)).is_err(),
+            "a terminal has no timeout"
+        );
     }
 
     #[test]
