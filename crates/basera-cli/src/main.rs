@@ -31,7 +31,7 @@ Getting started:
   doctor         Check what this host supports
 
 Run code in an agent:
-  exec           Run a command and stream its output
+  exec           Run a command and stream its output (-it: in a terminal)
   run            Copy a local script in and run it (python, node, bash, perl, C, ...)
   python         Run Python in the agent's persistent interpreter
   shell          Open an interactive terminal in an agent
@@ -54,7 +54,7 @@ Manage agents:
   snapshot       Save an agent under a name (files; memory too on gVisor)
   snapshots      List or delete an agent's snapshots; restore agents after losing the database
   rollback       Put an agent back to one of its snapshots
-  fork           Start a new agent from another agent's snapshot
+  fork           Start a new agent from another agent, as it is now or from a snapshot
 
 Any resource (YAML, like kubectl):
   apply          Create or update objects from a YAML file
@@ -563,7 +563,7 @@ running agent is stopped and started again from the snapshot. The journal record
         /// The snapshot to go back to.
         snapshot: String,
     },
-    /// Start a new agent from another agent's snapshot (its files, and memory on gVisor).
+    /// Start a new agent from another agent as it is now, or from one of its snapshots (its files, and memory on gVisor).
     #[command(
         long_about = "Create a new agent with AGENT's spec that starts from one of AGENT's \
 snapshots: its files, and on gVisor its memory and processes. The new agent has its own uid and \

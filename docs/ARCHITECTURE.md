@@ -357,7 +357,7 @@ as Light. The differences:
 | | Light | gVisor |
 |---|---|---|
 | Boundary | Host kernel with namespaces, seccomp, Landlock | gVisor's Sentry, a user-space kernel: a tenant boundary |
-| Runs as | Any user (root only with `light.allow_root`) | The daemon as root; inside the sandbox pid 1 is root with only `CAP_SETUID`/`CAP_SETGID`, and agent commands run as uid 1000, which owns the workspace |
+| Runs as | Any user (root only with `light.allow_root`) | The daemon as root; inside the sandbox pid 1 is root with only `CAP_SETUID`/`CAP_SETGID`, and agent commands run as uid 1000, which owns the workspace. With `root: true`, commands run as root with a container root's default capabilities, on the agent's own overlay root (ADR-051) |
 | File policy | Three Landlock rulesets | The effective policy as mounts: ungranted paths absent, `ro` and `noexec` where not granted |
 | Commands | pid 1 forks them, stdio passed as descriptors | pid 1 forks them, stdio framed over a host socket |
 | Freeze | cgroup freezer, 0.05 ms | `runsc pause`, a few ms |
@@ -370,7 +370,7 @@ as Light. The differences:
 flowchart LR
     REG[("registry<br/>allowlisted")]:::star -->|"manifest · layers<br/>digest-checked · size-capped"| IMG["basera-image<br/>confined unpack"]:::cp
     IMG -->|"images/digest/rootfs<br/>read-only, shared"| SB["gVisor sandbox<br/>uid 1000"]:::dp
-    OV[("overlay dir<br/>per agent · local disk")]:::store -->|"--overlay2=root:dir"| SB
+    OV[("overlay dir<br/>per agent · local disk")]:::store -->|"--overlay2=root:dir<br/>or, with root: true, an overlayfs<br/>whose upper layer is in snapshots"| SB
     CG["cgroup leaf<br/>cpu · memory · pids"]:::dp --- SB
     SB -->|"control channel closes"| W["death watcher"]:::cp
     W -->|"sandbox_exited<br/>OOMKilled · exited"| J[("journal")]:::store
@@ -384,7 +384,9 @@ flowchart LR
 
 - **Images** (ADR-034) are pulled once per node for the host's platform, unpacked with every path
   resolved inside the image root, and cached by digest. A reference pulled before starts without
-  the registry. An image agent writes outside `/workspace` only to its own overlay.
+  the registry. An image agent writes outside `/workspace` only to its own overlay. A root
+  agent's overlay is an overlayfs on the node (`--overlay2=none`), so its writes are plain files
+  that suspend snapshots, named snapshots, moves and forks carry (ADR-051).
 - **Limits** (ADR-033): with `gvisor.cgroups`, each sandbox is placed in its own cgroup leaf, so
   the kernel enforces CPU, memory and pids for the Sentry and everything under it.
 - **Death** (ADR-035): a sandbox whose pid 1 disappears is dropped and the agent marked `Failed`
