@@ -385,6 +385,26 @@ fn start_chunk_lease(
     );
 }
 
+/// The label saying whether a chunk runs in a virtual machine: placement can keep agents on
+/// bare metal, where gVisor's syscalls and page faults cost several times less.
+pub const VIRTUALIZED_LABEL: &str = "basera.dev/virtualized";
+
+/// Labels a chunk carries from what it detects about its host, given `/proc/cpuinfo`. x86
+/// CPUs list `hypervisor` among their flags inside a VM; without a flags line nothing is said.
+fn host_labels(cpuinfo: &str) -> std::collections::BTreeMap<String, String> {
+    let flags = cpuinfo
+        .lines()
+        .find(|l| l.split(':').next().is_some_and(|k| k.trim() == "flags"))
+        .and_then(|l| l.split_once(':').map(|(_, v)| v.to_owned()));
+    flags
+        .map(|f| {
+            let vm = f.split_whitespace().any(|x| x == "hypervisor");
+            (VIRTUALIZED_LABEL.to_owned(), vm.to_string())
+        })
+        .into_iter()
+        .collect()
+}
+
 /// This daemon's chunk registration when `[cluster] router` is set.
 fn registration(
     c: &crate::config::ClusterSection,
@@ -410,11 +430,14 @@ fn registration(
         })
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow::anyhow!("set [cluster] chunk_id"))?;
+    // What the host is, then the operator's labels, which win.
+    let mut labels = host_labels(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default());
+    labels.extend(c.labels.clone());
     Ok(Some(basera_cluster::ChunkRegistration {
         id,
         pool: c.pool.clone(),
         endpoint,
-        labels: serde_json::to_value(&c.labels)?,
+        labels: serde_json::to_value(labels)?,
         capacity: basera_cluster::ChunkCapacity {
             cpu_millis: cap.cpu_millis as i64,
             memory_bytes: cap.memory_bytes as i64,
@@ -932,6 +955,20 @@ mod tests {
         assert_eq!(r.capacity.memory_bytes, 16 << 30);
         assert_eq!(r.capacity.cpu_overcommit, 1.5);
         assert_eq!(r.labels["disk"], "nvme");
+    }
+
+    #[test]
+    fn chunks_say_whether_they_run_in_a_vm() {
+        let vm = "processor\t: 0\nflags\t\t: fpu vme sse2 hypervisor lahf_lm\n";
+        let metal = "processor\t: 0\nflags\t\t: fpu vme sse2 lahf_lm\n";
+        let arm = "processor\t: 0\nFeatures\t: fp asimd evtstrm\n";
+        assert_eq!(host_labels(vm)[VIRTUALIZED_LABEL], "true");
+        assert_eq!(host_labels(metal)[VIRTUALIZED_LABEL], "false");
+        assert!(
+            host_labels(arm).is_empty(),
+            "no flags line: unknown, so no label"
+        );
+        assert!(host_labels("").is_empty());
     }
 
     fn config_db(dir: &tempfile::TempDir) -> std::path::PathBuf {
