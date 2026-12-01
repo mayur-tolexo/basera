@@ -1,15 +1,24 @@
 {{- if include "basera.chunks" . }}
 # A pool's chunks: Basera daemons of a fixed size; the scheduler sees their requests, Basera
 # packs agents in. They hold only the pool's secret.
+{{- $scaled := or (and (eq .Values.mode "pool") .Values.pool.scaling.enabled) (and (eq .Values.mode "cluster") .Values.cluster.quickstartPool.scaling.enabled) }}
+{{- if and .Values.chunk.daemonSet $scaled }}
+{{- fail "chunk.daemonSet runs one chunk per node; turn pool scaling off" }}
+{{- end }}
 apiVersion: apps/v1
-kind: Deployment
+kind: {{ ternary "DaemonSet" "Deployment" .Values.chunk.daemonSet }}
 metadata:
   name: {{ include "basera.fullname" . }}-chunk
   labels: {{- include "basera.labels" . | nindent 4 }}
     app.kubernetes.io/component: chunk
     basera.dev/pool: {{ include "basera.poolName" . | quote }}
 spec:
-  {{- $scaled := or (and (eq .Values.mode "pool") .Values.pool.scaling.enabled) (and (eq .Values.mode "cluster") .Values.cluster.quickstartPool.scaling.enabled) }}
+  {{- if .Values.chunk.daemonSet }}
+  # Replace one node's chunk at a time; its agents checkpoint on shutdown.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 1}
+  {{- else }}
   {{- $live := lookup "apps/v1" "Deployment" .Release.Namespace (printf "%s-chunk" (include "basera.fullname" .)) }}
   {{- if and $scaled $live }}
   # The routers own the count once scaling is on: keep what is running, so an upgrade (or
@@ -17,6 +26,7 @@ spec:
   replicas: {{ $live.spec.replicas }}
   {{- else }}
   replicas: {{ .Values.chunk.replicas }}
+  {{- end }}
   {{- end }}
   selector:
     matchLabels: {{- include "basera.selector" . | nindent 6 }}

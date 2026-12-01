@@ -43,6 +43,9 @@ spec:
       labels: {{- include "basera.selector" . | nindent 8 }}
         app.kubernetes.io/component: postgres
     spec:
+      {{- with include "basera.controlPlacement" . | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
       containers:
         - name: postgres
           image: {{ .Values.postgres.image }}

@@ -53,6 +53,9 @@ containers:
       {{- if .Values.images.credentialsSecretName }}
       - {name: BASERA_IMAGES__CREDENTIALS_FILE, value: /etc/basera/registries/config.json}
       {{- end }}
+      {{- with .Values.images.registries }}
+      - {name: BASERA_IMAGES__REGISTRIES, value: {{ toJson . | quote }}}
+      {{- end }}
       {{- if and .Values.preview.domain (not $chunk) }}
       - {name: BASERA_PREVIEW__DOMAIN, value: {{ .Values.preview.domain | quote }}}
       {{- end }}
@@ -171,6 +174,19 @@ nodeSelector: {{- toYaml . | nindent 2 }}
 tolerations: {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- with .Values.affinity }}
+affinity: {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
+
+{{/* Where the routers and the bundled Postgres run. */}}
+{{- define "basera.controlPlacement" -}}
+{{- with .Values.cluster.placement.nodeSelector }}
+nodeSelector: {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.cluster.placement.tolerations }}
+tolerations: {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- with .Values.cluster.placement.affinity }}
 affinity: {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- end -}}

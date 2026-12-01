@@ -80,6 +80,13 @@ cluster:
   # Names the cluster in events' source: basera://<clusterName>/<tenant>/<agent>.
   clusterName: basera
 
+  # Where the routers and the bundled Postgres run. The top-level nodeSelector, tolerations
+  # and affinity place only daemons and chunks.
+  placement:
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
   # Plugins, as the router's plugins file (TOML): placement strategy, OIDC/JWT and verify-webhook
   # authenticators, admission webhooks. Every hook names its timeout, fail_mode and cache_ttl.
   #   plugins: |
@@ -106,6 +113,9 @@ chunk:
     limits: {cpu: "4", memory: 16Gi}
   # Node-local disk for agents' workspaces, one subdirectory per chunk pod. Empty: emptyDir.
   stateDir: ""
+  # One chunk on every node that nodeSelector, tolerations and affinity admit (a DaemonSet),
+  # instead of `replicas` chunks: the pool grows with the nodes. Pool scaling must be off.
+  daemonSet: false
 
 # mode: pool only.
 pool:
@@ -179,6 +189,10 @@ images:
   # pulls that bring none of their own (an agent's spec.imagePullSecret wins). Mounted into the
   # daemon or chunks only; in cluster mode each pool's release can name its own.
   credentialsSecretName: ""
+  # Registries agents may pull images from; empty keeps Basera's default list (docker.io,
+  # ghcr.io, quay.io, registry.k8s.io, public.ecr.aws, mcr.microsoft.com, gcr.io). Naming
+  # any replaces that list, so include the defaults you still want.
+  registries: []
 
 # Exposed ports (basera ports AGENT expose PORT) answer at <slug>.<domain> on the API port. Point
 # a wildcard DNS record for *.<domain> at the API Service, with a wildcard certificate, or let

@@ -124,7 +124,8 @@ spec: {runtimeClass: gvisor, image: docker.io/library/python:3.12, resources: {c
   can read in the image stay unreadable.
 - **Untrusted input.** Images are treated as untrusted. Every path is resolved inside the image
   root, so symlinks can't reach the host. Downloads stop at the declared size. Unpacked size and
-  file count are bounded. Only the registries in `[images] registries` are allowed.
+  file count are bounded. Only the registries in `[images] registries` (Helm:
+  `images.registries`) are allowed.
 - **Private registries.** Platform credentials go in a Docker `config.json` named by
   `[images] credentials_file` (Helm: `images.credentialsSecretName`, a Secret with key
   `config.json`). A tenant brings its own as a `RegistryCredential` named by the agent's
@@ -358,7 +359,10 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `gvisor.cgroups` | `true` | Per-sandbox CPU, memory and pid limits under the pod's cgroup |
 | `persistence.size`, `persistence.storageClassName` | `10Gi`, cluster default | The volume for agents and journals |
 | `api.tlsSecretName`, `api.adminTokenSecretName` | | Bring your own TLS certificate or admin token |
-| `resources`, `nodeSelector`, `tolerations`, `affinity` | | Usual pod placement and sizing |
+| `resources`, `nodeSelector`, `tolerations`, `affinity` | | Usual pod placement and sizing (daemons and chunks) |
+| `images.registries` | Basera's list | The registries agents may pull from; naming any replaces the default list |
+| `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
+| `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers and the bundled Postgres |
 
 **Why privileged.** Sandboxes create user namespaces, mount a root and mount a fresh `/proc`.
 Kubernetes' defaults block all three, exactly as Docker's do (see the container image section).
@@ -427,7 +431,8 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   a start that doesn't fit (507 `insufficient_capacity`). More capacity is
   `kubectl scale deploy/<release>-basera-chunk -n <pool namespace> --replicas=N` (`<release>-chunk`
   when the release name contains `basera`); the cluster autoscaler
-  adds nodes for pending chunks. `pool.quota` caps what a tenant's namespace may hold.
+  adds nodes for pending chunks. With `chunk.daemonSet=true` every node the chunks'
+  `nodeSelector` admits runs one chunk, so labelling a node adds capacity. `pool.quota` caps what a tenant's namespace may hold.
 - **Per-agent limits.** Every agent counts against its chunk: its `resources`, or
   `cluster.defaultCpu`/`defaultMemory`. Limits are also enforced inside the chunk on the gVisor
   runtime (`gvisor.cgroups`, on by default). A Light chunk enforces them only where its pod
