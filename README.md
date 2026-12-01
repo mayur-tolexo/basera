@@ -150,9 +150,14 @@ clients.
 | **gVisor** | A user-space kernel (`runsc`); suspend keeps processes and memory | Untrusted code, many tenants |
 | microVM | Firecracker / Cloud Hypervisor | Planned |
 
-- **Files:** only `/workspace` is writable; the rest of the host doesn't exist inside.
-- **Network:** none until a policy allows a host; then only through an egress gateway that refuses
-  internal addresses such as cloud metadata.
+- **Files:** only `/workspace` is writable; the rest of the host doesn't exist inside. On gVisor,
+  `root: true` gives an agent a root filesystem of its own instead, so it can `apt-get install`
+  and keep what it installs across sleeps, moves, snapshots and forks
+  ([guide](docs/GUIDE.md#let-agents-install-packages)).
+- **Network:** none until a policy allows a host (`{preset: pypi}`, `internet`, or your own); then
+  only through an egress gateway that refuses internal addresses such as cloud metadata.
+- **Secrets:** nothing of the daemon's own (its config, tokens, keys) is ever visible inside a
+  sandbox.
 - **Policy:** platform, tenant and agent layers, each able only to narrow the one before.
 - **Audit:** every tool call, file write, process and denial goes in the agent's journal.
 
@@ -223,7 +228,7 @@ API: [RFC-0001](docs/rfcs/0001-core-model.md), [Architecture](docs/ARCHITECTURE.
 | Document | For |
 |---|---|
 | [Installing](docs/INSTALL.md) | The install script, container image, Kubernetes (single daemon and cluster), AppArmor, cgroups |
-| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing), work with a running one (streamed commands, terminals, logs, resumable file transfer, the exact protocol, protocol adapters), where to start extending Basera, [share a port from an agent](docs/GUIDE.md#share-a-port-from-an-agent), [see what an agent is using](docs/GUIDE.md#see-what-an-agent-is-using), [send the audit trail to your system](docs/GUIDE.md#send-the-audit-trail-to-your-system), [add your own identity details to audit](docs/GUIDE.md#add-your-own-identity-details-to-audit) and [trace the commands an agent runs](docs/GUIDE.md#trace-the-commands-an-agent-runs) |
+| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing), [let agents install packages](docs/GUIDE.md#let-agents-install-packages), work with a running one (streamed commands, terminals, logs, resumable file transfer, the exact protocol, protocol adapters), where to start extending Basera, [share a port from an agent](docs/GUIDE.md#share-a-port-from-an-agent), [see what an agent is using](docs/GUIDE.md#see-what-an-agent-is-using), [send the audit trail to your system](docs/GUIDE.md#send-the-audit-trail-to-your-system), [add your own identity details to audit](docs/GUIDE.md#add-your-own-identity-details-to-audit) and [trace the commands an agent runs](docs/GUIDE.md#trace-the-commands-an-agent-runs) |
 | [Reference](docs/REFERENCE.md) | Every CLI command and configuration option |
 | [Snapshots, rollback and fork](docs/SNAPSHOTS.md) | Save an agent, roll it back, fork copies of it: a guide and the API |
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |

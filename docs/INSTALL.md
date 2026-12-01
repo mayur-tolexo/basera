@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/in
 
 | Option | Effect |
 |---|---|
-| `--version v0.2.0` | A specific release instead of the latest |
+| `--version v0.3.0` | A specific release instead of the latest |
 | `--prefix DIR` | Install somewhere other than `~/.local/bin` |
 | `--from PATH` | Install from a downloaded tarball or a directory of binaries (offline installs, CI) |
 | `--no-service` | Don't install the systemd user service; run `basera up` yourself |
