@@ -57,14 +57,7 @@ at their installed paths, granting `userns` and nothing else. If you move the bi
 installer again. The alternative is the system-wide
 `sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
 
-**Uninstall.**
-
-```sh
-systemctl --user disable --now basera
-rm ~/.config/systemd/user/basera.service ~/.local/bin/basera ~/.local/bin/baserad ~/.local/bin/basera-exec
-sudo apparmor_parser -R /etc/apparmor.d/basera 2>/dev/null; sudo rm -f /etc/apparmor.d/basera
-rm -rf ~/.basera            # agents, workspaces and journals
-```
+To upgrade or remove it, see [Upgrade and uninstall](#upgrade-and-uninstall).
 
 ## gVisor hosts
 
@@ -533,6 +526,104 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
 Outside Kubernetes, run `basera router --store-dsn-file … --cluster-secret-file … --pool …` and,
 on each machine, `baserad` with `[cluster] router`, `pool` and `secret_file` (the output of
 `basera pool-secret`); `deploy/compose/cluster.yaml` is a working example on one machine.
+
+## Upgrade and uninstall
+
+Upgrading keeps every agent: workspaces, journals and snapshots stay where they are, and a clean
+stop suspends running agents first (on gVisor with their memory), so they resume on their next
+call. Uninstalling removes Basera; the last command of each block also deletes the agents.
+
+### Linux (the install script)
+
+Upgrade: run the installer again, then restart the daemon.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh
+systemctl --user restart basera        # or stop `basera up` and start it again
+basera --version
+```
+
+Uninstall:
+
+```sh
+systemctl --user disable --now basera
+rm -f ~/.config/systemd/user/basera.service ~/.local/bin/basera ~/.local/bin/baserad ~/.local/bin/basera-exec
+systemctl --user daemon-reload
+sudo apparmor_parser -R /etc/apparmor.d/basera 2>/dev/null; sudo rm -f /etc/apparmor.d/basera
+loginctl disable-linger "$(id -un)"    # only if nothing else of yours needs to run while logged out
+rm -rf ~/.basera                       # agents, workspaces, journals and snapshots
+```
+
+### gVisor hosts
+
+Upgrade:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/install.sh | sh -s -- --gvisor
+sudo systemctl restart basera-gvisor
+```
+
+Uninstall. Stop the service first: stopping suspends the agents and unmounts root agents'
+filesystems before anything is deleted.
+
+```sh
+sudo systemctl disable --now basera-gvisor
+sudo rm -f /etc/systemd/system/basera-gvisor.service && sudo systemctl daemon-reload
+sudo rm -f /usr/local/bin/basera /usr/local/bin/baserad /usr/local/bin/basera-exec
+sudo rm -f /usr/local/bin/runsc        # only if nothing else on the host uses gVisor
+sudo rm -rf /var/lib/basera            # agents, workspaces, checkpoints, images and journals
+```
+
+### Container image
+
+Upgrade: pull the image and recreate the container on the same volume. `docker stop` gives the
+daemon time to suspend its agents.
+
+```sh
+docker pull ghcr.io/mayur-tolexo/basera            # or a pinned release, ghcr.io/mayur-tolexo/basera:0.3.0
+docker stop -t 30 basera && docker rm basera
+docker run -d --name basera --restart unless-stopped \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
+  -v basera:/home/basera/.basera ghcr.io/mayur-tolexo/basera
+docker exec basera basera --version
+```
+
+Uninstall:
+
+```sh
+docker rm -f basera
+docker rmi ghcr.io/mayur-tolexo/basera
+claude mcp remove basera               # if you added it to Claude Code
+docker volume rm basera                # agents, workspaces, journals and snapshots
+```
+
+### Kubernetes
+
+Upgrade, keeping your values (agents are suspended and woken as their pods are replaced):
+
+```sh
+helm upgrade basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --reuse-values   # add --version 0.3.0 to pin
+```
+
+Uninstall. Helm removes the chart's objects, including the Secrets it created (the admin token,
+the router key, the bundled Postgres's password), but keeps the StatefulSets' volumes: the single
+daemon's state and the bundled Postgres's data. Delete those yourself when you no longer need them.
+
+```sh
+helm uninstall basera -n basera
+kubectl get pvc -n basera                              # data-basera-0, data-basera-postgres-0, ...
+kubectl delete pvc -n basera data-basera-0             # the single daemon's agents
+kubectl delete pvc -n basera data-basera-postgres-0    # the cluster's records (bundled Postgres)
+helm uninstall org-a -n org-a                          # each pool installed as its own release
+kubectl delete namespace basera                        # if it held nothing else
+```
+
+Also left behind, by design, because Basera didn't create them:
+- **Snapshots in object storage** (`tenants/` and `named/` in your bucket): delete them with your
+  storage's tools.
+- **Chunk state on nodes** when `chunk.stateDir` points at a host path: remove that directory on
+  each node.
+- **Secrets you created** (for example `basera-store`, `basera-s3`, registry credentials).
 
 ## Release artifacts
 
