@@ -63,6 +63,16 @@ jobs:
       - name: end to end (installed binaries, real sandboxes, unprivileged)
         run: scripts/e2e.sh "$HOME/.local/bin"
 
+  # The Rust skeleton in examples/custom-runtime is a workspace member, so the linux job's clippy
+  # and tests already cover it.
+  examples:
+    name: examples (webhook self-tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: each example starts on a local port and answers the requests Basera sends
+        run: for t in examples/*/test_*.py; do echo "== $t"; python3 -W error::ResourceWarning "$t" || exit 1; done
+
   other-os:
     name: ${{ matrix.os }} (clippy, test)
     strategy:

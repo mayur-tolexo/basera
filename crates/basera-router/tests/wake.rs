@@ -8,6 +8,21 @@ fn spec(state: &str) -> serde_json::Value {
     json!({"spec": {"state": state, "resources": {"memory": "2Gi"}}})
 }
 
+/// Calls again while the answer is 503, for up to 5 s, and returns the last answer: right after a
+/// chunk is lost, a call can still reach it until the router stops routing there.
+async fn past_lost_route<F: Future<Output = reqwest::Response>>(
+    mut call: impl FnMut() -> F,
+) -> reqwest::Response {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = call().await;
+        if resp.status() != 503 || std::time::Instant::now() >= deadline {
+            return resp;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// An agent running on `chunk`, suspended there with a durable snapshot recorded.
 async fn suspended_with_snapshot(h: &common::Harness, name: &str) -> String {
     assert_eq!(h.put("acme", name, spec("Running")).await.status(), 201);
@@ -71,8 +86,7 @@ async fn a_tool_call_wakes_an_agent_from_a_lost_chunk() {
     let lost = h.where_is("acme", "a").await;
     h.lose(&lost).await;
     h.router.refresh_chunks().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let resp = h.call("acme", "a", "exec").await;
+    let resp = past_lost_route(|| h.call("acme", "a", "exec")).await;
     assert_eq!(resp.status(), 200);
     let other = if lost == "c1" { "c2" } else { "c1" };
     assert_eq!(
@@ -93,15 +107,20 @@ async fn concurrent_wakes_move_once() {
     h.lose(&lost).await;
     h.router.refresh_chunks().await.unwrap();
     let second = h.second_router().await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let (x, y) = tokio::join!(
-        h.call("acme", "a", "exec"),
-        second.call("acme", "a", "exec")
-    );
-    assert_eq!(
-        (x.status(), y.status()),
-        (reqwest::StatusCode::OK, reqwest::StatusCode::OK)
-    );
+    // Both race to wake it; a pair that reached the lost chunk is sent again.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let statuses = loop {
+        let (x, y) = tokio::join!(
+            h.call("acme", "a", "exec"),
+            second.call("acme", "a", "exec")
+        );
+        let s = (x.status(), y.status());
+        if (s.0 != 503 && s.1 != 503) || std::time::Instant::now() >= deadline {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(statuses, (reqwest::StatusCode::OK, reqwest::StatusCode::OK));
     let restores: usize = h.chunks.iter().map(|c| c.restores().len()).sum();
     assert_eq!(restores, 1, "moved once");
 }
@@ -136,15 +155,16 @@ async fn wake_on_call_can_be_turned_off() {
     let lost = h.where_is("acme", "a").await;
     h.lose(&lost).await;
     h.router.refresh_chunks().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let resp = h
-        .http
-        .post(format!("{}/tools/exec", h.url("a")))
-        .bearer_auth(&h.tokens["admin"])
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
+    let resp = past_lost_route(|| async {
+        h.http
+            .post(format!("{}/tools/exec", h.url("a")))
+            .bearer_auth(&h.tokens["admin"])
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+    })
+    .await;
     assert_eq!(resp.status(), 409);
     let restores: usize = h.chunks.iter().map(|c| c.restores().len()).sum();
     assert_eq!(restores, 0);

@@ -550,3 +550,10 @@ curl -sN -H "$H" "$U/commands" -d '{"cmd": "cat data.csv"}'
 # {"stdout": "a,b"}
 # {"exit_code": 0}
 ```
+
+## Extend Basera
+
+Every part of Basera you might want to change has a working default and a runnable example to
+copy: identity, admission, placement, scaling, lifecycle events, snapshot storage, runtimes,
+custom kinds, tools and clients. The [extension catalogue](EXTENDING.md#extension-points) lists
+them all, with how to plug in your own and a link to each example.

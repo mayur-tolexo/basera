@@ -122,7 +122,7 @@ runs on a tool call except authentication, which is cached.
 | **Sandboxes** | Light (namespaces, Landlock, seccomp) or gVisor; the `Isolator` trait for more |
 | **Your own kinds** | A `ResourceDefinition` gets validation, storage, a journal and watch; a controller in any language does the work |
 
-[EXTENDING.md](docs/EXTENDING.md) walks through each one.
+The [extension catalogue](docs/EXTENDING.md#extension-points) walks through each one, with runnable examples.
 
 ## Call it from anything
 
@@ -221,13 +221,13 @@ API: [RFC-0001](docs/rfcs/0001-core-model.md), [Architecture](docs/ARCHITECTURE.
 | Document | For |
 |---|---|
 | [Installing](docs/INSTALL.md) | The install script, container image, Kubernetes (single daemon and cluster), AppArmor, cgroups |
-| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing), and work with a running one (streamed commands, terminals, logs, resumable file transfer, the exact protocol, protocol adapters) |
+| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing), and work with a running one (streamed commands, terminals, logs, resumable file transfer, the exact protocol, protocol adapters), and where to start extending Basera |
 | [Reference](docs/REFERENCE.md) | Every CLI command and configuration option |
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
-| [Extending Basera](docs/EXTENDING.md) | API clients, MCP, templates, custom kinds and controllers, tools, drivers |
+| [Extending Basera](docs/EXTENDING.md) | The [catalogue of extension points](docs/EXTENDING.md#extension-points), each with a default and a runnable example |
 | [Performance](docs/PERFORMANCE.md) | Benchmarks, method, and a comparison with Agent Substrate |
 | [Observability](docs/OBSERVABILITY.md) | Metrics, traces, the dashboard and alerts |
-| [Examples](examples) | Runnable clients, manifests and a controller |
+| [Examples](examples) | Runnable clients, manifests, a controller, webhooks and a runtime skeleton |
 | [RFCs](docs/rfcs) and [decisions](docs/DECISIONS.md) | Why it is built the way it is |
 | [Plan](docs/PLAN.md) | What is done and what is next |
 

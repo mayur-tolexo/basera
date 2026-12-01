@@ -7,6 +7,38 @@ HTTP hooks of cluster mode.
 [ARCHITECTURE.md](ARCHITECTURE.md) explains how the pieces fit, and every snippet below comes from
 a runnable file in [`examples/`](../examples).
 
+## Extension points
+
+Every point works out of the box with a built-in default. To bring your own, you use one of
+three ways:
+- **Config**: a setting or a manifest, no code.
+- **HTTP**: a small web service that Basera calls (a *webhook*), in any language.
+- **Rust**: code compiled into Basera, usually an implementation of one of its interfaces
+  (Rust calls them *traits*).
+
+Points marked *cluster* exist only in cluster mode, where routers place agents on many daemons
+(*chunks*) and talk to your webhooks.
+
+| Point | What it decides | Built in | Bring your own | Example |
+|---|---|---|---|---|
+| Authenticators (*cluster*) | Who a caller is and which tenant they act for | Basera tokens; OIDC/JWT from your identity provider (`[[auth.oidc]]`) | HTTP: a verify webhook answering a `TokenReview` (`[[auth.webhook]]`). Rust: `Authenticator` in `basera-router` | [auth-webhook](../examples/auth-webhook) |
+| Admission (*cluster*) | Whether an agent may be created or started | Tenant `Quota` (`maxAgents`, `maxRunning`) across the cluster | HTTP: an admission webhook answering an `AdmissionReview` (`[[admission.webhook]]`). Rust: `Admission` | [admission-webhook](../examples/admission-webhook) |
+| Placement (*cluster*) | Which chunk an agent runs on | `spread` (default) or `pack` (default for scaled pools); `placement.selector` matches chunk `labels` | Config: `[placement] strategy`, `[cluster] labels` on chunks, `placement.selector` on agents or classes | [section 8](#8-cluster-plugins-and-webhooks) |
+| Pool scaling (*cluster*) | How many chunks a pool has | The Kubernetes scaler, keeping `headroom` empty chunks between `min` and `max` | HTTP: a scale webhook answering a `ScaleRequest` (`--pool-scale pool=webhook:url`). Config: an HPA or KEDA on the router's capacity metrics (`--metrics-listen`) | [scale-webhook](../examples/scale-webhook) |
+| Lifecycle event sinks (*cluster*) | Where agent lifecycle changes go | Signed webhooks (`--event-webhook`); a stream tenants read (`GET /cluster/v1/events?watch=true`) | HTTP: any receiver. Rust: `EventSink` | [event-receiver](../examples/event-receiver) |
+| Snapshot stores | Where suspended agents are kept between machines | A local directory; S3-compatible storage | Config: `[snapshots]`, or `--snapshots-kind` on routers. Rust: `SnapshotStore` in `basera-snapshot` | [INSTALL](INSTALL.md#snapshots-and-disk-housekeeping) |
+| Runtimes | How an agent is isolated | Light (namespaces, Landlock, seccomp); gVisor | Rust: `Isolator` in `basera-platform`, registered under a `RuntimeClass` | [custom-runtime](../examples/custom-runtime) |
+| Custom kinds and controllers | New resource types with their own lifecycle | `ResourceDefinition`: validation, storage, journal, watch, `/status` | Config: the definition. HTTP: a controller in any language that watches it | [controller](../examples/controller) |
+| Tools | The verbs every agent gets | The catalogue: `exec`, `fs_*`, `process_*`, `interpreter_run` | Rust: a catalogue entry and a dispatch arm ([section 5](#5-add-a-tool)) | [section 5](#5-add-a-tool) |
+| Clients | How your app or agent loop drives agents | The HTTP API; MCP (`basera mcp`) | HTTP: any language, no SDK | [python](../examples/python), [node](../examples/node) |
+| Protocol adapters | Your platform's own SDK, REST or terminal protocol | The Basera API: tools, `exec`, `attach`, `files/raw`, logs | HTTP: an adapter service that speaks your protocol and calls Basera ([Protocol adapters](GUIDE.md#protocol-adapters)) | [protocol-adapter](../examples/protocol-adapter) |
+| Audit sinks | Where the audit trail goes | — | — | [Send the audit trail to your system](#send-the-audit-trail-to-your-system) |
+
+The Python examples use only the standard library. Each has a README (what it does, how to run
+it, what you should see, how to extend it) and a `test_example.py` that starts it on a free port
+and sends it the requests Basera would; CI runs them all. Webhook signatures are checked by one
+shared helper, [`examples/_shared/webhooks.py`](../examples/_shared/webhooks.py).
+
 ```mermaid
 flowchart LR
     subgraph nocode["No Basera code changes"]
@@ -410,6 +442,8 @@ What the manager expects of a driver:
 
 To register it:
 1. Implement the trait in a crate of your own, or under `basera-linux`.
+   [`examples/custom-runtime`](../examples/custom-runtime) is a skeleton crate to copy, built and
+   tested with the workspace.
 2. Add it to `bootstrap::runtimes()` in `crates/baserad/src/bootstrap.rs` under a driver name.
    Bootstrap creates its `RuntimeClass` and publishes its capabilities.
 3. Point an `AgentClass` at it with `runtimeClass: NAME`.
@@ -458,6 +492,10 @@ orchestration stay in your systems. Hooks run on lifecycle changes, never on a t
 Event and scale webhooks are signed when a secret is set: `X-Basera-Signature: sha256=<hex>`, the
 HMAC-SHA256 of the body. Verify it before acting, above all on a `ScaleRequest`, which names
 chunks to delete.
+
+Each hook has a runnable example to start from: [auth-webhook](../examples/auth-webhook),
+[admission-webhook](../examples/admission-webhook), [event-receiver](../examples/event-receiver)
+and [scale-webhook](../examples/scale-webhook).
 
 ## Building and testing
 
