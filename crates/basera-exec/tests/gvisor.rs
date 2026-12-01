@@ -18,6 +18,7 @@ fn runtime(state: &std::path::Path) -> Option<GvisorRuntime> {
         // Inside a container runsc can't manage the cgroup it was started in.
         ignore_cgroups: std::env::var_os("BASERA_TEST_IGNORE_CGROUPS").is_some(),
         cgroups: std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_some(),
+        hidden: vec![],
     });
     match rt.capabilities().unavailable {
         Some(why) => {
@@ -443,4 +444,50 @@ async fn a_server_inside_is_reached_through_its_port_before_and_after_a_restore(
         took[10], took[18]
     );
     rt.stop(&w2).await.unwrap();
+}
+
+#[tokio::test]
+async fn hidden_host_paths_stay_out_of_the_sandbox() {
+    let state = tempfile::tempdir().unwrap();
+    let d = PathBuf::from(format!("/etc/basera-test-gvisor-{}", std::process::id()));
+    if std::fs::create_dir_all(d.join("pool")).is_err() {
+        return eprintln!("SKIP: /etc is not writable here");
+    }
+    std::fs::write(d.join("pool/secret"), "pool-secret").unwrap();
+    std::fs::write(d.join("token"), "admin-token").unwrap();
+    std::fs::write(d.join("public.txt"), "public").unwrap();
+    let rt = GvisorRuntime::new(GvisorConfig {
+        runsc: "runsc".into(),
+        exec_path: PathBuf::from(env!("CARGO_BIN_EXE_basera-exec")),
+        state_dir: state.path().to_path_buf(),
+        platform: None,
+        ignore_cgroups: std::env::var_os("BASERA_TEST_IGNORE_CGROUPS").is_some(),
+        cgroups: std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_some(),
+        hidden: vec![d.join("pool"), d.join("token")],
+    });
+    if let Some(why) = rt.capabilities().unavailable {
+        let _ = std::fs::remove_dir_all(&d);
+        return eprintln!("SKIP: gVisor tier unavailable: {why}");
+    }
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("masked");
+    let w = rt.create(&a, ws.path(), &spec(None)).await.unwrap();
+    let dd = d.display();
+    let public = sh(&rt, &w, &format!("cat {dd}/public.txt")).await;
+    let out = sh(
+        &rt,
+        &w,
+        &format!("cat {dd}/pool/secret {dd}/token 2>/dev/null; ls -A {dd}/pool"),
+    )
+    .await;
+    rt.stop(&w).await.unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(
+        public.stdout, "public",
+        "the rest of /etc is there: {public:?}"
+    );
+    assert!(
+        !out.stdout.contains("secret") && !out.stdout.contains("token"),
+        "{out:?}"
+    );
 }

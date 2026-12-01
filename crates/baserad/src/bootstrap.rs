@@ -100,6 +100,7 @@ pub fn runtimes(config: &Config) -> HashMap<String, Arc<dyn Isolator>> {
     cfg.allow_without_cgroup = config.light.allow_without_cgroup;
     cfg.allow_root = config.light.allow_root;
     cfg.trace = config.light.trace;
+    cfg.hidden = config.hidden_paths();
     let light = LightRuntime::new(cfg);
     if let Some(why) = basera_platform::Isolator::capabilities(&light).unavailable {
         tracing::warn!(reason = %why, "the Light tier is unavailable on this host");
@@ -116,6 +117,7 @@ pub fn runtimes(config: &Config) -> HashMap<String, Arc<dyn Isolator>> {
         platform: config.gvisor.platform.clone(),
         cgroups: config.gvisor.cgroups,
         ignore_cgroups: config.gvisor.ignore_cgroups,
+        hidden: config.hidden_paths(),
     });
     if let Some(why) = basera_platform::Isolator::capabilities(&gvisor).unavailable {
         tracing::info!(reason = %why, "the gVisor tier is unavailable on this host");

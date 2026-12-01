@@ -39,6 +39,9 @@ pub struct GvisorConfig {
     /// Give each sandbox its own cgroup under the daemon's, so `resources` are enforced. Needs
     /// the daemon's cgroup delegated (systemd `Delegate=yes`, or a pod's own cgroup).
     pub cgroups: bool,
+    /// Host paths no sandbox may see, even under a granted directory: the daemon's own config
+    /// and secrets. Each one inside a mount is covered by an empty one.
+    pub hidden: Vec<PathBuf>,
 }
 
 struct Kernel {
@@ -74,6 +77,9 @@ const PARKED_FILE: &str = "parked.json";
 
 pub struct GvisorRuntime {
     cfg: GvisorConfig,
+    /// `cfg.hidden` that existed at start, and whether each is a directory: fixed for the
+    /// daemon's life, so a checkpoint and its restore always have the same mounts.
+    hidden: Vec<(PathBuf, bool)>,
     unavailable: Option<String>,
     /// Per-sandbox cgroups under the daemon's; `None` runs runsc with `--ignore-cgroups`.
     cgroups: Option<Arc<Cgroups>>,
@@ -162,8 +168,14 @@ impl GvisorRuntime {
             },
             _ => None,
         };
+        let hidden = cfg
+            .hidden
+            .iter()
+            .filter_map(|p| Some((p.clone(), std::fs::metadata(p).ok()?.is_dir())))
+            .collect();
         let rt = Self {
             cfg,
+            hidden,
             unavailable,
             cgroups,
             workers: Mutex::default(),
@@ -296,6 +308,9 @@ impl GvisorRuntime {
         )
         .map_err(driver)?;
         let effective = basera_policy::effective(&spec.layers);
+        let empty = run.join("empty");
+        std::fs::write(&empty, b"").map_err(driver)?;
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o444)).map_err(driver)?;
         let config = spec::config(
             &agent.name.to_string(),
             &rootfs,
@@ -306,6 +321,8 @@ impl GvisorRuntime {
             spec::Host {
                 cgroups_path: cgroups_path.as_deref(),
                 image_root: spec.image.is_some(),
+                hidden: &self.hidden,
+                empty_file: Some(&empty),
             },
         );
         std::fs::write(

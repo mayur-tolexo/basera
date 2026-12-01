@@ -260,6 +260,7 @@ fn wire_round_trip() {
             min_landlock_abi: 1,
             egress_socket: None,
             ports_socket: Some("/var/lib/basera/ports/a.sock".into()),
+            hidden: vec!["/etc/basera".into()],
         }),
     };
     let back: wire::Request = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();

@@ -46,6 +46,9 @@ pub struct LightConfig {
     pub allow_root: bool,
     /// Report every command the agent's pid 1 starts and its exit, as a runtime trace.
     pub trace: bool,
+    /// Host paths no sandbox may see, even under `ro_binds`: the daemon's own config and
+    /// secrets. Each one inside a bind is covered by an empty one.
+    pub hidden: Vec<PathBuf>,
 }
 
 impl LightConfig {
@@ -57,6 +60,7 @@ impl LightConfig {
             allow_without_cgroup: false,
             allow_root: false,
             trace: false,
+            hidden: Vec::new(),
         }
     }
 }
@@ -344,6 +348,7 @@ impl Isolator for LightRuntime {
                 min_landlock_abi: spec.min_landlock_abi,
                 egress_socket: spec.egress_socket.clone(),
                 ports_socket: ingress.as_ref().map(|i| i.path().to_path_buf()),
+                hidden: self.cfg.hidden.clone(),
             }),
         };
         let (ours, theirs) = basera_policy::fdpass::pair()?;

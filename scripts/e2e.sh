@@ -38,9 +38,15 @@ if command -v openssl >/dev/null 2>&1 \
 fi
 # Named snapshots, rollback and fork need a snapshot store.
 export BASERA_SNAPSHOTS__KIND=local BASERA_SNAPSHOTS__DIR="$HOME/snapshots"
+# As root (the gVisor job), a stand-in for the daemon's own secrets, which agents must not see.
+planted=
+if [[ "${E2E_GVISOR:-}" == 1 && ! -e /etc/basera/e2e-token ]] && mkdir -p /etc/basera 2>/dev/null \
+  && echo e2e-s3cret >/etc/basera/e2e-token 2>/dev/null; then
+  planted=1
+fi
 BASERA_API__LISTEN=127.0.0.1:17878 "$basera" up --allow-without-cgroup >"$HOME/up.log" 2>&1 &
 daemon=$!
-trap 'kill $daemon 2>/dev/null || true' EXIT
+trap 'kill $daemon 2>/dev/null || true; if [[ -n "$planted" ]]; then rm -f /etc/basera/e2e-token; fi' EXIT
 for _ in $(seq 100); do [[ -S "$BASERA_SOCKET" ]] && break; sleep 0.1; done
 [[ -S "$BASERA_SOCKET" ]] || { cat "$HOME/up.log"; exit 1; }
 
@@ -254,6 +260,9 @@ YAML
   refuses "host home absent"        "$basera" exec gva -- ls /home/
   check   "runs unprivileged"       "1000"        "$basera" exec gva -- id -u
   refuses "read /etc/shadow"        "$basera" exec gva -- cat /etc/shadow
+  if [[ -f /etc/basera/e2e-token ]]; then
+    refuses "daemon secret unread"  sh -c "\"$basera\" exec gva -- cat /etc/basera/e2e-token | grep -q e2e-s3cret"
+  fi
   "$basera" cp "$HOME/gv.yaml" gva:sub/dir/f.yaml >/dev/null
   check   "edits files the API wrote" "edited"    "$basera" exec gva -- sh -c 'echo edited >> sub/dir/f.yaml && tail -1 sub/dir/f.yaml'
   "$basera" python gva -c 'secret = "survives checkpoints"' >/dev/null

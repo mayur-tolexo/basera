@@ -134,15 +134,15 @@ securityContext:
 volumes:
   {{- if and .Values.api.enabled (not $chunk) }}
   - name: admin-token
-    secret: {secretName: {{ include "basera.adminSecret" . }}}
+    secret: {secretName: {{ include "basera.adminSecret" . }}, defaultMode: 0440}
   {{- end }}
   {{- if .Values.api.tlsSecretName }}
   - name: tls
-    secret: {secretName: {{ .Values.api.tlsSecretName }}}
+    secret: {secretName: {{ .Values.api.tlsSecretName }}, defaultMode: 0440}
   {{- end }}
   {{- if .Values.images.credentialsSecretName }}
   - name: registries
-    secret: {secretName: {{ .Values.images.credentialsSecretName }}}
+    secret: {secretName: {{ .Values.images.credentialsSecretName }}, defaultMode: 0440}
   {{- end }}
   {{- if $chunk }}
   - name: data
@@ -159,7 +159,7 @@ volumes:
         - path: memory_bytes
           resourceFieldRef: {containerName: basera, resource: limits.memory, divisor: "1"}
   - name: pool
-    secret: {secretName: {{ include "basera.poolSecret" . }}}
+    secret: {secretName: {{ include "basera.poolSecret" . }}, defaultMode: 0440}
   {{- else if not .Values.persistence.enabled }}
   - name: data
     emptyDir: {}

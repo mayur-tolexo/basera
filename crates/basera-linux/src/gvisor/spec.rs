@@ -5,7 +5,7 @@
 
 use basera_policy::{Access, Layer, wire};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Paths the sandbox always provides itself, whatever the grants say.
 const PROVIDED: &[&str] = &["/proc", "/dev", "/tmp", "/sys"];
@@ -30,6 +30,10 @@ pub struct Host<'a> {
     pub cgroups_path: Option<&'a str>,
     /// The root is an OCI image, so host paths aren't bound in.
     pub image_root: bool,
+    /// Host paths to cover where a grant would show them, and whether each is a directory.
+    pub hidden: &'a [(PathBuf, bool)],
+    /// An empty, read-only file to cover hidden files with.
+    pub empty_file: Option<&'a Path>,
 }
 
 pub fn config(
@@ -44,6 +48,8 @@ pub fn config(
     let Host {
         cgroups_path,
         image_root,
+        hidden,
+        empty_file,
     } = host;
     let mut mounts = vec![
         json!({"destination": "/proc", "type": "proc", "source": "proc"}),
@@ -56,6 +62,7 @@ pub fn config(
     // Grants, shallowest first so a nested grant mounts over its parent.
     let mut grants: Vec<_> = effective.fs.iter().flatten().collect();
     grants.sort_by_key(|g| g.path.components().count());
+    let mut bound: Vec<&Path> = Vec::new();
     for g in grants {
         let Some(dest) = g.path.to_str() else {
             continue;
@@ -80,6 +87,19 @@ pub fn config(
             mounts.push(bind(dest, &src, g.access));
         } else if g.path.exists() {
             mounts.push(bind(dest, &g.path, g.access));
+            bound.push(&g.path);
+        }
+    }
+    // The daemon's own files under a bound host directory: an empty tmpfs over a directory, an
+    // empty file over a file.
+    for (h, is_dir) in hidden {
+        let (Some(dest), true) = (h.to_str(), bound.iter().any(|b| h.starts_with(b))) else {
+            continue;
+        };
+        if *is_dir {
+            mounts.push(json!({"destination": dest, "type": "tmpfs", "source": "tmpfs", "options": ["ro", "nosuid", "nodev", "noexec", "size=4k", "mode=0755"]}));
+        } else if let Some(empty) = empty_file {
+            mounts.push(json!({"destination": dest, "type": "bind", "source": empty, "options": ["bind", "ro", "nosuid", "nodev", "noexec"]}));
         }
     }
     mounts.push(json!({"destination": wire::SANDBOX_RUN_DIR, "type": "bind", "source": run_dir, "options": ["rbind", "nosuid", "nodev"]}));
@@ -159,7 +179,7 @@ mod tests {
             &eff,
             Host {
                 cgroups_path: Some("/basera/agent-a"),
-                image_root: false,
+                ..Default::default()
             },
         );
         assert_eq!(c["linux"]["cgroupsPath"], "/basera/agent-a");
@@ -196,6 +216,63 @@ mod tests {
         assert!(
             order.iter().position(|d| d == "/workspace")
                 < order.iter().position(|d| d == "/workspace/ro")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn hidden_paths_are_covered_inside_grants() {
+        // Not under /tmp, which the sandbox provides itself.
+        let secret_dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let secret_file = secret_dir.path().join("token");
+        std::fs::write(&secret_file, "s3cret").unwrap();
+        let eff = Layer {
+            fs: Some(vec![basera_policy::Grant {
+                path: secret_dir.path().to_path_buf(),
+                access: Access::READ,
+            }]),
+            net: None,
+        };
+        let sub = secret_dir.path().join("pool");
+        std::fs::create_dir(&sub).unwrap();
+        let hidden = vec![
+            (sub.clone(), true),
+            (secret_file.clone(), false),
+            ("/elsewhere/key".into(), false),
+        ];
+        let c = config(
+            "a",
+            Path::new("/r"),
+            Path::new("/ws"),
+            Path::new("/run-a"),
+            None,
+            &eff,
+            Host {
+                hidden: &hidden,
+                empty_file: Some(Path::new("/run-a/empty")),
+                ..Default::default()
+            },
+        );
+        let at = |d: &Path| find(&c, d.to_str().unwrap()).cloned();
+        let dir = at(&sub).expect("a hidden directory is covered");
+        assert_eq!(dir["type"], "tmpfs");
+        assert!(dir["options"].as_array().unwrap().contains(&"ro".into()));
+        let file = at(&secret_file).expect("a hidden file is covered");
+        assert_eq!(file["source"], "/run-a/empty");
+        assert!(
+            find(&c, "/elsewhere/key").is_none(),
+            "nothing to cover outside the grants"
+        );
+        let order: Vec<_> = c["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["destination"].as_str().unwrap().to_string())
+            .collect();
+        let pos = |p: &Path| order.iter().position(|d| d == p.to_str().unwrap());
+        assert!(
+            pos(secret_dir.path()) < pos(&sub),
+            "covered after the grant is bound"
         );
     }
 }

@@ -747,3 +747,57 @@ async fn a_server_inside_is_reached_through_its_port_and_a_closed_port_is_refuse
     eprintln!("refusal took {:?}", t.elapsed());
     a.stop().await;
 }
+
+/// Files under /etc for a test, removed when dropped; `None` unless /etc is writable (root).
+struct EtcFiles(PathBuf);
+
+impl EtcFiles {
+    fn new(tag: &str) -> Option<Self> {
+        let d = PathBuf::from(format!("/etc/basera-test-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("pool")).ok()?;
+        std::fs::write(d.join("pool/secret"), "pool-secret").ok()?;
+        std::fs::write(d.join("token"), "admin-token").ok()?;
+        std::fs::write(d.join("public.txt"), "public").ok()?;
+        Some(Self(d))
+    }
+}
+
+impl Drop for EtcFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn hidden_host_paths_stay_out_of_the_sandbox() {
+    let Some(etc) = EtcFiles::new("light") else {
+        return eprintln!("SKIP: /etc is not writable here");
+    };
+    let mut cfg = LightConfig::new(PathBuf::from(env!("CARGO_BIN_EXE_basera-exec")));
+    cfg.cgroups = false;
+    cfg.allow_without_cgroup = true;
+    cfg.allow_root = true;
+    cfg.hidden = vec![etc.0.join("pool"), etc.0.join("token")];
+    let rt = LightRuntime::new(cfg);
+    if let Some(why) = rt.capabilities().unavailable {
+        return eprintln!("SKIP: Light tier unavailable on this host: {why}");
+    }
+    let rt = Arc::new(rt);
+    let a = Agent::start(&rt, "masked", None, None, None).await;
+    let d = etc.0.display();
+    let public = a.sh(&format!("cat {d}/public.txt")).await;
+    assert_eq!(
+        public.stdout, "public",
+        "the rest of /etc is there: {public:?}"
+    );
+    let out = a
+        .sh(&format!(
+            "cat {d}/pool/secret {d}/token 2>/dev/null; ls -A {d}/pool"
+        ))
+        .await;
+    assert!(
+        !out.stdout.contains("secret") && !out.stdout.contains("token"),
+        "{out:?}"
+    );
+    a.stop().await;
+}

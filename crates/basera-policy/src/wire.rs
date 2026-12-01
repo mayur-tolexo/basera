@@ -201,6 +201,9 @@ pub struct InitSpec {
     /// and [`ToInit::Connect`] reaches the agent's local ports through it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ports_socket: Option<PathBuf>,
+    /// Host paths covered by an empty one wherever `ro_binds` would show them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<PathBuf>,
 }
 
 /// Where the ports socket appears inside a Light sandbox.
