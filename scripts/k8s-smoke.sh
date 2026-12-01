@@ -47,13 +47,21 @@ trap cleanup EXIT
 step "helm install ($RUNTIME)"
 t0=$(now)
 helm install basera "$ROOT/deploy/helm/basera" --set runtime="$RUNTIME" \
-  --set image.repository=basera --set image.tag=$TAG --set image.pullPolicy=Never >/dev/null
+  --set image.repository=basera --set image.tag=$TAG --set image.pullPolicy=Never \
+  --set 'images.prefetch={docker.io/library/busybox:1.36}' >/dev/null
 kubectl rollout status sts/basera --timeout=180s >/dev/null || fail "pod not ready"
 out=$(kubectl exec basera-0 -- basera exec demo -- sh -c 'echo hello; uname -r')
 t1=$(now)
 echo "$out" | grep -qx hello || fail "exec printed: $out"
 if [ "$RUNTIME" = gvisor ]; then echo "$out" | grep -q gvisor || fail "not running under gVisor: $out"; fi
 python3 -c "print('MEASURE k8s runtime=$RUNTIME install_to_first_exec_s=%.1f' % ($t1 - $t0))"
+
+step "image prefetch"
+for _ in $(seq 60); do
+  kubectl logs basera-0 | grep -q 'image prefetched' && break
+  sleep 1
+done
+kubectl logs basera-0 | grep 'image prefetched' | grep -q busybox || fail "images.prefetch did not pull busybox"
 
 step "isolation"
 if kubectl exec basera-0 -- basera exec demo -- cat /etc/shadow >/dev/null 2>&1; then

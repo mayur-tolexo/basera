@@ -169,6 +169,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
     }
     let recovering = agents.clone();
     tokio::spawn(async move { recovering.recover().await });
+    agents.prefetch(config.images.prefetch.clone());
     agents.run_background();
     Ok(
         basera_server::routes_with_agents(store, principal, Some(agents))?

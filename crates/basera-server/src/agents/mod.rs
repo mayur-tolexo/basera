@@ -1260,6 +1260,29 @@ impl AgentManager {
         Ok((agent, uid, spec))
     }
 
+    /// Pulls `refs` in the background, one at a time, with the platform's credentials, so the
+    /// first agent on each image doesn't wait for it. A failure is logged; that agent's start
+    /// pulls the image instead.
+    pub fn prefetch(&self, refs: Vec<String>) {
+        let Some(me) = self.me.upgrade() else { return };
+        if refs.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            for r in refs {
+                let started = Instant::now();
+                match me.images.ensure(&r, None).await {
+                    Ok(img) => {
+                        tracing::info!(image = %r, digest = %img.digest, elapsed_ms = started.elapsed().as_millis() as u64, "image prefetched")
+                    }
+                    Err(e) => {
+                        tracing::warn!(image = %r, error = %e, "image prefetch failed; the first agent on it pulls it")
+                    }
+                }
+            }
+        });
+    }
+
     #[tracing::instrument(name = "agent_start", skip(self, agent, spec), fields(agent = %agent.metadata.name))]
     async fn start(
         &self,

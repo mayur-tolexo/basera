@@ -361,6 +361,7 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `api.tlsSecretName`, `api.adminTokenSecretName` | | Bring your own TLS certificate or admin token |
 | `resources`, `nodeSelector`, `tolerations`, `affinity` | | Usual pod placement and sizing (daemons and chunks) |
 | `images.registries` | Basera's list | The registries agents may pull from; naming any replaces the default list |
+| `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait |
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
 | `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers and the bundled Postgres |
 
