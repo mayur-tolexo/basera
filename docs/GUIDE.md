@@ -149,6 +149,43 @@ Applied:       cpu=2 memory=1Gi (memory at the next start)
 - **No room on the host.** The host sets aside the new size before applying it. If it doesn't
   have room, the agent keeps its old size and the new one shows as waiting for the next start.
 
+### Env values in snapshots
+
+A daemon with `[snapshots]` set keeps a copy of each suspended agent in a snapshot store (a
+directory or an S3 bucket), together with the agent's spec, so `basera snapshots restore` can
+rebuild agents after the daemon loses its database. Env values are secrets, so they are never
+written to the store in readable form:
+
+- **With a key,** they are encrypted. Make a key once and keep it safe, outside the store:
+
+  ```sh
+  openssl rand -base64 32 > /etc/basera/snapshot-key
+  chmod 600 /etc/basera/snapshot-key
+  ```
+
+  ```toml
+  [snapshots]
+  kind = "local"
+  dir = "/mnt/backup/basera"
+  secret_key_file = "/etc/basera/snapshot-key"
+  ```
+
+  A daemon restoring from the store needs the same key to get the values back.
+- **Without a key,** only the variable names are kept. The agent is restored without the values,
+  and restore says so for each one:
+
+  ```text
+  restored       me/build
+  warning        me/build: env values not stored; re-apply them
+  ```
+
+  Apply the agent's spec again, values included, before using it.
+- `RegistryCredential`s are not in snapshots: after a restore, apply them again.
+
+If a disk-sized agent's workspace is restored from its snapshot while an old disk image is still
+on the host, the old image is thrown away and a fresh one of `spec.resources.disk` holds the
+restored files.
+
 ### In a cluster
 
 A cluster spreads agents over chunks, the pods that run them, behind routers that send each call

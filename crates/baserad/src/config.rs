@@ -439,6 +439,9 @@ pub struct SnapshotsSection {
     /// A file with `access_key = ...` and `secret_key = ...` lines.
     #[serde(default)]
     pub s3_credentials_file: Option<PathBuf>,
+    /// A 32-byte key (raw or base64) that encrypts agents' env values in snapshot records.
+    #[serde(default)]
+    pub secret_key_file: Option<PathBuf>,
 }
 
 fn default_s3_region() -> String {
@@ -627,6 +630,7 @@ impl Config {
         out.extend(api.into_iter().flatten().cloned());
         out.extend(self.cluster.secret_file.clone());
         out.extend(self.snapshots.s3_credentials_file.clone());
+        out.extend(self.snapshots.secret_key_file.clone());
         out.extend(self.images.credentials_file.clone());
         for s in &self.audit.sinks {
             match s {
@@ -702,6 +706,7 @@ mod tests {
                 secret_file = "/srv/pool"
                 [snapshots]
                 s3_credentials_file = "/srv/s3"
+                secret_key_file = "/srv/snapshot.key"
                 [images]
                 credentials_file = "/srv/registries.json"
                 [[audit.sinks]]
@@ -722,6 +727,7 @@ mod tests {
                 "/srv/admin",
                 "/srv/pool",
                 "/srv/s3",
+                "/srv/snapshot.key",
                 "/srv/registries.json",
                 "/srv/audit",
                 "/var/log/basera/audit.jsonl",

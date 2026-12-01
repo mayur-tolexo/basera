@@ -659,11 +659,23 @@ variable.
   each wakes from its own snapshot on its next call (memory too on gVisor). An agent, class or
   policy that already exists is never overwritten; restore skips it and says so. Snapshots saved
   before records were kept are reported and skipped.
+- **Env values are sealed in records (2026-12-01).** A record (of a suspend snapshot or a named
+  one) keeps the agent's env names; the
+  values go only into `env_sealed`, encrypted with AES-256-GCM under `[snapshots]
+  secret_key_file` (32 bytes, raw or base64) and bound to the agent's tenant and uid, so a value
+  can't be moved into another agent's record. Without a key the values are not stored at all.
+  Restore puts them back when the daemon has the same key; otherwise the agent still comes back,
+  without them, and the report says "env values not stored; re-apply them" (or why they couldn't
+  be decrypted). `RegistryCredential`s are not part of records, so a tenant re-creates them.
+- **A snapshot wins over a disk image left behind (2026-12-01).** When a workspace is restored
+  from its snapshot, a disk image that outlived it is discarded and a fresh one at
+  `spec.resources.disk` is made, with the restored files moved in.
 - **Deleting an agent deletes its snapshot.** An upload that finishes after the delete removes its
   object again; anything left is the janitor's to prune.
 - **The janitor reclaims disk every `interval` (default 10 min).** It removes workspaces,
-  checkpoints, image overlays and egress sockets of agents that no longer exist; checkpoints a
-  running agent no longer needs (restore removes its own, so these are leftovers); and least
+  checkpoints, image overlays, disk images (unmounted first, with any move into one a crash
+  interrupted) and egress sockets of agents that no longer exist; checkpoints a running agent no
+  longer needs (restore removes its own, so these are leftovers); and least
   recently used images beyond `image_cache_max` (default 10 GiB), never one an agent or class
   names. With `prune_snapshots` it deletes store snapshots whose agent is gone (local and S3
   stores list theirs; S3 with ListObjectsV2, page by page). Every removal re-reads the agents and checks the live table first, and
@@ -729,7 +741,9 @@ bring their own SDKs, each with its own REST surface, terminal protocol and uplo
   write that leaves a value out keeps the stored one, so a read-modify-write (`basera suspend`)
   can't erase it; a new variable without a value is refused. Routers do the same on their agent
   rows and shared objects, which is what a chunk receives on a move. Values are stored in plain
-  text in the daemon's SQLite store and the cluster's Postgres: protect those as secrets.
+  text in the daemon's SQLite store and the cluster's Postgres: protect those as secrets. A single
+  daemon's snapshot records seal them under `[snapshots] secret_key_file`, or leave them out
+  (ADR-044).
 - **Private registries.** `[images] credentials_file` (a Docker `config.json`) holds the
   platform's credentials per registry; a tenant's `RegistryCredential` (`registry`, `username`,
   `password`) named by `spec.imagePullSecret` overrides it for that image, and must be for the
@@ -934,7 +948,8 @@ opening the sandbox's network.
   secret and registry logins. Reproduced on real gVisor and Light before the fix.
 - **Decision.** The daemon hides `/etc/basera` and every file its config reads secrets from
   (`[api] tls_cert`, `tls_key`, `admin_token_file`, `[cluster] secret_file`, `[snapshots]
-  s3_credentials_file`, `[images] credentials_file`, audit webhook `secret_file`) and a local
+  s3_credentials_file`, `secret_key_file`, `[images] credentials_file`, audit webhook
+  `secret_file`) and a local
   audit file. Each runtime covers a hidden path wherever a bound host directory would show it:
   an empty read-only tmpfs over a directory, an empty read-only file (gVisor) or `/dev/null`
   (Light) over a file. Paths outside every bind need nothing. gVisor settles which hidden paths

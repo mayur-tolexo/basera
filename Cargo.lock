@@ -444,6 +444,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "prometheus-client",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

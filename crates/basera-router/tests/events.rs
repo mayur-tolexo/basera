@@ -100,22 +100,25 @@ async fn a_webhook_gets_every_event_in_order_even_after_failures() {
     assert_eq!(h.put("acme", "a", spec("Running")).await.status(), 201);
     assert_eq!(h.put("acme", "a", spec("Suspended")).await.status(), 200);
     assert_eq!(h.delete("acme", "a").await.status(), 200);
-    let mut kinds = vec![];
-    for _ in 0..100 {
-        kinds = delivered(&hook)
+    // The receiver keeps a batch before answering, and the sink moves its cursor only after
+    // the answer: wait for both. Three refusals back off 1 + 2 + 4 s first.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (kinds, ids) = loop {
+        let events = delivered(&hook);
+        let kinds: Vec<String> = events
             .iter()
             .map(|e| e["kind"].as_str().unwrap().to_owned())
             .collect();
-        if kinds.len() >= 4 {
-            break;
+        let ids: Vec<i64> = events.iter().map(|e| e["id"].as_i64().unwrap()).collect();
+        let cursor = h.store.sink_cursor("audit").await.unwrap();
+        if (kinds.len() >= 4 && ids.last() == Some(&cursor))
+            || tokio::time::Instant::now() >= deadline
+        {
+            break (kinds, ids);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(kinds, vec!["created", "running", "suspended", "deleted"]);
-    let ids: Vec<i64> = delivered(&hook)
-        .iter()
-        .map(|e| e["id"].as_i64().unwrap())
-        .collect();
     assert!(
         ids.windows(2).all(|w| w[0] < w[1]),
         "in order, no repeats: {ids:?}"

@@ -426,6 +426,14 @@ pub async fn snapshots(
             s["reason"].as_str().unwrap_or("")
         );
     }
+    for w in v["warnings"].as_array().cloned().unwrap_or_default() {
+        println!(
+            "{:<14} {}: {}",
+            "warning",
+            w["agent"].as_str().unwrap_or(""),
+            w["message"].as_str().unwrap_or("")
+        );
+    }
     let restored = v["restored"].as_array().map_or(0, Vec::len);
     eprintln!("{restored} {verb}, {} skipped", skipped.len());
     Ok(i32::from(!agents.is_empty() && !skipped.is_empty()))

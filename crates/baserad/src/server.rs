@@ -48,6 +48,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         ),
     };
     let snapshots = snapshot_store(&config.snapshots, &config.cluster)?;
+    let snapshot_secret = snapshot_secret(&config.snapshots)?;
     let janitor = janitor(&config.janitor)?;
     let router = router_client(&config.cluster)?;
     let uploader = router
@@ -83,6 +84,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             router: config.cluster.router.clone(),
             snapshots,
             preview_domain: config.preview.domain.clone(),
+            snapshot_secret,
         },
     );
     if let Some((every, cfg)) = janitor {
@@ -281,6 +283,23 @@ fn snapshot_store(
         other => anyhow::bail!("snapshots.kind {other:?} must be \"\", \"local\" or \"s3\""),
     };
     Ok(Some(store))
+}
+
+/// The key sealing env values in snapshot records, from `[snapshots] secret_key_file`.
+fn snapshot_secret(
+    s: &crate::config::SnapshotsSection,
+) -> anyhow::Result<Option<basera_server::agents::sealed::SnapshotSecret>> {
+    let Some(file) = &s.secret_key_file else {
+        return Ok(None);
+    };
+    if s.kind.is_empty() {
+        anyhow::bail!("snapshots.secret_key_file needs snapshots.kind");
+    }
+    let raw = std::fs::read(file)
+        .map_err(|e| anyhow::anyhow!("snapshots.secret_key_file {}: {e}", file.display()))?;
+    basera_server::agents::sealed::SnapshotSecret::from_file_contents(&raw)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("snapshots.secret_key_file {}: {e}", file.display()))
 }
 
 /// The janitor's interval and limits, from `[janitor]`; `None` when it is off.
@@ -750,6 +769,38 @@ mod tests {
             ..Default::default()
         };
         assert!(snapshot_store(&odd, &ClusterSection::default()).is_err());
+    }
+
+    #[test]
+    fn snapshot_secret_settings_are_checked() {
+        use crate::config::SnapshotsSection;
+        assert!(
+            snapshot_secret(&SnapshotsSection::default())
+                .unwrap()
+                .is_none()
+        );
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("key");
+        std::fs::write(&key, "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n").unwrap();
+        let keyed = SnapshotsSection {
+            kind: "local".into(),
+            dir: Some(d.path().into()),
+            secret_key_file: Some(key.clone()),
+            ..Default::default()
+        };
+        assert!(snapshot_secret(&keyed).unwrap().is_some());
+        let no_store = SnapshotsSection {
+            kind: String::new(),
+            ..keyed.clone()
+        };
+        assert!(snapshot_secret(&no_store).is_err());
+        std::fs::write(&key, "short").unwrap();
+        assert!(snapshot_secret(&keyed).is_err());
+        let missing = SnapshotsSection {
+            secret_key_file: Some(d.path().join("nope")),
+            ..keyed
+        };
+        assert!(snapshot_secret(&missing).is_err());
     }
 
     #[test]
