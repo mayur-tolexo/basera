@@ -71,7 +71,7 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 | `basera mcp [--agent NAME]` | Serve an agent's tools over MCP on stdio |
 | `basera token create NAME --tenant T [--admin] [--ttl 30d] [--label K=V]...` | Issue an API token (`list`, `revoke ID`); labels go into its callers' audit events |
 | `basera metrics [FILTER]` | The daemon's Prometheus metrics |
-| `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, throughput and density |
+| `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, snapshots, rollback, fork, throughput and density |
 | `basera router --store-dsn-file F --cluster-secret-file F [--pool ...] [--capacity-wait S] [--preview-domain D]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)); `--capacity-wait` (20 s, 0 off) is how long a placement with no room waits for a growing pool; `--preview-domain` serves shared ports at `<slug>.D` |
 | `basera pool-secret POOL --cluster-secret-file F` | Print a pool's secret for its chunks |
 
