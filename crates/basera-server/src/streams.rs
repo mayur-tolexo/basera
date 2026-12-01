@@ -459,9 +459,15 @@ pub async fn raw_read(t: Target, q: RawQuery, headers: &HeaderMap) -> Result<Res
     .map_err(ApiErr::internal)
 }
 
-/// Writes a request body into an open file, off the async threads. Returns the bytes written,
-/// which are on disk even when the body was cut short.
-async fn copy_body(body: Body, file: std::fs::File, limit: u64) -> Result<u64, ApiErr> {
+/// Whether a raw write reaches the disk before it answers: a piece of a resumable upload does,
+/// since the client resumes from the size HEAD reports; a whole-file write is like fs_write.
+fn synced(range: Option<(u64, u64, Option<u64>)>) -> bool {
+    range.is_some()
+}
+
+/// Writes a request body into an open file, off the async threads. Returns the bytes written;
+/// with `sync` they are on disk even when the body was cut short.
+async fn copy_body(body: Body, file: std::fs::File, limit: u64, sync: bool) -> Result<u64, ApiErr> {
     let (tx, mut rx) = mpsc::channel::<Bytes>(8);
     let writer = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
         use std::io::Write;
@@ -471,7 +477,9 @@ async fn copy_body(body: Body, file: std::fs::File, limit: u64) -> Result<u64, A
             f.write_all(&b)?;
             n += b.len() as u64;
         }
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         Ok(n)
     });
     let mut stream = body.into_data_stream();
@@ -583,7 +591,7 @@ pub async fn raw_write(
             .map_err(|e| ApiErr::new(StatusCode::BAD_REQUEST, "io_error", e.to_string()))?;
         f
     };
-    let wrote = copy_body(body, file, want.unwrap_or(MAX_RAW_WRITE)).await;
+    let wrote = copy_body(body, file, want.unwrap_or(MAX_RAW_WRITE), synced(range)).await;
     // The last piece ends the file: bytes past TOTAL (an older, longer file) go.
     let last = match (range, &wrote) {
         // Only a complete piece: set_len on a short one would pad the file with zeros.
@@ -960,6 +968,13 @@ mod tests {
 
     fn range(v: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
         byte_range(Some(&HeaderValue::from_str(v).unwrap()), size)
+    }
+
+    #[test]
+    fn only_resumable_pieces_are_synced() {
+        assert!(!synced(None), "a whole-file write is like fs_write");
+        assert!(synced(Some((0, 99, Some(1000)))));
+        assert!(synced(Some((100, 199, None))));
     }
 
     #[test]
