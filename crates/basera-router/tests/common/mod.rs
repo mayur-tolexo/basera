@@ -97,6 +97,7 @@ pub async fn register_in(
                     memory_bytes: mem_gib << 30,
                     cpu_overcommit: 1.0,
                 },
+                warm: serde_json::json!({}),
             },
             ttl,
         )

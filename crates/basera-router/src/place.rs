@@ -73,6 +73,8 @@ pub struct PlacementRequest {
     pub need: Need,
     /// Labels a chunk must carry.
     pub selector: std::collections::BTreeMap<String, String>,
+    /// The agent's warm slot key, when it can take one: chunks with a free slot come first.
+    pub warm: Option<String>,
 }
 
 fn matches(c: &ChunkView, selector: &std::collections::BTreeMap<String, String>) -> bool {
@@ -96,16 +98,30 @@ pub fn place(
         .cloned()
         .collect();
     let first = req.pools.first().map(|p| strategy(p)).unwrap_or_default();
-    if req.pools.iter().all(|p| strategy(p) == first) {
-        return order(first, &eligible, &req.pools, &req.need, now, pick);
+    let mut ids: Vec<String> = if req.pools.iter().all(|p| strategy(p) == first) {
+        order(first, &eligible, &req.pools, &req.need, now, pick)
+    } else {
+        req.pools
+            .iter()
+            .flat_map(|p| {
+                let one = std::slice::from_ref(p);
+                order(strategy(p), &eligible, one, &req.need, now, pick)
+            })
+            .collect()
+    };
+    // A booted slot beats any boot: chunks with a free one go first, each group keeping the
+    // strategy's order.
+    if let Some(key) = &req.warm {
+        let free = |id: &String| {
+            eligible
+                .iter()
+                .find(|c| &c.id == id)
+                .and_then(|c| c.warm.get(key))
+                .is_some_and(|n| *n > 0)
+        };
+        ids.sort_by_key(|id| !free(id));
     }
-    req.pools
-        .iter()
-        .flat_map(|p| {
-            let one = std::slice::from_ref(p);
-            order(strategy(p), &eligible, one, &req.need, now, pick)
-        })
-        .collect()
+    ids
 }
 
 fn order(
@@ -180,6 +196,7 @@ mod tests {
             } else {
                 Utc::now() - Duration::seconds(1)
             },
+            warm: Default::default(),
         }
     }
 
@@ -198,11 +215,37 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            warm: None,
         }
     }
 
     fn all(s: Strategy) -> impl Fn(&str) -> Strategy {
         move |_| s
+    }
+
+    #[test]
+    fn chunks_with_a_free_warm_slot_come_first() {
+        // Pack alone would order full, half, warm (the emptiest).
+        let mut warm = chunk("warm", 16, 0, true);
+        warm.warm.insert("t/c".into(), 1);
+        let mut half = chunk("half", 16, 8, true);
+        half.warm.insert("t/c".into(), 0);
+        let cs = vec![chunk("full", 16, 14, true), half, warm];
+        let mut r = req(1, &[]);
+        r.warm = Some("t/c".into());
+        let got = place(&all(Strategy::Pack), &r, &cs, Utc::now(), &mut |_| 0);
+        assert_eq!(
+            got,
+            vec!["warm", "full", "half"],
+            "a free slot first, then pack's order"
+        );
+        r.warm = Some("t/other".into());
+        let got = place(&all(Strategy::Pack), &r, &cs, Utc::now(), &mut |_| 0);
+        assert_eq!(
+            got,
+            vec!["full", "half", "warm"],
+            "no slot of its class: pack alone"
+        );
     }
 
     #[test]

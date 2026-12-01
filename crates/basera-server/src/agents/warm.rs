@@ -56,6 +56,8 @@ pub(super) struct Pools {
     promised: Mutex<HashMap<String, Slot>>,
     /// Slots booting now, by (tenant, class).
     booting: Mutex<HashMap<(String, String), usize>>,
+    /// Wakes the refill loop as soon as a slot is promised, instead of at its next tick.
+    pub wake: tokio::sync::Notify,
 }
 
 impl Pools {
@@ -69,6 +71,7 @@ impl Pools {
             .pop()?;
         let uid = slot.uid.clone();
         self.promised.lock().ok()?.insert(uid.clone(), slot);
+        self.wake.notify_one();
         Some(uid)
     }
 
@@ -112,6 +115,19 @@ impl Pools {
             .unwrap_or(0)
     }
 
+    /// Free slots by `warm_key`, as a chunk reports them to routers.
+    pub fn free_counts(&self) -> serde_json::Value {
+        let Ok(f) = self.free.lock() else {
+            return serde_json::json!({});
+        };
+        let m: serde_json::Map<String, serde_json::Value> = f
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|((t, c), v)| (basera_api::warm_key(t, c), v.len().into()))
+            .collect();
+        serde_json::Value::Object(m)
+    }
+
     /// Takes up to `n` free slots of (tenant, class) out of the pool, newest first.
     fn remove(&self, key: &(String, String), n: usize) -> Vec<Slot> {
         let Ok(mut f) = self.free.lock() else {
@@ -151,17 +167,13 @@ impl Pools {
     }
 }
 
-/// Whether an agent can take a slot booted from `class` alone: it sets nothing the boot fixed.
-pub(super) fn eligible(spec: &AgentSpec, class: &AgentClassSpec) -> bool {
-    class.warm_pool.unwrap_or(0) > 0
-        && !class.root.unwrap_or(false)
-        && spec.policy.is_none()
-        && spec.resources.is_none()
-        && spec.image.is_none()
-        && spec.root.is_none()
-        && spec.image_pull_secret.is_none()
-        // Created asleep (a fork or a restore): it comes back from its snapshot instead.
-        && spec.state != basera_core::DesiredState::Suspended
+/// How many slots refill at once: the configured cap, or with 0 one per CPU (at most 16), so a
+/// pool a burst emptied comes back fast without starving the node.
+fn refill_room(configured: usize, cpus: Option<usize>) -> usize {
+    match configured {
+        0 => cpus.unwrap_or(2).clamp(1, 16),
+        n => n,
+    }
 }
 
 impl AgentManager {
@@ -172,10 +184,15 @@ impl AgentManager {
         let spec: AgentSpec = serde_json::from_value(spec.clone()).ok()?;
         let class = self.get(tenant, "AgentClass", &spec.class).await.ok()??;
         let class: AgentClassSpec = serde_json::from_value(class.spec).ok()?;
-        if !eligible(&spec, &class) {
+        if !spec.takes_warm_slot(&class) {
             return None;
         }
         self.warm.promise(tenant, &spec.class)
+    }
+
+    /// Free warm slots by `basera_api::warm_key`, for the cluster lease.
+    pub fn warm_counts(&self) -> serde_json::Value {
+        self.warm.free_counts()
     }
 
     pub fn unpromise_warm(&self, uid: &str) {
@@ -292,11 +309,12 @@ impl AgentManager {
         crate::metrics::get()
             .warm_slots
             .set(self.warm.free_total() as i64);
-        let room = if self.cfg.warm_concurrency == 0 {
-            2
-        } else {
-            self.cfg.warm_concurrency
-        };
+        let cpus = self
+            .cfg
+            .capacity
+            .map(|c| (c.cpu_millis / 1000) as usize)
+            .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()));
+        let room = refill_room(self.cfg.warm_concurrency, cpus);
         let booting: usize = self
             .warm
             .booting
@@ -373,5 +391,18 @@ impl AgentManager {
             plan,
             can_freeze: caps.freeze,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refill_room;
+
+    #[test]
+    fn refills_boot_one_slot_per_cpu_unless_capped() {
+        assert_eq!(refill_room(0, Some(4)), 4, "auto: the node's CPUs");
+        assert_eq!(refill_room(0, Some(64)), 16, "auto stays bounded");
+        assert_eq!(refill_room(0, None), 2, "CPUs unknown");
+        assert_eq!(refill_room(3, Some(32)), 3, "a set value is the cap");
     }
 }

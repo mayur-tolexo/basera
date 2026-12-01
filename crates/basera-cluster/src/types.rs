@@ -67,6 +67,8 @@ pub struct ChunkRow {
     pub reserved: Need,
     pub lease_until: DateTime<Utc>,
     pub state: String,
+    /// Free warm slots by `basera_api::warm_key`, from the chunk's last renewal.
+    pub warm: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +78,8 @@ pub struct ChunkRegistration {
     pub endpoint: String,
     pub labels: serde_json::Value,
     pub capacity: ChunkCapacity,
+    /// Free warm slots by `basera_api::warm_key`, as of this renewal (RFC-0005).
+    pub warm: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq)]

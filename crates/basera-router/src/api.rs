@@ -342,12 +342,22 @@ async fn put_agent(
             }
             Ok(_) => {
                 let selector = crate::place::selector_of(&v["spec"], class.as_ref());
-                create(&r, &p, &name, &v, need, selector, &path, &headers).await
+                let warm = warm_key_of(&p.tenant, &v, class.as_ref());
+                create(&r, &p, &name, &v, need, selector, warm, &path, &headers).await
             }
             Err(e) => store_error(e),
         },
         Err(e) => store_error(e),
     }
+}
+
+/// The warm slot key a new agent can claim under, when its class keeps a pool and the agent
+/// sets nothing a slot fixed at boot (RFC-0005).
+fn warm_key_of(tenant: &str, v: &Value, class: Option<&Value>) -> Option<String> {
+    let class: basera_api::AgentClassSpec = serde_json::from_value(class?["spec"].clone()).ok()?;
+    let spec: basera_api::AgentSpec = serde_json::from_value(v["spec"].clone()).ok()?;
+    spec.takes_warm_slot(&class)
+        .then(|| basera_api::warm_key(tenant, &spec.class))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -358,6 +368,7 @@ async fn create(
     v: &Value,
     need: Need,
     selector: std::collections::BTreeMap<String, String>,
+    warm: Option<String>,
     path: &str,
     headers: &HeaderMap,
 ) -> Response {
@@ -372,7 +383,7 @@ async fn create(
         return resp;
     }
     let Some(from) = v["spec"].get("from").filter(|f| !f.is_null()).cloned() else {
-        return place_new(r, p, name, v, need, selector, path, headers, None).await;
+        return place_new(r, p, name, v, need, selector, warm, path, headers, None).await;
     };
     // A fork runs to its end even if the caller hangs up, so a snapshot it took is always
     // deleted.
@@ -397,6 +408,7 @@ async fn create(
             &v,
             need,
             selector,
+            None,
             &path,
             &headers,
             Some(&fork),
@@ -422,6 +434,7 @@ async fn place_new(
     v: &Value,
     need: Need,
     selector: std::collections::BTreeMap<String, String>,
+    warm: Option<String>,
     path: &str,
     headers: &HeaderMap,
     fork: Option<&crate::named::ForkPlan>,
@@ -447,6 +460,7 @@ async fn place_new(
         pools,
         need,
         selector,
+        warm: warm.clone(),
     };
     // A scaled pool below its max is growing: wait a little for its next chunk.
     let deadline = std::time::Instant::now() + r.config().capacity_wait;
@@ -473,6 +487,9 @@ async fn place_new(
                 }
                 Ok(Placed::Created(row)) => {
                     r.add_pending(&chunk_id, need);
+                    if let Some(key) = &warm {
+                        r.take_warm(&chunk_id, key);
+                    }
                     // A fork is created asleep, given its snapshot, then woken.
                     let mut first = crate::wake::with_placement(v, &row);
                     if fork.is_some() {

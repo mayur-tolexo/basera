@@ -30,7 +30,7 @@ containers:
       - {name: BASERA_AGENTS__SUSPEND_AFTER, value: {{ .Values.agents.suspendAfter | quote }}}
       - {name: BASERA_AGENTS__JOURNAL_SYNC, value: {{ .Values.agents.journalSync | quote }}}
       - {name: BASERA_AGENTS__JOURNAL_INTERVAL, value: {{ .Values.agents.journalInterval | quote }}}
-      - {name: BASERA_AGENTS__WARM_CONCURRENCY, value: {{ .Values.agents.warmConcurrency | default 2 | quote }}}
+      - {name: BASERA_AGENTS__WARM_CONCURRENCY, value: {{ .Values.agents.warmConcurrency | default 0 | quote }}}
       {{- if .Values.api.enabled }}
       - {name: BASERA_API__LISTEN, value: "0.0.0.0:{{ .Values.api.port }}"}
       {{- if not $chunk }}

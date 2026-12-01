@@ -131,7 +131,7 @@ impl Renew for RouterClient {
             .post(
                 "/cluster/v1/lease",
                 json!({"id": reg.id, "endpoint": reg.endpoint, "labels": reg.labels,
-                       "capacity": reg.capacity, "ttlSeconds": ttl.as_secs().max(1)}),
+                       "capacity": reg.capacity, "warm": reg.warm, "ttlSeconds": ttl.as_secs().max(1)}),
             )
             .await?;
         Ok(v["assignments"]

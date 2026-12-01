@@ -364,6 +364,7 @@ fn start_chunk_lease(
     agents: Arc<basera_server::agents::AgentManager>,
 ) {
     tracing::info!(chunk = %reg.id, pool = %reg.pool, router = %router.base(), "joining the cluster");
+    let reporting = agents.clone();
     let on_assigned: basera_cluster::OnAssigned = Arc::new(move |assigned| {
         let agents = agents.clone();
         tokio::spawn(async move {
@@ -376,13 +377,15 @@ fn start_chunk_lease(
                 .await;
         });
     });
-    basera_cluster::ChunkLease::start_with(
+    let warm: basera_cluster::WarmCounts = Arc::new(move || reporting.warm_counts());
+    basera_cluster::ChunkLease::start_reporting(
         Arc::new(router),
         reg,
         std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(10),
         fence,
         Some(on_assigned),
+        Some(warm),
     );
 }
 
@@ -439,6 +442,7 @@ fn registration(
         pool: c.pool.clone(),
         endpoint,
         labels: serde_json::to_value(labels)?,
+        warm: serde_json::json!({}),
         capacity: basera_cluster::ChunkCapacity {
             cpu_millis: cap.cpu_millis as i64,
             memory_bytes: cap.memory_bytes as i64,

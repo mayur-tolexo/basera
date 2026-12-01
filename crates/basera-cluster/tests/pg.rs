@@ -40,6 +40,7 @@ fn reg(id: &str, mem_gib: i64) -> ChunkRegistration {
             memory_bytes: mem_gib << 30,
             cpu_overcommit: 1.0,
         },
+        warm: serde_json::json!({}),
     }
 }
 
@@ -1646,4 +1647,21 @@ async fn a_late_router_never_touches_the_claim_that_replaced_its_own() {
         "a recorded snapshot is no claim to release"
     );
     assert_eq!(s.named_snapshots("acme", &uid).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_renewal_records_the_chunks_free_warm_slots() {
+    let Some(s) = store().await else { return };
+    let mut r = reg("c1", 8);
+    r.warm = serde_json::json!({"t/c": 3});
+    s.renew_chunk(&r, Duration::from_secs(10)).await.unwrap();
+    let rows = s.chunks().await.unwrap();
+    assert_eq!(rows[0].warm, serde_json::json!({"t/c": 3}));
+    r.warm = serde_json::json!({});
+    s.renew_chunk(&r, Duration::from_secs(10)).await.unwrap();
+    assert_eq!(
+        s.chunks().await.unwrap()[0].warm,
+        serde_json::json!({}),
+        "the latest renewal wins"
+    );
 }

@@ -242,6 +242,27 @@ mod tests {
     }
 }
 
+impl AgentSpec {
+    /// Whether this agent can take a warm slot of `class` (RFC-0005): the class keeps a pool and
+    /// the agent sets nothing a slot fixed when it booted. One created asleep (a fork or a
+    /// restore) comes back from its snapshot instead.
+    pub fn takes_warm_slot(&self, class: &AgentClassSpec) -> bool {
+        class.warm_pool.unwrap_or(0) > 0
+            && !class.root.unwrap_or(false)
+            && self.policy.is_none()
+            && self.resources.is_none()
+            && self.image.is_none()
+            && self.root.is_none()
+            && self.image_pull_secret.is_none()
+            && self.state != basera_core::DesiredState::Suspended
+    }
+}
+
+/// The key a chunk reports its free warm slots under, and placement looks them up by.
+pub fn warm_key(tenant: &str, class: &str) -> String {
+    format!("{tenant}/{class}")
+}
+
 /// A template for agents: which runtime, how much of the machine, and the default agent policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -18,6 +18,7 @@ fn reg(id: &str) -> ChunkRegistration {
             memory_bytes: 1 << 30,
             cpu_overcommit: 1.0,
         },
+        warm: serde_json::json!({}),
     }
 }
 

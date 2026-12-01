@@ -33,6 +33,7 @@ async fn placed(store: &PgStore) -> AgentRow {
                     memory_bytes: 8 << 30,
                     cpu_overcommit: 1.0,
                 },
+                warm: serde_json::json!({}),
             },
             Duration::from_secs(30),
         )

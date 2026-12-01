@@ -118,7 +118,7 @@ idle_timeout = "1m"           # freeze agents (processes and memory kept) after 
 suspend_after = "1h"          # then release their memory after this long frozen
 journal_sync = "always"       # or "interval": calls don't wait for the disk (see below)
 journal_interval = "5ms"      # with interval: how much journal a crash can lose
-warm_concurrency = 2          # warm sandboxes booted at once while filling AgentClass warm pools
+warm_concurrency = 0          # warm sandboxes booted at once refilling warm pools; 0: one per CPU
 root_image = "ghcr.io/mayur-tolexo/basera:<release>"   # root agents without an image; "" refuses them
 
 [policy.presets]              # your own policy.net presets, beside the built-in ones
