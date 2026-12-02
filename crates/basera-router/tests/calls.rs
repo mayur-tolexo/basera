@@ -366,3 +366,26 @@ async fn object_writes_are_capped_at_the_chunks_limit() {
         .await;
     assert!(refused(r));
 }
+
+#[tokio::test]
+async fn an_agent_lost_without_a_snapshot_refuses_updates_like_calls() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    assert_eq!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        201
+    );
+    h.lose("c1").await;
+    h.router.refresh_chunks().await.unwrap();
+    let r = h
+        .put("acme", "a", json!({"spec": {"state": "Suspended"}}))
+        .await;
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["code"],
+        "agent_failed"
+    );
+}

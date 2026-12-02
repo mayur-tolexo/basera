@@ -330,6 +330,14 @@ async fn put_agent(
         Ok(Some(_)) => update(&r, &p, &name, &v, need, &headers).await,
         // No route: a new agent, or one with no chunk (its chunk was lost).
         Ok(None) => match r.store().agent(&p.tenant, &name).await {
+            // Lost with its chunk and no snapshot: nothing to update, as calls are told.
+            Ok(Some(row)) if row.chunk_id.is_none() && row.phase == Phase::Failed => error(
+                StatusCode::CONFLICT,
+                "agent_failed",
+                format!(
+                    "agent {name}'s chunk was lost and it had no snapshot; delete and recreate it"
+                ),
+            ),
             // Its chunk was lost: an update, not a create (nor counted as one).
             Ok(Some(row)) if row.chunk_id.is_none() => {
                 update(&r, &p, &name, &v, need, &headers).await
