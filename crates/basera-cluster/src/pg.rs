@@ -332,6 +332,8 @@ impl ClusterStore for PgStore {
     ) -> Result<Vec<Assignment>, StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(db)?;
+        // A lost chunk that renews (one restarted under its id) takes agents again; those moved
+        // off it stay moved, as the assignments below tell it.
         let sql =
             "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until, warm)
              values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9)
@@ -339,7 +341,8 @@ impl ClusterStore for PgStore {
                labels = excluded.labels, warm = excluded.warm, cap_cpu_millis = excluded.cap_cpu_millis,
                cap_memory_bytes = excluded.cap_memory_bytes, cpu_overcommit = excluded.cpu_overcommit,
                lease_until = excluded.lease_until,
-               state = case when chunks.state in ('lost', 'draining') then chunks.state else 'active' end
+               lost_at = null,
+               state = case when chunks.state = 'draining' then chunks.state else 'active' end
              where chunks.pool = excluded.pool";
         let st = tx.prepare_cached(sql).await.map_err(db)?;
         let n = tx

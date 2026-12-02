@@ -30,6 +30,9 @@ cluster:
     # Seconds a create or wake with no room waits for a scaled pool below its max to add a chunk,
     # instead of answering 507 at once. 0 turns it off.
     capacityWait: 20
+    # Seconds after a chunk's lease ends before it is declared lost: its agents then move, or fail
+    # without a snapshot. Above a chunk's restart time, a node's chunk keeps its agents across it.
+    lostAfter: 10
   # Pools the routers create at start: "shared:<id>[:<tier>,...]" or "dedicated:<id>:<tenant>".
   # Pools can also be managed at runtime through /cluster/v1/pools.
   pools: []
@@ -115,7 +118,8 @@ chunk:
   resources:
     requests: {cpu: "4", memory: 16Gi}
     limits: {cpu: "4", memory: 16Gi}
-  # Node-local disk for agents' workspaces, one subdirectory per chunk pod. Empty: emptyDir.
+  # Node-local disk for agents' workspaces, one subdirectory per chunk (per node with daemonSet,
+  # so a restarted chunk finds its agents). Empty: emptyDir.
   stateDir: ""
   # One chunk on every node that nodeSelector, tolerations and affinity admit (a DaemonSet),
   # instead of `replicas` chunks: the pool grows with the nodes. Pool scaling must be off.

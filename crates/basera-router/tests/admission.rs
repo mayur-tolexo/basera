@@ -262,3 +262,15 @@ async fn start_hooks_judge_agents_created_running() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn a_chunk_back_under_its_id_takes_agents_again() {
+    // A node's chunk restarted past its lease: declared lost, then renewing as itself again.
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    h.lose("c1").await;
+    let back = h.add_chunk("c1", 8).await;
+    assert_eq!(h.put("acme", "a", running()).await.status(), 201);
+    assert!(back.holds("acme", "a"));
+}

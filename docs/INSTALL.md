@@ -363,6 +363,8 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `images.registries` | Basera's list | The registries agents may pull from; naming any replaces the default list |
 | `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait |
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
+| `chunk.stateDir` | | A node directory for chunks' workspaces and image cache, instead of an `emptyDir` |
+| `cluster.router.lostAfter` | `10` | Seconds after a chunk's lease ends before it is declared lost |
 | `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers and the bundled Postgres |
 | `cluster.router.resources` | 100m request, 2 CPU limit | Keep a CPU limit: without one, the router's runtime starts a worker per node CPU and idle workers spin under load. Scale with `cluster.router.replicas` |
 
@@ -469,7 +471,10 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
 - **Moving.** Resuming an agent whose chunk is full or gone moves it to a chunk with room, using
   its snapshot. A class with `wakeOnCall: false` keeps its lost agents asleep until resumed.
 - **State.** Workspaces live on the chunk's disk (`chunk.stateDir` for a node directory, else an
-  `emptyDir`); snapshots are what outlives the chunk.
+  `emptyDir`); snapshots are what outlives the chunk. With `chunk.daemonSet` and
+  `chunk.stateDir`, a chunk is named after its release and node: one that restarts within
+  `cluster.router.lostAfter` (raise it above a restart, which takes tens of seconds) keeps its
+  agents and their files.
 - **Shared kinds and tokens.** AgentClasses, policies and quotas are stored once and pushed to
   the chunks whose pool holds their tenant, including chunks that join later. Tokens live in
   Postgres, so every router accepts them; `basera token create` works through the router.

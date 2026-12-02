@@ -37,6 +37,7 @@ spec:
             - --default-cpu={{ .Values.cluster.defaultCpu }}
             - --default-memory={{ .Values.cluster.defaultMemory }}
             - --capacity-wait={{ .Values.cluster.router.capacityWait }}
+            - --lost-after={{ .Values.cluster.router.lostAfter }}
             {{- range .Values.cluster.pools }}
             - --pool={{ . }}
             {{- end }}

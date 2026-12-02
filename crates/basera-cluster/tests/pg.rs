@@ -401,7 +401,7 @@ async fn lost_chunk_suspends_or_fails_its_agents() {
 }
 
 #[tokio::test]
-async fn renew_returns_assignments_and_lost_stays_lost() {
+async fn renew_returns_assignments_and_a_lost_chunk_that_renews_rejoins() {
     let Some(s) = store().await else { return };
     s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
         .await
@@ -426,7 +426,11 @@ async fn renew_returns_assignments_and_lost_stays_lost() {
         .renew_chunk(&reg("c1", 8), Duration::from_secs(10))
         .await
         .unwrap();
-    assert!(got.is_empty(), "a returning chunk gets nothing back");
+    assert!(
+        got.is_empty(),
+        "its agents moved: a returning chunk gets none back"
+    );
+    // A chunk that restarted under the same id renews again: it takes agents once more.
     let c1 = s
         .chunks()
         .await
@@ -434,7 +438,11 @@ async fn renew_returns_assignments_and_lost_stays_lost() {
         .into_iter()
         .find(|c| c.id == "c1")
         .unwrap();
-    assert_eq!(c1.state, "lost");
+    assert_eq!(c1.state, "active");
+    assert!(matches!(
+        s.place(&agent("acme", "b", 1), "c1").await.unwrap(),
+        Placed::Created(_)
+    ));
 }
 
 #[tokio::test]
