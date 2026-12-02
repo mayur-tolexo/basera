@@ -516,7 +516,10 @@ flowchart LR
 | `lifecycle` | Manager | Phase and reason, for example `Suspended (idle)` |
 
 **Durability and throughput.**
-- WAL with `synchronous=FULL`, plus `fullfsync` on macOS (ADR-014).
+- WAL. On Linux, resource and token writes use group commit (ADR-052): commits run with
+  `synchronous=NORMAL`, and each writer waits, after releasing the connection, for one fsync of
+  the log that covers its commit, shared with every writer that committed meanwhile. macOS keeps
+  `synchronous=FULL` with `fullfsync` (ADR-014).
 - Agent journal entries go through group commit: entries that arrive while one batch is being
   written join the next, so concurrent calls share a transaction and an fsync. Each caller still
   waits until its entry is durable, so a `tool_call` is on disk before the tool runs.
