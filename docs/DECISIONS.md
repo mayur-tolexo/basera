@@ -987,3 +987,17 @@ opening the sandbox's network.
 - **Not covered.** Light agents keep installs in `/workspace` only. The upper layer counts toward
   no disk quota yet (`spec.resources.disk` covers the workspace).
 
+
+## ADR-052 Group commit for resource writes (2026-12-02)
+Resource and token writes committed with `synchronous=FULL`, one fsync each, one writer at a time.
+In a burst, a chunk's writes queued behind each other's fsyncs: a create, then each claimed agent's
+phase changes, about 50 commits per chunk for 100 creates over 4 chunks. With 3 to 6 ms per fsync
+on local disks (more on network disks), that alone was 150 to 300 ms of a create's tail.
+
+On Linux the writer now commits with `synchronous=NORMAL` and, after releasing the connection,
+waits for an fsync of the write-ahead log that covers its commit. One writer runs the fsync at a
+time; writers that commit while it runs share the next one. A write is still on disk before it is
+acknowledged, so RFC-0001 N7 holds, and store events are sent only after that. SQLite itself syncs
+around checkpoints in this mode. macOS keeps FULL with `fullfsync` (ADR-014), since `fsync` there
+doesn't reach the media. Measured in a test: 320 concurrent commits from 16 threads share a fraction
+of the fsyncs; without sharing they took one each.

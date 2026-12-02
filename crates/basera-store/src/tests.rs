@@ -504,3 +504,40 @@ fn exposed_ports_are_found_by_slug_and_a_slug_names_one_port() {
     .unwrap();
     assert_eq!(s.port("thing").unwrap(), None);
 }
+
+/// Concurrent writers share fsyncs (group commit) and every acknowledged write is on disk.
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_writes_share_fsyncs_and_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("basera.db");
+    let s = Arc::new(Store::open(&path).unwrap());
+    let (threads, each) = (16, 20);
+    let start = Arc::new(std::sync::Barrier::new(threads));
+    let workers: Vec<_> = (0..threads)
+        .map(|t| {
+            let (s, start) = (s.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                for i in 0..each {
+                    let name = format!("a-{t}-{i}");
+                    apply(&s, key("acme", &name), json!({"class": "py"}), None).unwrap();
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    let commits = (threads * each) as u64;
+    let syncs = s.fsyncs();
+    assert!(syncs > 0, "writes were made durable");
+    assert!(
+        syncs < commits,
+        "{syncs} fsyncs for {commits} commits: none shared"
+    );
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    let (objs, _) = s.list_all("acme", G, "Agent").unwrap();
+    assert_eq!(objs.len(), threads * each);
+}

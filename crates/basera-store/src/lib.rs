@@ -11,8 +11,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 
 pub use migrate::LATEST_SCHEMA;
@@ -37,6 +38,8 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error("syncing the write-ahead log: {0}")]
+    Sync(#[from] std::io::Error),
     #[error("corrupt timestamp {0:?}")]
     Timestamp(String),
 }
@@ -174,13 +177,36 @@ pub struct Store {
     readers: Vec<Mutex<Connection>>,
     next_reader: std::sync::atomic::AtomicUsize,
     events: broadcast::Sender<StoredEvent>,
+    sync: GroupSync,
+}
+
+/// Group commit: commits don't fsync one by one; a writer waits, after releasing the
+/// connection, for one fsync of the write-ahead log that covers its commit. Writers that commit
+/// while an fsync runs share the next one, so a burst of writes costs a few fsyncs, and a write
+/// is still on disk before it is acknowledged (RFC-0001 N7).
+#[derive(Debug, Default)]
+struct GroupSync {
+    /// The write-ahead log to fsync; `None` where each commit syncs itself (synchronous=FULL).
+    wal: Option<PathBuf>,
+    /// Commits so far, numbered in commit order under the writer lock.
+    committed: AtomicU64,
+    /// The last commit an fsync covered; held while an fsync runs.
+    synced: Mutex<u64>,
+    fsyncs: AtomicU64,
 }
 
 const READERS: usize = 4;
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut store = Self::init(Connection::open(path)?)?;
+        // Linux fsync reaches the media; on macOS only F_FULLFSYNC does, so each commit keeps
+        // syncing itself there.
+        let wal = cfg!(target_os = "linux").then(|| {
+            let mut w = path.as_os_str().to_owned();
+            w.push("-wal");
+            PathBuf::from(w)
+        });
+        let mut store = Self::init(Connection::open(path)?, wal)?;
         for _ in 0..READERS {
             let r = Connection::open_with_flags(
                 path,
@@ -194,13 +220,15 @@ impl Store {
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(mut conn: Connection) -> Result<Self> {
-        // FULL: an acknowledged write must survive power loss (RFC-0001 N7).
+    fn init(mut conn: Connection, wal: Option<PathBuf>) -> Result<Self> {
+        // An acknowledged write must survive power loss (RFC-0001 N7): FULL syncs every commit;
+        // NORMAL leaves it to the group sync below (SQLite still syncs around checkpoints).
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        let level = if wal.is_some() { "NORMAL" } else { "FULL" };
+        conn.pragma_update(None, "synchronous", level)?;
         // macOS fsync() leaves data in the drive cache; only F_FULLFSYNC reaches the media.
         #[cfg(target_os = "macos")]
         {
@@ -211,12 +239,59 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         migrate::run(&mut conn)?;
         let (events, _) = broadcast::channel(1024);
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             readers: vec![],
             next_reader: Default::default(),
             events,
-        })
+            sync: GroupSync {
+                wal,
+                ..Default::default()
+            },
+        };
+        // The migrations committed without a sync of their own.
+        store.sync_wal()?;
+        Ok(store)
+    }
+
+    /// Numbers a commit just made; called while holding the writer connection.
+    fn committed(&self) -> u64 {
+        self.sync.committed.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Returns once commit `seq` is on disk, sharing one fsync with every writer it covers.
+    fn durable(&self, seq: u64) -> Result<()> {
+        if self.sync.wal.is_none() {
+            return Ok(());
+        }
+        let mut synced = self.sync.synced.lock().map_err(|_| StoreError::Poisoned)?;
+        if *synced >= seq {
+            return Ok(());
+        }
+        let upto = self.sync.committed.load(Ordering::SeqCst);
+        self.sync_wal()?;
+        *synced = upto;
+        Ok(())
+    }
+
+    fn sync_wal(&self) -> Result<()> {
+        let Some(wal) = &self.sync.wal else {
+            return Ok(());
+        };
+        match std::fs::File::open(wal) {
+            Ok(f) => f.sync_data()?,
+            // No log: everything was checkpointed, and SQLite synced the database then.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.sync.fsyncs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// WAL fsyncs made so far by group commit.
+    #[cfg(all(test, target_os = "linux"))]
+    fn fsyncs(&self) -> u64 {
+        self.sync.fsyncs.load(Ordering::Relaxed)
     }
 
     /// Live journal events committed after this call. A lagging receiver gets
@@ -312,6 +387,9 @@ impl Store {
         obj.metadata.resource_version = Some(ev.seq.to_string());
         upsert(&tx, a.key, &obj, ev.seq)?;
         tx.commit()?;
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)?;
         let _ = self.events.send(ev);
         Ok((obj, outcome))
     }
@@ -349,6 +427,9 @@ impl Store {
         obj.metadata.resource_version = Some(ev.seq.to_string());
         upsert(&tx, key, &obj, ev.seq)?;
         tx.commit()?;
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)?;
         let _ = self.events.send(ev);
         Ok(true)
     }
@@ -367,6 +448,9 @@ impl Store {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (obj, outcome, ev) = status_in(&tx, key, status, expected_rv, principal, check)?;
         tx.commit()?;
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)?;
         if let Some(ev) = ev {
             let _ = self.events.send(ev);
         }
@@ -416,6 +500,9 @@ impl Store {
             }
         }
         tx.commit()?;
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)?;
         for ev in sent {
             let _ = self.events.send(ev);
         }
@@ -449,6 +536,9 @@ impl Store {
         )?;
         sync_ports(&tx, key, &Value::Null)?;
         tx.commit()?;
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)?;
         obj.metadata.resource_version = Some(ev.seq.to_string());
         let _ = self.events.send(ev);
         Ok(obj)
@@ -469,6 +559,9 @@ impl Store {
             Utc::now(),
         )?;
         tx.commit()?;
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)?;
         let _ = self.events.send(ev.clone());
         Ok(ev)
     }
@@ -492,6 +585,9 @@ impl Store {
             )?);
         }
         tx.commit()?;
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)?;
         for ev in &out {
             let _ = self.events.send(ev.clone());
         }
@@ -515,7 +611,9 @@ impl Store {
                 serde_json::to_string(&t.labels).unwrap_or_else(|_| "{}".into())
             ],
         )?;
-        Ok(())
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)
     }
 
     /// Inserts or replaces a token by id, clearing any revocation: for tokens whose secret
@@ -541,7 +639,9 @@ impl Store {
                 serde_json::to_string(&t.labels).unwrap_or_else(|_| "{}".into())
             ],
         )?;
-        Ok(())
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)
     }
 
     pub fn token(&self, id: &str) -> Result<Option<TokenRecord>> {
@@ -586,6 +686,9 @@ impl Store {
             "UPDATE tokens SET revoked_at=?2 WHERE id=?1 AND revoked_at IS NULL",
             params![id, Utc::now().to_rfc3339()],
         )?;
+        let seq = self.committed();
+        drop(conn);
+        self.durable(seq)?;
         Ok(n > 0)
     }
 
