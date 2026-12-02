@@ -258,13 +258,7 @@ pub(crate) async fn class_of(
     v: &Value,
 ) -> Result<Option<Value>, StoreError> {
     let name = v["spec"]["class"].as_str().unwrap_or("default");
-    let all = r.store().shared().await?;
-    let mut found = all
-        .into_iter()
-        .filter(|o| o.kind == "basera.dev/v1alpha1/agentclasses" && o.name == name)
-        .collect::<Vec<_>>();
-    found.sort_by_key(|o| o.tenant != tenant);
-    Ok(found.into_iter().next().map(|o| o.body))
+    r.agent_class(tenant, name).await
 }
 
 /// The phase an agent is in once its chunk accepted `spec.state`.

@@ -3,6 +3,7 @@
 pub mod api;
 pub mod audit;
 pub mod chunk_api;
+pub mod classes;
 mod controller;
 pub mod events;
 pub mod forward;

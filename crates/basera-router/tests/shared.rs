@@ -121,6 +121,34 @@ async fn placement_counts_the_class_resources_like_the_chunk() {
 }
 
 #[tokio::test]
+async fn a_class_put_through_the_router_applies_to_the_next_create() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    // The first create looks the class up before it exists, and the router remembers that.
+    let spec = json!({"spec": {"class": "late", "state": "Running"}});
+    let r = h.put_with(&h.tokens["admin"], "a", spec.clone()).await;
+    assert_eq!(r.status(), 201);
+    let before = h.store_reserved("c1").await;
+
+    let class = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass",
+        "metadata": {"name": "late"}, "spec": {"resources": {"memory": "3Gi"}}});
+    assert!(
+        h.admin_put("agentclasses", "late", class)
+            .await
+            .status()
+            .is_success()
+    );
+    let r = h.put_with(&h.tokens["admin"], "b", spec).await;
+    assert_eq!(r.status(), 201);
+    assert_eq!(
+        h.store_reserved("c1").await - before,
+        3 << 30,
+        "the new class, not the cached miss"
+    );
+}
+
+#[tokio::test]
 async fn deletes_reach_chunks_that_missed_them() {
     let Some(h) = common::harness(&[("c1", 8), ("c2", 8)]).await else {
         return;

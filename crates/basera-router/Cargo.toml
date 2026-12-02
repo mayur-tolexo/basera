@@ -44,6 +44,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 basera-cluster = { workspace = true, features = ["test-util"] }
 sha2 = "0.11"
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true, features = ["v4", "v7"] }
 
 [lints]
