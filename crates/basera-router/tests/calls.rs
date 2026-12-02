@@ -35,6 +35,36 @@ async fn stale_route_is_repaired_once() {
 }
 
 #[tokio::test]
+async fn calls_follow_a_chunk_that_restarted_at_a_new_address() {
+    // Keep the controller out: the restart must not be declared a loss meanwhile.
+    let Some(h) =
+        common::harness_full(&[("c1", 8, "default")], &[], Duration::from_secs(30), |c| {
+            c.lost_after = Duration::from_secs(60)
+        })
+        .await
+    else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    h.call("acme", "a", "exec").await; // cache the route
+    // The chunk restarts under its id on a new address, with its agents (from its state dir).
+    h.chunk("c1").stop();
+    let back = h.add_chunk("c1", 8).await;
+    back.fake
+        .agents
+        .lock()
+        .unwrap()
+        .insert(("acme".into(), "a".into()), 1 << 30);
+    let r = h.call("acme", "a", "exec").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        back.fake.requests.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[tokio::test]
 async fn dead_chunk_gets_nothing_new_and_fails_fast() {
     // Keep the controller out: losing the chunk would fail the agent (409), not 503.
     let Some(h) = common::harness_full(

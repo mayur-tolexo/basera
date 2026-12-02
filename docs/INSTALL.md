@@ -495,7 +495,8 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   Kept as long as lifecycle events. `cluster.clusterName` names the cluster in each event's
   `source`. See [Send the audit trail to your system](GUIDE.md#send-the-audit-trail-to-your-system).
 - **Route feed.** `GET /cluster/v1/routes[?since=<version>]` (platform admin) streams where
-  running agents are: a `sync` line, then `upsert` and `delete` lines. Each route carries the
+  running agents are: a `sync` line, then `upsert` and `delete` lines. A `sync` can come again
+  mid-stream (a chunk came back at a new address): replace the whole table. Each route carries the
   headers its chunk expects, so an edge (an Envoy filter, a custom proxy) can send calls for
   running agents straight to their chunk and everything else to a router. The secret in those
   headers is forwarding-only: chunks accept it, routers don't take it as a chunk's credential.

@@ -115,6 +115,8 @@ struct Inner {
     /// Every event up to this id can be read without skipping one still being committed.
     frontier: tokio::sync::watch::Sender<i64>,
     journal_frontier: tokio::sync::watch::Sender<i64>,
+    /// Counts refreshes that found a chunk at a new address under its id (it restarted).
+    moved: tokio::sync::watch::Sender<u64>,
     /// AgentClasses for creates, read from the store at most once per refresh.
     classes: crate::classes::ClassCache,
 }
@@ -184,12 +186,17 @@ impl Router {
             // -1 until the first read of the outbox.
             frontier: tokio::sync::watch::Sender::new(-1),
             journal_frontier: tokio::sync::watch::Sender::new(-1),
+            moved: tokio::sync::watch::Sender::new(0),
         }));
         Ok(r)
     }
 
     pub(crate) fn frontier(&self) -> &tokio::sync::watch::Sender<i64> {
         &self.0.frontier
+    }
+
+    pub(crate) fn chunks_moved(&self) -> &tokio::sync::watch::Sender<u64> {
+        &self.0.moved
     }
 
     pub(crate) fn journal_frontier(&self) -> &tokio::sync::watch::Sender<i64> {
@@ -330,8 +337,15 @@ impl Router {
                 )
             })
             .collect();
+        let mut moved = false;
         if let Ok(mut chunks) = self.0.chunks.write() {
+            moved = view
+                .iter()
+                .any(|(id, c)| chunks.get(id).is_some_and(|o| o.endpoint != c.endpoint));
             *chunks = view;
+        }
+        if moved {
+            self.0.moved.send_modify(|n| *n += 1);
         }
         if let Ok(mut p) = self.0.pools.write() {
             *p = pools;
@@ -448,6 +462,10 @@ impl Router {
         self.0.chunks.read().ok()?.get(id).cloned()
     }
 
+    fn chunk_endpoint(&self, id: &str) -> Option<String> {
+        Some(self.0.chunks.read().ok()?.get(id)?.endpoint.clone())
+    }
+
     pub fn chunks(&self) -> Vec<ChunkView> {
         self.0
             .chunks
@@ -478,7 +496,11 @@ impl Router {
     /// Where an agent lives: the cache, else its row.
     pub async fn route(&self, tenant: &str, name: &str) -> Result<Option<AgentRoute>, StoreError> {
         let key = (tenant.to_owned(), name.to_owned());
-        if let Some(r) = self.0.routes.read().ok().and_then(|m| m.get(&key).cloned()) {
+        if let Some(mut r) = self.0.routes.read().ok().and_then(|m| m.get(&key).cloned()) {
+            // A chunk keeps its id across a restart but not its address: take the current one.
+            if let Some(e) = self.chunk_endpoint(&r.chunk_id) {
+                r.endpoint = e;
+            }
             return Ok(Some(r));
         }
         let Some(row) = self.0.store.agent(tenant, name).await? else {

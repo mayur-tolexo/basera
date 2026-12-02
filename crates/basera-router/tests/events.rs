@@ -357,6 +357,68 @@ async fn the_route_feed_syncs_then_follows_changes() {
 }
 
 #[tokio::test]
+async fn the_route_feed_resyncs_when_a_chunk_comes_back_at_a_new_address() {
+    // Keep the controller out: the restart must not be declared a loss meanwhile.
+    let Some(h) =
+        common::harness_full(&[("c1", 8, "default")], &[], Duration::from_secs(30), |c| {
+            c.lost_after = Duration::from_secs(60)
+        })
+        .await
+    else {
+        return;
+    };
+    assert_eq!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        201
+    );
+    let resp = h
+        .http
+        .get(format!("{}/cluster/v1/routes", h.base))
+        .bearer_auth(&h.tokens["admin"])
+        .send()
+        .await
+        .unwrap();
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut next = async || -> Value {
+        loop {
+            if let Some(i) = buf.find('\n') {
+                let line: String = buf.drain(..=i).collect();
+                let v: Value = serde_json::from_str(line.trim()).unwrap();
+                if v["type"] != "keepalive" {
+                    return v;
+                }
+                continue;
+            }
+            let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("a line within 10 s")
+                .unwrap()
+                .unwrap();
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    };
+    let first = next().await;
+    assert_eq!(
+        first["routes"][0]["endpoint"],
+        h.chunk("c1").endpoint.as_str()
+    );
+    // The chunk restarts under its id on a new address: no agent event, yet every edge must learn it.
+    h.chunk("c1").stop();
+    let back = h.add_chunk("c1", 8).await;
+    // Late lines of the agent's own start may come first; the resync is what must follow.
+    let again = loop {
+        let l = next().await;
+        if l["type"] == "sync" {
+            break l;
+        }
+    };
+    assert_eq!(again["routes"][0]["endpoint"], back.endpoint.as_str());
+}
+
+#[tokio::test]
 async fn events_are_pruned_without_any_webhook() {
     let Some(h) = common::harness_cfg(&[("c1", 8)], |c| {
         c.event_retention = Duration::ZERO;

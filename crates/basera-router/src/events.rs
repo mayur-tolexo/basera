@@ -489,6 +489,25 @@ impl Router {
     }
 }
 
+/// A `sync` line: every running agent's route, as of `version`.
+async fn sync_line(r: &Router, version: i64) -> Option<Value> {
+    let rows = r.store().running_agents().await.ok()?;
+    let routes: Vec<Value> = rows
+        .iter()
+        .filter_map(|a| {
+            r.route_line(
+                &a.tenant,
+                &a.name,
+                &a.uid,
+                a.epoch,
+                a.chunk_id.as_deref(),
+                &a.spec,
+            )
+        })
+        .collect();
+    Some(json!({"type": "sync", "version": version, "routes": routes}))
+}
+
 /// `GET /cluster/v1/routes[?since=N]`, platform admins only: an NDJSON stream of where running
 /// agents are. A `sync` line lists them all (unless `since` is recent enough to replay), then
 /// `upsert` and `delete` lines follow the outbox. Each route carries the headers its chunk
@@ -518,36 +537,17 @@ pub async fn routes(
         return e;
     }
     let mut rx = r.frontier().subscribe();
+    let mut readdressed = r.chunks_moved().subscribe();
     let body = async_stream(move |tx| async move {
         let mut after = match replay {
             Some(s) => s,
             None => {
                 // Read the version first: changes from then on are replayed over the snapshot.
                 let version = *rx.borrow_and_update();
-                let rows = match r.store().running_agents().await {
-                    Ok(rows) => rows,
-                    Err(_) => return,
+                let Some(sync) = sync_line(&r, version).await else {
+                    return;
                 };
-                let routes: Vec<Value> = rows
-                    .iter()
-                    .filter_map(|a| {
-                        r.route_line(
-                            &a.tenant,
-                            &a.name,
-                            &a.uid,
-                            a.epoch,
-                            a.chunk_id.as_deref(),
-                            &a.spec,
-                        )
-                    })
-                    .collect();
-                if tx
-                    .send(ndjson(
-                        &json!({"type": "sync", "version": version, "routes": routes}),
-                    ))
-                    .await
-                    .is_err()
-                {
+                if tx.send(ndjson(&sync)).await.is_err() {
                     return;
                 }
                 version
@@ -611,15 +611,29 @@ pub async fn routes(
                     after = frontier;
                 }
             }
-            match tokio::time::timeout(KEEPALIVE, rx.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return,
-                Err(_) => {
-                    if tx
-                        .send(ndjson(&json!({"type": "keepalive", "version": after})))
-                        .await
-                        .is_err()
-                    {
+            tokio::select! {
+                changed = tokio::time::timeout(KEEPALIVE, rx.changed()) => match changed {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        if tx
+                            .send(ndjson(&json!({"type": "keepalive", "version": after})))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                },
+                // A chunk restarted at a new address, which no agent event says: resend them all.
+                changed = readdressed.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let Some(sync) = sync_line(&r, after).await else {
+                        return;
+                    };
+                    if tx.send(ndjson(&sync)).await.is_err() {
                         return;
                     }
                 }
