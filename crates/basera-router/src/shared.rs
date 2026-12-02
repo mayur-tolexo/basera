@@ -159,6 +159,7 @@ pub async fn put_object(
     if let Err(e) = r.store().put_shared(&obj).await {
         return store_error(e);
     }
+    r.classes_changed().await;
     let failed: Vec<String> = push(&r, &p, Method::PUT, &path, &body)
         .await
         .into_iter()
@@ -182,7 +183,7 @@ pub async fn delete_object(
         );
     }
     match r.store().delete_shared(&kind, &p.tenant, &o.name).await {
-        Ok(true) => {}
+        Ok(true) => r.classes_changed().await,
         Ok(false) => {
             return error(
                 StatusCode::NOT_FOUND,

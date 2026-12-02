@@ -115,6 +115,8 @@ struct Inner {
     /// Every event up to this id can be read without skipping one still being committed.
     frontier: tokio::sync::watch::Sender<i64>,
     journal_frontier: tokio::sync::watch::Sender<i64>,
+    /// AgentClasses for creates, read from the store at most once per refresh.
+    classes: crate::classes::ClassCache,
 }
 
 #[derive(Clone)]
@@ -164,7 +166,9 @@ impl Router {
             .tcp_keepalive_retries(3u32)
             .build()
             .map_err(|e| StoreError::Other(e.to_string()))?;
+        let classes = crate::classes::ClassCache::new(cfg.refresh);
         let r = Router(Arc::new(Inner {
+            classes,
             store,
             cfg,
             http,
@@ -194,6 +198,27 @@ impl Router {
 
     pub(crate) fn leading_flag(&self) -> &std::sync::atomic::AtomicBool {
         &self.0.leading
+    }
+
+    /// AgentClass `name` for an agent of `tenant`: its tenant's, else another's.
+    pub async fn agent_class(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        let store = self.0.store.clone();
+        self.0
+            .classes
+            .get(tenant, name, move || {
+                let store = store.clone();
+                async move { store.shared().await }
+            })
+            .await
+    }
+
+    /// Forgets cached AgentClasses after this router changed a shared object.
+    pub async fn classes_changed(&self) {
+        self.0.classes.invalidate().await;
     }
 
     pub fn store(&self) -> &Arc<dyn ClusterStore> {
