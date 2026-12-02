@@ -58,6 +58,8 @@ pub(super) struct Pools {
     booting: Mutex<HashMap<(String, String), usize>>,
     /// Wakes the refill loop as soon as a slot is promised, instead of at its next tick.
     pub wake: tokio::sync::Notify,
+    /// Wakes starts waiting for a booting slot to give up its room.
+    booted: tokio::sync::Notify,
 }
 
 impl Pools {
@@ -105,6 +107,13 @@ impl Pools {
             .map(|b| b.get(key).copied().unwrap_or(0))
             .unwrap_or(0);
         free + booting
+    }
+
+    fn any_booting(&self) -> bool {
+        self.booting
+            .lock()
+            .map(|b| b.values().any(|n| *n > 0))
+            .unwrap_or(false)
     }
 
     /// Free slots of every pool.
@@ -260,14 +269,20 @@ impl AgentManager {
         }
     }
 
-    /// Frees a slot's room for an agent that can't claim one; true when one was freed.
+    /// Frees a slot's room for an agent that can't claim one; true when one was freed. With
+    /// none free but some booting, waits for one to finish booting and frees that.
     pub(super) async fn evict_warm(&self) -> bool {
-        match self.warm.evict_one() {
-            Some(slot) => {
+        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+        loop {
+            let booted = self.warm.booted.notified();
+            if let Some(slot) = self.warm.evict_one() {
                 self.discard_slot(slot).await;
-                true
+                return true;
             }
-            None => false,
+            if !self.warm.any_booting() || tokio::time::timeout_at(deadline, booted).await.is_err()
+            {
+                return false;
+            }
         }
     }
 
@@ -335,22 +350,23 @@ impl AgentManager {
                 let me = self.clone();
                 let (key, class) = (key.clone(), class.clone());
                 tokio::spawn(async move {
-                    let booted = me.boot_slot(&key.0, &key.1, &class).await;
-                    if let Ok(mut b) = me.warm.booting.lock()
-                        && let Some(n) = b.get_mut(&key)
-                    {
-                        *n = n.saturating_sub(1);
-                    }
-                    match booted {
+                    match me.boot_slot(&key.0, &key.1, &class).await {
                         Ok(slot) => {
                             if let Ok(mut f) = me.warm.free.lock() {
-                                f.entry(key).or_default().push(slot);
+                                f.entry(key.clone()).or_default().push(slot);
                             }
                         }
                         Err(e) => {
                             tracing::debug!(class = %key.1, error = %e.1.message, "warm slot did not boot")
                         }
                     }
+                    // Free before no longer booting, so a waiting start always finds one or the other.
+                    if let Ok(mut b) = me.warm.booting.lock()
+                        && let Some(n) = b.get_mut(&key)
+                    {
+                        *n = n.saturating_sub(1);
+                    }
+                    me.warm.booted.notify_waiters();
                 });
             }
         }
