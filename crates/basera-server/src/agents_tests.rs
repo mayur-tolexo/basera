@@ -45,6 +45,8 @@ struct Fake {
     specs: Mutex<Vec<(String, SandboxSpec)>>,
     /// How long each checkpoint takes.
     checkpoint_delay: Mutex<Duration>,
+    /// While set, warm slots stay booting.
+    hold_warm: std::sync::atomic::AtomicBool,
 }
 
 impl Fake {
@@ -90,6 +92,11 @@ impl Isolator for Fake {
             .lock()
             .unwrap()
             .push((agent.name.to_string(), spec.clone()));
+        while agent.name.to_string().starts_with("warm-")
+            && self.hold_warm.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         self.deaths
             .lock()
             .unwrap()
@@ -5008,4 +5015,42 @@ async fn a_full_node_gives_up_as_many_warm_slots_as_an_agent_needs() {
         e.fake.stopped.lock().unwrap().len() >= 2,
         "two slots made room"
     );
+}
+
+#[tokio::test]
+async fn an_agent_waits_for_a_booting_warm_slot_instead_of_failing() {
+    // 512 MiB holds four 128 MiB agents: two claimed slots and two refills still booting.
+    let cap = crate::agents::Capacity {
+        cpu_millis: 4000,
+        memory_bytes: 512 << 20,
+        cpu_overcommit: 1.0,
+        default_cpu_millis: 100,
+        default_memory_bytes: 128 << 20,
+    };
+    let e = env_full(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        Some(cap),
+    )
+    .await;
+    warm_class(&e, "warm", 2).await;
+    until("two slots", || warm_slots(&e).len() == 2).await;
+    e.fake
+        .hold_warm
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for n in ["a", "b"] {
+        agent(&e, n, json!({"class": "warm", "state": "Running"})).await;
+        wait_phase(&e, n, "Running").await;
+    }
+    until("two refills booting", || warm_slots(&e).len() == 4).await;
+
+    agent(&e, "x", json!({"class": "warm", "state": "Running"})).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    e.fake
+        .hold_warm
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_phase(&e, "x", "Running").await;
+    assert!(e.fake.created.lock().unwrap().contains(&"x".to_string()));
 }

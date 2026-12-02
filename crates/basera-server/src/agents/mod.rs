@@ -1530,7 +1530,7 @@ impl AgentManager {
             .unwrap_or(1)
             .max(if wants_ports { 4 } else { 1 });
         let resources = limits(class.resources.as_ref(), spec.resources.as_ref())?;
-        // A node full of warm slots gives up as many as an agent that can't claim one needs.
+        // A node full of warm slots, booted or booting, gives up as many as an agent that can't claim one needs.
         let reservation = loop {
             match self.reserve(uid, &resources) {
                 Err(e)
