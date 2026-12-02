@@ -146,6 +146,7 @@ spec: {runtimeClass: gvisor, image: docker.io/library/python:3.12, resources: {c
 | A sandbox dies (crash, OOM kill) | The agent becomes `Failed` with the reason (`sandbox exited: OOMKilled`), journalled as `sandbox_exited`. The class's `restartPolicy` decides what's next: `OnDemand` (default) starts it on the next call, `Always` restarts it at once with backoff (1 s doubling to 5 min), `Never` waits until the agent is updated. |
 | The daemon stops cleanly | Running gVisor agents are checkpointed with their memory first, then the journal is flushed. After the restart they resume with processes and memory. |
 | The daemon crashes | Agents become `Suspended`; their files are kept and the next call starts them. Processes and memory survive only for agents that already had a checkpoint. |
+| A checkpoint won't restore (another `runsc` version after an upgrade, a host with other CPU features) | The agent starts fresh over its files, journalled as `restore_failed` with the reason and counted in `restore_fallbacks_total`. Its processes and memory are gone. |
 | A critical daemon task panics | The daemon exits so systemd or Kubernetes restarts it cleanly. |
 
 `basera doctor` reports whether `runsc` and `runsc checkpoint` are available.

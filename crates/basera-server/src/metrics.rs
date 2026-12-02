@@ -113,6 +113,7 @@ pub struct Metrics {
     pub tool_duration: Hist<ToolName>,
     pub sandbox_start: Hist<StartLabels>,
     pub sandbox_start_failures: Family<RuntimeLabel, Counter>,
+    pub restore_fallbacks: Family<RuntimeLabel, Counter>,
     pub warm_claims: Counter,
     pub warm_slots: Gauge,
     pub checkpoint_duration: Hist<RuntimeLabel>,
@@ -144,6 +145,7 @@ impl Metrics {
             tool_duration: Family::new_with_constructor(latency),
             sandbox_start: Family::new_with_constructor(latency),
             sandbox_start_failures: Family::default(),
+            restore_fallbacks: Family::default(),
             warm_claims: Counter::default(),
             warm_slots: Gauge::default(),
             checkpoint_duration: Family::new_with_constructor(latency),
@@ -187,6 +189,11 @@ impl Metrics {
             "sandbox_start_failures",
             "Sandboxes that failed to start",
             m.sandbox_start_failures.clone(),
+        );
+        r.register(
+            "restore_fallbacks",
+            "Checkpoints that would not restore: the agent started fresh over its files",
+            m.restore_fallbacks.clone(),
         );
         r.register(
             "warm_claims",
