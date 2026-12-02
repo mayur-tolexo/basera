@@ -24,8 +24,9 @@ pub trait Leadership: Send + Sync + std::fmt::Debug {
 pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn migrate(&self) -> Result<(), StoreError>;
     /// Registers or renews a chunk, and recomputes what its agents hold.
-    /// Returns the agents the cluster says this chunk holds. A chunk declared lost stays lost,
-    /// and a chunk id stays in the pool it first registered in (Conflict otherwise).
+    /// Returns the agents the cluster says this chunk holds. A chunk declared lost is active
+    /// again once it renews, and a chunk id stays in the pool it first registered in (Conflict
+    /// otherwise).
     async fn renew_chunk(
         &self,
         c: &ChunkRegistration,

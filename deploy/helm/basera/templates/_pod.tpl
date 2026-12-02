@@ -12,8 +12,15 @@ containers:
       {{- if $chunk }}
       - name: POD_IP
         valueFrom: {fieldRef: {fieldPath: status.podIP}}
+      {{- if .Values.chunk.daemonSet }}
+      # A DaemonSet's chunk is named after its release and node, so a restarted one rejoins as itself.
+      - name: NODE_NAME
+        valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+      - {name: BASERA_CLUSTER__CHUNK_ID, value: "{{ include "basera.fullname" . }}-chunk-$(NODE_NAME)"}
+      {{- else }}
       - name: BASERA_CLUSTER__CHUNK_ID
         valueFrom: {fieldRef: {fieldPath: metadata.name}}
+      {{- end }}
       - {name: BASERA_CLUSTER__ENDPOINT, value: "$(POD_IP):{{ .Values.api.port }}"}
       - {name: BASERA_CLUSTER__CAPACITY_DIR, value: /run/basera/capacity}
       - {name: BASERA_CLUSTER__CPU_OVERCOMMIT, value: {{ .Values.cluster.cpuOvercommit | quote }}}
