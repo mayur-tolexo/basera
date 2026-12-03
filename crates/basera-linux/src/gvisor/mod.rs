@@ -4,6 +4,7 @@
 
 mod control;
 mod spec;
+mod stamp;
 
 use crate::light::{Cgroups, base_env, oom_killed, resolve_cwd};
 use async_trait::async_trait;
@@ -81,6 +82,8 @@ pub struct GvisorRuntime {
     /// daemon's life, so a checkpoint and its restore always have the same mounts.
     hidden: Vec<(PathBuf, bool)>,
     unavailable: Option<String>,
+    /// This host's runsc and spec, which a checkpoint is stamped with and restored against.
+    stamp: Option<stamp::Stamp>,
     /// Per-sandbox cgroups under the daemon's; `None` runs runsc with `--ignore-cgroups`.
     cgroups: Option<Arc<Cgroups>>,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
@@ -240,10 +243,15 @@ impl GvisorRuntime {
             .iter()
             .filter_map(|p| Some((p.clone(), std::fs::metadata(p).ok()?.is_dir())))
             .collect();
+        let stamp = match unavailable {
+            None => stamp::Stamp::probe(&cfg.runsc, spec::OCI_VERSION),
+            Some(_) => None,
+        };
         let rt = Self {
             cfg,
             hidden,
             unavailable,
+            stamp,
             cgroups,
             workers: Mutex::default(),
             parked: Mutex::default(),
@@ -909,6 +917,11 @@ impl Isolator for GvisorRuntime {
         if let Ok(json) = serde_json::to_vec(&parked) {
             std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
         }
+        if let Some(s) = &self.stamp
+            && let Err(e) = s.write(dir)
+        {
+            tracing::warn!(error = %e, "could not stamp the checkpoint; a restore will try it as is");
+        }
         if let Ok(mut p) = self.parked.lock() {
             p.insert(worker.0.clone(), parked);
         }
@@ -928,6 +941,13 @@ impl Isolator for GvisorRuntime {
         spec: &SandboxSpec,
         dir: &Path,
     ) -> Result<WorkerId, PlatformError> {
+        // A checkpoint restores only under the runsc and spec that wrote it: say why when it
+        // can't, rather than let runsc fail with less to go on.
+        if let (Some(written), Some(now)) = (stamp::Stamp::read(dir), &self.stamp)
+            && let Some(why) = written.refuse(now)
+        {
+            return Err(driver(why));
+        }
         // After a daemon restart only the checkpoint knows its interpreters.
         if let Ok(mut p) = self.parked.lock()
             && !p.contains_key(&agent.uid)
