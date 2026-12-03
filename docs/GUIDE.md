@@ -976,7 +976,7 @@ Each entry is a [CloudEvent](https://cloudevents.io) 1.0 in JSON:
 
 `id` is `uid:seq`, the same on every delivery of an entry, so dedupe by it. `type` is
 `dev.basera.agent.` plus the journal entry's kind (`tool_call`, `tool_result`, `policy_denied`,
-`net_allowed`, `net_denied`, `phase_changed`, `applied`, `deleted`, `sandbox_exited`,
+`net_allowed`, `net_denied`, `phase_changed`, `applied`, `deleted`, `sandbox_exited`, `restore_failed`,
 `process_start`, `process_exit`, `port_opened`, `trace_exec` and the rest). In a cluster
 `data.cluster_uid` is the agent's id across moves; `uid` is new on each chunk it runs on.
 

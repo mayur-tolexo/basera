@@ -45,6 +45,8 @@ struct Fake {
     specs: Mutex<Vec<(String, SandboxSpec)>>,
     /// How long each checkpoint takes.
     checkpoint_delay: Mutex<Duration>,
+    /// Refuse every restore, as a checkpoint from another runtime version would be.
+    fail_restore: std::sync::atomic::AtomicBool,
     /// While set, warm slots stay booting.
     hold_warm: std::sync::atomic::AtomicBool,
 }
@@ -285,6 +287,11 @@ impl Isolator for Fake {
     ) -> Result<WorkerId, PlatformError> {
         assert!(workspace.is_dir());
         assert!(dir.join("memory").exists(), "a checkpoint to restore");
+        if self.fail_restore.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PlatformError::Driver(
+                "checkpoint from another runsc".into(),
+            ));
+        }
         self.restored.lock().unwrap().push(agent.name.to_string());
         self.deaths
             .lock()
@@ -5053,4 +5060,39 @@ async fn an_agent_waits_for_a_booting_warm_slot_instead_of_failing() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     wait_phase(&e, "x", "Running").await;
     assert!(e.fake.created.lock().unwrap().contains(&"x".to_string()));
+}
+
+#[tokio::test]
+async fn a_checkpoint_that_wont_restore_starts_over_its_files_and_says_so() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let suspended = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "a"}, "spec": {"class": "default", "state": "Suspended"}});
+    put(&e, &format!("{A}/a"), suspended).await;
+    wait_phase(&e, "a", "Suspended").await;
+    e.fake
+        .fail_restore
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    agent(&e, "a", json!({"class": "default"})).await;
+
+    assert_eq!(
+        read(&e, "a", "notes.txt").await,
+        "v1",
+        "its files came back"
+    );
+    assert_eq!(
+        e.fake.created.lock().unwrap().len(),
+        2,
+        "a fresh sandbox, not the checkpoint"
+    );
+    assert!(
+        journal_types(&e, "a")
+            .await
+            .contains(&"restore_failed".to_string()),
+        "the loss of its processes is on record"
+    );
 }

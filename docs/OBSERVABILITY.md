@@ -36,6 +36,7 @@ family below, which is capped; otherwise they're in traces and the journal.
 | `tool_call_duration_seconds` | histogram | `tool` | Tool latency as the caller sees it, journal writes included |
 | `sandbox_start_duration_seconds` | histogram | `runtime`, `kind` | Time to `create`, `restore` (gVisor) or `thaw` a sandbox |
 | `sandbox_start_failures_total` | counter | `runtime` | Sandboxes that failed to start |
+| `restore_fallbacks_total` | counter | `runtime` | Checkpoints that would not restore: the agent started fresh over its files (journalled as `restore_failed`) |
 | `checkpoint_duration_seconds` | histogram | `runtime` | Time to checkpoint on suspend (gVisor) |
 | `agents` | gauge | `phase` | Agents by phase, counted at scrape time |
 | `live_agents` | gauge | `runtime` | Agents with a sandbox (running or frozen) |

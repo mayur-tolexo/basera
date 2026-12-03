@@ -1414,17 +1414,33 @@ impl AgentManager {
                 );
             }
             let _ = std::fs::remove_dir_all(&dir);
-            match restored {
+            let why = match restored {
                 Ok(Ok(w)) => {
                     return self
                         .finish_planned(tenant, &name, &uid, runtime, w, plan, caps.freeze, &spec)
                         .await;
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!(agent = %name, error = %e, "restore failed; starting fresh")
-                }
-                Err(_) => tracing::warn!(agent = %name, "restore timed out; starting fresh"),
-            }
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "the restore timed out".to_owned(),
+            };
+            // Its files are kept, its processes and memory are not: say so, not only in a log.
+            tracing::warn!(agent = %name, reason = %why, "restore failed; starting fresh over its files");
+            crate::metrics::get()
+                .restore_fallbacks
+                .get_or_create(&crate::metrics::RuntimeLabel {
+                    runtime: runtime_label(runtime.as_ref()),
+                })
+                .inc();
+            self.journal
+                .append(
+                    tenant,
+                    &name,
+                    &uid,
+                    "restore_failed",
+                    CONTROLLER,
+                    json!({"reason": why, "kept": "files"}),
+                )
+                .await;
         }
         // A sandbox that cannot start must fail the call, not hang it.
         let creating = Instant::now();
