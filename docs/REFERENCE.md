@@ -129,6 +129,8 @@ runsc = "runsc"               # looked up on PATH
 cgroups = false               # true: each sandbox gets its own cgroup, so resources are enforced
 # platform = "kvm"            # runsc --platform; systrap when unset
 # ignore_cgroups = true       # only where runsc can't manage cgroups at all
+# runsc_previous = ["/opt/runsc-20261109.0/runsc"]   # older runsc that restore what they wrote;
+#                             # unset: each /usr/local/lib/basera/runsc/<release>/runsc (the image's)
 trace = false                 # gVisor reports programs run, exits and connects to the journal
 
 [audit]                       # the audit trail; the journal always keeps it, GET /audit reads it

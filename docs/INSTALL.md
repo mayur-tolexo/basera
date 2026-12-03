@@ -545,9 +545,15 @@ on each machine, `baserad` with `[cluster] router`, `pool` and `secret_file` (th
 
 Upgrading keeps every agent: workspaces, journals and snapshots stay where they are, and a clean
 stop suspends running agents first (on gVisor with their memory), so they resume on their next
-call. A memory checkpoint restores only under a compatible `runsc`, so each release pins one
-(`GVISOR_RELEASE`) and says when it changes: after such an upgrade, suspended agents resume from
-their files without their processes, journalled as `restore_failed`. Uninstalling removes Basera; the last command of each block also deletes the agents.
+call. A memory checkpoint restores only under the `runsc` that wrote it, so each release pins one
+(`GVISOR_RELEASE`), stamps checkpoints with it, and a release that changes it keeps the one before
+(`GVISOR_PREVIOUS`, under `/usr/local/lib/basera/runsc/`): suspended agents restore with it, with
+their memory, and stay on it until they next start without a checkpoint. A checkpoint whose
+`runsc` is no longer kept (an agent suspended across two such releases) resumes from its files
+without its processes, journalled as `restore_failed`. Hosts installed with the
+script keep older `runsc` binaries through `[gvisor] runsc_previous`.
+
+Uninstalling removes Basera; the last command of each block also deletes the agents.
 
 ### Linux (the install script)
 
