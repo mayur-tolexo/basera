@@ -131,6 +131,8 @@ cgroups = false               # true: each sandbox gets its own cgroup, so resou
 # ignore_cgroups = true       # only where runsc can't manage cgroups at all
 # runsc_previous = ["/opt/runsc-20261109.0/runsc"]   # older runsc that restore what they wrote;
 #                             # unset: each /usr/local/lib/basera/runsc/<release>/runsc (the image's)
+# cpu_features = "fpu,sse4_2,avx2"   # x86_64: features sandboxes may use, the same on every node,
+#                             # so checkpoints restore on any of them; unset: the host's own
 trace = false                 # gVisor reports programs run, exits and connects to the journal
 
 [audit]                       # the audit trail; the journal always keeps it, GET /audit reads it

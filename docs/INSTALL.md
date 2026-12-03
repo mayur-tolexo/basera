@@ -146,7 +146,7 @@ spec: {runtimeClass: gvisor, image: docker.io/library/python:3.12, resources: {c
 | A sandbox dies (crash, OOM kill) | The agent becomes `Failed` with the reason (`sandbox exited: OOMKilled`), journalled as `sandbox_exited`. The class's `restartPolicy` decides what's next: `OnDemand` (default) starts it on the next call, `Always` restarts it at once with backoff (1 s doubling to 5 min), `Never` waits until the agent is updated. |
 | The daemon stops cleanly | Running gVisor agents are checkpointed with their memory first, then the journal is flushed. After the restart they resume with processes and memory. |
 | The daemon crashes | Agents become `Suspended`; their files are kept and the next call starts them. Processes and memory survive only for agents that already had a checkpoint. |
-| A checkpoint won't restore (another `runsc` version after an upgrade, a host with other CPU features) | The agent starts fresh over its files, journalled as `restore_failed` with the reason and counted in `restore_fallbacks_total`. Its processes and memory are gone. |
+| A checkpoint won't restore (another `runsc` version after an upgrade, a host with other CPU features) | The agent starts fresh over its files (set a CPU feature baseline, below, so checkpoints move between nodes), journalled as `restore_failed` with the reason and counted in `restore_fallbacks_total`. Its processes and memory are gone. |
 | A critical daemon task panics | The daemon exits so systemd or Kubernetes restarts it cleanly. |
 
 `basera doctor` reports whether `runsc` and `runsc checkpoint` are available.
@@ -552,6 +552,12 @@ their memory, and stay on it until they next start without a checkpoint. A check
 `runsc` is no longer kept (an agent suspended across two such releases) resumes from its files
 without its processes, journalled as `restore_failed`. Hosts installed with the
 script keep older `runsc` binaries through `[gvisor] runsc_previous`.
+
+A checkpoint also records the CPU features its sandbox used, and restores only on a host that has
+them all. Where nodes' CPUs differ (x86_64), give every node the same baseline: run
+`runsc cpu-features` on each, keep the features all of them list, and set that as
+`gvisor.cpuFeatures` (chart) or `[gvisor] cpu_features`. A node that lacks one logs a warning at
+start. Agents started before the change keep their host's features until they next start fresh.
 
 Uninstalling removes Basera; the last command of each block also deletes the agents.
 

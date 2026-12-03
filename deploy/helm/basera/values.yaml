@@ -236,6 +236,9 @@ gvisor:
   # Only where the pod's cgroup isn't writable: runsc then ignores cgroups and limits can't apply.
   ignoreCgroups: false
   platform: ""           # systrap (default) or kvm
+  # CPU features sandboxes may use, comma-separated: the features `runsc cpu-features` lists on
+  # every node. Set it when nodes' CPUs differ, so a checkpoint restores on any of them.
+  cpuFeatures: ""
 
 persistence:
   enabled: true

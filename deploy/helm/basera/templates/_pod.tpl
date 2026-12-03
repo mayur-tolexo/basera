@@ -84,6 +84,9 @@ containers:
       {{- with .Values.gvisor.platform }}
       - {name: BASERA_GVISOR__PLATFORM, value: {{ . | quote }}}
       {{- end }}
+      {{- with .Values.gvisor.cpuFeatures }}
+      - {name: BASERA_GVISOR__CPU_FEATURES, value: {{ . | quote }}}
+      {{- end }}
       {{- end }}
     ports:
       {{- if .Values.api.enabled }}

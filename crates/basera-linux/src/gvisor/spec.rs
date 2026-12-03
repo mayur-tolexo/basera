@@ -58,6 +58,9 @@ pub struct Host<'a> {
     pub hidden: &'a [(PathBuf, bool)],
     /// An empty, read-only file to cover hidden files with.
     pub empty_file: Option<&'a Path>,
+    /// CPU features the sandbox may use, from `runsc cpu-features`: the same on every node, so
+    /// its checkpoint restores on any of them.
+    pub cpu_features: Option<&'a str>,
 }
 
 pub fn config(
@@ -75,6 +78,7 @@ pub fn config(
         root,
         hidden,
         empty_file,
+        cpu_features,
     } = host;
     let mut mounts = vec![
         json!({"destination": "/proc", "type": "proc", "source": "proc"}),
@@ -136,7 +140,7 @@ pub fn config(
     } else {
         &["CAP_SETUID", "CAP_SETGID"]
     };
-    json!({
+    let mut config = json!({
         "ociVersion": OCI_VERSION,
         "process": {
             "terminal": false,
@@ -157,7 +161,11 @@ pub fn config(
         "hostname": hostname,
         "mounts": mounts,
         "linux": linux(cgroups_path),
-    })
+    });
+    if let Some(f) = cpu_features {
+        config["annotations"] = json!({"dev.gvisor.internal.cpufeatures": f});
+    }
+    config
 }
 
 /// The sandbox's namespaces, and its own cgroup when the daemon has one to give: runsc puts
@@ -247,6 +255,34 @@ mod tests {
         assert!(
             order.iter().position(|d| d == "/workspace")
                 < order.iter().position(|d| d == "/workspace/ro")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_cpu_feature_baseline_is_passed_to_gvisor() {
+        let spec = |host| {
+            config(
+                "a",
+                Path::new("/r"),
+                Path::new("/ws"),
+                Path::new("/run-a"),
+                None,
+                &Layer::default(),
+                host,
+            )
+        };
+        let c = spec(Host {
+            cpu_features: Some("sse4_2,avx2"),
+            ..Default::default()
+        });
+        assert_eq!(
+            c["annotations"]["dev.gvisor.internal.cpufeatures"],
+            "sse4_2,avx2"
+        );
+        assert!(
+            spec(Host::default()).get("annotations").is_none(),
+            "no baseline: the spec is as it was"
         );
     }
 
