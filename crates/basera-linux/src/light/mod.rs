@@ -12,7 +12,7 @@ use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
     PlatformError, ProbeStatus, PtyHandle, PtySize, Resized, ResourceLimits, RuntimeCapabilities,
-    SandboxSpec, SandboxStats, SetupFailure, Signal, TraceEvent, WorkerId, kernel,
+    SandboxSpec, SandboxStats, SetupFailure, TraceEvent, WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, InitSpec, Mode, Request, TtySize};
 use control::{Control, Events};
@@ -483,7 +483,7 @@ impl Isolator for LightRuntime {
                     w.control.signal(id, libc::SIGKILL).await;
                 }
                 Some(sig) = async { match signals.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
-                    let n = match sig { Signal::Term => libc::SIGTERM, Signal::Int => libc::SIGINT, Signal::Kill => libc::SIGKILL };
+                    let n = sig.number();
                     w.control.signal(id, n).await;
                 }
             }

@@ -14,7 +14,7 @@ use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
     PlatformError, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits, RuntimeCapabilities,
-    SandboxSpec, SandboxStats, SetupFailure, Signal, WorkerId, kernel,
+    SandboxSpec, SandboxStats, SetupFailure, WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, Mode, Request, SandboxInit, TtySize};
 use control::{Events, FramedControl};
@@ -669,7 +669,7 @@ impl Isolator for GvisorRuntime {
                     w.control.signal(id, libc::SIGKILL).await;
                 }
                 Some(sig) = async { match signals.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
-                    let n = match sig { Signal::Term => libc::SIGTERM, Signal::Int => libc::SIGINT, Signal::Kill => libc::SIGKILL };
+                    let n = sig.number();
                     w.control.signal(id, n).await;
                 }
             }
@@ -765,14 +765,7 @@ impl Isolator for GvisorRuntime {
                             )
                             .await
                     }
-                    PtyInput::Signal(s) => {
-                        let n = match s {
-                            Signal::Term => libc::SIGTERM,
-                            Signal::Int => libc::SIGINT,
-                            Signal::Kill => libc::SIGKILL,
-                        };
-                        control.signal(id, n).await;
-                    }
+                    PtyInput::Signal(s) => control.signal(id, s.number()).await,
                 }
             }
             // The client went away: hang the session up, as closing a terminal does.

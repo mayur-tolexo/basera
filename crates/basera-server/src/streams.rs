@@ -883,6 +883,8 @@ async fn control(session: &Session, text: &str) {
         Some("signal") => PtyInput::Signal(match v["name"].as_str() {
             Some("TERM") => Signal::Term,
             Some("KILL") => Signal::Kill,
+            Some("HUP") => Signal::Hup,
+            Some("QUIT") => Signal::Quit,
             _ => Signal::Int,
         }),
         // Text input for clients that can't send binary frames.

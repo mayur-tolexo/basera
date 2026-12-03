@@ -3,7 +3,7 @@
 //! cross the control socket.
 
 use super::control::{Control, Events};
-use basera_platform::{PlatformError, PtyHandle, PtyInput, PtySize, Signal};
+use basera_platform::{PlatformError, PtyHandle, PtyInput, PtySize};
 use basera_policy::wire::FromInit;
 use std::ffi::CStr;
 use std::io;
@@ -50,14 +50,6 @@ fn resize(fd: i32, size: PtySize) {
     };
     // SAFETY: TIOCSWINSZ on a pty descriptor with a valid winsize.
     unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
-}
-
-fn signal_number(s: Signal) -> i32 {
-    match s {
-        Signal::Term => libc::SIGTERM,
-        Signal::Int => libc::SIGINT,
-        Signal::Kill => libc::SIGKILL,
-    }
 }
 
 /// Waits for pid 1 to start the command, then relays the master. A command that never started
@@ -151,7 +143,7 @@ pub async fn start(
                     }
                 }
                 PtyInput::Resize(size) => resize(writer.get_ref().as_raw_fd(), size),
-                PtyInput::Signal(s) => signals.signal(id, signal_number(s)).await,
+                PtyInput::Signal(s) => signals.signal(id, s.number()).await,
             }
         }
         // The client went away: hang the session up, as closing a terminal does.
