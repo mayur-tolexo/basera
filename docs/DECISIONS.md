@@ -149,7 +149,8 @@ granted explicitly. Rights are requested through ABI 9 on a best-effort basis; A
 - **The status pipe** (fd 4) is close-on-exec and closed in pid 1, so it reaches EOF exactly when
   the program starts.
 - **Signals.** The helper puts the program in its own process group and maps the daemon's signals
-  onto it: USR1 → TERM, USR2 → INT, and TERM → KILL, which is what timeouts send.
+  onto it: USR1 → TERM, USR2 → INT, and TERM → KILL, which is what timeouts send. (Since the
+  zygote, M5, commands get their signals from pid 1 over the control channel, each as itself.)
 - **Measured** in Docker Desktop's Linux VM, as root and as uid 1000: cold start (create, then
   first `true`) 7.5 ms p50 / 25 ms p95; exec on a running agent 3.1 ms p50.
 
@@ -1005,3 +1006,28 @@ acknowledged, so RFC-0001 N7 holds, and store events are sent only after that. S
 around checkpoints in this mode. macOS keeps FULL with `fullfsync` (ADR-014), since `fsync` there
 doesn't reach the media. Measured in a test: 320 concurrent commits from 16 threads share a fraction
 of the fsyncs; without sharing they took one each.
+
+## ADR-053 Checkpoints across runsc upgrades and nodes (2026-12-03)
+A gVisor memory checkpoint restores only under the `runsc` that wrote it, with the same OCI spec,
+on a host that has every CPU feature it used. Each was a way to lose a suspended agent's memory
+without saying why: an image rebuild pulled the latest `runsc`, a container runtime upgrade changed
+the spec's version, a resume landed on another node.
+
+- **Pinned runsc.** The image and the install script pin a gVisor release (`GVISOR_RELEASE`), so a
+  rebuild changes nothing; a new one is a release note.
+- **A fixed spec version.** `config.json` carries Basera's own `ociVersion`, not the host's.
+- **Stamps.** Each checkpoint holds `runtime.json`: the `runsc` version line and the spec version.
+  A restore that can't work is refused with the reason before `runsc` runs.
+- **The previous runsc kept.** A release that changes `runsc` keeps the one before
+  (`GVISOR_PREVIOUS`, under `/usr/local/lib/basera/runsc/<release>/`, or `[gvisor] runsc_previous`).
+  A checkpoint restores with the `runsc` that wrote it, and its sandbox stays on it until it next
+  starts without a checkpoint. One release back: an agent suspended across two such upgrades loses
+  its memory.
+- **A CPU baseline.** `[gvisor] cpu_features` (x86_64) limits sandboxes to features every node
+  has, so a checkpoint restores on any of them. runsc's restore check ignores gVisor's internal
+  annotations, so turning it on doesn't break checkpoints taken without it.
+- **Otherwise** the agent starts over its files, journalled as `restore_failed` and counted in
+  `basera_restore_fallbacks_total`.
+
+Not chosen: converting checkpoints between versions (gVisor's format is neither stable nor
+documented), and relaxing runsc's restore validation, which would hide real incompatibilities.
