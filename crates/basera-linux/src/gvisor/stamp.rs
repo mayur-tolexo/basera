@@ -62,6 +62,33 @@ impl Stamp {
     }
 }
 
+/// The runsc binary that can restore a checkpoint written under `written`, with its stamp:
+/// `current` when it matches (or the checkpoint predates stamps), else the first of `previous`
+/// that does. `Err` says why none can.
+pub fn choose<'a>(
+    written: Option<&Stamp>,
+    current: (&'a Path, Option<&'a Stamp>),
+    previous: &'a [(std::path::PathBuf, Stamp)],
+) -> Result<(&'a Path, Option<&'a Stamp>), String> {
+    let (Some(written), Some(now)) = (written, current.1) else {
+        return Ok(current);
+    };
+    let Some(why) = written.refuse(now) else {
+        return Ok(current);
+    };
+    previous
+        .iter()
+        .find(|(_, s)| written.refuse(s).is_none())
+        .map(|(p, s)| (p.as_path(), Some(s)))
+        .ok_or_else(|| {
+            if previous.is_empty() {
+                why
+            } else {
+                format!("{why}, and no runsc kept beside it matches")
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -106,6 +133,42 @@ mod tests {
             .unwrap();
         assert!(why.contains("1.0.2") && why.contains("1.3.0"), "{why}");
         assert_eq!(was.refuse(&was.clone()), None, "the same host restores");
+    }
+
+    #[test]
+    fn a_checkpoint_restores_with_the_runsc_that_wrote_it() {
+        let new = stamp("runsc version release-new", "1.0.2");
+        let old = stamp("runsc version release-old", "1.0.2");
+        let previous = vec![(std::path::PathBuf::from("/old/runsc"), old.clone())];
+        let current = (Path::new("/new/runsc"), Some(&new));
+
+        let (bin, s) = choose(Some(&new), current, &previous).unwrap();
+        assert_eq!(
+            (bin, s),
+            (Path::new("/new/runsc"), Some(&new)),
+            "the current one wrote it"
+        );
+        let (bin, s) = choose(Some(&old), current, &previous).unwrap();
+        assert_eq!(
+            (bin, s),
+            (Path::new("/old/runsc"), Some(&old)),
+            "the one kept beside it"
+        );
+        let (bin, _) = choose(None, current, &previous).unwrap();
+        assert_eq!(
+            bin,
+            Path::new("/new/runsc"),
+            "a checkpoint from before stamps"
+        );
+
+        let gone = stamp("runsc version release-older", "1.0.2");
+        let why = choose(Some(&gone), current, &previous).unwrap_err();
+        assert!(
+            why.contains("release-older") && why.contains("no runsc kept beside it"),
+            "{why}"
+        );
+        let why = choose(Some(&gone), current, &[]).unwrap_err();
+        assert!(!why.contains("kept beside"), "nothing is kept: {why}");
     }
 
     #[test]

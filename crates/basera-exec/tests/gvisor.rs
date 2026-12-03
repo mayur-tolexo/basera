@@ -10,8 +10,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn runtime(state: &std::path::Path) -> Option<GvisorRuntime> {
+    runtime_with(state, "runsc".into(), vec![])
+}
+
+fn runtime_with(
+    state: &std::path::Path,
+    runsc: PathBuf,
+    runsc_previous: Vec<PathBuf>,
+) -> Option<GvisorRuntime> {
     let rt = GvisorRuntime::new(GvisorConfig {
-        runsc: "runsc".into(),
+        runsc,
         exec_path: PathBuf::from(env!("CARGO_BIN_EXE_basera-exec")),
         state_dir: state.to_path_buf(),
         platform: None,
@@ -19,6 +27,7 @@ fn runtime(state: &std::path::Path) -> Option<GvisorRuntime> {
         ignore_cgroups: std::env::var_os("BASERA_TEST_IGNORE_CGROUPS").is_some(),
         cgroups: std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_some(),
         hidden: vec![],
+        runsc_previous,
     });
     match rt.capabilities().unavailable {
         Some(why) => {
@@ -316,6 +325,85 @@ async fn a_checkpoint_from_another_runsc_is_refused_with_the_reason() {
     rt.stop(&w2).await.unwrap();
 }
 
+/// A stand-in for another runsc release: says it is `release-<name>` and logs each call to
+/// `<name>.calls`, then runs the real runsc.
+fn release(dir: &std::path::Path, name: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join(format!("runsc-{name}"));
+    let calls = dir.join(format!("{name}.calls"));
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'runsc version release-{name}'; exit 0; fi\necho \"$*\" >> {}\nexec runsc \"$@\"\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn restored_by(dir: &std::path::Path, name: &str) -> bool {
+    std::fs::read_to_string(dir.join(format!("{name}.calls")))
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l.split_whitespace().any(|w| w == "restore"))
+}
+
+/// An upgrade keeps the runsc that wrote a checkpoint beside the new one: the checkpoint
+/// restores with it, and that sandbox's next checkpoint is still that runsc's.
+#[tokio::test]
+async fn after_an_upgrade_a_checkpoint_restores_with_the_runsc_that_wrote_it() {
+    let state = tempfile::tempdir().unwrap();
+    let bins = tempfile::tempdir().unwrap();
+    let (old, new) = (release(bins.path(), "old"), release(bins.path(), "new"));
+    let Some(before) = runtime_with(state.path(), old.clone(), vec![]) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("upgraded");
+    let sp = spec(None);
+    let d = Duration::from_secs(20);
+    let w = before.create(&a, ws.path(), &sp).await.unwrap();
+    before
+        .interpreter_run(&w, "default", "secret = 'kept'", d)
+        .await
+        .unwrap();
+    let img = state.path().join("img");
+    before.checkpoint(&w, &img).await.unwrap();
+    drop(before);
+
+    // Upgraded: new is current, old kept beside it.
+    let after = runtime_with(state.path(), new.clone(), vec![old.clone()]).unwrap();
+    let w2 = after.restore(&a, ws.path(), &sp, &img).await.unwrap();
+    assert!(
+        restored_by(bins.path(), "old"),
+        "restored by the runsc that wrote it"
+    );
+    assert!(!restored_by(bins.path(), "new"));
+    let out = after
+        .interpreter_run(&w2, "default", "print(secret)", d)
+        .await
+        .unwrap();
+    assert_eq!(out.stdout, "kept\n", "with its memory");
+    let img2 = state.path().join("img2");
+    after.checkpoint(&w2, &img2).await.unwrap();
+    let stamp = std::fs::read_to_string(img2.join("runtime.json")).unwrap();
+    assert!(
+        stamp.contains("release-old"),
+        "a sandbox stays on its runsc: {stamp}"
+    );
+    drop(after);
+
+    // Once old is no longer kept, its checkpoints are refused with the reason.
+    let bare = runtime_with(state.path(), new, vec![]).unwrap();
+    let err = bare
+        .restore(&a, ws.path(), &sp, &img2)
+        .await
+        .expect_err("nothing can restore it");
+    assert!(err.to_string().contains("release-old"), "{err}");
+}
+
 #[tokio::test]
 async fn resource_limits_hold_for_the_whole_sandbox() {
     if std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_none() {
@@ -514,6 +602,7 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
         ignore_cgroups: std::env::var_os("BASERA_TEST_IGNORE_CGROUPS").is_some(),
         cgroups: std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_some(),
         hidden: vec![d.join("pool"), d.join("token")],
+        runsc_previous: vec![],
     });
     if let Some(why) = rt.capabilities().unavailable {
         let _ = std::fs::remove_dir_all(&d);

@@ -118,6 +118,7 @@ pub fn runtimes(config: &Config) -> HashMap<String, Arc<dyn Isolator>> {
         cgroups: config.gvisor.cgroups,
         ignore_cgroups: config.gvisor.ignore_cgroups,
         hidden: config.hidden_paths(),
+        runsc_previous: config.gvisor.runsc_previous(),
     });
     if let Some(why) = basera_platform::Isolator::capabilities(&gvisor).unavailable {
         tracing::info!(reason = %why, "the gVisor tier is unavailable on this host");

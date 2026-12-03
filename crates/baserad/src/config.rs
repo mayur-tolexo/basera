@@ -255,6 +255,31 @@ pub struct GvisorSection {
     /// delegated to it.
     #[serde(default)]
     pub cgroups: bool,
+    /// Older runsc binaries that restore the checkpoints they wrote, after an upgrade. Unset:
+    /// every `<release>/runsc` under /usr/local/lib/basera/runsc, where the image keeps them.
+    #[serde(default)]
+    pub runsc_previous: Option<Vec<PathBuf>>,
+}
+
+/// Where the container image keeps the runsc releases it carries beside the current one.
+const RUNSC_PREVIOUS_DIR: &str = "/usr/local/lib/basera/runsc";
+
+impl GvisorSection {
+    /// `runsc_previous`, or the releases the image keeps.
+    pub fn runsc_previous(&self) -> Vec<PathBuf> {
+        if let Some(v) = &self.runsc_previous {
+            return v.clone();
+        }
+        let mut found: Vec<PathBuf> = std::fs::read_dir(RUNSC_PREVIOUS_DIR)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path().join("runsc"))
+            .filter(|p| p.is_file())
+            .collect();
+        found.sort();
+        found
+    }
 }
 
 impl Default for GvisorSection {
@@ -264,6 +289,7 @@ impl Default for GvisorSection {
             platform: None,
             ignore_cgroups: false,
             cgroups: false,
+            runsc_previous: None,
         }
     }
 }
