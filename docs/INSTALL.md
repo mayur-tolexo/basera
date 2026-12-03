@@ -366,7 +366,7 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
 | `chunk.stateDir` | | A node directory for chunks' workspaces and image cache, instead of an `emptyDir` |
 | `cluster.router.lostAfter` | `10` | Seconds after a chunk's lease ends before it is declared lost |
-| `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers and the bundled Postgres |
+| `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers, the bundled Postgres and the pool-secret job |
 | `cluster.router.resources` | 100m request, 2 CPU limit | Keep a CPU limit: without one, the router's runtime starts a worker per node CPU and idle workers spin under load. Scale with `cluster.router.replicas` |
 
 **Why privileged.** Sandboxes create user namespaces, mount a root and mount a fresh `/proc`.

@@ -189,7 +189,7 @@ affinity: {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- end -}}
 
-{{/* Where the routers and the bundled Postgres run. */}}
+{{/* Where the routers, the bundled Postgres and the pool-secret job run. */}}
 {{- define "basera.controlPlacement" -}}
 {{- with .Values.cluster.placement.nodeSelector }}
 nodeSelector: {{- toYaml . | nindent 2 }}
