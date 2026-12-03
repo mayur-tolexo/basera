@@ -77,6 +77,7 @@ async fn router_with(
             default_need: Need::default(),
             token_cache_ttl: Duration::from_secs(1),
             lost_after: Duration::from_secs(60),
+            forget_lost_after: Duration::from_secs(3600),
             controller_every: Duration::from_secs(60),
             stale_start_after: Duration::from_secs(600),
             event_sinks: vec![],

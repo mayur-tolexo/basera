@@ -492,7 +492,9 @@ variable.
 - **Lost chunks.** One router at a time is the controller, elected by a session advisory lock in
   Postgres. It declares chunks lost 10 s after their lease runs out: agents with a snapshot
   become Suspended (to wake elsewhere), the rest Failed. A returning chunk is told its
-  assignments on every renewal and drops copies of agents that moved.
+  assignments on every renewal and drops copies of agents that moved. A chunk lost for a day is
+  deleted, so chunk ids that never return (a pod or node replaced) don't pile up or hold their
+  pool; one that does return registers again.
 - **Not yet.** Timed checkpoints of running agents (the runtimes can't checkpoint without
   stopping), snapshot compression and garbage collection of superseded snapshots.
 

@@ -20,6 +20,8 @@ pub struct RouterConfig {
     pub token_cache_ttl: Duration,
     /// How long after its lease runs out a chunk is declared lost.
     pub lost_after: Duration,
+    /// How long a lost chunk is listed before it is deleted, so it no longer holds its pool.
+    pub forget_lost_after: Duration,
     /// How often the controller looks for lost chunks.
     pub controller_every: Duration,
     /// How long an agent may stay Starting before the controller settles it.

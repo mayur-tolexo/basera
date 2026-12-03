@@ -41,6 +41,36 @@ async fn a_lost_chunks_agents_wake_elsewhere() {
 }
 
 #[tokio::test]
+async fn the_controller_forgets_chunks_lost_long_enough() {
+    let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| {
+        c.forget_lost_after = Duration::from_millis(500)
+    })
+    .await
+    else {
+        return;
+    };
+    end_lease(&h, "c1").await;
+    for _ in 0..60 {
+        let ids: Vec<String> = h
+            .store
+            .chunks()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        if ids == ["c2"] {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "c1 was never forgotten: {:?}",
+        h.store.chunks().await.unwrap()
+    );
+}
+
+#[tokio::test]
 async fn agents_without_a_snapshot_fail_visibly() {
     let Some(h) = common::harness(&[("c1", 4), ("c2", 4)]).await else {
         return;

@@ -572,6 +572,74 @@ async fn delete_pool_in_use_conflicts() {
 }
 
 #[tokio::test]
+async fn chunks_lost_long_enough_are_forgotten_and_free_their_pool() {
+    let Some(s) = store().await else { return };
+    s.put_pool(&pool("org-a", Tenancy::Dedicated, Some("org-a")))
+        .await
+        .unwrap();
+    for id in ["old", "older", "recent"] {
+        s.renew_chunk(&in_pool(reg(id, 8), "org-a"), Duration::from_secs(10))
+            .await
+            .unwrap();
+        expire(&s, id).await;
+        s.mark_chunk_lost(id, NOW).await.unwrap();
+    }
+    s.renew_chunk(&reg("live", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.exec_for_tests(
+        "update chunks set lost_at = now() - interval '2 hours' where id = 'old'",
+        &[],
+    )
+    .await
+    .unwrap();
+    // Lost before chunks recorded when: its lease end stands in.
+    s.exec_for_tests(
+        "update chunks set lost_at = null, lease_until = now() - interval '2 hours'
+         where id = 'older'",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        s.forget_lost_chunks(Duration::from_secs(3600))
+            .await
+            .unwrap(),
+        2
+    );
+    let mut left: Vec<String> = s
+        .chunks()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["live", "recent"],
+        "lost for an hour or less, or not lost, stay"
+    );
+
+    s.forget_lost_chunks(NOW).await.unwrap();
+    assert!(
+        s.delete_pool("org-a").await.unwrap(),
+        "a pool whose chunks are all forgotten can go"
+    );
+    s.put_pool(&pool("org-a", Tenancy::Dedicated, Some("org-a")))
+        .await
+        .unwrap();
+    s.renew_chunk(&in_pool(reg("old", 8), "org-a"), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        s.chunks().await.unwrap().iter().any(|c| c.id == "old"),
+        "a forgotten chunk that comes back registers again"
+    );
+}
+
+#[tokio::test]
 async fn chunk_id_stays_in_its_pool() {
     let Some(s) = store().await else { return };
     s.put_pool(&pool("org-a", Tenancy::Dedicated, Some("org-a")))

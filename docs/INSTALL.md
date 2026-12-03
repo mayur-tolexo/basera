@@ -450,7 +450,9 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   gets no new agents, and calls to its agents fail at once with 503 `chunk_unavailable`. A chunk
   that can't renew stops serving routed calls itself, so it never serves an agent the cluster
   moved. 10 s later the controller (one router at a time, elected through Postgres) declares the
-  chunk lost. It also settles agents whose start never finished (a router died mid-way).
+  chunk lost, and a day later forgets it, so a node that is gone for good no longer holds its
+  pool (a chunk that comes back registers again). It also settles agents whose start never
+  finished (a router died mid-way).
 - **Snapshots** (`cluster.snapshots`). After every suspend, a chunk packs the agent's workspace
   and checkpoint (never following a symlink), asks a router for an upload URL, uploads, and asks
   it to record the snapshot. The router records it only for the agent's current uid and epoch,

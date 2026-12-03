@@ -181,6 +181,9 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     /// Suspended (with a snapshot) or Failed, each at a new epoch.
     async fn mark_chunk_lost(&self, chunk: &str, grace: Duration)
     -> Result<LostReport, StoreError>;
+    /// Deletes chunks lost for longer than `older_than` that no agent names, returning how many.
+    /// One that comes back registers again on its next renewal.
+    async fn forget_lost_chunks(&self, older_than: Duration) -> Result<u64, StoreError>;
     /// Agents Starting for longer than `older_than`: their starter may have died.
     async fn stale_starts(&self, older_than: Duration) -> Result<Vec<AgentRow>, StoreError>;
     async fn pools(&self) -> Result<Vec<PoolRow>, StoreError>;
