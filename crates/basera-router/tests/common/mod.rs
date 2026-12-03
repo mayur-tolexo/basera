@@ -54,6 +54,7 @@ pub fn config() -> RouterConfig {
         },
         token_cache_ttl: Duration::from_millis(50),
         lost_after: Duration::from_millis(300),
+        forget_lost_after: Duration::from_secs(3600),
         controller_every: Duration::from_millis(100),
         audit: false,
         cluster_name: "basera".into(),
@@ -1128,6 +1129,9 @@ impl ClusterStore for ToggleStore {
     }
     async fn mark_chunk_lost(&self, c: &str, g: Duration) -> Result<LostReport, StoreError> {
         fwd!(self, self.inner.mark_chunk_lost(c, g))
+    }
+    async fn forget_lost_chunks(&self, older_than: Duration) -> Result<u64, StoreError> {
+        fwd!(self, self.inner.forget_lost_chunks(older_than))
     }
     async fn lapsed_chunks(&self, g: Duration) -> Result<Vec<String>, StoreError> {
         fwd!(self, self.inner.lapsed_chunks(g))

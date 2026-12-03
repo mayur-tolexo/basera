@@ -1270,6 +1270,18 @@ impl ClusterStore for PgStore {
         })
     }
 
+    async fn forget_lost_chunks(&self, older_than: Duration) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        c.execute(
+            "delete from chunks where state = 'lost'
+               and coalesce(lost_at, lease_until) < now() - make_interval(secs => $1)
+               and not exists (select 1 from agents where agents.chunk_id = chunks.id)",
+            &[&older_than.as_secs_f64()],
+        )
+        .await
+        .map_err(db)
+    }
+
     async fn stale_starts(&self, older_than: Duration) -> Result<Vec<AgentRow>, StoreError> {
         let c = self.client().await?;
         c.query(

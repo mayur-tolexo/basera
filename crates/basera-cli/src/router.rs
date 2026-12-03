@@ -162,6 +162,7 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             default_need: need,
             token_cache_ttl: Duration::from_secs(30),
             lost_after: Duration::from_secs(a.lost_after),
+            forget_lost_after: Duration::from_secs(86400),
             controller_every: Duration::from_secs(2),
             stale_start_after: Duration::from_secs(600),
             event_sinks: sinks,

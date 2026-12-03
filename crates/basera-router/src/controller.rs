@@ -49,6 +49,7 @@ impl Router {
                 }
                 if leading {
                     r.mark_lapsed_chunks().await;
+                    r.forget_lost_chunks().await;
                     r.settle_stale_starts().await;
                 }
             }
@@ -129,6 +130,18 @@ impl Router {
             if let Err(e) = settled {
                 tracing::warn!(agent = %a.name, error = %e, "could not settle a stale start");
             }
+        }
+    }
+
+    async fn forget_lost_chunks(&self) {
+        match self
+            .store()
+            .forget_lost_chunks(self.config().forget_lost_after)
+            .await
+        {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(chunks = n, "forgot chunks lost long ago"),
+            Err(e) => tracing::warn!(error = %e, "could not forget lost chunks"),
         }
     }
 
