@@ -119,6 +119,8 @@ struct Inner {
     moved: tokio::sync::watch::Sender<u64>,
     /// AgentClasses for creates, read from the store at most once per refresh.
     classes: crate::classes::ClassCache,
+    /// When this router last placed an agent on a warm slot, by (chunk, warm key).
+    warm_taken: std::sync::Mutex<HashMap<(String, String), Instant>>,
 }
 
 #[derive(Clone)]
@@ -171,6 +173,7 @@ impl Router {
         let classes = crate::classes::ClassCache::new(cfg.refresh);
         let r = Router(Arc::new(Inner {
             classes,
+            warm_taken: Default::default(),
             store,
             cfg,
             http,
@@ -337,6 +340,8 @@ impl Router {
                 )
             })
             .collect();
+        let mut view = view;
+        self.keep_warm_takes(&mut view);
         let mut moved = false;
         if let Ok(mut chunks) = self.0.chunks.write() {
             moved = view
@@ -481,6 +486,37 @@ impl Router {
             && let Some(n) = chunks.get_mut(id).and_then(|c| c.warm.get_mut(key))
         {
             *n = (*n - 1).max(0);
+        }
+        if let Ok(mut t) = self.0.warm_taken.lock() {
+            t.insert((id.to_owned(), key.to_owned()), Instant::now());
+        }
+    }
+
+    /// A chunk reports its free slots with each lease, which a burst's placements outrun: the
+    /// chunk gets an agent only after this router counted its slot. For a while after this
+    /// router took a slot, a refreshed count may lower its view of that pool but not raise it.
+    fn keep_warm_takes(&self, view: &mut HashMap<String, ChunkView>) {
+        // A lease reaches the store within a chunk renewal and the router within a refresh.
+        let hold = self.0.cfg.refresh * 3;
+        let Ok(mut taken) = self.0.warm_taken.lock() else {
+            return;
+        };
+        taken.retain(|_, at| at.elapsed() < hold);
+        if taken.is_empty() {
+            return;
+        }
+        let Ok(old) = self.0.chunks.read() else {
+            return;
+        };
+        for (id, c) in view.iter_mut() {
+            let Some(was) = old.get(id) else {
+                continue;
+            };
+            for (key, n) in c.warm.iter_mut() {
+                if taken.contains_key(&(id.clone(), key.clone())) {
+                    *n = (*n).min(was.warm.get(key).copied().unwrap_or(0));
+                }
+            }
         }
     }
 
