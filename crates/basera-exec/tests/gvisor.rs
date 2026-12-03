@@ -18,7 +18,11 @@ fn runtime_with(
     runsc: PathBuf,
     runsc_previous: Vec<PathBuf>,
 ) -> Option<GvisorRuntime> {
-    let rt = GvisorRuntime::new(GvisorConfig {
+    start(config(state, runsc, runsc_previous))
+}
+
+fn config(state: &std::path::Path, runsc: PathBuf, runsc_previous: Vec<PathBuf>) -> GvisorConfig {
+    GvisorConfig {
         runsc,
         exec_path: PathBuf::from(env!("CARGO_BIN_EXE_basera-exec")),
         state_dir: state.to_path_buf(),
@@ -28,7 +32,12 @@ fn runtime_with(
         cgroups: std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_some(),
         hidden: vec![],
         runsc_previous,
-    });
+        cpu_features: None,
+    }
+}
+
+fn start(cfg: GvisorConfig) -> Option<GvisorRuntime> {
+    let rt = GvisorRuntime::new(cfg);
     match rt.capabilities().unavailable {
         Some(why) => {
             eprintln!("SKIP: gVisor tier unavailable: {why}");
@@ -274,6 +283,42 @@ async fn checkpoint_and_restore_keep_memory() {
         "MEASURE gvisor pause_resume_ms={pause_ms:.1} checkpoint_ms={ck_ms:.1} restore_ms={rs_ms:.1}"
     );
     rt.stop(&w2).await.unwrap();
+}
+
+/// Sandboxes see only the baseline's CPU features, the host's beyond it hidden. gVisor filters
+/// features only on x86_64.
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn a_cpu_feature_baseline_hides_the_hosts_other_features() {
+    let host = std::process::Command::new("runsc")
+        .arg("cpu-features")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let Some(hidden) = ["avx2", "sse4_2"]
+        .into_iter()
+        .find(|f| host.split(',').any(|h| h == *f))
+    else {
+        return eprintln!("SKIP: runsc cpu-features lists neither avx2 nor sse4_2: {host:?}");
+    };
+    let baseline: Vec<&str> = host.split(',').filter(|f| *f != hidden).collect();
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = start(GvisorConfig {
+        cpu_features: Some(baseline.join(",")),
+        ..config(state.path(), "runsc".into(), vec![])
+    }) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("gv-cpu");
+    let w = rt.create(&a, ws.path(), &spec(None)).await.unwrap();
+    let flags = sh(&rt, &w, "grep -m1 '^flags' /proc/cpuinfo").await.stdout;
+    assert!(
+        !flags.split_whitespace().any(|f| f == hidden),
+        "{hidden} is outside the baseline: {flags}"
+    );
+    assert!(flags.split_whitespace().any(|f| f == "fpu"), "{flags}");
+    rt.stop(&w).await.unwrap();
 }
 
 /// A checkpoint restores only under the runsc that wrote it: another one is refused with the
@@ -603,6 +648,7 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
         cgroups: std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_some(),
         hidden: vec![d.join("pool"), d.join("token")],
         runsc_previous: vec![],
+        cpu_features: None,
     });
     if let Some(why) = rt.capabilities().unavailable {
         let _ = std::fs::remove_dir_all(&d);

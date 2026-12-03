@@ -259,6 +259,10 @@ pub struct GvisorSection {
     /// every `<release>/runsc` under /usr/local/lib/basera/runsc, where the image keeps them.
     #[serde(default)]
     pub runsc_previous: Option<Vec<PathBuf>>,
+    /// CPU features sandboxes may use, comma-separated: what `runsc cpu-features` lists on
+    /// every node, so a checkpoint restores on any of them. Unset: the host's own.
+    #[serde(default)]
+    pub cpu_features: Option<String>,
 }
 
 /// Where the container image keeps the runsc releases it carries beside the current one.
@@ -290,6 +294,7 @@ impl Default for GvisorSection {
             ignore_cgroups: false,
             cgroups: false,
             runsc_previous: None,
+            cpu_features: None,
         }
     }
 }
@@ -903,6 +908,16 @@ mod tests {
                 c.host.owner_tenant.as_ref().map(TenantId::as_str),
                 Some("acme")
             );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_cpu_feature_baseline_comes_from_the_environment_as_one_string() {
+        Jail::expect_with(|jail| {
+            jail.set_env("BASERA_GVISOR__CPU_FEATURES", "sse4_2,avx2");
+            let c = Config::load(None).map_err(|e| e.to_string())?;
+            assert_eq!(c.gvisor.cpu_features.as_deref(), Some("sse4_2,avx2"));
             Ok(())
         });
     }

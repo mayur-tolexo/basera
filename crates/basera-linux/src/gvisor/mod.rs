@@ -3,6 +3,7 @@
 //! and interpreter state in tens of milliseconds. Requires root, because `runsc restore` does.
 
 mod control;
+mod cpu;
 mod spec;
 mod stamp;
 
@@ -46,6 +47,9 @@ pub struct GvisorConfig {
     /// Older runsc binaries kept beside `runsc`, so a checkpoint one of them wrote restores with
     /// it instead of losing its memory after an upgrade. New sandboxes always use `runsc`.
     pub runsc_previous: Vec<PathBuf>,
+    /// CPU features sandboxes may use, comma-separated (`runsc cpu-features` on each node, then
+    /// what all of them have): a checkpoint then restores on any node. Unset: the host's own.
+    pub cpu_features: Option<String>,
 }
 
 struct Kernel {
@@ -234,8 +238,24 @@ fn availability(cfg: &GvisorConfig) -> Option<String> {
 }
 
 impl GvisorRuntime {
-    pub fn new(cfg: GvisorConfig) -> Self {
+    pub fn new(mut cfg: GvisorConfig) -> Self {
         let unavailable = availability(&cfg);
+        cfg.cpu_features = cpu::baseline(cfg.cpu_features.as_deref());
+        // gVisor filters CPU features only on x86_64; elsewhere a baseline fails every boot.
+        if cfg!(not(target_arch = "x86_64")) && cfg.cpu_features.take().is_some() {
+            tracing::warn!("a CPU feature baseline applies only on x86_64; ignored");
+        }
+        if let (None, Some(want)) = (&unavailable, &cfg.cpu_features)
+            && let Ok(o) = std::process::Command::new(&cfg.runsc)
+                .arg("cpu-features")
+                .output()
+            && o.status.success()
+        {
+            let lacks = cpu::missing(want, &String::from_utf8_lossy(&o.stdout));
+            if !lacks.is_empty() {
+                tracing::warn!(features = %lacks.join(","), "this host lacks CPU features in the baseline; gVisor rejects a name it doesn't know, so check the spelling");
+            }
+        }
         let cgroups = match (&unavailable, cfg.cgroups && !cfg.ignore_cgroups) {
             (None, true) => match Cgroups::shared() {
                 Ok(c) => Some(c),
@@ -433,6 +453,7 @@ impl GvisorRuntime {
                 root: spec.root,
                 hidden: &self.hidden,
                 empty_file: Some(&empty),
+                cpu_features: self.cfg.cpu_features.as_deref(),
             },
         );
         std::fs::write(
