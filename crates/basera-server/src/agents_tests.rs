@@ -313,6 +313,9 @@ struct Env {
     state: tempfile::TempDir,
 }
 
+/// How long the refill waits for claims to pause, in these tests.
+const TEST_WARM_QUIET: Duration = Duration::from_millis(400);
+
 fn owner(t: &str) -> Principal {
     Principal {
         name: "local:test".into(),
@@ -388,6 +391,7 @@ async fn env_build(
             root_image: Some(ROOT_IMAGE.into()),
             presets: Default::default(),
             warm_concurrency: 2,
+            warm_quiet: TEST_WARM_QUIET,
         },
     );
     mgr.run_background();
@@ -1237,6 +1241,7 @@ async fn restart_marks_running_agents_suspended() {
             root_image: None,
             presets: Default::default(),
             warm_concurrency: 2,
+            warm_quiet: TEST_WARM_QUIET,
         },
     );
     fresh.recover().await;
@@ -1345,6 +1350,7 @@ async fn restart_marks_frozen_agents_suspended() {
             root_image: None,
             presets: Default::default(),
             warm_concurrency: 2,
+            warm_quiet: TEST_WARM_QUIET,
         },
     );
     fresh.recover().await;
@@ -4885,6 +4891,41 @@ async fn a_warm_pool_hands_new_agents_a_booted_sandbox_and_refills() {
     assert_eq!(out["stdout"], "hi\n");
 
     until("the pool refilled", || warm_slots(&e).len() == 3).await;
+}
+
+/// Boots started mid-burst would take the CPU the new agents' first commands need.
+#[tokio::test]
+async fn a_burst_refills_its_pool_once_its_claims_pause() {
+    let e = env().await;
+    warm_class(&e, "warm", 3).await;
+    until("three slots", || warm_slots(&e).len() == 3).await;
+
+    agent(&e, "a", json!({"class": "warm", "state": "Running"})).await;
+    agent(&e, "b", json!({"class": "warm", "state": "Running"})).await;
+    tokio::time::sleep(TEST_WARM_QUIET / 2).await;
+    assert_eq!(warm_slots(&e).len(), 3, "no boot while claims arrive");
+    until("the pool refilled", || warm_slots(&e).len() == 5).await;
+}
+
+#[tokio::test]
+async fn claims_that_never_pause_still_refill_their_pool() {
+    let e = env().await;
+    warm_class(&e, "warm", 16).await;
+    until("sixteen slots", || warm_slots(&e).len() == 16).await;
+
+    // A claim every half quiet period for seven quiet periods: past the four a refill waits.
+    let mut refilled = false;
+    for i in 0..15 {
+        agent(
+            &e,
+            &format!("a{i}"),
+            json!({"class": "warm", "state": "Running"}),
+        )
+        .await;
+        refilled |= warm_slots(&e).len() > 16;
+        tokio::time::sleep(TEST_WARM_QUIET / 2).await;
+    }
+    assert!(refilled, "a refill boots before the claims stop");
 }
 
 #[tokio::test]

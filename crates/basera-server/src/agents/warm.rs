@@ -60,6 +60,8 @@ pub(super) struct Pools {
     pub wake: tokio::sync::Notify,
     /// Wakes starts waiting for a booting slot to give up its room.
     booted: tokio::sync::Notify,
+    /// When a slot was last promised: refills wait for a burst to pause.
+    last_promise: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Pools {
@@ -73,8 +75,17 @@ impl Pools {
             .pop()?;
         let uid = slot.uid.clone();
         self.promised.lock().ok()?.insert(uid.clone(), slot);
+        if let Ok(mut t) = self.last_promise.lock() {
+            *t = Some(tokio::time::Instant::now());
+        }
         self.wake.notify_one();
         Some(uid)
+    }
+
+    /// How long until no slot has been promised for `quiet`; `None` once that is so.
+    pub fn calm_in(&self, quiet: Duration) -> Option<Duration> {
+        let last = (*self.last_promise.lock().ok()?)?;
+        quiet.checked_sub(last.elapsed()).filter(|d| !d.is_zero())
     }
 
     /// Gives back a promised slot whose agent was not created after all.
