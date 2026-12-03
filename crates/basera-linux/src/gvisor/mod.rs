@@ -43,6 +43,9 @@ pub struct GvisorConfig {
     /// Host paths no sandbox may see, even under a granted directory: the daemon's own config
     /// and secrets. Each one inside a mount is covered by an empty one.
     pub hidden: Vec<PathBuf>,
+    /// Older runsc binaries kept beside `runsc`, so a checkpoint one of them wrote restores with
+    /// it instead of losing its memory after an upgrade. New sandboxes always use `runsc`.
+    pub runsc_previous: Vec<PathBuf>,
 }
 
 struct Kernel {
@@ -59,6 +62,9 @@ struct Worker {
     /// False when restored from a checkpoint whose pid 1 predates ports.
     ports: std::sync::atomic::AtomicBool,
     kernels: tokio::sync::Mutex<HashMap<String, Kernel>>,
+    /// The runsc that started it: every later command, and its checkpoint, use the same one.
+    runsc: PathBuf,
+    stamp: Option<stamp::Stamp>,
 }
 
 /// Interpreters of a checkpointed agent: their processes live on in the checkpoint, so their
@@ -84,6 +90,8 @@ pub struct GvisorRuntime {
     unavailable: Option<String>,
     /// This host's runsc and spec, which a checkpoint is stamped with and restored against.
     stamp: Option<stamp::Stamp>,
+    /// `cfg.runsc_previous` that answered `--version`, with what each would stamp.
+    previous: Vec<(PathBuf, stamp::Stamp)>,
     /// Per-sandbox cgroups under the daemon's; `None` runs runsc with `--ignore-cgroups`.
     cgroups: Option<Arc<Cgroups>>,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
@@ -247,11 +255,23 @@ impl GvisorRuntime {
             None => stamp::Stamp::probe(&cfg.runsc, spec::OCI_VERSION),
             Some(_) => None,
         };
+        let previous = cfg
+            .runsc_previous
+            .iter()
+            .filter_map(|p| match stamp::Stamp::probe(p, spec::OCI_VERSION) {
+                Some(s) => Some((p.clone(), s)),
+                None => {
+                    tracing::warn!(runsc = %p.display(), "a runsc kept for older checkpoints doesn't answer --version; ignored");
+                    None
+                }
+            })
+            .collect();
         let rt = Self {
             cfg,
             hidden,
             unavailable,
             stamp,
+            previous,
             cgroups,
             workers: Mutex::default(),
             parked: Mutex::default(),
@@ -266,8 +286,8 @@ impl GvisorRuntime {
         self.cfg.state_dir.join("runsc")
     }
 
-    fn runsc(&self) -> tokio::process::Command {
-        let mut c = tokio::process::Command::new(&self.cfg.runsc);
+    fn runsc_with(&self, bin: &Path) -> tokio::process::Command {
+        let mut c = tokio::process::Command::new(bin);
         c.arg(format!("--root={}", self.root().display()));
         // With per-sandbox cgroups runsc joins the leaf it's given; without, it behaves as it
         // always has unless told to ignore cgroups.
@@ -283,17 +303,21 @@ impl GvisorRuntime {
 
     /// Sandboxes left by a previous daemon have lost their control connection; remove them.
     /// Agents that were running are marked suspended by the manager on start.
+    /// Each runsc reaps what it can read: one kept for older checkpoints may have been running
+    /// sandboxes the current one doesn't understand.
     fn reap_stale(&self) {
-        let out = std::process::Command::new(&self.cfg.runsc)
-            .arg(format!("--root={}", self.root().display()))
-            .args(["list", "-quiet"])
-            .output();
-        if let Ok(o) = out {
+        let bins = std::iter::once(&self.cfg.runsc).chain(self.previous.iter().map(|(p, _)| p));
+        for bin in bins {
+            let out = std::process::Command::new(bin)
+                .arg(format!("--root={}", self.root().display()))
+                .args(["list", "-quiet"])
+                .output();
+            let Ok(o) = out else { continue };
             for cid in String::from_utf8_lossy(&o.stdout)
                 .lines()
                 .filter(|l| l.starts_with("basera-"))
             {
-                let _ = std::process::Command::new(&self.cfg.runsc)
+                let _ = std::process::Command::new(bin)
                     .arg(format!("--root={}", self.root().display()))
                     .args(["delete", "-force", cid])
                     .output();
@@ -301,8 +325,13 @@ impl GvisorRuntime {
         }
     }
 
-    async fn run_runsc(&self, args: &[&str], what: &str) -> Result<(), PlatformError> {
-        let mut c = self.runsc();
+    async fn run_runsc_on(
+        &self,
+        bin: &Path,
+        args: &[&str],
+        what: &str,
+    ) -> Result<(), PlatformError> {
+        let mut c = self.runsc_with(bin);
         c.args(args);
         let o = c.output().await.map_err(driver)?;
         if !o.status.success() {
@@ -423,6 +452,8 @@ impl GvisorRuntime {
         workspace: &Path,
         spec: &SandboxSpec,
         image: Option<&Path>,
+        bin: &Path,
+        stamp: Option<stamp::Stamp>,
     ) -> Result<(Arc<Worker>, u64), PlatformError> {
         if let Some(why) = &self.unavailable {
             return Err(driver(format!(
@@ -470,7 +501,7 @@ impl GvisorRuntime {
         // capturing it would wait forever: send it to a file and wait only for runsc's exit.
         let out = std::fs::File::create(dir.join("runsc.out")).map_err(driver)?;
         let err = out.try_clone().map_err(driver)?;
-        let mut c = self.runsc();
+        let mut c = self.runsc_with(bin);
         c.args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(out)
@@ -493,7 +524,9 @@ impl GvisorRuntime {
         let control = match FramedControl::accept(&listener, CONNECT_WAIT, next_id).await {
             Ok(c) => c,
             Err(e) => {
-                let _ = self.run_runsc(&["delete", "-force", &cid], "delete").await;
+                let _ = self
+                    .run_runsc_on(bin, &["delete", "-force", &cid], "delete")
+                    .await;
                 let tail = std::fs::read_to_string(&log).unwrap_or_default();
                 let tail: String = tail.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
                 return Err(driver(format!(
@@ -507,6 +540,8 @@ impl GvisorRuntime {
             ingress,
             ports: std::sync::atomic::AtomicBool::new(true),
             kernels: tokio::sync::Mutex::new(HashMap::new()),
+            runsc: bin.to_path_buf(),
+            stamp,
         });
         Ok((w, next_id))
     }
@@ -545,7 +580,16 @@ impl Isolator for GvisorRuntime {
         workspace: &Path,
         spec: &SandboxSpec,
     ) -> Result<WorkerId, PlatformError> {
-        let (w, _) = self.launch(agent, workspace, spec, None).await?;
+        let (w, _) = self
+            .launch(
+                agent,
+                workspace,
+                spec,
+                None,
+                &self.cfg.runsc,
+                self.stamp.clone(),
+            )
+            .await?;
         self.register(&agent.uid, w)
     }
 
@@ -814,7 +858,7 @@ impl Isolator for GvisorRuntime {
             .remove(&worker.0);
         if let Some(w) = &w {
             let _ = self
-                .run_runsc(&["delete", "-force", &w.cid], "delete")
+                .run_runsc_on(&w.runsc, &["delete", "-force", &w.cid], "delete")
                 .await;
         }
         // Also for an agent with no live sandbox (suspended, then deleted): its bundle and the
@@ -846,7 +890,7 @@ impl Isolator for GvisorRuntime {
         }
         // Without its own cgroup, ask runsc: CPU and memory as the sandbox's kernel counts them.
         let w = self.worker(worker)?;
-        let mut c = self.runsc();
+        let mut c = self.runsc_with(&w.runsc);
         c.args(["events", "--stats", &w.cid]);
         let o = c.output().await.map_err(driver)?;
         Ok(o.status
@@ -869,7 +913,8 @@ impl Isolator for GvisorRuntime {
 
     async fn freeze(&self, worker: &WorkerId) -> Result<(), PlatformError> {
         let w = self.worker(worker)?;
-        self.run_runsc(&["pause", &w.cid], "pause").await
+        self.run_runsc_on(&w.runsc, &["pause", &w.cid], "pause")
+            .await
     }
 
     async fn resize(
@@ -890,7 +935,8 @@ impl Isolator for GvisorRuntime {
 
     async fn thaw(&self, worker: &WorkerId) -> Result<(), PlatformError> {
         let w = self.worker(worker)?;
-        self.run_runsc(&["resume", &w.cid], "resume").await
+        self.run_runsc_on(&w.runsc, &["resume", &w.cid], "resume")
+            .await
     }
 
     async fn checkpoint(&self, worker: &WorkerId, dir: &Path) -> Result<(), PlatformError> {
@@ -898,9 +944,11 @@ impl Isolator for GvisorRuntime {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).map_err(driver)?;
         // A frozen sandbox must run again to be checkpointed.
-        let _ = self.run_runsc(&["resume", &w.cid], "resume").await;
+        let _ = self
+            .run_runsc_on(&w.runsc, &["resume", &w.cid], "resume")
+            .await;
         let img = format!("--image-path={}", dir.display());
-        self.run_runsc(&["checkpoint", &img, &w.cid], "checkpoint")
+        self.run_runsc_on(&w.runsc, &["checkpoint", &img, &w.cid], "checkpoint")
             .await?;
         let kernels = w
             .kernels
@@ -917,7 +965,7 @@ impl Isolator for GvisorRuntime {
         if let Ok(json) = serde_json::to_vec(&parked) {
             std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
         }
-        if let Some(s) = &self.stamp
+        if let Some(s) = &w.stamp
             && let Err(e) = s.write(dir)
         {
             tracing::warn!(error = %e, "could not stamp the checkpoint; a restore will try it as is");
@@ -926,7 +974,7 @@ impl Isolator for GvisorRuntime {
             p.insert(worker.0.clone(), parked);
         }
         let _ = self
-            .run_runsc(&["delete", "-force", &w.cid], "delete")
+            .run_runsc_on(&w.runsc, &["delete", "-force", &w.cid], "delete")
             .await;
         if let Ok(mut t) = self.workers.lock() {
             t.remove(&worker.0);
@@ -941,13 +989,17 @@ impl Isolator for GvisorRuntime {
         spec: &SandboxSpec,
         dir: &Path,
     ) -> Result<WorkerId, PlatformError> {
-        // A checkpoint restores only under the runsc and spec that wrote it: say why when it
-        // can't, rather than let runsc fail with less to go on.
-        if let (Some(written), Some(now)) = (stamp::Stamp::read(dir), &self.stamp)
-            && let Some(why) = written.refuse(now)
-        {
-            return Err(driver(why));
-        }
+        // A checkpoint restores only under the runsc and spec that wrote it: that one, kept beside
+        // the current one after an upgrade, or none, with the reason, rather than let runsc fail
+        // with less to go on.
+        let written = stamp::Stamp::read(dir);
+        let (bin, with) = stamp::choose(
+            written.as_ref(),
+            (&self.cfg.runsc, self.stamp.as_ref()),
+            &self.previous,
+        )
+        .map_err(driver)?;
+        let (bin, with) = (bin.to_path_buf(), with.cloned());
         // After a daemon restart only the checkpoint knows its interpreters.
         if let Ok(mut p) = self.parked.lock()
             && !p.contains_key(&agent.uid)
@@ -957,7 +1009,9 @@ impl Isolator for GvisorRuntime {
         {
             p.insert(agent.uid.clone(), saved);
         }
-        let (w, _) = self.launch(agent, workspace, spec, Some(dir)).await?;
+        let (w, _) = self
+            .launch(agent, workspace, spec, Some(dir), &bin, with)
+            .await?;
         // Interpreters live on inside the restored sandbox; route their replies again.
         let parked = self
             .parked
