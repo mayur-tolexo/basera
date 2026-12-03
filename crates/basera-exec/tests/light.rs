@@ -163,6 +163,44 @@ async fn commands_start_with_no_signal_ignored() {
     a.stop().await;
 }
 
+/// HUP and QUIT reach a program as themselves, so it can reload or dump instead of dying.
+#[tokio::test]
+async fn hup_and_quit_reach_the_program_as_themselves() {
+    use basera_platform::{ExecIo, Signal};
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "signals", None, None, None).await;
+    for (sig, name) in [(Signal::Hup, "hup"), (Signal::Quit, "quit")] {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let spec = ExecSpec {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                "trap 'echo got-hup; exit 0' HUP; trap 'echo got-quit; exit 0' QUIT; while :; do sleep 0.05; done".into(),
+            ],
+            env: vec![],
+            cwd: None,
+            stdin: None,
+        };
+        let run = rt.exec(
+            &a.id,
+            &spec,
+            ExecLimits::default(),
+            ExecIo {
+                sink: None,
+                signals: Some(rx),
+            },
+        );
+        let send = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            tx.send(sig).await.unwrap();
+        };
+        let (out, ()) = tokio::join!(run, send);
+        let out = out.expect("exec");
+        assert_eq!(out.stdout, format!("got-{name}\n"), "{out:?}");
+    }
+    a.stop().await;
+}
+
 #[tokio::test]
 async fn stdin_reaches_the_program_whole_and_unread_input_does_not_hang() {
     let Some(rt) = runtime() else { return };

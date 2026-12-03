@@ -112,6 +112,21 @@ pub enum Signal {
     Term,
     Int,
     Kill,
+    Hup,
+    Quit,
+}
+
+impl Signal {
+    /// The Linux signal number.
+    pub fn number(self) -> i32 {
+        match self {
+            Signal::Hup => 1,
+            Signal::Int => 2,
+            Signal::Quit => 3,
+            Signal::Kill => 9,
+            Signal::Term => 15,
+        }
+    }
 }
 
 /// A terminal's window size.

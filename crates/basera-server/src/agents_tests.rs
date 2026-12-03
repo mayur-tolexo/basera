@@ -37,6 +37,8 @@ struct Fake {
     resized: Mutex<Vec<ResourceLimits>>,
     /// Set when a `serve` program is signalled.
     killed: std::sync::atomic::AtomicBool,
+    /// Every signal a `serve` program got.
+    signalled: Mutex<Vec<Signal>>,
     /// What listens inside: port → a host address standing in for it.
     ports: Mutex<HashMap<u16, std::net::SocketAddr>>,
     /// Trace events the next sandbox reports.
@@ -168,7 +170,10 @@ impl Isolator for Fake {
                     let _ = s.send(Chunk::Stdout(b"listening\n".to_vec())).await;
                 }
                 tokio::select! {
-                    _ = async { match signals.as_mut() { Some(r) => { r.recv().await; } None => std::future::pending().await } } => {
+                    sig = async { match signals.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {
+                        if let Some(sig) = sig {
+                            self.signalled.lock().unwrap().push(sig);
+                        }
                         self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
                         Ok(ExecOutput { exit_code: 143, ..Default::default() })
                     }
@@ -2692,6 +2697,35 @@ async fn a_detached_exec_outlives_its_client() {
     .await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(!e.fake.killed.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn process_kill_sends_the_signal_asked_for() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    for (n, want) in [
+        (1, Signal::Hup),
+        (2, Signal::Int),
+        (3, Signal::Quit),
+        (9, Signal::Kill),
+        (15, Signal::Term),
+    ] {
+        let (_, started) = tool(&e, "a", "process_start", json!({"program": "serve"})).await;
+        let id = started["process_id"].as_str().unwrap().to_owned();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (code, out) = tool(
+            &e,
+            "a",
+            "process_kill",
+            json!({"process_id": id, "signal": n}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK, "{out}");
+        until("the signal arrived", || {
+            e.fake.signalled.lock().unwrap().last() == Some(&want)
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

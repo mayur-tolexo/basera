@@ -662,9 +662,11 @@ async fn dispatch(
                 .get(&i.process_id)
                 .ok_or_else(|| ApiErr::not_found(format!("no process {}", i.process_id)))?;
             let sig = match i.signal.unwrap_or(0) {
-                0 | 1 | 15 => Signal::Term,
+                0 | 15 => Signal::Term,
+                1 => Signal::Hup,
                 2 => Signal::Int,
-                3 | 9 => Signal::Kill,
+                3 => Signal::Quit,
+                9 => Signal::Kill,
                 other => {
                     return Err(ApiErr::invalid(
                         format!("unsupported signal {other}; use 1, 2, 3, 9 or 15"),

@@ -189,7 +189,7 @@ pub fn catalog() -> Vec<Tool> {
             title: "Signal a process",
             description: "Send a signal to a background process and everything it started; defaults to SIGTERM. Use 9 for SIGKILL.",
             input_schema: obj(
-                json!({"process_id": {"type": "string"}, "signal": {"type": "integer", "enum": [0, 1, 2, 3, 9, 15], "description": "Signal number; 0 or omitted means SIGTERM."}}),
+                json!({"process_id": {"type": "string"}, "signal": {"type": "integer", "enum": [0, 1, 2, 3, 9, 15], "description": "Signal number, sent as itself: 1 HUP, 2 INT, 3 QUIT, 9 KILL, 15 TERM; 0 or omitted means TERM."}}),
                 &["process_id"],
             ),
             needs: Needs::Processes,
