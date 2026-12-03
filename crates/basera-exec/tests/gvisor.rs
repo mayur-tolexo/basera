@@ -267,6 +267,55 @@ async fn checkpoint_and_restore_keep_memory() {
     rt.stop(&w2).await.unwrap();
 }
 
+/// A checkpoint restores only under the runsc that wrote it: another one is refused with the
+/// reason, and the runtime leaves the checkpoint in place (what to do next is the caller's).
+#[tokio::test]
+async fn a_checkpoint_from_another_runsc_is_refused_with_the_reason() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("stamped");
+    let sp = spec(None);
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    let d = Duration::from_secs(20);
+    rt.interpreter_run(&w, "default", "secret = 'kept'", d)
+        .await
+        .unwrap();
+    let img = state.path().join("img");
+    rt.checkpoint(&w, &img).await.unwrap();
+
+    let stamp_file = img.join("runtime.json");
+    let stamp = std::fs::read_to_string(&stamp_file).expect("a checkpoint is stamped");
+    assert!(stamp.contains("runsc version"), "{stamp}");
+    std::fs::write(
+        &stamp_file,
+        stamp.replace("runsc version", "runsc version older-"),
+    )
+    .unwrap();
+    let err = rt
+        .restore(&a, ws.path(), &sp, &img)
+        .await
+        .expect_err("another runsc's checkpoint");
+    assert!(
+        err.to_string().contains("written by runsc version older-"),
+        "{err}"
+    );
+
+    std::fs::write(&stamp_file, stamp).unwrap();
+    let w2 = rt.restore(&a, ws.path(), &sp, &img).await.unwrap();
+    let out = rt
+        .interpreter_run(&w2, "default", "print(secret)", d)
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout, "kept\n",
+        "the refusal didn't touch the checkpoint"
+    );
+    rt.stop(&w2).await.unwrap();
+}
+
 #[tokio::test]
 async fn resource_limits_hold_for_the_whole_sandbox() {
     if std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_none() {

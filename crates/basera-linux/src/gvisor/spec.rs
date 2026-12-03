@@ -7,6 +7,10 @@ use basera_policy::{Access, Layer, wire};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// The OCI version the sandbox spec declares. A checkpoint is stamped with it, so changing it
+/// makes older checkpoints refuse to restore (see `stamp`).
+pub const OCI_VERSION: &str = "1.0.2";
+
 /// A container root's default capabilities (as Docker grants them), inside the sandbox only.
 const ROOT_CAPS: &[&str] = &[
     "CAP_CHOWN",
@@ -133,7 +137,7 @@ pub fn config(
         &["CAP_SETUID", "CAP_SETGID"]
     };
     json!({
-        "ociVersion": "1.0.2",
+        "ociVersion": OCI_VERSION,
         "process": {
             "terminal": false,
             "user": {"uid": 0, "gid": 0},

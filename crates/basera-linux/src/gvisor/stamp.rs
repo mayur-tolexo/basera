@@ -1,0 +1,127 @@
+//! What a memory checkpoint was written under. runsc restores one only under a compatible runsc
+//! and container spec, and says no more than a restore error when they differ, so the checkpoint
+//! carries both and a restore that can't work is refused with the reason, before runsc is asked.
+
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// The file in a checkpoint directory that holds the stamp. Checkpoints from before it existed
+/// have none, and are restored as they always were.
+pub const STAMP_FILE: &str = "runtime.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    /// The first line of `runsc --version`, e.g. `runsc version release-20261123.2`.
+    pub runsc: String,
+    /// The OCI version the sandbox spec declares.
+    pub oci: String,
+}
+
+impl Stamp {
+    /// What this host's runsc and spec are; `None` when runsc can't say.
+    pub fn probe(runsc: &Path, oci: &str) -> Option<Stamp> {
+        let out = std::process::Command::new(runsc)
+            .arg("--version")
+            .output()
+            .ok()?;
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()?
+            .trim()
+            .to_owned();
+        (out.status.success() && !first.is_empty()).then(|| Stamp {
+            runsc: first,
+            oci: oci.to_owned(),
+        })
+    }
+
+    pub fn write(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::write(dir.join(STAMP_FILE), serde_json::to_vec(self)?)
+    }
+
+    /// The stamp a checkpoint was written under, if it has a readable one.
+    pub fn read(dir: &Path) -> Option<Stamp> {
+        serde_json::from_slice(&std::fs::read(dir.join(STAMP_FILE)).ok()?).ok()
+    }
+
+    /// Why a checkpoint written under `self` can't be restored under `now`, if it can't.
+    pub fn refuse(&self, now: &Stamp) -> Option<String> {
+        if self.runsc != now.runsc {
+            return Some(format!(
+                "the checkpoint was written by {}, and this host runs {}",
+                self.runsc, now.runsc
+            ));
+        }
+        if self.oci != now.oci {
+            return Some(format!(
+                "the checkpoint was written for OCI spec {}, and this host writes {}",
+                self.oci, now.oci
+            ));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn stamp(runsc: &str, oci: &str) -> Stamp {
+        Stamp {
+            runsc: runsc.into(),
+            oci: oci.into(),
+        }
+    }
+
+    #[test]
+    fn a_stamp_survives_the_checkpoint_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = stamp("runsc version release-20261123.2", "1.0.2");
+        s.write(dir.path()).unwrap();
+        assert_eq!(Stamp::read(dir.path()), Some(s));
+    }
+
+    #[test]
+    fn a_checkpoint_without_a_readable_stamp_is_restored_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Stamp::read(dir.path()), None, "written before stamps");
+        std::fs::write(dir.path().join(STAMP_FILE), b"not json").unwrap();
+        assert_eq!(Stamp::read(dir.path()), None);
+    }
+
+    #[test]
+    fn a_different_runsc_or_spec_refuses_with_the_reason() {
+        let was = stamp("runsc version release-20261109", "1.0.2");
+        let why = was
+            .refuse(&stamp("runsc version release-20261123.2", "1.0.2"))
+            .unwrap();
+        assert!(
+            why.contains("release-20261109") && why.contains("release-20261123.2"),
+            "{why}"
+        );
+        let why = was
+            .refuse(&stamp("runsc version release-20261109", "1.3.0"))
+            .unwrap();
+        assert!(why.contains("1.0.2") && why.contains("1.3.0"), "{why}");
+        assert_eq!(was.refuse(&was.clone()), None, "the same host restores");
+    }
+
+    #[test]
+    fn the_probe_reads_the_first_line_of_runsc_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("runsc");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'runsc version release-1'\necho 'spec: 1.2.1'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            Stamp::probe(&fake, "1.0.2"),
+            Some(stamp("runsc version release-1", "1.0.2"))
+        );
+        assert_eq!(Stamp::probe(&dir.path().join("missing"), "1.0.2"), None);
+    }
+}
