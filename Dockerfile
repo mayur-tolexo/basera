@@ -24,16 +24,26 @@ FROM ${BIN_STAGE} AS bins
 
 # gVisor's runsc, checksum-verified, only for the gvisor variant (--build-arg GVISOR=true).
 # Pinned: a checkpoint restores only under a compatible runsc, so a new one is a release note,
-# not a side effect of rebuilding. Bump with scripts/install.sh and scripts/linux-test.sh.
+# not a side effect of rebuilding. Bump with scripts/install.sh and scripts/linux-test.sh, and
+# set GVISOR_PREVIOUS to the release it replaces for one release: that runsc is kept under
+# /usr/local/lib/basera/runsc/<release>/ and restores the checkpoints it wrote.
 FROM debian:trixie-slim AS gvisor
 ARG GVISOR=false
 ARG GVISOR_RELEASE=20261123.2
-RUN mkdir -p /out && if [ "$GVISOR" = true ]; then \
+ARG GVISOR_PREVIOUS=
+RUN mkdir -p /out /previous && if [ "$GVISOR" = true ]; then \
       apt-get update && apt-get install -y --no-install-recommends ca-certificates curl zstd && \
-      url=https://storage.googleapis.com/gvisor/releases/release/$GVISOR_RELEASE/$(uname -m) && \
-      curl -fsSL -o /tmp/gvisor.tar.zstd "$url/gvisor.tar.zstd" && \
-      curl -fsSL -o /tmp/gvisor.tar.zstd.sha512 "$url/gvisor.tar.zstd.sha512" && \
-      cd /tmp && sha512sum -c gvisor.tar.zstd.sha512 && tar --zstd -xf gvisor.tar.zstd -C /out; \
+      fetch() { \
+        url=https://storage.googleapis.com/gvisor/releases/release/$1/$(uname -m) && \
+        curl -fsSL -o /tmp/gvisor.tar.zstd "$url/gvisor.tar.zstd" && \
+        curl -fsSL -o /tmp/gvisor.tar.zstd.sha512 "$url/gvisor.tar.zstd.sha512" && \
+        (cd /tmp && sha512sum -c gvisor.tar.zstd.sha512) && mkdir -p "$2" && tar --zstd -xf /tmp/gvisor.tar.zstd -C "$2"; \
+      } && \
+      fetch "$GVISOR_RELEASE" /out && \
+      if [ -n "$GVISOR_PREVIOUS" ]; then \
+        fetch "$GVISOR_PREVIOUS" /tmp/previous && \
+        mkdir -p "/previous/$GVISOR_PREVIOUS" && cp /tmp/previous/runsc "/previous/$GVISOR_PREVIOUS/runsc"; \
+      fi; \
     fi
 
 FROM debian:trixie-slim
@@ -47,6 +57,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && useradd --create-home --uid 1000 basera
 COPY --from=bins /out/ /usr/local/bin/
 COPY --from=gvisor /out/ /usr/local/bin/
+COPY --from=gvisor /previous/ /usr/local/lib/basera/runsc/
 USER basera
 WORKDIR /home/basera
 # Must exist, owned by basera, before VOLUME, or a fresh volume is created owned by root.
