@@ -39,6 +39,8 @@ pub const CONTROLLER: &str = "controller";
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often warm pools are brought back to size.
 const WARM_EVERY: Duration = Duration::from_millis(500);
+/// Long enough for a burst's first commands to run before its slots are replaced.
+pub const WARM_QUIET: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct AgentsConfig {
@@ -74,6 +76,8 @@ pub struct AgentsConfig {
     pub presets: basera_policy::Presets,
     /// Warm slots booted at once while filling pools (RFC-0005); 0: the node's CPU count.
     pub warm_concurrency: usize,
+    /// How long claims must pause before a pool refills ([`WARM_QUIET`] in the daemon).
+    pub warm_quiet: Duration,
 }
 
 pub use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
@@ -2725,6 +2729,16 @@ impl AgentManager {
                 tokio::select! {
                     _ = tick.tick() => {}
                     _ = me.warm.wake.notified() => {}
+                }
+                // Boots started mid-burst take the CPU the new agents' first commands need:
+                // refill once claims pause, or after four quiet periods if they never do.
+                let hold = tokio::time::Instant::now() + me.cfg.warm_quiet * 4;
+                while let Some(left) = me.warm.calm_in(me.cfg.warm_quiet) {
+                    let now = tokio::time::Instant::now();
+                    if now >= hold {
+                        break;
+                    }
+                    tokio::time::sleep(left.min(hold - now)).await;
                 }
                 me.fill_warm().await;
             }

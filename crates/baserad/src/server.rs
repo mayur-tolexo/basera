@@ -88,6 +88,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             root_image: Some(config.agents.root_image.clone()).filter(|r| !r.is_empty()),
             presets: config.policy.presets()?,
             warm_concurrency: config.agents.warm_concurrency,
+            warm_quiet: basera_server::agents::WARM_QUIET,
         },
     );
     if let Some((every, cfg)) = janitor {
