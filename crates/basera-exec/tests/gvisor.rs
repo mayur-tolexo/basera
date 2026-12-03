@@ -88,6 +88,28 @@ async fn sh(rt: &GvisorRuntime, w: &WorkerId, script: &str) -> basera_platform::
         .unwrap()
 }
 
+/// A command sees signals as on a host: none ignored, so `yes | head -1` ends quietly.
+#[tokio::test]
+async fn commands_start_with_no_signal_ignored() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let w = rt
+        .create(&agent("gv-sigign"), ws.path(), &spec(None))
+        .await
+        .unwrap();
+    let out = sh(&rt, &w, "grep SigIgn /proc/self/status; yes | head -1").await;
+    assert!(
+        out.stdout.contains("SigIgn:\t0000000000000000"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stderr.contains("Broken pipe"), "{}", out.stderr);
+    rt.stop(&w).await.unwrap();
+}
+
 #[tokio::test]
 async fn runs_commands_behind_gvisor_with_policy_as_mounts() {
     let state = tempfile::tempdir().unwrap();
@@ -379,7 +401,8 @@ fn release(dir: &std::path::Path, name: &str) -> PathBuf {
     std::fs::write(
         &bin,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'runsc version release-{name}'; exit 0; fi\necho \"$*\" >> {}\nexec runsc \"$@\"\n",
+            // Answers --version only where the real runsc does, so the test skips without one.
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then runsc --version >/dev/null || exit 1; echo 'runsc version release-{name}'; exit 0; fi\necho \"$*\" >> {}\nexec runsc \"$@\"\n",
             calls.display()
         ),
     )

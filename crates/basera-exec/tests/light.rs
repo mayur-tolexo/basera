@@ -134,6 +134,21 @@ impl Agent {
     }
 }
 
+/// A command sees signals as on a host: none ignored, so `yes | head -1` ends quietly.
+#[tokio::test]
+async fn commands_start_with_no_signal_ignored() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "sigign", None, None, None).await;
+    let out = a.sh("grep SigIgn /proc/self/status; yes | head -1").await;
+    assert!(
+        out.stdout.contains("SigIgn:\t0000000000000000"),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stderr.contains("Broken pipe"), "{}", out.stderr);
+    a.stop().await;
+}
+
 #[tokio::test]
 async fn runs_programs_with_output_and_exit_code() {
     let Some(rt) = runtime() else { return };
