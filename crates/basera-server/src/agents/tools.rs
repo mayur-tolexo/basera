@@ -78,6 +78,8 @@ struct ExecIn {
     cwd: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    stdin: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +94,8 @@ struct ProcIn {
     cwd: Option<String>,
     #[serde(default)]
     max_lifetime_ms: Option<u64>,
+    #[serde(default)]
+    stdin: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,16 +132,30 @@ fn exec_spec(
     args: Option<Vec<String>>,
     env: Option<Vec<String>>,
     cwd: Option<String>,
+    stdin: Option<String>,
     class_env: &[String],
-) -> ExecSpec {
+) -> Result<ExecSpec, ApiErr> {
+    if let Some(s) = &stdin
+        && s.len() > basera_platform::MAX_STDIN
+    {
+        return Err(ApiErr::invalid(
+            format!(
+                "stdin is {} bytes; at most {} are taken",
+                s.len(),
+                basera_platform::MAX_STDIN
+            ),
+            vec![],
+        ));
+    }
     let mut all_env = class_env.to_vec();
     all_env.extend(env.unwrap_or_default());
-    ExecSpec {
+    Ok(ExecSpec {
         program,
         args: args.unwrap_or_default(),
         env: all_env,
         cwd: cwd.map(Into::into),
-    }
+        stdin,
+    })
 }
 
 /// Journals the call, runs it, journals the result.
@@ -261,7 +279,7 @@ async fn exec_stream_inner(
         &live,
         "tool_call",
         principal,
-        json!({"tool": "exec", "input": input}),
+        json!({"tool": "exec", "input": redact("exec", &input)}),
     )
     .await;
     let result = dispatch(mgr, &live, principal, "exec", input, Some(sink), signals).await;
@@ -273,14 +291,17 @@ async fn exec_stream_inner(
     result
 }
 
-/// File contents are not copied into the journal; their size is.
+/// File contents and a program's input are not copied into the journal; their size is.
 fn redact(tool: &str, input: &Value) -> Value {
     let mut v = input.clone();
-    if tool == "fs_write"
-        && let Some(c) = v.get("content").and_then(Value::as_str)
-    {
+    let field = match tool {
+        "fs_write" => "content",
+        "exec" | "process_start" => "stdin",
+        _ => return v,
+    };
+    if let Some(c) = v.get(field).and_then(Value::as_str) {
         let n = c.len();
-        v["content"] = json!(format!("<{n} bytes>"));
+        v[field] = json!(format!("<{n} bytes>"));
     }
     v
 }
@@ -383,7 +404,7 @@ async fn dispatch(
                     .unwrap_or(DEFAULT_TIMEOUT),
                 ..Default::default()
             };
-            let spec = exec_spec(i.program, i.args, i.env, i.cwd, &live.env());
+            let spec = exec_spec(i.program, i.args, i.env, i.cwd, i.stdin, &live.env())?;
             let out = live
                 .runtime
                 .exec(&live.worker, &spec, limits, ExecIo { sink, signals })
@@ -684,7 +705,7 @@ async fn start_process(
             .unwrap_or(MAX_LIFETIME),
         ..Default::default()
     };
-    let spec = exec_spec(i.program, i.args, i.env, i.cwd, &live.env());
+    let spec = exec_spec(i.program, i.args, i.env, i.cwd, i.stdin, &live.env())?;
     let (chunk_tx, mut chunk_rx) = mpsc::channel::<Chunk>(256);
     let logger = proc_.clone();
     tokio::spawn(async move {

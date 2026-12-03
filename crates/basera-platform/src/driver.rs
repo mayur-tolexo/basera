@@ -52,7 +52,14 @@ pub struct ExecSpec {
     pub env: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
+    /// Fed to the program's standard input, which is then closed; none reads as empty input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
 }
+
+/// The most `stdin` an `exec` or `process_start` takes: half the 1 MiB request body, so the
+/// call's JSON (escapes included) still fits. Larger input goes to a file with `files/raw`.
+pub const MAX_STDIN: usize = 512 << 10;
 
 /// Picks bash where the image has one, else sh, inside the sandbox: no need to know the image.
 const DEFAULT_SHELL: &str = r#"for b in /bin/bash /usr/bin/bash; do [ -x "$b" ] && exec "$b" "$@"; done; exec /bin/sh "$@""#;

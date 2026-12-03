@@ -34,6 +34,42 @@ struct Job {
     open: usize,
     exit: Option<(i32, std::time::Instant)>,
     stdin: Option<OwnedFd>,
+    /// A command's input pipe is written without blocking: what it hasn't taken yet waits
+    /// here, so a large input it reads slowly, or never, can't stall this loop. A terminal's
+    /// input is written directly.
+    buffered: bool,
+    pending: Vec<u8>,
+    /// Close the input once `pending` is written.
+    close_input: bool,
+}
+
+/// Writes what the pipe takes now; on an error (the command closed its input or exited) the
+/// rest is dropped with the pipe. A drained input asked to close is closed.
+fn flush_input(job: &mut Job) {
+    if let Some(fd) = &job.stdin {
+        while !job.pending.is_empty() {
+            // SAFETY: writes from our buffer to a pipe we own.
+            let n = unsafe {
+                libc::write(
+                    fd.as_raw_fd(),
+                    job.pending.as_ptr().cast(),
+                    job.pending.len(),
+                )
+            };
+            if n > 0 {
+                job.pending.drain(..n as usize);
+                continue;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::WouldBlock {
+                job.pending.clear();
+                job.stdin = None;
+            }
+            break;
+        }
+    }
+    if job.pending.is_empty() && job.close_input {
+        job.stdin = None;
+    }
 }
 
 fn pipe() -> Result<(OwnedFd, OwnedFd)> {
@@ -95,6 +131,17 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             events: libc::POLLIN,
             revents: 0,
         }));
+        let inputs_from = fds.len();
+        let waiting: HashMap<RawFd, u64> = jobs
+            .values()
+            .filter(|j| !j.pending.is_empty())
+            .filter_map(|j| Some((j.stdin.as_ref()?.as_raw_fd(), j.id)))
+            .collect();
+        fds.extend(waiting.keys().map(|fd| libc::pollfd {
+            fd: *fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        }));
         // Wake when the earliest exited job's output grace runs out.
         let timeout = jobs
             .values()
@@ -114,7 +161,14 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 *ctl = connect(&spec.control);
             }
         };
-        for p in &fds[2..] {
+        for p in &fds[inputs_from..] {
+            if p.revents != 0
+                && let Some(job) = waiting.get(&p.fd).and_then(|id| jobs.get_mut(id))
+            {
+                flush_input(job);
+            }
+        }
+        for p in &fds[2..inputs_from] {
             if p.revents == 0 {
                 continue;
             }
@@ -217,7 +271,12 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 stdin,
                 tty,
             ) {
-                Ok(Started { pid, outs, input }) => {
+                Ok(Started {
+                    pid,
+                    outs,
+                    input,
+                    buffered,
+                }) => {
                     let open = outs.len();
                     for (which, fd) in outs {
                         outputs.insert(fd.as_raw_fd(), (id, which, fd));
@@ -230,6 +289,9 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                             open,
                             exit: None,
                             stdin: input,
+                            buffered,
+                            pending: Vec::new(),
+                            close_input: false,
                         },
                     );
                     send(&mut ctl, &FromInit::Started { id, pid });
@@ -251,7 +313,12 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 }
             },
             ToInit::Input { id, data } => {
-                if let (Some(job), Ok(bytes)) = (jobs.get(&id), B64.decode(data))
+                if let (Some(job), Ok(bytes)) = (jobs.get_mut(&id), B64.decode(&data))
+                    && job.buffered
+                {
+                    job.pending.extend_from_slice(&bytes);
+                    flush_input(job);
+                } else if let (Some(job), Ok(bytes)) = (jobs.get(&id), B64.decode(data))
                     && let Some(fd) = &job.stdin
                 {
                     let mut f = std::mem::ManuallyDrop::new(unsafe {
@@ -262,7 +329,8 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             }
             ToInit::CloseInput { id } => {
                 if let Some(job) = jobs.get_mut(&id) {
-                    job.stdin = None;
+                    job.close_input = true;
+                    flush_input(job);
                 }
             }
             ToInit::Signal { id, signal } => {
@@ -293,6 +361,8 @@ struct Started {
     pid: i32,
     outs: Vec<(u8, OwnedFd)>,
     input: Option<OwnedFd>,
+    /// `input` is a non-blocking pipe (see `Job::buffered`).
+    buffered: bool,
 }
 
 fn start(
@@ -310,12 +380,21 @@ fn start(
             pid,
             outs: vec![(1, master)],
             input: Some(input),
+            buffered: false,
         });
     }
     let (pid, out, err, input) = spawn(seccomp, ids, argv, env, cwd, with_stdin)?;
+    if let Some(fd) = &input {
+        // SAFETY: sets a flag on a pipe end we own; the command's end keeps blocking reads.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
     Ok(Started {
         pid,
         outs: vec![(1, out), (2, err)],
+        buffered: input.is_some(),
         input,
     })
 }

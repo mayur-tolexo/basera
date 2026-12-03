@@ -424,13 +424,27 @@ impl Isolator for LightRuntime {
         argv.extend(spec.args.iter().cloned());
         let (out_r, out_w) = os_pipe()?;
         let (err_r, err_w) = os_pipe()?;
-        let stdin = dev_null()?;
+        let (stdin, feed) = match &spec.stdin {
+            Some(data) => {
+                let (r, w) = os_pipe()?;
+                (r, Some((w, data.clone().into_bytes())))
+            }
+            None => (dev_null()?, None),
+        };
         let (id, mut events) = w
             .control
             .spawn(argv, base_env(&spec.env), cwd, [&stdin, &out_w, &err_w])
             .await?;
         // pid 1 holds its own copies now; ours would keep the pipes from ever reaching EOF.
         drop((stdin, out_w, err_w));
+        if let Some((w, data)) = feed {
+            // Written beside the run, so a program that writes before it reads, or never reads,
+            // isn't held up; closing the pipe after is the end of its input.
+            let mut tx = pipe::Sender::from_owned_fd(w)?;
+            tokio::spawn(async move {
+                let _ = tx.write_all(&data).await;
+            });
+        }
         let ExecIo { sink, mut signals } = io;
         let (stop_tx, stop) = tokio::sync::watch::channel(false);
         let out_task = tokio::spawn(read_capped(
