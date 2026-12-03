@@ -126,11 +126,18 @@ fi
 started=0
 if [ "$gvisor" -eq 1 ]; then
   as_root true || die "--gvisor needs root or sudo"
-  url="https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)"
-  curl -fsSL -o "$work/runsc" "$url/runsc" || die "could not download runsc"
-  curl -fsSL -o "$work/runsc.sha512" "$url/runsc.sha512" || die "could not download runsc's checksum"
-  (cd "$work" && sha512sum -c runsc.sha512 >/dev/null) || die "runsc checksum mismatch"
-  as_root install -m 0755 "$work/runsc" /usr/local/bin/runsc
+  # The release the container image pins (Dockerfile GVISOR_RELEASE): checkpoints restore only
+  # under a compatible runsc.
+  url="https://storage.googleapis.com/gvisor/releases/release/${BASERA_GVISOR_RELEASE:-20261123.2}/$(uname -m)"
+  # gVisor ships runsc only inside its release tarball.
+  command -v zstd >/dev/null 2>&1 || die "--gvisor needs zstd to unpack gVisor (apt install zstd)"
+  curl -fsSL -o "$work/gvisor.tar.zstd" "$url/gvisor.tar.zstd" || die "could not download gVisor"
+  curl -fsSL -o "$work/gvisor.tar.zstd.sha512" "$url/gvisor.tar.zstd.sha512" || die "could not download gVisor's checksum"
+  (cd "$work" && sha512sum -c gvisor.tar.zstd.sha512 >/dev/null) || die "gVisor checksum mismatch"
+  mkdir -p "$work/gvisor" && zstd -dc "$work/gvisor.tar.zstd" | tar -xf - -C "$work/gvisor" || die "could not unpack gVisor"
+  runsc_bin=$(find "$work/gvisor" -type f -name runsc | head -n 1)
+  [ -n "$runsc_bin" ] || die "the gVisor release has no runsc"
+  as_root install -m 0755 "$runsc_bin" /usr/local/bin/runsc
   say "installed gVisor $(/usr/local/bin/runsc --version 2>/dev/null | head -1)"
   if [ "$service" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
     unit_src="$share/dist/systemd/basera-gvisor.service"
