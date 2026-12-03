@@ -674,6 +674,54 @@ async fn terminals_echo_resize_and_report_the_exit() {
 }
 
 #[tokio::test]
+async fn the_default_shell_is_bash_where_the_image_has_it() {
+    use basera_platform::{PtyInput, PtySize};
+    let Some(rt) = runtime() else { return };
+    if !std::path::Path::new("/bin/bash").exists()
+        && !std::path::Path::new("/usr/bin/bash").exists()
+    {
+        return eprintln!("SKIP: no bash on this host");
+    }
+    let a = Agent::start(&rt, "ptyshell", None, None, None).await;
+    let (program, args) = basera_platform::default_shell(&[]);
+    let spec = ExecSpec {
+        program,
+        args,
+        env: vec![],
+        cwd: None,
+    };
+    let mut h = rt
+        .pty(&a.id, &spec, PtySize { cols: 80, rows: 24 })
+        .await
+        .expect("terminal");
+    h.input
+        .send(PtyInput::Data(
+            b"echo shell-${BASH_VERSINFO[0]:-none}=; [ -t 0 ] && echo tty-$((40+2))\n".to_vec(),
+        ))
+        .await
+        .unwrap();
+    let got = pty_until(&mut h, "tty-42").await;
+    assert!(!got.contains("shell-none="), "bash, not sh: {got:?}");
+    assert!(
+        got.contains("shell-5=") || got.contains("shell-4="),
+        "{got:?}"
+    );
+    h.input
+        .send(PtyInput::Data(b"exit 3\n".to_vec()))
+        .await
+        .unwrap();
+    while h.output.recv().await.is_some() {}
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), h.exit)
+            .await
+            .unwrap()
+            .unwrap(),
+        3
+    );
+    a.stop().await;
+}
+
+#[tokio::test]
 async fn a_terminal_for_a_missing_program_is_refused_up_front() {
     use basera_platform::PtySize;
     let Some(rt) = runtime() else { return };
