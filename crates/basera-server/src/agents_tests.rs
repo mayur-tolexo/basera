@@ -45,6 +45,8 @@ struct Fake {
     specs: Mutex<Vec<(String, SandboxSpec)>>,
     /// How long each checkpoint takes.
     checkpoint_delay: Mutex<Duration>,
+    /// The spec of every terminal opened.
+    ptys: Mutex<Vec<ExecSpec>>,
     /// Refuse every restore, as a checkpoint from another runtime version would be.
     fail_restore: std::sync::atomic::AtomicBool,
     /// While set, warm slots stay booting.
@@ -209,6 +211,7 @@ impl Isolator for Fake {
         if spec.program == "nope" {
             return Err(PlatformError::NotFound("nope: not found".into()));
         }
+        self.ptys.lock().unwrap().push(spec.clone());
         let (out_tx, output) = tokio::sync::mpsc::channel(16);
         let (input, mut in_rx) = tokio::sync::mpsc::channel::<PtyInput>(16);
         let (exit_tx, exit) = tokio::sync::oneshot::channel();
@@ -3034,6 +3037,71 @@ async fn a_dropped_terminal_is_reattached_with_its_recent_output() {
     read_until(&mut ws, "\"exit\"").await;
     let (s, _) = call(&e, "GET", &format!("{A}/a/events"), None).await;
     assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_terminal_without_a_command_opens_the_default_shell() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?arg=-l"))
+        .await
+        .unwrap();
+    next_ws(&mut ws).await;
+    let spec = e.fake.ptys.lock().unwrap().last().cloned().unwrap();
+    let (program, args) = basera_platform::default_shell(&["-l".to_owned()]);
+    assert_eq!((spec.program, spec.args), (program, args));
+}
+
+#[tokio::test]
+async fn reattaching_takes_a_session_over_from_its_client() {
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (mut old, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach"))
+        .await
+        .unwrap();
+    let Message::Text(hello) = next_ws(&mut old).await else {
+        panic!()
+    };
+    let id = serde_json::from_str::<Value>(&hello).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A client whose network changed: its socket is still open as far as the server knows.
+    let (mut new, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?session={id}"))
+        .await
+        .unwrap();
+    let Message::Text(hello) = next_ws(&mut new).await else {
+        panic!("the new client gets the session")
+    };
+    assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["id"], id);
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match futures_util::StreamExt::next(&mut old).await {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the old client is let go");
+}
+
+#[tokio::test]
+async fn an_unknown_session_is_refused_before_the_upgrade() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let err =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?session=feedfacefeedface"))
+            .await
+            .unwrap_err();
+    let tokio_tungstenite::tungstenite::Error::Http(resp) = err else {
+        panic!("an HTTP answer, not an upgrade: {err}")
+    };
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

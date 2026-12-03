@@ -30,9 +30,13 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 /// Largest body one raw write takes; bigger files go up in pieces with `Content-Range`.
 const MAX_RAW_WRITE: u64 = 4 << 30;
 /// Output a detached terminal keeps for its next client.
-const RING: usize = 64 * 1024;
+const RING: usize = 256 * 1024;
 /// How long a terminal waits for its client to come back.
-const REATTACH: Duration = Duration::from_secs(60);
+const REATTACH: Duration = Duration::from_secs(5 * 60);
+/// How long a `persistent` terminal waits.
+const REATTACH_PERSISTENT: Duration = Duration::from_secs(30 * 60);
+/// How long a terminal that ended stays, so a client that missed its exit can read it.
+const AFTER_EXIT: Duration = Duration::from_secs(5 * 60);
 
 /// The agent a call acts on, and who is calling.
 #[derive(Clone)]
@@ -650,8 +654,10 @@ pub struct AttachQuery {
     env: Vec<String>,
     cols: Option<u16>,
     rows: Option<u16>,
-    /// Reattach to a session whose client went away.
+    /// Reattach to a session, taking it over from any client it still has.
     session: Option<String>,
+    /// Wait [`REATTACH_PERSISTENT`] for a client instead of [`REATTACH`].
+    persistent: bool,
 }
 
 fn url_decode(s: &str) -> Result<String, ApiErr> {
@@ -695,6 +701,13 @@ pub fn attach_query(raw: Option<&str>) -> Result<AttachQuery, ApiErr> {
             "cols" => q.cols = Some(num(&v)?),
             "rows" => q.rows = Some(num(&v)?),
             "session" => q.session = Some(v),
+            "persistent" => {
+                q.persistent = match v.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(ApiErr::bad_request("persistent must be true or false")),
+                }
+            }
             other => {
                 return Err(ApiErr::bad_request(format!(
                     "unknown terminal option {other:?}"
@@ -714,6 +727,10 @@ struct Session {
     attached: std::sync::atomic::AtomicBool,
     /// Bumped on every attach, so an old client's grace timer can tell it was replaced.
     attach_seq: std::sync::atomic::AtomicU64,
+    /// The attach that owns the session; a client that no longer does lets go.
+    owner: watch::Sender<u64>,
+    /// How long it waits for a client.
+    reattach: Duration,
 }
 
 type Sessions = Mutex<HashMap<String, Arc<Session>>>;
@@ -727,6 +744,10 @@ fn session_key(t: &Target, id: &str) -> String {
     format!("{}/{}/{id}", t.tenant, t.agent)
 }
 
+fn find_session(t: &Target, id: &str) -> Option<Arc<Session>> {
+    sessions().lock().ok()?.get(&session_key(t, id)).cloned()
+}
+
 fn session_id() -> Result<String, ApiErr> {
     let mut b = [0u8; 8];
     getrandom::fill(&mut b).map_err(|e| ApiErr::internal(e.to_string()))?;
@@ -737,7 +758,8 @@ fn session_id() -> Result<String, ApiErr> {
 /// text frames carry control: `{"type": "resize", "cols", "rows"}` and
 /// `{"type": "signal", "name": "INT"|"TERM"|"KILL"}` from the client, `{"type": "session", "id"}`
 /// first and `{"type": "exit", "code"}` last from the server. A client that drops can come back
-/// within a minute with `?session=` and gets the recent output replayed.
+/// with `?session=` within five minutes (thirty with `persistent=true`) and gets the recent output
+/// replayed; coming back takes the session over from a client it still has.
 pub async fn attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<Response, ApiErr> {
     let live = t.live().await?;
     if !live.runtime.capabilities().pty {
@@ -746,6 +768,12 @@ pub async fn attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<R
             "unsupported",
             "terminals are not available on this agent's runtime",
         ));
+    }
+    // Refused as an answer, not after the upgrade, so a client sees why.
+    if let Some(id) = &q.session
+        && find_session(&t, id).is_none()
+    {
+        return Err(ApiErr::not_found(format!("no session {id}")));
     }
     Ok(ws.on_upgrade(move |socket| async move {
         serve_attach(t, live, q, socket).await;
@@ -772,6 +800,9 @@ async fn serve_attach(t: Target, live: Arc<Live>, q: AttachQuery, mut ws: WebSoc
     session
         .attached
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Any earlier client lets go: its socket may be half open after a network change.
+    session.owner.send_replace(seq);
+    let mut owner = session.owner.subscribe();
     if !send_text(&mut ws, json!({"type": "session", "id": id})).await {
         detach(&t, &id, &session, seq);
         return;
@@ -813,6 +844,12 @@ async fn serve_attach(t: Target, live: Arc<Live>, q: AttachQuery, mut ws: WebSoc
                 let _ = send_text(&mut ws, json!({"type": "exit", "code": code})).await;
                 let _ = ws.send(Message::Close(None)).await;
                 return;
+            }
+            _ = owner.changed() => {
+                if *owner.borrow() != seq {
+                    let _ = ws.send(Message::Close(None)).await;
+                    return;
+                }
             }
             m = ws.recv() => match m {
                 Some(Ok(Message::Binary(b))) => {
@@ -856,15 +893,19 @@ async fn control(session: &Session, text: &str) {
     let _ = session.input.send(msg).await;
 }
 
-/// The client went away: keep the session for [`REATTACH`], then end it.
+/// The client went away: keep the session for its reattach window, then end it.
 fn detach(t: &Target, id: &str, session: &Arc<Session>, seq: u64) {
+    if session.attach_seq.load(std::sync::atomic::Ordering::SeqCst) != seq {
+        // Taken over: the session is the newer client's.
+        return;
+    }
     session
         .attached
         .store(false, std::sync::atomic::Ordering::SeqCst);
     let key = session_key(t, id);
     let s = session.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(REATTACH).await;
+        tokio::time::sleep(s.reattach).await;
         let replaced = s.attach_seq.load(std::sync::atomic::Ordering::SeqCst) != seq;
         if replaced || s.attached.load(std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -882,30 +923,23 @@ async fn attach_or_start(
     q: &AttachQuery,
 ) -> Result<(String, Arc<Session>), ApiErr> {
     if let Some(id) = &q.session {
-        let found = sessions()
-            .lock()
-            .ok()
-            .and_then(|s| s.get(&session_key(t, id)).cloned());
-        return match found {
-            Some(s) if !s.attached.load(std::sync::atomic::Ordering::SeqCst) => Ok((id.clone(), s)),
-            Some(_) => Err(ApiErr::new(
-                StatusCode::CONFLICT,
-                "session_attached",
-                format!("session {id} has a client"),
-            )),
-            None => Err(ApiErr::not_found(format!("no session {id}"))),
-        };
+        return find_session(t, id)
+            .map(|s| (id.clone(), s))
+            .ok_or_else(|| ApiErr::not_found(format!("no session {id}")));
     }
     let size = PtySize {
         cols: q.cols.unwrap_or(80).clamp(1, 1000),
         rows: q.rows.unwrap_or(24).clamp(1, 1000),
     };
-    let program = q.command.clone().unwrap_or_else(|| "/bin/sh".into());
+    let (program, args) = match &q.command {
+        Some(c) => (c.clone(), q.arg.clone()),
+        None => basera_platform::default_shell(&q.arg),
+    };
     let mut env = live.env();
     env.extend(q.env.iter().cloned());
     let spec = ExecSpec {
-        program: program.clone(),
-        args: q.arg.clone(),
+        program,
+        args,
         env,
         cwd: q.cwd.clone().map(Into::into),
     };
@@ -915,7 +949,8 @@ async fn attach_or_start(
         .await
         .map_err(tools::platform_err)?;
     let id = session_id()?;
-    t.journal(live, "pty_open", json!({"session": id, "program": program, "args": q.arg, "cols": size.cols, "rows": size.rows})).await;
+    let shown = q.command.as_deref().unwrap_or("(default shell)");
+    t.journal(live, "pty_open", json!({"session": id, "program": shown, "args": q.arg, "cols": size.cols, "rows": size.rows})).await;
     let (live_out, _) = broadcast::channel(256);
     let (exit_tx, exit) = watch::channel(None);
     let session = Arc::new(Session {
@@ -925,6 +960,12 @@ async fn attach_or_start(
         exit,
         attached: std::sync::atomic::AtomicBool::new(false),
         attach_seq: std::sync::atomic::AtomicU64::new(0),
+        owner: watch::channel(0).0,
+        reattach: if q.persistent {
+            REATTACH_PERSISTENT
+        } else {
+            REATTACH
+        },
     });
     let key = session_key(t, &id);
     if let Ok(mut all) = sessions().lock() {
@@ -952,8 +993,8 @@ async fn attach_or_start(
             json!({"session": id2, "exit_code": code}),
         )
         .await;
-        // Kept briefly so a client attaching now still sees how it ended.
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Kept so a client that missed the exit still sees how it ended.
+        tokio::time::sleep(AFTER_EXIT).await;
         if let Ok(mut all) = sessions().lock() {
             all.remove(&key);
         }
@@ -1035,6 +1076,9 @@ mod tests {
         assert!(attach_query(Some("bogus=1")).is_err());
         assert!(attach_query(Some("arg=%zz")).is_err());
         assert!(attach_query(Some("arg=%4")).is_err());
+        assert!(attach_query(Some("persistent=true")).unwrap().persistent);
+        assert!(!attach_query(Some("persistent=false")).unwrap().persistent);
+        assert!(attach_query(Some("persistent=yes")).is_err());
     }
 
     #[test]

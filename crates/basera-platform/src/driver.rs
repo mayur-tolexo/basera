@@ -54,6 +54,17 @@ pub struct ExecSpec {
     pub cwd: Option<PathBuf>,
 }
 
+/// Picks bash where the image has one, else sh, inside the sandbox: no need to know the image.
+const DEFAULT_SHELL: &str = r#"for b in /bin/bash /usr/bin/bash; do [ -x "$b" ] && exec "$b" "$@"; done; exec /bin/sh "$@""#;
+
+/// The program and arguments of a terminal that names no program: bash if the image has it at
+/// /bin or /usr/bin, else sh, given `args`.
+pub fn default_shell(args: &[String]) -> (String, Vec<String>) {
+    let mut a = vec!["-c".to_owned(), DEFAULT_SHELL.to_owned(), "sh".to_owned()];
+    a.extend(args.iter().cloned());
+    ("/bin/sh".to_owned(), a)
+}
+
 /// Mirrors the `exec` tool's output in the MCP catalogue, plus what Basera observed itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecOutput {

@@ -379,9 +379,10 @@ python3 examples/terminal/attach.py demo
 printf 'echo hi\nexit 3\n' | python3 examples/terminal/attach.py demo; echo $?
 ```
 
-If the connection drops, the program keeps running for a minute. A client that reconnects with
-the session id from the first frame (`?session=ID`) gets the last 64 KiB of output replayed and
-carries on. `basera shell` does not reconnect by itself.
+If the connection drops, the program keeps running for five minutes (thirty with
+`persistent=true`). A client that reconnects with the session id from the first frame
+(`?session=ID`) gets the last 256 KiB of output replayed and carries on, taking the session over
+if the old connection still looks open. `basera shell` does not reconnect by itself.
 
 An open terminal counts as activity, so the agent is not frozen while it is open, even when
 nobody types.
@@ -545,12 +546,13 @@ A WebSocket upgrade (`101 Switching Protocols`). Query parameters, all optional:
 
 | Parameter | Meaning |
 |---|---|
-| `command` | The program; `/bin/sh` when absent |
+| `command` | The program; when absent, `/bin/bash` or `/usr/bin/bash` if the image has one, else `/bin/sh` |
 | `arg` | An argument; repeat it for several (`arg=-c&arg=echo%20hi`) |
 | `env` | `KEY=VALUE` added to the environment; may repeat |
 | `cwd` | Working directory, relative to `/workspace` |
 | `cols`, `rows` | Initial size; default 80 × 24, each kept between 1 and 1000 |
-| `session` | Reattach to this session instead of starting a program |
+| `session` | Reattach to this session instead of starting a program; an unknown one answers 404 before the upgrade |
+| `persistent` | `true` keeps a session without a client for 30 minutes instead of 5 |
 
 The variable `TERM=xterm-256color` is set unless `env` sets another.
 
@@ -561,15 +563,17 @@ Frames:
 | server → client | text `{"type": "session", "id": ID}` | Always first: the id to reattach with |
 | server → client | binary | Terminal output |
 | server → client | text `{"type": "exit", "code": CODE}` | The program ended; the server then closes |
-| server → client | text `{"error": {"code", "message"}}` | It could not start (`not_found` for a missing program), or the session is gone or has another client (`session_attached`); the server then closes |
+| server → client | text `{"error": {"code", "message"}}` | It could not start (`not_found` for a missing program); the server then closes |
 | client → server | binary | Keystrokes, as bytes |
 | client → server | text `{"type": "resize", "cols": C, "rows": R}` | The window changed size |
 | client → server | text `{"type": "signal", "name": "INT"\|"TERM"\|"KILL"}` | Send a signal to the program's process group |
 | client → server | text `{"type": "input", "data": TEXT}` | Keystrokes as text, for clients that can't send binary frames |
 
-After the client disconnects, the session waits 60 seconds for a reattach, then hangs up the
-terminal. A reattach replays the last 64 KiB of output first. If the program ended while no
-client was attached, a reattach within 5 seconds gets the replay and then the `exit` frame.
+After the client disconnects, the session waits 5 minutes for a reattach (30 with
+`persistent=true`), then hangs up the terminal. A reattach replays the last 256 KiB of output
+first, and closes any client still attached: the session has one client, the latest. If the
+program ended while no client was attached, a reattach within 5 minutes gets the replay and then
+the `exit` frame.
 
 #### `POST processes/logs`
 
@@ -601,8 +605,8 @@ process does.
 |---|---|
 | Default exec timeout | 300000 ms |
 | Output kept per background process | 4 MiB |
-| Terminal output replayed on reattach | 64 KiB |
-| Terminal reattach window | 60 s |
+| Terminal output replayed on reattach | 256 KiB |
+| Terminal reattach window | 5 min, 30 min with `persistent=true` |
 | One `files/raw` request body | 4 GiB |
 
 ### Protocol adapters

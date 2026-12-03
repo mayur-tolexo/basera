@@ -728,8 +728,10 @@ bring their own SDKs, each with its own REST surface, terminal protocol and uplo
   terminal of a new session and reports an exec failure before replying, so a missing program
   never opens a session. On gVisor pid 1 opens the pty in the sandbox's devpts and frames it like
   any output. Light mounts no devpts, so `ttyname(3)` finds no path for the terminal while
-  `isatty` and job control work. Sessions survive a dropped client for a minute and replay their
-  last 64 KiB; an open terminal is activity, so the agent isn't parked under it.
+  `isatty` and job control work. Sessions survive a dropped client for five minutes (thirty when
+  `persistent`) and replay their last 256 KiB; a reattach takes the session over from a client
+  whose connection still looks open; an open terminal is activity, so the agent isn't parked
+  under it. With no program named, a terminal runs bash where the image has it, else sh.
 - **Not built:** stdin for streamed exec, a change watch (an adapter can poll `fs_list`), and
   a version report beside `RuntimeClass` capabilities, which already say what a runtime can do.
 
