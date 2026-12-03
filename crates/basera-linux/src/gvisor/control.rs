@@ -180,6 +180,11 @@ impl FramedControl {
         self.send(&ToInit::Input { id, data }).await
     }
 
+    /// Ends a command's input once what was sent is written: it reads end of file.
+    pub async fn close_input(&self, id: u64) -> io::Result<()> {
+        self.send(&ToInit::CloseInput { id }).await
+    }
+
     /// Asks the zygote to connect to `port` inside the sandbox and dial the ports socket back.
     pub async fn connect(&self, id: u64, port: u16) -> io::Result<()> {
         self.send(&ToInit::Connect { id, port }).await

@@ -26,6 +26,8 @@ use std::time::Duration;
 
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 const CONNECT_WAIT: Duration = Duration::from_secs(15);
+/// Input bytes per control frame: base64 makes it 128 KiB, well inside a frame.
+const INPUT_FRAME: usize = 96 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct GvisorConfig {
@@ -627,9 +629,16 @@ impl Isolator for GvisorRuntime {
         argv.extend(spec.args.iter().cloned());
         let (id, mut events) = w
             .control
-            .spawn(argv, base_env(&spec.env), cwd, false)
+            .spawn(argv, base_env(&spec.env), cwd, spec.stdin.is_some())
             .await
             .map_err(driver)?;
+        if let Some(data) = &spec.stdin {
+            // pid 1 buffers what the pipe can't take yet, so this never waits on the program.
+            for part in data.as_bytes().chunks(INPUT_FRAME) {
+                w.control.input(id, part).await.map_err(driver)?;
+            }
+            w.control.close_input(id).await.map_err(driver)?;
+        }
         let ExecIo { sink, mut signals } = io;
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut truncated = false;

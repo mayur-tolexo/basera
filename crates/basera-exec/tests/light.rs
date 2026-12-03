@@ -122,9 +122,23 @@ impl Agent {
             args: args.iter().map(|s| s.to_string()).collect(),
             env: vec![],
             cwd: None,
+            stdin: None,
         };
         self.rt
             .exec(&self.id, &spec, limits, Default::default())
+            .await
+            .expect("exec")
+    }
+
+    async fn sh_with_stdin(&self, script: &str, stdin: String) -> ExecOutput {
+        let spec = ExecSpec {
+            program: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            stdin: Some(stdin),
+            ..Default::default()
+        };
+        self.rt
+            .exec(&self.id, &spec, ExecLimits::default(), Default::default())
             .await
             .expect("exec")
     }
@@ -146,6 +160,35 @@ async fn commands_start_with_no_signal_ignored() {
         out.stdout
     );
     assert!(!out.stderr.contains("Broken pipe"), "{}", out.stderr);
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn stdin_reaches_the_program_whole_and_unread_input_does_not_hang() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "stdin", None, None, None).await;
+    assert_eq!(
+        a.sh_with_stdin("cat", "hello\n".into()).await.stdout,
+        "hello\n"
+    );
+    let big = "x".repeat(basera_platform::MAX_STDIN);
+    assert_eq!(
+        a.sh_with_stdin("wc -c", big.clone()).await.stdout.trim(),
+        basera_platform::MAX_STDIN.to_string(),
+        "more than a pipe holds arrives whole"
+    );
+    let t = std::time::Instant::now();
+    let out = a.sh_with_stdin("echo done", big).await;
+    assert_eq!((out.stdout.as_str(), out.exit_code), ("done\n", 0));
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(10),
+        "unread input doesn't hold the call"
+    );
+    assert_eq!(
+        a.sh("cat").await.stdout,
+        "",
+        "without stdin a program reads end of input"
+    );
     a.stop().await;
 }
 
@@ -624,6 +667,7 @@ async fn terminals_echo_resize_and_report_the_exit() {
         args: vec![],
         env: vec![],
         cwd: None,
+        stdin: None,
     };
     let mut h = rt
         .pty(
@@ -704,6 +748,7 @@ async fn the_default_shell_is_bash_where_the_image_has_it() {
         args,
         env: vec![],
         cwd: None,
+        stdin: None,
     };
     let mut h = rt
         .pty(&a.id, &spec, PtySize { cols: 80, rows: 24 })
@@ -746,6 +791,7 @@ async fn a_terminal_for_a_missing_program_is_refused_up_front() {
         args: vec![],
         env: vec![],
         cwd: None,
+        stdin: None,
     };
     let err = rt
         .pty(&a.id, &spec, PtySize { cols: 80, rows: 24 })

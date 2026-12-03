@@ -120,6 +120,8 @@ struct ExecReq {
     cwd: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    #[serde(default)]
+    stdin: Option<String>,
     /// Keep running if the client goes away; the output is then dropped.
     #[serde(default)]
     detach: bool,
@@ -133,7 +135,7 @@ pub async fn exec(t: Target, body: Bytes) -> Result<Response, ApiErr> {
     t.live().await?;
     let input = json!({
         "program": req.program, "args": req.args, "env": req.env, "cwd": req.cwd,
-        "timeout_ms": req.timeout_ms,
+        "timeout_ms": req.timeout_ms, "stdin": req.stdin,
     });
     let (tx, rx) = mpsc::channel(256);
     let detach = req.detach;
@@ -942,6 +944,7 @@ async fn attach_or_start(
         args,
         env,
         cwd: q.cwd.clone().map(Into::into),
+        stdin: None,
     };
     let handle = live
         .runtime

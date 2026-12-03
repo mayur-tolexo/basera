@@ -82,6 +82,7 @@ async fn sh(rt: &GvisorRuntime, w: &WorkerId, script: &str) -> basera_platform::
         args: vec!["-c".into(), script.into()],
         env: vec![],
         cwd: None,
+        stdin: None,
     };
     rt.exec(w, &s, ExecLimits::default(), Default::default())
         .await
@@ -107,6 +108,71 @@ async fn commands_start_with_no_signal_ignored() {
         out.stdout
     );
     assert!(!out.stderr.contains("Broken pipe"), "{}", out.stderr);
+    rt.stop(&w).await.unwrap();
+}
+
+async fn sh_with_stdin(
+    rt: &GvisorRuntime,
+    w: &WorkerId,
+    script: &str,
+    stdin: String,
+) -> basera_platform::ExecOutput {
+    let s = ExecSpec {
+        program: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        stdin: Some(stdin),
+        ..Default::default()
+    };
+    rt.exec(w, &s, ExecLimits::default(), Default::default())
+        .await
+        .unwrap()
+}
+
+/// pid 1 writes input without blocking, so a large input a program never reads doesn't stall
+/// the sandbox's other commands.
+#[tokio::test]
+async fn stdin_reaches_the_program_whole_and_unread_input_stalls_nothing() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let w = rt
+        .create(&agent("gv-stdin"), ws.path(), &spec(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        sh_with_stdin(&rt, &w, "cat", "hello\n".into()).await.stdout,
+        "hello\n"
+    );
+    let big = "x".repeat(basera_platform::MAX_STDIN);
+    assert_eq!(
+        sh_with_stdin(&rt, &w, "wc -c", big.clone())
+            .await
+            .stdout
+            .trim(),
+        basera_platform::MAX_STDIN.to_string(),
+        "more than a pipe holds arrives whole"
+    );
+    let t = Instant::now();
+    let (unread, other) = tokio::join!(
+        sh_with_stdin(&rt, &w, "sleep 1; echo done", big),
+        sh(&rt, &w, "echo meanwhile")
+    );
+    assert_eq!((unread.stdout.as_str(), unread.exit_code), ("done\n", 0));
+    assert_eq!(
+        other.stdout, "meanwhile\n",
+        "the sandbox serves other commands meanwhile"
+    );
+    assert!(
+        t.elapsed() < Duration::from_secs(10),
+        "unread input doesn't hold the call"
+    );
+    assert_eq!(
+        sh(&rt, &w, "cat").await.stdout,
+        "",
+        "without stdin a program reads end of input"
+    );
     rt.stop(&w).await.unwrap();
 }
 
@@ -506,6 +572,7 @@ async fn resource_limits_hold_for_the_whole_sandbox() {
                 args: vec!["-c".into(), "b = bytearray(400 << 20); b[::4096] = b'x' * len(b[::4096]); print('allocated')".into()],
                 env: vec![],
                 cwd: None,
+                stdin: None,
             },
             ExecLimits::default(),
             Default::default(),

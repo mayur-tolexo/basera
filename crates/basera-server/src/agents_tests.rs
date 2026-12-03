@@ -141,6 +141,16 @@ impl Isolator for Fake {
     ) -> Result<ExecOutput, PlatformError> {
         let ExecIo { sink, mut signals } = io;
         match spec.program.as_str() {
+            "cat" => {
+                let input = spec.stdin.clone().unwrap_or_default();
+                if let Some(s) = &sink {
+                    let _ = s.send(Chunk::Stdout(input.clone().into_bytes())).await;
+                }
+                Ok(ExecOutput {
+                    stdout: input,
+                    ..Default::default()
+                })
+            }
             "echo" => {
                 let line = format!("{}\n", spec.args.join(" "));
                 if let Some(s) = &sink {
@@ -1104,6 +1114,80 @@ async fn background_processes_log_and_die_on_request() {
             .await
             .contains(&"process_exit".to_string())
     );
+}
+
+#[tokio::test]
+async fn stdin_reaches_the_program_and_only_its_size_is_journalled() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, out) = tool(
+        &e,
+        "a",
+        "exec",
+        json!({"program": "cat", "stdin": "secret input"}),
+    )
+    .await;
+    assert_eq!(
+        (code, out["stdout"].as_str()),
+        (StatusCode::OK, Some("secret input"))
+    );
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let calls: Vec<&Value> = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["type"] == "tool_call")
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0]["payload"]["input"]["stdin"], "<12 bytes>",
+        "{}",
+        calls[0]
+    );
+    assert!(
+        !calls[0].to_string().contains("secret input"),
+        "the call's stdin stays out of the journal"
+    );
+}
+
+#[tokio::test]
+async fn a_background_process_reads_its_stdin() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, started) = tool(
+        &e,
+        "a",
+        "process_start",
+        json!({"program": "cat", "stdin": "fed\n"}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{started}");
+    let id = started["process_id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, _, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/processes/logs"),
+        &[],
+        json!({"process_id": id}).to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(stdout_of(&ndjson(&body)), "fed\n");
+}
+
+#[tokio::test]
+async fn stdin_past_the_cap_is_refused() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let big = "x".repeat(basera_platform::MAX_STDIN + 1);
+    for t in ["exec", "process_start"] {
+        let (code, out) = tool(&e, "a", t, json!({"program": "cat", "stdin": big})).await;
+        assert_eq!(
+            (code, out["code"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("validation_failed")),
+            "{t}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2507,6 +2591,33 @@ async fn exec_streams_ndjson_chunks_then_the_exit() {
     assert!(events.len() > 2, "chunks arrive as they come: {events:?}");
     assert_eq!(stdout_of(&events), "hello world\n");
     assert_eq!(events.last().unwrap(), &json!({"exit": 0}));
+}
+
+#[tokio::test]
+async fn streamed_exec_takes_stdin_and_journals_only_its_size() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (status, _, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/exec"),
+        &[("content-type", "application/json")],
+        json!({"program": "cat", "stdin": "streamed secret"})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stdout_of(&ndjson(&body)), "streamed secret");
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let call = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["type"] == "tool_call")
+        .unwrap()
+        .clone();
+    assert_eq!(call["payload"]["input"]["stdin"], "<15 bytes>", "{call}");
 }
 
 #[tokio::test]

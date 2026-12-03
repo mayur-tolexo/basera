@@ -47,7 +47,8 @@ fn argv_props() -> Value {
         "program": {"type": "string", "description": "Program to run; looked up on PATH unless it contains a slash."},
         "args": {"type": ["null", "array"], "items": {"type": "string"}, "description": "Arguments, not including the program."},
         "env": {"type": ["null", "array"], "items": {"type": "string"}, "description": "Extra environment as KEY=VALUE."},
-        "cwd": {"type": "string", "description": "Working directory, relative to /workspace or absolute inside it."}
+        "cwd": {"type": "string", "description": "Working directory, relative to /workspace or absolute inside it."},
+        "stdin": {"type": ["null", "string"], "maxLength": 524288, "description": "Fed to the program's standard input, which is then closed; at most 512 KiB. Without it the program reads end of input."}
     })
 }
 

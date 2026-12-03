@@ -363,8 +363,9 @@ basera exec -it -e DEBUG=1 demo -- python3
 basera exec -t demo -- top -b -n 1         # a terminal for output only; your keyboard isn't sent
 ```
 
-`-i` needs `-t`: input reaches a command only through a terminal, and the streamed `exec` without
-`-t` has no input. `--timeout` applies only without `-t`.
+`-i` needs `-t`: interactive input reaches a command only through a terminal. Without `-t` a
+command's input is the call's `stdin` field (at most 512 KiB, then end of input), which the API
+takes but `basera exec` doesn't send yet. `--timeout` applies only without `-t`.
 
 A terminal is a **WebSocket**: one HTTP request that both sides then keep open and use to send
 messages, called frames, in either direction. Keystrokes and output travel as binary frames;
@@ -629,7 +630,7 @@ A typical sandbox SDK maps onto Basera like this:
 
 | SDK call | Basera |
 |---|---|
-| run a command, streaming its output | `POST exec` with `{"program": "sh", "args": ["-c", CMD]}`; translate the NDJSON lines |
+| run a command, streaming its output | `POST exec` with `{"program": "sh", "args": ["-c", CMD]}`, and its input as `stdin`; translate the NDJSON lines |
 | run a command in the background, then read its output | the `process_start` tool, then `POST processes/logs` with `follow` |
 | kill a background command | the `process_kill` tool |
 | read or write a small text file | the `fs_read` / `fs_write` tools |
