@@ -47,7 +47,7 @@ for l in sys.stdin:
 
 echo "== gVisor tier: privileged container, as root, with runsc (skipped without network)"
 run --privileged -e BASERA_TEST_IGNORE_CGROUPS=1 "$image" bash -c '
-  url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+  url=https://storage.googleapis.com/gvisor/releases/release/20261123.2/$(uname -m)
   if ! curl -fsSL -o /tmp/gvisor.tar.zstd "$url/gvisor.tar.zstd" || ! curl -fsSL -o /tmp/gvisor.tar.zstd.sha512 "$url/gvisor.tar.zstd.sha512"; then
     echo "SKIP: cannot download runsc"; exit 0
   fi
@@ -58,7 +58,7 @@ run --privileged -e BASERA_TEST_IGNORE_CGROUPS=1 "$image" bash -c '
 
 echo "== gVisor tier with per-sandbox cgroups: private cgroup namespace, limits enforced"
 run --privileged --cgroupns=private -e BASERA_TEST_GVISOR_CGROUPS=1 "$image" bash -c '
-  url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m)
+  url=https://storage.googleapis.com/gvisor/releases/release/20261123.2/$(uname -m)
   curl -fsSL -o /tmp/gvisor.tar.zstd "$url/gvisor.tar.zstd" || { echo "SKIP: cannot download runsc"; exit 0; }
   apt-get update -qq >/dev/null && apt-get install -y -qq zstd >/dev/null
   mkdir -p /opt/gvisor && tar --zstd -xf /tmp/gvisor.tar.zstd -C /opt/gvisor && cp -r /opt/gvisor/* /usr/local/bin/

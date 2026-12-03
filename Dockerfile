@@ -23,11 +23,14 @@ COPY dist/bin/${TARGETARCH}/ /out/
 FROM ${BIN_STAGE} AS bins
 
 # gVisor's runsc, checksum-verified, only for the gvisor variant (--build-arg GVISOR=true).
+# Pinned: a checkpoint restores only under a compatible runsc, so a new one is a release note,
+# not a side effect of rebuilding. Bump with scripts/install.sh and scripts/linux-test.sh.
 FROM debian:trixie-slim AS gvisor
 ARG GVISOR=false
+ARG GVISOR_RELEASE=20261123.2
 RUN mkdir -p /out && if [ "$GVISOR" = true ]; then \
       apt-get update && apt-get install -y --no-install-recommends ca-certificates curl zstd && \
-      url=https://storage.googleapis.com/gvisor/releases/release/latest/$(uname -m) && \
+      url=https://storage.googleapis.com/gvisor/releases/release/$GVISOR_RELEASE/$(uname -m) && \
       curl -fsSL -o /tmp/gvisor.tar.zstd "$url/gvisor.tar.zstd" && \
       curl -fsSL -o /tmp/gvisor.tar.zstd.sha512 "$url/gvisor.tar.zstd.sha512" && \
       cd /tmp && sha512sum -c gvisor.tar.zstd.sha512 && tar --zstd -xf gvisor.tar.zstd -C /out; \
