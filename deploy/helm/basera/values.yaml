@@ -87,8 +87,8 @@ cluster:
   # Names the cluster in events' source: basera://<clusterName>/<tenant>/<agent>.
   clusterName: basera
 
-  # Where the routers and the bundled Postgres run. The top-level nodeSelector, tolerations
-  # and affinity place only daemons and chunks.
+  # Where the routers, the bundled Postgres and the pool-secret job run. The top-level
+  # nodeSelector, tolerations and affinity place only daemons and chunks.
   placement:
     nodeSelector: {}
     tolerations: []
