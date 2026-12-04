@@ -176,6 +176,127 @@ async fn stdin_reaches_the_program_whole_and_unread_input_stalls_nothing() {
     rt.stop(&w).await.unwrap();
 }
 
+/// A command can be signalled while it runs, as itself, and a timeout kills it.
+#[tokio::test]
+async fn signals_and_timeouts_reach_a_running_command() {
+    use basera_platform::{ExecIo, Signal};
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let w = rt
+        .create(&agent("gv-signals"), ws.path(), &spec(None))
+        .await
+        .unwrap();
+
+    // A timeout kills the command and its process group.
+    let t = Instant::now();
+    let spec_sleep = ExecSpec {
+        program: "sleep".into(),
+        args: vec!["60".into()],
+        ..Default::default()
+    };
+    let limits = ExecLimits {
+        timeout: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let out = rt
+        .exec(&w, &spec_sleep, limits, Default::default())
+        .await
+        .unwrap();
+    assert!(out.timed_out, "{out:?}");
+    assert!(
+        t.elapsed() < Duration::from_secs(15),
+        "killed at the timeout"
+    );
+
+    // pid 1 holds CAP_KILL to signal commands, but a command runs as another user and keeps
+    // none of its capabilities: it can't signal anything it doesn't own.
+    let caps = sh(
+        &rt,
+        &w,
+        "grep -E '^Cap(Eff|Prm):' /proc/self/status; kill -9 1 2>&1; echo kill-1-exit=$?",
+    )
+    .await;
+    assert!(
+        caps.stdout.contains("CapEff:\t0000000000000000")
+            && caps.stdout.contains("CapPrm:\t0000000000000000"),
+        "{}",
+        caps.stdout
+    );
+    assert!(
+        !caps.stdout.contains("kill-1-exit=0"),
+        "a command must not signal pid 1: {}",
+        caps.stdout
+    );
+
+    // Each signal arrives as itself: the shell's trap answers HUP and QUIT.
+    for (sig, want) in [(Signal::Hup, "got-hup\n"), (Signal::Quit, "got-quit\n")] {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let spec_trap = ExecSpec {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                "trap 'echo got-hup; exit 0' HUP; trap 'echo got-quit; exit 0' QUIT; while :; do sleep 0.05; done".into(),
+            ],
+            ..Default::default()
+        };
+        let limits = ExecLimits {
+            timeout: Duration::from_secs(20),
+            ..Default::default()
+        };
+        let run = rt.exec(
+            &w,
+            &spec_trap,
+            limits,
+            ExecIo {
+                sink: None,
+                signals: Some(rx),
+            },
+        );
+        let send = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tx.send(sig).await.unwrap();
+        };
+        let (out, ()) = tokio::join!(run, send);
+        let out = out.unwrap();
+        assert_eq!(out.stdout, want, "{out:?}");
+        assert!(!out.timed_out, "{out:?}");
+    }
+
+    // TERM and KILL end a command that traps nothing, as 143 and 137.
+    for (sig, code) in [(Signal::Term, 143), (Signal::Kill, 137)] {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let limits = ExecLimits {
+            timeout: Duration::from_secs(20),
+            ..Default::default()
+        };
+        let run = rt.exec(
+            &w,
+            &spec_sleep,
+            limits,
+            ExecIo {
+                sink: None,
+                signals: Some(rx),
+            },
+        );
+        let send = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tx.send(sig).await.unwrap();
+        };
+        let t = Instant::now();
+        let (out, ()) = tokio::join!(run, send);
+        let out = out.unwrap();
+        assert_eq!(out.exit_code, code, "{sig:?}: {out:?}");
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "{sig:?} ended it promptly"
+        );
+    }
+    rt.stop(&w).await.unwrap();
+}
+
 #[tokio::test]
 async fn runs_commands_behind_gvisor_with_policy_as_mounts() {
     let state = tempfile::tempdir().unwrap();
