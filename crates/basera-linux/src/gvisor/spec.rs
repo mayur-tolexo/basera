@@ -138,7 +138,7 @@ pub fn config(
     let caps: &[&str] = if root {
         ROOT_CAPS
     } else {
-        &["CAP_SETUID", "CAP_SETGID"]
+        &["CAP_SETUID", "CAP_SETGID", "CAP_KILL"]
     };
     let mut config = json!({
         "ociVersion": OCI_VERSION,
@@ -149,8 +149,9 @@ pub fn config(
             "env": ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
             "cwd": "/",
             "noNewPrivileges": true,
-            // Only what pid 1 needs to start commands as the agent user, who has none; a root
-            // agent's commands get a container root's defaults, so package managers work.
+            // Only what pid 1 needs to start commands as the agent user, who has none, and to
+            // signal them (a timeout, a kill); a root agent's commands get a container root's
+            // defaults, so package managers work. A command that changes user loses these.
             "capabilities": {
                 "bounding": caps,
                 "effective": caps,
@@ -256,6 +257,34 @@ mod tests {
             order.iter().position(|d| d == "/workspace")
                 < order.iter().position(|d| d == "/workspace/ro")
         );
+    }
+
+    /// pid 1 signals its commands (a timeout, `process_kill`), which run as another user: without
+    /// CAP_KILL its kill(2) fails with EPERM and every signal is silently lost.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn pid_1_can_signal_the_commands_it_starts() {
+        for root in [false, true] {
+            let c = config(
+                "a",
+                Path::new("/r"),
+                Path::new("/ws"),
+                Path::new("/run-a"),
+                None,
+                &Layer::default(),
+                Host {
+                    root,
+                    ..Default::default()
+                },
+            );
+            for set in ["bounding", "effective", "permitted"] {
+                let caps = c["process"]["capabilities"][set].as_array().unwrap();
+                assert!(
+                    caps.iter().any(|v| v == "CAP_KILL"),
+                    "root={root}, {set}: {caps:?}"
+                );
+            }
+        }
     }
 
     #[test]
