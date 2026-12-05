@@ -205,6 +205,23 @@ impl Cgroups {
         std::fs::write(dir.join("cpu.weight"), if background { "1" } else { "100" })
     }
 
+    /// `memory.max` down to `memory.high` while a gVisor sandbox boots: the Sentry shows its
+    /// workload the memory it finds there, which must be the limit, not the backstop.
+    pub fn hold_at_limit(&self, dir: &Path) -> io::Result<()> {
+        match high(dir) {
+            Some(h) => std::fs::write(dir.join("memory.max"), h.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// `memory.max` back to [`memory_margin`] above `memory.high`, once the sandbox is up.
+    pub fn raise_backstop(&self, dir: &Path) -> io::Result<()> {
+        match high(dir) {
+            Some(h) => std::fs::write(dir.join("memory.max"), (h + memory_margin(h)).to_string()),
+            None => Ok(()),
+        }
+    }
+
     /// Whether something in `dir` was killed for memory: by Basera, or by the kernel.
     pub fn oom_killed(&self, dir: &Path) -> bool {
         self.memory_kills.lock().is_ok_and(|k| k.contains(dir)) || kernel_oom_killed(dir)
@@ -280,6 +297,15 @@ fn set_memory(dir: &Path, limit: Option<u64>) -> io::Result<()> {
             std::fs::write(dir.join("memory.high"), "max")
         }
     }
+}
+
+/// A leaf's `memory.high`, when it has one.
+fn high(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(dir.join("memory.high"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// SIGKILLs the process in `dir` holding the most memory; false when there is none.
@@ -375,6 +401,30 @@ mod tests {
             memory_margin(128 << 20),
             64 << 20,
             "at least 64 MiB of room"
+        );
+    }
+
+    /// gVisor sizes the memory a sandbox sees from memory.max when it boots.
+    #[test]
+    fn a_sandbox_boots_at_its_limit_and_gets_the_backstop_after() {
+        let t = tempfile::tempdir().unwrap();
+        let c = fake(&t);
+        let limits = ResourceLimits {
+            memory_bytes: Some(1 << 30),
+            ..Default::default()
+        };
+        let leaf = c.create("agent-b", &limits).unwrap();
+        let max = || std::fs::read_to_string(leaf.join("memory.max")).unwrap();
+        c.hold_at_limit(&leaf).unwrap();
+        assert_eq!(max(), (1u64 << 30).to_string());
+        c.raise_backstop(&leaf).unwrap();
+        assert_eq!(max(), ((1u64 << 30) + (256 << 20)).to_string());
+        let open = c.create("agent-u", &ResourceLimits::default()).unwrap();
+        c.hold_at_limit(&open).unwrap();
+        c.raise_backstop(&open).unwrap();
+        assert!(
+            !open.join("memory.max").exists(),
+            "no limit: nothing written"
         );
     }
 

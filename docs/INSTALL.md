@@ -448,7 +448,8 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
 - **Per-agent limits.** Every agent counts against its chunk: its `resources`, or
   `cluster.defaultCpu`/`defaultMemory`, out of the chunk's limits less `cluster.reservedMemory`
   (512Mi) for the daemon and the kernel. Limits are also enforced inside the chunk on the gVisor
-  runtime (`gvisor.cgroups`, on by default). Memory is held at `memory.high`, and an agent that
+  runtime (`gvisor.cgroups`, on by default); a gVisor agent sees its memory limit as its machine's
+  memory, and a root agent's `/tmp` is on its root disk. Memory is held at `memory.high`, and an agent that
   stays over it loses its largest process (a gVisor agent its whole sandbox) to Basera rather
   than to the kernel: a kernel OOM kill anywhere in a systemd unit (the pod's container under
   the systemd cgroup driver) makes systemd stop the whole unit, every agent on the chunk with it. A Light chunk enforces them only where its pod
@@ -578,6 +579,8 @@ start. Agents started before the change keep their host's features until they ne
 On Kubernetes, checkpoints written by 0.3.18 or earlier don't restore after the pod restarts (an
 upgrade, an eviction): those agents come back from their files, once. Later releases keep memory
 across pod restarts, and CI checks an upgrade from the previous release (`scripts/k8s-upgrade.sh`).
+Root agents suspended by 0.4.0 or earlier also come back from their files once after upgrading,
+since their `/tmp` moved from memory to their root disk.
 
 Uninstalling removes Basera; the last command of each block also deletes the agents.
 

@@ -86,8 +86,19 @@ pub fn config(
         json!({"destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]}),
         json!({"destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]}),
         json!({"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"]}),
-        json!({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "mode=1777"]}),
     ];
+    // A root agent's /tmp is on its root disk, as on a machine: builds that unpack there
+    // would otherwise fill its memory. Bound explicitly, since runsc mounts a tmpfs at an
+    // empty /tmp the spec leaves out. Another agent's root is read-only, so /tmp is memory.
+    if root {
+        mounts.push(bind(
+            "/tmp",
+            &rootfs.join("tmp"),
+            Access::READ | Access::WRITE | Access::EXECUTE,
+        ));
+    } else {
+        mounts.push(json!({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "mode=1777"]}));
+    }
     // Grants, shallowest first so a nested grant mounts over its parent.
     let mut grants: Vec<_> = effective.fs.iter().flatten().collect();
     grants.sort_by_key(|g| g.path.components().count());
@@ -265,6 +276,35 @@ mod tests {
             order.iter().position(|d| d == "/workspace")
                 < order.iter().position(|d| d == "/workspace/ro")
         );
+    }
+
+    /// A root agent's /tmp is on its own root disk, as on a machine; any other agent's is in
+    /// memory, since its root is read-only.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn only_a_root_agents_tmp_is_on_disk() {
+        for root in [false, true] {
+            let c = config(
+                "a",
+                Path::new("/r"),
+                Path::new("/ws"),
+                Path::new("/run-a"),
+                None,
+                &Layer::default(),
+                Host {
+                    root,
+                    image_root: root,
+                    ..Default::default()
+                },
+            );
+            let tmp = find(&c, "/tmp").unwrap();
+            if root {
+                assert_eq!(tmp["type"], "bind");
+                assert_eq!(tmp["source"], "/r/tmp", "the root's own /tmp");
+            } else {
+                assert_eq!(tmp["type"], "tmpfs");
+            }
+        }
     }
 
     /// pid 1 signals its commands (a timeout, `process_kill`), which run as another user: without
