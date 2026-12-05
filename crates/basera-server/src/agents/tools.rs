@@ -62,6 +62,18 @@ pub(crate) fn platform_err(e: PlatformError) -> ApiErr {
     }
 }
 
+/// [`platform_err`] for a call to `live`'s sandbox, naming the cause when the sandbox stopped
+/// because it ran out of memory.
+fn sandbox_err(live: &Live, e: PlatformError) -> ApiErr {
+    let oom = matches!(e, PlatformError::Driver(_))
+        && live.runtime.exit_reason(&live.worker) == "OOMKilled";
+    let mut err = platform_err(e);
+    if oom {
+        err.1.message = format!("{}: out of memory (OOMKilled)", err.1.message);
+    }
+    err
+}
+
 pub(crate) fn fs_err(e: FsError) -> ApiErr {
     match e {
         FsError::Outside(m) => ApiErr::forbidden("outside_workspace", m),
@@ -387,7 +399,7 @@ async fn interpreter_cell(
             "stdout": "", "stderr": m, "results": [], "error": null, "end_reason": "timeout",
             "generation": generation(live, &ctx).await, "execution_count": null, "truncated": false,
         })),
-        Err(e) => Err(platform_err(e)),
+        Err(e) => Err(sandbox_err(live, e)),
     }
 }
 
@@ -564,7 +576,7 @@ async fn dispatch(
                 .runtime
                 .exec(&live.worker, &spec, limits, ExecIo { sink, signals })
                 .await
-                .map_err(platform_err)?;
+                .map_err(|e| sandbox_err(live, e))?;
             if out.timed_out {
                 return Err(ApiErr::new(
                     StatusCode::GATEWAY_TIMEOUT,

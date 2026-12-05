@@ -2911,13 +2911,17 @@ impl AgentManager {
                         tokio::spawn(async move { me.suspend(&e.uid, "suspended by owner").await });
                     }
                     EVENT_APPLIED if me.get_live(&e.uid).is_some() => me.spec_changed(&e.uid).await,
-                    // Created asking to run, or resumed by its owner: start now, so the first
-                    // call finds it booted (or restored). One suspended for idleness still waits
-                    // for a call, so editing its spec doesn't wake it.
+                    // Created asking to run, or resumed by its owner (a fork, created asleep,
+                    // included): start now, so the first call finds it booted (or restored). One
+                    // suspended for idleness still waits for a call, so editing its spec doesn't
+                    // wake it.
                     EVENT_APPLIED
                         if e.payload["spec"]["state"] == "Running"
                             && (e.payload["metadata"]["generation"] == 1
-                                || e.payload["status"]["message"] == "suspended by owner") =>
+                                || e.payload["status"]["message"] == "suspended by owner"
+                                || e.payload["status"]["message"]
+                                    .as_str()
+                                    .is_some_and(|m| m.starts_with(named::FORKED_FROM))) =>
                     {
                         let me = me.clone();
                         tokio::spawn(async move {
