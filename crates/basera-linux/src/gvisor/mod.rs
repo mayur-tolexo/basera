@@ -184,11 +184,13 @@ mod layer {
                 data.as_ptr().cast(),
             )
         };
-        if r == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
+        if r != 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        // The agent's /tmp lives here, whatever the image ships.
+        let tmp = at.join("tmp");
+        std::fs::create_dir_all(&tmp)?;
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o1777))
     }
 
     /// Unmounts whatever is mounted at `at`; nothing there, or no such directory, is fine.
@@ -422,6 +424,7 @@ impl GvisorRuntime {
                     .create(&format!("agent-{}", agent.uid), &spec.resources)
                     .map_err(driver)?;
                 c.set_background(&leaf, spec.background).map_err(driver)?;
+                c.hold_at_limit(&leaf).map_err(driver)?;
                 c.oci_path(&leaf)
             }
             // Asked for and unavailable: refuse rather than run unbounded.
@@ -571,6 +574,12 @@ impl GvisorRuntime {
                 )));
             }
         };
+        // Booted: the Sentry has sized its memory, so the kernel's limit can move to the backstop.
+        if let Some(c) = &self.cgroups
+            && let Err(e) = c.raise_backstop(&c.dir(&format!("agent-{}", agent.uid)))
+        {
+            tracing::warn!(agent = %agent.name, error = %e, "memory backstop not raised: the kernel limit stays at the agent's");
+        }
         let w = Arc::new(Worker {
             cid,
             control,

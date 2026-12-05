@@ -1010,6 +1010,15 @@ async fn root_agents_keep_what_they_install_across_stops_restores_and_moves() {
         !image.rootfs.join("usr/local/bin/tool").exists(),
         "the shared image is untouched"
     );
+    // /tmp is on the root disk too, so a build unpacking there doesn't fill memory.
+    let out = sh(
+        &rt,
+        &w,
+        "grep -c ' /tmp tmpfs ' /proc/mounts; stat -c %a /tmp; echo scratch > /tmp/t",
+    )
+    .await;
+    assert_eq!(out.stdout, "0\n1777\n", "{out:?}");
+    assert!(overlay.join("upper/tmp/t").is_file(), "in the upper layer");
 
     // Stopped and started cold: the install is still there, the deletion still hides yes.
     rt.stop(&w).await.unwrap();
