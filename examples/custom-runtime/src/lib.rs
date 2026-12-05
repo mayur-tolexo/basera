@@ -179,6 +179,7 @@ mod tests {
             ports_socket: None,
             image: None,
             root: false,
+            background: false,
         }
     }
 

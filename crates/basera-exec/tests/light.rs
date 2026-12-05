@@ -117,6 +117,7 @@ impl Agent {
             ports_socket: Some(run.path().join("ports.sock")),
             image: None,
             root: false,
+            background: false,
         };
         let id = rt
             .create(&agent_ref, workspace.path(), &spec)

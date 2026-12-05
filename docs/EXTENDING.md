@@ -266,7 +266,7 @@ spec:
 | `restartPolicy` | When a sandbox dies: `OnDemand` (default, on the next call), `Always` (at once, with backoff) or `Never` |
 | `wakeOnCall` | In a cluster, whether a call wakes a suspended agent (default `true`) |
 | `placement.selector` | In a cluster, labels a chunk must carry, e.g. `{accel: gpu}`. Chunks on x86 also label themselves `basera.dev/virtualized: "true"` or `"false"`, so `{basera.dev/virtualized: "false"}` keeps agents on bare metal, where gVisor runs several times faster |
-| `warmPool` | AgentClass only: sandboxes of this class each daemon (each chunk, in a cluster) keeps booted, so creating an agent claims one instead of booting. An agent claims one when what it sets of `policy`, `image`, `root` and each `resources` field is its class's own value (a platform can send the full shape and name a class that has it); otherwise, or with `imagePullSecret`, it boots its own. Root classes and disks (`resources.disk`, `rootDisk`) are ready in the slot. A chunk keeps no pool for a class whose `placement` it doesn't match. In a cluster, chunks report their free slots and routers place such agents on a chunk with one first. Slots refill `[agents] warm_concurrency` at a time (0, the default: one per CPU), once claims pause for 250 ms (at most 1 s into a burst), so refill boots don't slow the new agents' first commands. Watch `basera_warm_slots` and `basera_warm_claims_total` |
+| `warmPool` | AgentClass only: sandboxes of this class each daemon (each chunk, in a cluster) keeps booted, so creating an agent claims one instead of booting. An agent claims one when what it sets of `policy`, `image`, `root` and each `resources` field is its class's own value (a platform can send the full shape and name a class that has it); otherwise, or with `imagePullSecret`, it boots its own. Root classes and disks (`resources.disk`, `rootDisk`) are ready in the slot. A chunk keeps no pool for a class whose `placement` it doesn't match. In a cluster, chunks report their free slots and routers place such agents on a chunk with one first. Slots refill `[agents] warm_concurrency` at a time (0, the default: one per CPU), once claims pause for 250 ms (at most 1 s into a burst), and refilling slots boot at the lowest CPU weight until claimed, so refill boots don't slow the new agents' first commands. Watch `basera_warm_slots` and `basera_warm_claims_total` |
 | `resources` | `cpu` (`500m`, `2`) and `memory` (`512Mi`, `2Gi`). These need a delegated cgroup; an agent that asks for limits on a host without one is refused rather than run unlimited. |
 
 An agent's own `spec.policy` replaces the class policy as the agent layer. Neither can widen the
@@ -489,7 +489,9 @@ To test it:
 
 Optional trait methods default to `Unsupported`, and a capability flag advertises each: `freeze`
 and `thaw` (`capabilities().freeze`), `checkpoint` and `restore`
-(`capabilities().checkpoint == Checkpoint::Memory`).
+(`capabilities().checkpoint == Checkpoint::Memory`). A warm slot is created with
+`SandboxSpec.background` and given `foreground` when an agent claims it; a driver that can, runs
+it at its lowest CPU priority in between (both default to doing nothing).
 
 Named snapshots (ADR-049) use the same methods. A snapshot of a running agent calls `checkpoint`
 and then `restore` on the same agent, which must return the same `WorkerId`; the death watcher
