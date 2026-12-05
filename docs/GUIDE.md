@@ -419,6 +419,38 @@ written so far; pass it as `since` next time to get only what is new. Basera kee
 of each process's output; when older output had to be dropped, a `{"dropped": true}` line says
 so.
 
+### Run Python like a notebook
+
+`interpreter_run` keeps a Python session per `context_id`. Each call is a cell:
+
+```sh
+basera python demo -c 'import pandas as pd; df = pd.DataFrame({"a": [1, 2]}); df'
+```
+
+| Input | Meaning |
+|---|---|
+| `code` | The cell |
+| `context_id` | The session; defaults to `default` |
+| `timeout_ms` | Interrupt the cell after this long (default and most: 300000). The session keeps its variables; if the cell doesn't stop 5 s later the session is killed and its `generation` changes |
+| `envs` | `{NAME: value}` for this cell and the processes it starts, at most 64; the journal records the names only |
+
+The answer has `stdout` and `stderr` (from the cell and anything it runs, such as
+`os.system`), `results`, `error` (`name`, `value`, `traceback` lines), `end_reason`
+(`completed`, `error` or `timeout`), `generation`, `execution_count` and `truncated` (output past
+1 MiB is dropped). Each result is `{"data": {mime: value}, "main": bool}`: `main` is the cell's
+last expression; other results come from `display()` and from matplotlib figures, which arrive as
+`image/png` in base64. `text/plain` is always there.
+
+To see output while a cell runs, `POST interpreter/run` takes the same body and answers NDJSON:
+
+| Line | Meaning |
+|---|---|
+| `{"stream": "stdout"\|"stderr", "text": T}` | Output, as it happens |
+| `{"result": {mime: value}, "main": bool}` | A value the cell showed |
+| `{"error": {"name", "value", "traceback"}}` | The exception the cell raised |
+| `{"keepalive": true}` | After 30 s with nothing to send, so proxies keep the stream open |
+| `{"end": REASON, "generation", "execution_count", "truncated"}` | The last line; or `{"error": {"code", "message"}}` if the call itself failed |
+
 ### Upload and download files
 
 For small text files the file tools are simplest: `basera cp app.py demo:app.py`, or the

@@ -197,11 +197,13 @@ pub fn catalog() -> Vec<Tool> {
         Tool {
             name: "interpreter_run",
             title: "Run Python",
-            description: "Run Python in a persistent interpreter inside the sandbox. Variables and imports survive between calls with the same context_id; the value of a final expression is printed.",
+            description: "Run Python in a persistent interpreter inside the sandbox, as a notebook cell. Variables and imports survive between calls with the same context_id. The cell's last expression and anything passed to display() come back in results as MIME data (text/plain, and text/html, image/png, ... where the object offers them); matplotlib figures come back as image/png.",
             input_schema: obj(
                 json!({
                     "code": {"type": "string", "description": "Python source to run."},
-                    "context_id": {"type": "string", "description": "Interpreter to use; each has its own state. Defaults to \"default\"."}
+                    "context_id": {"type": "string", "description": "Interpreter to use; each has its own state. Defaults to \"default\"."},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000, "description": "Interrupt the cell (KeyboardInterrupt) after this long, keeping the interpreter's state; defaults to 300000."},
+                    "envs": {"type": "object", "additionalProperties": {"type": "string"}, "maxProperties": 64, "description": "Environment variables for this cell and the processes it starts only."}
                 }),
                 &["code"],
             ),

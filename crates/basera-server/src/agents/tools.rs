@@ -291,9 +291,156 @@ async fn exec_stream_inner(
     result
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CellIn {
+    code: String,
+    #[serde(default)]
+    context_id: Option<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    envs: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// The most variables one cell's `envs` sets.
+const MAX_CELL_ENVS: usize = 64;
+
+/// Runs one interpreter cell, streaming its events to `sink`, and answers what the tool returns:
+/// output, results, error, `end_reason` and the context's `generation`.
+async fn interpreter_cell(
+    live: &Arc<Live>,
+    input: Value,
+    sink: Option<mpsc::Sender<basera_platform::InterpreterEvent>>,
+) -> Result<Value, ApiErr> {
+    let i: CellIn = parse("interpreter_run", input)?;
+    let timeout = match i.timeout_ms {
+        None => DEFAULT_TIMEOUT,
+        Some(ms) if (1..=DEFAULT_TIMEOUT.as_millis() as u64).contains(&ms) => {
+            Duration::from_millis(ms)
+        }
+        Some(ms) => {
+            return Err(ApiErr::invalid(
+                format!(
+                    "timeout_ms is {ms}; use 1 to {}",
+                    DEFAULT_TIMEOUT.as_millis()
+                ),
+                vec![],
+            ));
+        }
+    };
+    let envs: Vec<(String, String)> = i.envs.unwrap_or_default().into_iter().collect();
+    if envs.len() > MAX_CELL_ENVS {
+        return Err(ApiErr::invalid(
+            format!(
+                "envs sets {} variables; at most {MAX_CELL_ENVS}",
+                envs.len()
+            ),
+            vec![],
+        ));
+    }
+    if let Some((bad, _)) = envs.iter().find(|(k, _)| !env_name(k)) {
+        return Err(ApiErr::invalid(
+            format!(
+                "{bad:?} is not a variable name: letters, digits and _, not starting with a digit"
+            ),
+            vec![],
+        ));
+    }
+    let ctx = i.context_id.unwrap_or_else(|| "default".into());
+    let req = basera_platform::InterpreterRequest {
+        context: ctx.clone(),
+        code: i.code,
+        envs,
+        timeout,
+    };
+    match live.runtime.interpreter_run(&live.worker, &req, sink).await {
+        Ok(out) => {
+            let end = if out.timed_out {
+                "timeout"
+            } else if out.error.is_some() {
+                "error"
+            } else {
+                "completed"
+            };
+            let error = out.error.map(|e| json!({"name": e.name, "value": e.value, "traceback": e.traceback.lines().collect::<Vec<_>>()}));
+            let results: Vec<Value> = out
+                .results
+                .into_iter()
+                .map(|r| json!({"data": r.data, "main": r.main}))
+                .collect();
+            Ok(json!({
+                "stdout": out.stdout, "stderr": out.stderr, "results": results, "error": error,
+                "end_reason": end, "generation": live.generation(&ctx, false).to_string(),
+                "execution_count": out.execution_count, "truncated": out.truncated,
+            }))
+        }
+        Err(PlatformError::Timeout(m)) => {
+            let g = live.generation(&ctx, true);
+            Ok(json!({
+                "stdout": "", "stderr": m, "results": [], "error": null, "end_reason": "timeout",
+                "generation": g.to_string(), "execution_count": null, "truncated": false,
+            }))
+        }
+        Err(e) => {
+            live.generation(&ctx, true);
+            Err(platform_err(e))
+        }
+    }
+}
+
+/// An environment variable name a shell accepts.
+fn env_name(k: &str) -> bool {
+    let mut c = k.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_alphabetic() || f == '_')
+        && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// `interpreter_run` with its events streamed to `sink` as they happen, journalled as the tool.
+pub async fn interpreter_stream(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    principal: &str,
+    input: Value,
+    sink: mpsc::Sender<basera_platform::InterpreterEvent>,
+) -> Result<Value, ApiErr> {
+    let started = std::time::Instant::now();
+    let live = mgr.live(tenant, name).await?;
+    let result = async {
+        if !live.runtime.capabilities().interpreter {
+            return Err(ApiErr::new(
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported",
+                "interpreter_run is not available on this agent's runtime",
+            ));
+        }
+        let _busy = live.busy();
+        mgr.journal(&live, "tool_call", principal, json!({"tool": "interpreter_run", "input": redact("interpreter_run", &input)})).await;
+        let result = interpreter_cell(&live, input, Some(sink)).await;
+        let summary = match &result {
+            Ok(v) => json!({"tool": "interpreter_run", "ok": true, "output": summarize("interpreter_run", v)}),
+            Err(e) => json!({"tool": "interpreter_run", "ok": false, "error": e.1.code, "message": e.1.message}),
+        };
+        mgr.journal(&live, "tool_result", principal, summary).await;
+        result
+    }
+    .await;
+    crate::metrics::get().tool("interpreter_run", outcome(&result), started.elapsed());
+    result
+}
+
 /// File contents and a program's input are not copied into the journal; their size is.
 fn redact(tool: &str, input: &Value) -> Value {
     let mut v = input.clone();
+    // A cell's environment may carry secrets, as an agent's env does: names only.
+    if tool == "interpreter_run"
+        && let Some(envs) = v.get("envs").and_then(Value::as_object)
+    {
+        let names: Vec<&String> = envs.keys().collect();
+        v["envs"] = json!(names);
+        return v;
+    }
     let field = match tool {
         "fs_write" => "content",
         "exec" | "process_start" => "stdin",
@@ -444,44 +591,7 @@ async fn dispatch(
                 json!({"stdout": out.stdout, "stderr": out.stderr, "exit_code": out.exit_code, "truncated": out.truncated}),
             )
         }
-        "interpreter_run" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct In {
-                code: String,
-                #[serde(default)]
-                context_id: Option<String>,
-            }
-            let i: In = parse(tool, input)?;
-            let ctx = i.context_id.unwrap_or_else(|| "default".into());
-            match live
-                .runtime
-                .interpreter_run(&live.worker, &ctx, &i.code, DEFAULT_TIMEOUT)
-                .await
-            {
-                Ok(out) => {
-                    let end = if out.error.is_some() {
-                        "error"
-                    } else {
-                        "completed"
-                    };
-                    let error = out.error.map(|e| json!({"name": e.name, "value": e.value, "traceback": e.traceback.lines().collect::<Vec<_>>()}));
-                    Ok(
-                        json!({"stdout": out.stdout, "stderr": out.stderr, "results": [], "error": error, "end_reason": end, "generation": live.generation(&ctx, false).to_string(), "truncated": false}),
-                    )
-                }
-                Err(PlatformError::Timeout(m)) => {
-                    let g = live.generation(&ctx, true);
-                    Ok(
-                        json!({"stdout": "", "stderr": m, "results": [], "error": null, "end_reason": "timeout", "generation": g.to_string(), "truncated": false}),
-                    )
-                }
-                Err(e) => {
-                    live.generation(&ctx, true);
-                    Err(platform_err(e))
-                }
-            }
-        }
+        "interpreter_run" => interpreter_cell(live, input, None).await,
         "fs_read" => {
             let i: PathIn = parse(tool, input)?;
             let rel = files::resolve(&i.path, i.cwd.as_deref()).map_err(fs_err)?;

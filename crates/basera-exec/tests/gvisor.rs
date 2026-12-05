@@ -9,6 +9,23 @@ use basera_platform::{AgentRef, ExecLimits, ExecSpec, Isolator, SandboxSpec, Wor
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// One interpreter cell, as the daemon runs it, with nothing streamed.
+async fn cell(
+    rt: &impl Isolator,
+    worker: &WorkerId,
+    context: &str,
+    code: &str,
+    timeout: Duration,
+) -> Result<basera_platform::InterpreterOutput, basera_platform::PlatformError> {
+    let req = basera_platform::InterpreterRequest {
+        context: context.into(),
+        code: code.into(),
+        envs: vec![],
+        timeout,
+    };
+    rt.interpreter_run(worker, &req, None).await
+}
+
 fn runtime(state: &std::path::Path) -> Option<GvisorRuntime> {
     runtime_with(state, "runsc".into(), vec![])
 }
@@ -444,7 +461,8 @@ async fn checkpoint_and_restore_keep_memory() {
     let sp = spec(None);
     let w = rt.create(&a, ws.path(), &sp).await.unwrap();
     let d = Duration::from_secs(20);
-    rt.interpreter_run(
+    cell(
+        &rt,
         &w,
         "default",
         "data = bytes(range(256)) * 100000\nsecret = 'kept'",
@@ -480,8 +498,7 @@ async fn checkpoint_and_restore_keep_memory() {
     let t = Instant::now();
     let w2 = rt.restore(&a, ws.path(), &sp, &img).await.unwrap();
     let rs_ms = t.elapsed().as_secs_f64() * 1000.0;
-    let out = rt
-        .interpreter_run(&w2, "default", "print(secret, len(data))", d)
+    let out = cell(&rt, &w2, "default", "print(secret, len(data))", d)
         .await
         .unwrap();
     assert_eq!(
@@ -543,7 +560,7 @@ async fn a_checkpoint_from_another_runsc_is_refused_with_the_reason() {
     let sp = spec(None);
     let w = rt.create(&a, ws.path(), &sp).await.unwrap();
     let d = Duration::from_secs(20);
-    rt.interpreter_run(&w, "default", "secret = 'kept'", d)
+    cell(&rt, &w, "default", "secret = 'kept'", d)
         .await
         .unwrap();
     let img = state.path().join("img");
@@ -568,10 +585,7 @@ async fn a_checkpoint_from_another_runsc_is_refused_with_the_reason() {
 
     std::fs::write(&stamp_file, stamp).unwrap();
     let w2 = rt.restore(&a, ws.path(), &sp, &img).await.unwrap();
-    let out = rt
-        .interpreter_run(&w2, "default", "print(secret)", d)
-        .await
-        .unwrap();
+    let out = cell(&rt, &w2, "default", "print(secret)", d).await.unwrap();
     assert_eq!(
         out.stdout, "kept\n",
         "the refusal didn't touch the checkpoint"
@@ -620,8 +634,7 @@ async fn after_an_upgrade_a_checkpoint_restores_with_the_runsc_that_wrote_it() {
     let sp = spec(None);
     let d = Duration::from_secs(20);
     let w = before.create(&a, ws.path(), &sp).await.unwrap();
-    before
-        .interpreter_run(&w, "default", "secret = 'kept'", d)
+    cell(&before, &w, "default", "secret = 'kept'", d)
         .await
         .unwrap();
     let img = state.path().join("img");
@@ -636,8 +649,7 @@ async fn after_an_upgrade_a_checkpoint_restores_with_the_runsc_that_wrote_it() {
         "restored by the runsc that wrote it"
     );
     assert!(!restored_by(bins.path(), "new"));
-    let out = after
-        .interpreter_run(&w2, "default", "print(secret)", d)
+    let out = cell(&after, &w2, "default", "print(secret)", d)
         .await
         .unwrap();
     assert_eq!(out.stdout, "kept\n", "with its memory");

@@ -143,6 +143,12 @@ pub async fn python(
     )
     .await?;
     print!("{}", out["stdout"].as_str().unwrap_or(""));
+    // What the cell showed, as a REPL prints it: the text form of each value.
+    for r in out["results"].as_array().into_iter().flatten() {
+        if let Some(t) = r["data"]["text/plain"].as_str() {
+            println!("{t}");
+        }
+    }
     eprint!("{}", out["stderr"].as_str().unwrap_or(""));
     if let Some(e) = out["error"].as_object() {
         let tb: Vec<&str> = e
@@ -154,7 +160,7 @@ pub async fn python(
         return Ok(1);
     }
     if out["end_reason"] == "timeout" {
-        eprintln!("basera: the interpreter timed out and was reset");
+        eprintln!("basera: the cell ran past its timeout");
         return Ok(124);
     }
     Ok(0)

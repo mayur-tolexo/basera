@@ -105,7 +105,8 @@ if __name__ == "__main__":
            content='package main\nimport "fmt"\nfunc main() { fmt.Println("hi from go") }\n')
     print(b.exec("py-demo", "sh", "-c", "go run main.go 2>/dev/null || echo 'go is not installed on this host'")["stdout"], end="")
     print(b.exec("py-demo", "python3", "-c", "print(sum(range(101)))")["stdout"], end="")
-    print(b.tool("py-demo", "interpreter_run", code="import platform\nplatform.system()")["stdout"], end="")
+    cell = b.tool("py-demo", "interpreter_run", code="import platform\nplatform.system()")
+    print(cell["results"][0]["data"]["text/plain"])  # the cell's last expression, 'Linux'
     try:
         b.tool("py-demo", "fs_read", path="../../etc/passwd")
     except BaseraError as e:

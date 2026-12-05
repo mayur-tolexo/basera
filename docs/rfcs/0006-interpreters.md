@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed |
+| Status | Implemented: results, streaming, `timeout_ms` and `envs`, fd-level output. Next: context management, concurrency, the context cap and a generation that survives restarts |
 | Builds on | RFC-0001 (core model), ADR-026 and ADR-027 (interpreters across freeze and checkpoint) |
 
 ## Summary
@@ -113,7 +113,9 @@ should stay within 2× of today's. The implementation PR measures both.
 
 - The tool's input and output only gain fields; `interpreter_run` callers see `results` filled
   where it was empty, and a value shown for cells that end in an expression after other
-  statements, where nothing was shown.
+  statements, where nothing was shown. A cell that was one expression used to print its value to
+  `stdout`; the value is now in `results` instead. `basera python` prints results' text, so its
+  output is unchanged.
 - The kernel's protocol is internal to a daemon and its sandbox, but a gVisor checkpoint holds a
   running kernel, so a sandbox restored after an upgrade may still run the old script. Parked
   interpreters now record their protocol version; one without it is restarted on its next cell

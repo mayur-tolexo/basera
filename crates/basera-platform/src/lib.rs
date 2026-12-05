@@ -8,9 +8,10 @@ pub mod stub;
 
 pub use driver::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, FsPolicy, FsPolicyCapabilities,
-    InterpreterError, InterpreterOutput, Isolator, MAX_STDIN, NetPolicy, NetPolicyCapabilities,
-    PlatformError, PortStream, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits,
-    RuntimeCapabilities, SandboxImage, SandboxSpec, SandboxStats, SetupFailure, Signal,
-    SnapshotRef, Snapshotter, TraceEvent, WorkerId, default_shell,
+    INTERRUPT_GRACE, InterpreterError, InterpreterEvent, InterpreterOutput, InterpreterRequest,
+    InterpreterResult, InterpreterSink, Isolator, MAX_CELL_OUTPUT, MAX_STDIN, NetPolicy,
+    NetPolicyCapabilities, PlatformError, PortStream, PtyHandle, PtyInput, PtySize, Resized,
+    ResourceLimits, RuntimeCapabilities, SandboxImage, SandboxSpec, SandboxStats, SetupFailure,
+    Signal, SnapshotRef, Snapshotter, TraceEvent, WorkerId, default_shell,
 };
 pub use probe::{HostReport, Probe, ProbeStatus};

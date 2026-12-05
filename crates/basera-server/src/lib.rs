@@ -166,6 +166,10 @@ fn api(
             axum::routing::post(handlers::stream_exec),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/interpreter/run",
+            axum::routing::post(handlers::stream_interpreter),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/processes/logs",
             axum::routing::post(handlers::stream_logs),
         )

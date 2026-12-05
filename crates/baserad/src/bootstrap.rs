@@ -15,7 +15,6 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 pub const LIGHT: &str = "light";
 pub const GVISOR: &str = "gvisor";
@@ -63,9 +62,8 @@ impl Isolator for Unavailable {
     async fn interpreter_run(
         &self,
         _: &WorkerId,
-        _: &str,
-        _: &str,
-        _: Duration,
+        _: &basera_platform::InterpreterRequest,
+        _: Option<basera_platform::InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError> {
         Err(PlatformError::Driver(self.0.clone()))
     }
