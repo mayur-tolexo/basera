@@ -1,9 +1,10 @@
 //! Per-agent cgroup v2 leaves under the subtree delegated to the daemon.
 
 use basera_platform::{Resized, ResourceLimits, SandboxStats};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -12,6 +13,30 @@ pub struct Cgroups {
     mount: PathBuf,
     root: PathBuf,
     controllers: Vec<String>,
+    /// Leaves whose largest process Basera killed for staying over their memory.
+    memory_kills: Mutex<HashSet<PathBuf>>,
+}
+
+/// How often leaves are checked against their memory.
+const MEMORY_CHECK: Duration = Duration::from_millis(100);
+
+/// Room between a leaf's `memory.high` (its limit) and `memory.max`: a quarter, at least 64 MiB.
+/// The kernel's OOM killer must never run here, since systemd stops a whole unit (the daemon's
+/// service, or a pod's container) when it kills anything in it; Basera kills first.
+fn memory_margin(limit: u64) -> u64 {
+    (limit / 4).max(64 << 20)
+}
+
+/// One check of a leaf using `current` bytes against `high` and `max`, after `streak` checks
+/// over `high` in a row: the new streak, and whether to kill. Reclaim brings a leaf that only
+/// held cache back under `high`; one that stays over for half a second, or gets halfway to
+/// `max`, is out of memory.
+fn over_limit(streak: u32, current: u64, high: u64, max: u64) -> (u32, bool) {
+    if current <= high {
+        return (0, false);
+    }
+    let streak = streak + 1;
+    (streak, streak >= 5 || current >= high + (max - high) / 2)
 }
 
 /// The cgroup2 mount and the daemon's own cgroup under it.
@@ -95,6 +120,7 @@ impl Cgroups {
             mount,
             root: own,
             controllers: wanted,
+            memory_kills: Default::default(),
         })
     }
 
@@ -103,7 +129,15 @@ impl Cgroups {
     pub fn shared() -> Result<Arc<Self>, String> {
         static SHARED: OnceLock<Result<Arc<Cgroups>, String>> = OnceLock::new();
         SHARED
-            .get_or_init(|| Self::take_over().map(Arc::new))
+            .get_or_init(|| {
+                let c = Arc::new(Self::take_over()?);
+                let watched = c.clone();
+                std::thread::Builder::new()
+                    .name("basera-memory".into())
+                    .spawn(move || watched.enforce_memory())
+                    .map_err(|e| format!("start the memory watch: {e}"))?;
+                Ok(c)
+            })
             .clone()
     }
 
@@ -122,8 +156,11 @@ impl Cgroups {
         let dir = self.root.join(name);
         std::fs::create_dir_all(&dir)?;
         let has = |c: &str| self.controllers.iter().any(|x| x == c);
+        if let Ok(mut k) = self.memory_kills.lock() {
+            k.remove(&dir);
+        }
         if let (Some(m), true) = (limits.memory_bytes, has("memory")) {
-            std::fs::write(dir.join("memory.max"), m.to_string())?;
+            set_memory(&dir, Some(m))?;
             // Without this a memory-limited agent would swap instead of being contained.
             let _ = std::fs::write(dir.join("memory.swap.max"), "0");
         }
@@ -143,8 +180,7 @@ impl Cgroups {
         let has = |c: &str| self.controllers.iter().any(|x| x == c);
         let mut done = Resized::default();
         if memory && has("memory") {
-            let v = limits.memory_bytes.map_or("max".into(), |m| m.to_string());
-            std::fs::write(dir.join("memory.max"), v)?;
+            set_memory(dir, limits.memory_bytes)?;
             done.memory = true;
         }
         if has("pids") {
@@ -169,7 +205,58 @@ impl Cgroups {
         std::fs::write(dir.join("cpu.weight"), if background { "1" } else { "100" })
     }
 
+    /// Whether something in `dir` was killed for memory: by Basera, or by the kernel.
+    pub fn oom_killed(&self, dir: &Path) -> bool {
+        self.memory_kills.lock().is_ok_and(|k| k.contains(dir)) || kernel_oom_killed(dir)
+    }
+
+    /// Basera's own OOM killer: every [`MEMORY_CHECK`], a leaf that stays over its
+    /// `memory.high` loses its largest process (a gVisor agent's Sentry, or a Light agent's
+    /// program), as the kernel would, but without the OOM kill that stops the systemd unit.
+    fn enforce_memory(&self) {
+        let mut streaks: HashMap<PathBuf, u32> = HashMap::new();
+        loop {
+            std::thread::sleep(MEMORY_CHECK);
+            let Ok(dirs) = std::fs::read_dir(&self.root) else {
+                continue;
+            };
+            let mut seen = HashSet::new();
+            for leaf in dirs.flatten().map(|d| d.path()) {
+                let read = |f: &str| -> Option<u64> {
+                    std::fs::read_to_string(leaf.join(f))
+                        .ok()?
+                        .trim()
+                        .parse()
+                        .ok()
+                };
+                let (Some(high), Some(max), Some(current)) = (
+                    read("memory.high"),
+                    read("memory.max"),
+                    read("memory.current"),
+                ) else {
+                    continue;
+                };
+                let streak = streaks.get(&leaf).copied().unwrap_or(0);
+                let (streak, kill) = over_limit(streak, current, high, max);
+                if kill && kill_largest(&leaf) {
+                    tracing::warn!(cgroup = %leaf.display(), current, high, "out of memory: killed its largest process");
+                    if let Ok(mut k) = self.memory_kills.lock() {
+                        k.insert(leaf.clone());
+                    }
+                    streaks.remove(&leaf);
+                } else {
+                    streaks.insert(leaf.clone(), streak);
+                }
+                seen.insert(leaf);
+            }
+            streaks.retain(|l, _| seen.contains(l));
+        }
+    }
+
     pub fn remove(&self, dir: &Path) {
+        if let Ok(mut k) = self.memory_kills.lock() {
+            k.remove(dir);
+        }
         let _ = std::fs::write(dir.join("cgroup.kill"), "1");
         for _ in 0..50 {
             if std::fs::remove_dir(dir).is_ok() || !dir.exists() {
@@ -181,8 +268,41 @@ impl Cgroups {
     }
 }
 
+/// `memory.high` at `limit` and `memory.max` [`memory_margin`] above it; `None` lifts both.
+fn set_memory(dir: &Path, limit: Option<u64>) -> io::Result<()> {
+    match limit {
+        Some(m) => {
+            std::fs::write(dir.join("memory.high"), m.to_string())?;
+            std::fs::write(dir.join("memory.max"), (m + memory_margin(m)).to_string())
+        }
+        None => {
+            std::fs::write(dir.join("memory.max"), "max")?;
+            std::fs::write(dir.join("memory.high"), "max")
+        }
+    }
+}
+
+/// SIGKILLs the process in `dir` holding the most memory; false when there is none.
+fn kill_largest(dir: &Path) -> bool {
+    let rss = |pid: i32| -> u64 {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0)
+    };
+    let largest = std::fs::read_to_string(dir.join("cgroup.procs"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse::<i32>().ok())
+        .max_by_key(|p| rss(*p));
+    // SAFETY: kill(2) with a pid read from the leaf's own process list.
+    largest.is_some_and(|pid| unsafe { libc::kill(pid, libc::SIGKILL) } == 0)
+}
+
 /// Whether the kernel's OOM killer has killed anything in this cgroup.
-pub fn oom_killed(dir: &Path) -> bool {
+fn kernel_oom_killed(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join("memory.events"))
         .unwrap_or_default()
         .lines()
@@ -229,6 +349,68 @@ pub async fn set_frozen(dir: &Path, frozen: bool) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    fn fake(t: &tempfile::TempDir) -> Cgroups {
+        Cgroups {
+            mount: t.path().to_path_buf(),
+            root: t.path().to_path_buf(),
+            controllers: vec!["cpu".into(), "memory".into(), "pids".into()],
+            memory_kills: Default::default(),
+        }
+    }
+
+    /// The kernel's own limit is the backstop: an OOM kill in a systemd unit stops the unit.
+    #[test]
+    fn memory_is_held_at_high_with_the_kernel_limit_above_it() {
+        let t = tempfile::tempdir().unwrap();
+        let c = fake(&t);
+        let limits = ResourceLimits {
+            memory_bytes: Some(1 << 30),
+            ..Default::default()
+        };
+        let leaf = c.create("agent-m", &limits).unwrap();
+        let read = |f: &str| std::fs::read_to_string(leaf.join(f)).unwrap();
+        assert_eq!(read("memory.high"), (1u64 << 30).to_string());
+        assert_eq!(read("memory.max"), ((1u64 << 30) + (256 << 20)).to_string());
+        assert_eq!(
+            memory_margin(128 << 20),
+            64 << 20,
+            "at least 64 MiB of room"
+        );
+    }
+
+    #[test]
+    fn a_leaf_over_its_high_mark_is_killed_only_once_it_stays_there() {
+        let (high, max) = (1000, 1500);
+        assert_eq!(over_limit(0, 900, high, max), (0, false), "under");
+        assert_eq!(
+            over_limit(0, 1100, high, max),
+            (1, false),
+            "reclaim may bring it back"
+        );
+        assert_eq!(over_limit(3, 1100, high, max), (4, false));
+        assert_eq!(over_limit(4, 1100, high, max), (5, true), "it stayed over");
+        assert_eq!(over_limit(4, 900, high, max), (0, false), "it came back");
+        assert_eq!(
+            over_limit(0, 1250, high, max),
+            (1, true),
+            "halfway to the kernel's limit"
+        );
+    }
+
+    #[test]
+    fn a_kill_for_memory_reads_as_an_oom_kill() {
+        let t = tempfile::tempdir().unwrap();
+        let c = fake(&t);
+        let leaf = c.create("agent-k", &ResourceLimits::default()).unwrap();
+        assert!(!c.oom_killed(&leaf));
+        c.memory_kills.lock().unwrap().insert(leaf.clone());
+        assert!(c.oom_killed(&leaf));
+        std::fs::write(leaf.join("memory.events"), "oom 0\noom_kill 1\n").unwrap();
+        let other = c.create("agent-o", &ResourceLimits::default()).unwrap();
+        std::fs::write(other.join("memory.events"), "oom_kill 1\n").unwrap();
+        assert!(c.oom_killed(&other), "the kernel's count still counts");
+    }
+
     #[test]
     fn a_background_leaf_gets_the_lowest_cpu_weight_until_raised() {
         let t = tempfile::tempdir().unwrap();
@@ -236,6 +418,7 @@ mod tests {
             mount: t.path().to_path_buf(),
             root: t.path().to_path_buf(),
             controllers: vec!["cpu".into()],
+            memory_kills: Default::default(),
         };
         let leaf = c.create("agent-x", &ResourceLimits::default()).unwrap();
         c.set_background(&leaf, true).unwrap();

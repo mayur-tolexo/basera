@@ -26,6 +26,7 @@ containers:
       - {name: BASERA_CLUSTER__CPU_OVERCOMMIT, value: {{ .Values.cluster.cpuOvercommit | quote }}}
       - {name: BASERA_CLUSTER__DEFAULT_CPU, value: {{ .Values.cluster.defaultCpu | quote }}}
       - {name: BASERA_CLUSTER__DEFAULT_MEMORY, value: {{ .Values.cluster.defaultMemory | quote }}}
+      - {name: BASERA_CLUSTER__RESERVED_MEMORY, value: {{ .Values.cluster.reservedMemory | default "512Mi" | quote }}}
       - {name: BASERA_CLUSTER__ROUTER, value: {{ include "basera.routerUrl" . | quote }}}
       - {name: BASERA_CLUSTER__POOL, value: {{ include "basera.poolName" . | quote }}}
       - {name: BASERA_CLUSTER__SECRET_FILE, value: /etc/basera/pool/secret}

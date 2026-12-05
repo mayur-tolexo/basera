@@ -27,7 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::net::unix::pipe;
 use tokio::process::Child;
 
-pub use cgroup::{Cgroups, oom_killed, stats as cgroup_stats};
+pub use cgroup::{Cgroups, stats as cgroup_stats};
 
 /// Inside the sandbox the agent sees these host directories read-only and nothing else.
 pub const DEFAULT_RO_BINDS: &[&str] =
@@ -756,8 +756,11 @@ impl Isolator for LightRuntime {
     }
 
     fn exit_reason(&self, worker: &WorkerId) -> &'static str {
-        match self.worker(worker).ok().and_then(|w| w.cgroup.clone()) {
-            Some(dir) if oom_killed(&dir) => "OOMKilled",
+        match (
+            &self.cgroups,
+            self.worker(worker).ok().and_then(|w| w.cgroup.clone()),
+        ) {
+            (Some(c), Some(dir)) if c.oom_killed(&dir) => "OOMKilled",
             _ => "exited",
         }
     }

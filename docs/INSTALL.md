@@ -446,8 +446,12 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   adds nodes for pending chunks. With `chunk.daemonSet=true` every node the chunks'
   `nodeSelector` admits runs one chunk, so labelling a node adds capacity. `pool.quota` caps what a tenant's namespace may hold.
 - **Per-agent limits.** Every agent counts against its chunk: its `resources`, or
-  `cluster.defaultCpu`/`defaultMemory`. Limits are also enforced inside the chunk on the gVisor
-  runtime (`gvisor.cgroups`, on by default). A Light chunk enforces them only where its pod
+  `cluster.defaultCpu`/`defaultMemory`, out of the chunk's limits less `cluster.reservedMemory`
+  (512Mi) for the daemon and the kernel. Limits are also enforced inside the chunk on the gVisor
+  runtime (`gvisor.cgroups`, on by default). Memory is held at `memory.high`, and an agent that
+  stays over it loses its largest process (a gVisor agent its whole sandbox) to Basera rather
+  than to the kernel: a kernel OOM kill anywhere in a systemd unit (the pod's container under
+  the systemd cgroup driver) makes systemd stop the whole unit, every agent on the chunk with it. A Light chunk enforces them only where its pod
   delegates a cgroup to Basera; without one it refuses agents that set `resources`, so on Light
   leave them unset and size agents with the defaults.
 - **Placement.** A router places a new agent on a chunk of the tenant's pool with room (power of

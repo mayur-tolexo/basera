@@ -410,6 +410,10 @@ pub struct ClusterSection {
     pub default_cpu: String,
     #[serde(default = "default_agent_memory")]
     pub default_memory: String,
+    /// Kept back from `capacity_dir`'s memory (the pod's whole limit) for the daemon and the
+    /// kernel, so agents at their limits can't fill the pod.
+    #[serde(default = "default_reserved_memory")]
+    pub reserved_memory: String,
 }
 
 /// A quantity written as a string or a bare number: environment variables like
@@ -456,6 +460,10 @@ fn default_agent_memory() -> String {
     "256Mi".into()
 }
 
+fn default_reserved_memory() -> String {
+    "512Mi".into()
+}
+
 impl Default for ClusterSection {
     fn default() -> Self {
         Self {
@@ -472,6 +480,7 @@ impl Default for ClusterSection {
             cpu_overcommit: default_overcommit(),
             default_cpu: default_agent_cpu(),
             default_memory: default_agent_memory(),
+            reserved_memory: default_reserved_memory(),
         }
     }
 }
