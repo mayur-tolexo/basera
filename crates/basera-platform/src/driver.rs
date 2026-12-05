@@ -176,14 +176,64 @@ impl Default for ExecLimits {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InterpreterOutput {
     pub stdout: String,
     pub stderr: String,
     /// The exception the cell raised, if any.
     #[serde(default)]
     pub error: Option<InterpreterError>,
+    /// What the cell showed: its last expression's value and anything passed to `display()`.
+    #[serde(default)]
+    pub results: Vec<InterpreterResult>,
+    /// The cell's number in its context, as a notebook counts them.
+    #[serde(default)]
+    pub execution_count: Option<u64>,
+    /// Output past the cap was dropped.
+    #[serde(default)]
+    pub truncated: bool,
+    /// The cell ran past its timeout and was interrupted; the context's state was kept.
+    #[serde(default)]
+    pub timed_out: bool,
 }
+
+/// One value a cell showed, as MIME type → data: `text/plain` always, and `text/html`,
+/// `image/png` (base64), `application/json`, ... where the object offers them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InterpreterResult {
+    pub data: serde_json::Map<String, serde_json::Value>,
+    /// The cell's last expression, rather than something it passed to `display()`.
+    pub main: bool,
+}
+
+/// What a running cell produces, as it happens.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterpreterEvent {
+    Stdout(String),
+    Stderr(String),
+    Result(InterpreterResult),
+    Error(InterpreterError),
+}
+
+/// Where a running cell's events go.
+pub type InterpreterSink = tokio::sync::mpsc::Sender<InterpreterEvent>;
+
+/// One cell to run in a context.
+#[derive(Debug, Clone, Default)]
+pub struct InterpreterRequest {
+    pub context: String,
+    pub code: String,
+    /// Environment for this cell and the processes it starts.
+    pub envs: Vec<(String, String)>,
+    /// Interrupted at this, then killed with its state if it hasn't stopped [`INTERRUPT_GRACE`]
+    /// later.
+    pub timeout: Duration,
+}
+
+/// How long an interrupted cell has to stop before its kernel is killed.
+pub const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
+/// The most output one cell keeps, streamed or not.
+pub const MAX_CELL_OUTPUT: usize = 1 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterpreterError {
@@ -343,12 +393,14 @@ pub trait Isolator: Send + Sync {
     ) -> Result<ExecOutput, PlatformError>;
     /// Runs Python in one of the worker's persistent interpreters, chosen by `context`;
     /// state survives between calls to the same context.
+    /// Runs a cell in a persistent Python context, streaming what it produces to `sink` as it
+    /// happens. A cell past its timeout is interrupted, keeping the context; one that doesn't
+    /// stop [`INTERRUPT_GRACE`] later is killed with its context (`PlatformError::Timeout`).
     async fn interpreter_run(
         &self,
         worker: &WorkerId,
-        context: &str,
-        code: &str,
-        timeout: Duration,
+        req: &InterpreterRequest,
+        sink: Option<InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError>;
     /// Runs a program on a new terminal of `size`. Only called when `capabilities().pty`.
     async fn pty(

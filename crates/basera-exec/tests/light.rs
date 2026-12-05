@@ -15,6 +15,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// One interpreter cell, as the daemon runs it, with nothing streamed.
+async fn cell(
+    rt: &impl Isolator,
+    worker: &WorkerId,
+    context: &str,
+    code: &str,
+    timeout: Duration,
+) -> Result<basera_platform::InterpreterOutput, basera_platform::PlatformError> {
+    let req = basera_platform::InterpreterRequest {
+        context: context.into(),
+        code: code.into(),
+        envs: vec![],
+        timeout,
+    };
+    rt.interpreter_run(worker, &req, None).await
+}
+
 fn runtime() -> Option<Arc<LightRuntime>> {
     runtime_with(false)
 }
@@ -494,41 +511,101 @@ async fn interpreter_keeps_state() {
     let a = Agent::start(&rt, "kernel", None, None, None).await;
     let d = Duration::from_secs(10);
     assert_eq!(
-        rt.interpreter_run(&a.id, "default", "x = 41", d)
+        cell(&*rt, &a.id, "default", "x = 41", d)
             .await
             .unwrap()
             .stdout,
         ""
     );
-    assert_eq!(
-        rt.interpreter_run(&a.id, "default", "x + 1", d)
-            .await
-            .unwrap()
-            .stdout,
-        "42\n"
-    );
-    let err = rt
-        .interpreter_run(&a.id, "default", "1/0", d)
-        .await
-        .unwrap();
+    let sum = cell(&*rt, &a.id, "default", "x + 1", d).await.unwrap();
+    assert_eq!(sum.results[0].data["text/plain"], "42", "{sum:?}");
+    let err = cell(&*rt, &a.id, "default", "1/0", d).await.unwrap();
     let e = err.error.expect("error");
     assert_eq!(
         (e.name.as_str(), e.value.as_str()),
         ("ZeroDivisionError", "division by zero")
     );
     assert!(e.traceback.contains("ZeroDivisionError"));
-    let other = rt
-        .interpreter_run(&a.id, "other", "'x' in dir()", d)
-        .await
-        .unwrap();
-    assert_eq!(other.stdout, "False\n", "contexts are separate");
+    let other = cell(&*rt, &a.id, "other", "'x' in dir()", d).await.unwrap();
     assert_eq!(
-        rt.interpreter_run(&a.id, "default", "print(x)", d)
+        other.results[0].data["text/plain"], "False",
+        "contexts are separate"
+    );
+    assert_eq!(
+        cell(&*rt, &a.id, "default", "print(x)", d)
             .await
             .unwrap()
             .stdout,
         "41\n",
         "survives an exception"
+    );
+    a.stop().await;
+}
+
+/// What a notebook shows, inside a sandbox: a cell's value after other statements, output from
+/// child processes on fd 1 and 2, per-cell `envs`, and a timeout that interrupts the cell but
+/// keeps the context.
+#[tokio::test]
+async fn interpreter_cells_show_values_capture_children_and_survive_a_timeout() {
+    let Some(rt) = runtime() else { return };
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("SKIP: python3 not installed");
+        return;
+    }
+    let a = Agent::start(&rt, "notebook", None, None, None).await;
+    let d = Duration::from_secs(10);
+    let out = cell(
+        &*rt,
+        &a.id,
+        "default",
+        "import os, subprocess\nos.system('echo child-out; echo child-err >&2')\nn = 6\nn * 7",
+        d,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.stdout, "child-out\n", "{out:?}");
+    assert_eq!(out.stderr, "child-err\n", "{out:?}");
+    assert_eq!(out.results[0].data["text/plain"], "42");
+    assert_eq!(out.execution_count, Some(1));
+
+    let req = basera_platform::InterpreterRequest {
+        context: "default".into(),
+        code: "os.environ['NB_VAR']".into(),
+        envs: vec![("NB_VAR".into(), "set".into())],
+        timeout: d,
+    };
+    let out = rt.interpreter_run(&a.id, &req, None).await.unwrap();
+    assert_eq!(out.results[0].data["text/plain"], "'set'");
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let req = basera_platform::InterpreterRequest {
+        context: "default".into(),
+        code: "import time\nprint('working')\ntime.sleep(60)".into(),
+        envs: vec![],
+        timeout: Duration::from_secs(1),
+    };
+    let t = Instant::now();
+    let out = rt.interpreter_run(&a.id, &req, Some(tx)).await.unwrap();
+    assert!(out.timed_out, "{out:?}");
+    assert_eq!(
+        out.error.map(|e| e.name).as_deref(),
+        Some("KeyboardInterrupt")
+    );
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "interrupted at the timeout"
+    );
+    assert_eq!(
+        rx.recv().await,
+        Some(basera_platform::InterpreterEvent::Stdout(
+            "working\n".into()
+        )),
+        "streamed as it happened"
+    );
+    let kept = cell(&*rt, &a.id, "default", "n", d).await.unwrap();
+    assert_eq!(
+        kept.results[0].data["text/plain"], "6",
+        "the context survived the timeout"
     );
     a.stop().await;
 }
@@ -597,8 +674,7 @@ async fn interpreter_reports_why_python_cannot_start() {
         rule("/workspace", &[Read, Write]),
     ];
     let a = Agent::start(&rt, "nopython", Some(tenant), None, None).await;
-    let err = rt
-        .interpreter_run(&a.id, "default", "1", Duration::from_secs(10))
+    let err = cell(&*rt, &a.id, "default", "1", Duration::from_secs(10))
         .await
         .expect_err("python3 cannot run");
     assert!(err.to_string().contains("could not start python3"), "{err}");
@@ -618,12 +694,7 @@ async fn freeze_pauses_and_keeps_memory() {
     let d = Duration::from_secs(10);
     let run = |code: &'static str| {
         let (rt, id) = (rt.clone(), a.id.clone());
-        async move {
-            rt.interpreter_run(&id, "default", code, d)
-                .await
-                .unwrap()
-                .stdout
-        }
+        async move { cell(&*rt, &id, "default", code, d).await.unwrap().stdout }
     };
     run("import threading, time\nn = [0]\ndef tick():\n    while True:\n        n[0] += 1\n        time.sleep(0.01)\nthreading.Thread(target=tick, daemon=True).start()\nsecret = 'kept'").await;
     tokio::time::sleep(Duration::from_millis(100)).await;

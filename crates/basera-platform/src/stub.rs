@@ -6,7 +6,6 @@ use crate::probe::{HostReport, PROBE_NAMES, Probe, ProbeStatus};
 use async_trait::async_trait;
 use basera_core::{Checkpoint, Isolation, PolicyLayers, Tier};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const PLATFORM: &str = std::env::consts::OS;
 
@@ -69,9 +68,8 @@ impl Isolator for StubIsolator {
     async fn interpreter_run(
         &self,
         _: &WorkerId,
-        _: &str,
-        _: &str,
-        _: Duration,
+        _: &InterpreterRequest,
+        _: Option<InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError> {
         unsupported("sandboxes")
     }

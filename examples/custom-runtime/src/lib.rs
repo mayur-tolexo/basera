@@ -14,7 +14,6 @@ use basera_platform::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
 
 /// What the driver keeps per running sandbox. Add your handle here: a pid, a VM id, a URL.
 #[derive(Debug)]
@@ -129,9 +128,8 @@ impl Isolator for ExampleRuntime {
     async fn interpreter_run(
         &self,
         _worker: &WorkerId,
-        _context: &str,
-        _code: &str,
-        _timeout: Duration,
+        _req: &basera_platform::InterpreterRequest,
+        _sink: Option<basera_platform::InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError> {
         Err(PlatformError::Unsupported {
             what: "interpreter",

@@ -249,7 +249,7 @@ flowchart LR
 |---|---|---|
 | `exec` | In the sandbox | Waits for the program. A non-zero exit is a result, not an error. Default timeout 300 s, after which the whole process group is killed. Output capped at 1 MiB. |
 | `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process keeps its agent from being parked. |
-| `interpreter_run` | In the sandbox | A persistent `python3` per `context_id`. A timeout resets the context and bumps its `generation`. |
+| `interpreter_run` | In the sandbox | A persistent `python3` per `context_id` running Basera's kernel (RFC-0006): results as MIME bundles, output from any process on fd 1 and 2, frames on the kernel's own stdout. A timeout interrupts the cell and keeps the context; one that doesn't stop 5 s later is killed, which bumps its `generation`. |
 | `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`, `fs_remove`, `fs_move` | In the daemon | Through a `cap-std` handle on the workspace, so `..`, absolute paths and symlinks can't leave it. Checked against the agent's effective policy first. |
 
 Beside the tools, a running agent serves exec, attach and file transfer (ADR-045, and

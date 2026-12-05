@@ -10,9 +10,10 @@ mod pty;
 use async_trait::async_trait;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
-    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
-    PlatformError, ProbeStatus, PtyHandle, PtySize, Resized, ResourceLimits, RuntimeCapabilities,
-    SandboxSpec, SandboxStats, SetupFailure, TraceEvent, WorkerId, kernel,
+    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput,
+    InterpreterRequest, Isolator, PlatformError, ProbeStatus, PtyHandle, PtySize, Resized,
+    ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure, TraceEvent,
+    WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, InitSpec, Mode, Request, TtySize};
 use control::{Control, Events};
@@ -541,12 +542,12 @@ impl Isolator for LightRuntime {
     async fn interpreter_run(
         &self,
         worker: &WorkerId,
-        context: &str,
-        code: &str,
-        timeout: Duration,
+        req: &InterpreterRequest,
+        sink: Option<basera_platform::InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError> {
         let w = self.worker(worker)?;
         let mut kernels = w.kernels.lock().await;
+        let context = req.context.as_str();
         if !kernels.contains_key(context) {
             let argv = vec![
                 "python3".into(),
@@ -580,26 +581,65 @@ impl Isolator for LightRuntime {
         let Some(k) = kernels.get_mut(context) else {
             return Err(driver("interpreter missing"));
         };
-        let call = async {
+        let id = k.id;
+        let control = w.control.clone();
+        let mut timed_out = false;
+        let outcome: Result<InterpreterOutput, Option<std::io::Error>> = async {
             k.stdin
-                .write_all(kernel::request_line(code).as_bytes())
-                .await?;
-            k.stdin.flush().await?;
+                .write_all(kernel::request_line(&req.code, &req.envs).as_bytes())
+                .await
+                .map_err(Some)?;
+            k.stdin.flush().await.map_err(Some)?;
+            let mut c = kernel::Collector::new(basera_platform::MAX_CELL_OUTPUT);
+            let timer = tokio::time::sleep(req.timeout);
+            tokio::pin!(timer);
             let mut line = String::new();
-            let n = k.stdout.read_line(&mut line).await?;
-            Ok::<_, std::io::Error>((n, line))
-        };
-        match tokio::time::timeout(timeout, call).await {
-            Ok(Ok((n, line))) if n > 0 => kernel::parse_response(&line).map_err(driver),
-            outcome => {
-                let mut why = None;
+            loop {
+                line.clear();
+                let read = k.stdout.read_line(&mut line);
+                tokio::pin!(read);
+                // The read stays the same future across the timer, so no partial line is lost.
+                let n = loop {
+                    tokio::select! {
+                        n = &mut read => break n.map_err(Some)?,
+                        _ = &mut timer => {
+                            if timed_out {
+                                return Err(None);
+                            }
+                            // Ctrl-C first: the cell ends and the context keeps its state.
+                            timed_out = true;
+                            control.signal(id, libc::SIGINT).await;
+                            timer.as_mut().reset(tokio::time::Instant::now() + basera_platform::INTERRUPT_GRACE);
+                        }
+                    }
+                };
+                if n == 0 {
+                    return Err(Some(std::io::Error::other("the interpreter exited")));
+                }
+                let frame = kernel::parse_frame(&line).map_err(|e| Some(std::io::Error::other(e)))?;
+                let end = matches!(frame, kernel::Frame::End { .. });
+                if let (Some(s), Some(e)) = (&sink, c.push(frame)) {
+                    let _ = s.send(e).await;
+                }
+                if end {
+                    let mut out = c.finish();
+                    out.timed_out = timed_out;
+                    return Ok(out);
+                }
+            }
+        }
+        .await;
+        match outcome {
+            Ok(out) => Ok(out),
+            Err(why) => {
+                let mut failure = None;
                 if let Some(mut k) = kernels.remove(context) {
                     w.control.signal(k.id, libc::SIGKILL).await;
                     // If python3 never started, pid 1 sent the reason before the exit.
                     let _ = tokio::time::timeout(Duration::from_secs(1), async {
                         while let Some(ev) = k.events.recv().await {
                             match ev {
-                                FromInit::Failed { failure, .. } => why = Some(failure.message),
+                                FromInit::Failed { failure: f, .. } => failure = Some(f.message),
                                 FromInit::Exited { .. } => break,
                                 FromInit::Started { .. } | FromInit::Output { .. } => {}
                             }
@@ -607,16 +647,17 @@ impl Isolator for LightRuntime {
                     })
                     .await;
                 }
-                if let Some(why) = why {
+                if let Some(f) = failure {
                     return Err(driver(format!(
-                        "could not start python3 in the sandbox: {why}"
+                        "could not start python3 in the sandbox: {f}"
                     )));
                 }
-                Err(match outcome {
-                    Err(_) => PlatformError::Timeout(
-                        "the interpreter timed out; its state was reset".into(),
+                Err(match why {
+                    None => PlatformError::Timeout(
+                        "the interpreter didn't stop after an interrupt; its state was reset"
+                            .into(),
                     ),
-                    _ => driver("the interpreter exited; its state was reset"),
+                    Some(_) => driver("the interpreter exited; its state was reset"),
                 })
             }
         }

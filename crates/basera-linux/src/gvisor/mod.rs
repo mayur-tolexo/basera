@@ -12,9 +12,9 @@ use async_trait::async_trait;
 use base64::Engine;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
-    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator,
-    PlatformError, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits, RuntimeCapabilities,
-    SandboxSpec, SandboxStats, SetupFailure, WorkerId, kernel,
+    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput,
+    InterpreterRequest, Isolator, PlatformError, PtyHandle, PtyInput, PtySize, Resized,
+    ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure, WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, Mode, Request, SandboxInit, TtySize};
 use control::{Events, FramedControl};
@@ -83,6 +83,16 @@ struct Parked {
     /// would take the frame for a broken connection and drop its control socket.
     #[serde(default)]
     ports: bool,
+    /// The kernel protocol its interpreters speak; 0 before RFC-0006.
+    #[serde(default)]
+    kernel_protocol: u32,
+}
+
+impl Parked {
+    /// Its interpreters speak this release's protocol and can be talked to again.
+    fn reattachable(&self) -> bool {
+        self.kernel_protocol >= kernel::PROTOCOL
+    }
 }
 
 /// Kept with the checkpoint, so a daemon that restarted can reattach the interpreters too.
@@ -781,12 +791,12 @@ impl Isolator for GvisorRuntime {
     async fn interpreter_run(
         &self,
         worker: &WorkerId,
-        context: &str,
-        code: &str,
-        timeout: Duration,
+        req: &InterpreterRequest,
+        sink: Option<basera_platform::InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError> {
         let w = self.worker(worker)?;
         let mut kernels = w.kernels.lock().await;
+        let context = req.context.as_str();
         if !kernels.contains_key(context) {
             let argv = vec![
                 "python3".into(),
@@ -812,41 +822,69 @@ impl Isolator for GvisorRuntime {
             return Err(driver("interpreter missing"));
         };
         w.control
-            .input(k.id, kernel::request_line(code).as_bytes())
+            .input(k.id, kernel::request_line(&req.code, &req.envs).as_bytes())
             .await
             .map_err(driver)?;
-        let read = async {
-            loop {
-                if let Some(pos) = k.line.iter().position(|b| *b == b'\n') {
-                    let line: Vec<u8> = k.line.drain(..=pos).collect();
-                    return Ok(String::from_utf8_lossy(&line).into_owned());
+        let mut c = kernel::Collector::new(basera_platform::MAX_CELL_OUTPUT);
+        let timer = tokio::time::sleep(req.timeout);
+        tokio::pin!(timer);
+        let mut timed_out = false;
+        // Ok(output) when the cell ended; Err(None) when it didn't stop after an interrupt.
+        let outcome: Result<InterpreterOutput, Option<String>> = loop {
+            if let Some(pos) = k.line.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = k.line.drain(..=pos).collect();
+                let frame = match kernel::parse_frame(&String::from_utf8_lossy(&line)) {
+                    Ok(f) => f,
+                    Err(e) => break Err(Some(e)),
+                };
+                let end = matches!(frame, kernel::Frame::End { .. });
+                if let (Some(s), Some(e)) = (&sink, c.push(frame)) {
+                    let _ = s.send(e).await;
                 }
-                match k.events.recv().await {
+                if end {
+                    let mut out = c.finish();
+                    out.timed_out = timed_out;
+                    break Ok(out);
+                }
+                continue;
+            }
+            tokio::select! {
+                ev = k.events.recv() => match ev {
                     Some(FromInit::Output { fd: 1, data, .. }) => {
                         k.line.extend(B64.decode(data).unwrap_or_default())
                     }
-                    Some(FromInit::Failed { failure, .. }) => return Err(failure.message),
+                    Some(FromInit::Failed { failure, .. }) => break Err(Some(failure.message)),
                     Some(FromInit::Exited { .. }) | None => {
-                        return Err("the interpreter exited".to_string());
+                        break Err(Some("the interpreter exited".to_string()));
                     }
                     Some(_) => {}
+                },
+                _ = &mut timer => {
+                    if timed_out {
+                        break Err(None);
+                    }
+                    // Ctrl-C first: the cell ends and the context keeps its state.
+                    timed_out = true;
+                    w.control.signal(k.id, libc::SIGINT).await;
+                    timer.as_mut().reset(tokio::time::Instant::now() + basera_platform::INTERRUPT_GRACE);
                 }
             }
         };
-        match tokio::time::timeout(timeout, read).await {
-            Ok(Ok(line)) => kernel::parse_response(&line).map_err(driver),
-            outcome => {
+        match outcome {
+            Ok(out) => Ok(out),
+            Err(why) => {
                 if let Some(k) = kernels.remove(context) {
                     w.control.signal(k.id, libc::SIGKILL).await;
                 }
-                Err(match outcome {
-                    Err(_) => PlatformError::Timeout(
-                        "the interpreter timed out; its state was reset".into(),
+                Err(match why {
+                    None => PlatformError::Timeout(
+                        "the interpreter didn't stop after an interrupt; its state was reset"
+                            .into(),
                     ),
-                    Ok(Err(why)) if why.contains("No such file") || why.contains("denied") => {
+                    Some(why) if why.contains("No such file") || why.contains("denied") => {
                         driver(format!("could not start python3 in the sandbox: {why}"))
                     }
-                    _ => driver("the interpreter exited; its state was reset"),
+                    Some(_) => driver("the interpreter exited; its state was reset"),
                 })
             }
         }
@@ -984,6 +1022,7 @@ impl Isolator for GvisorRuntime {
             kernels,
             next_id: w.control.next_id(),
             ports: w.ports.load(std::sync::atomic::Ordering::Relaxed),
+            kernel_protocol: kernel::PROTOCOL,
         };
         if let Ok(json) = serde_json::to_vec(&parked) {
             std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
@@ -1046,6 +1085,14 @@ impl Isolator for GvisorRuntime {
             std::sync::atomic::Ordering::Relaxed,
         );
         if let Some(parked) = parked {
+            if !parked.reattachable() {
+                // An older kernel: end it, so the context's next cell starts one that speaks
+                // this protocol instead of waiting on replies it would misread.
+                for (_, id) in &parked.kernels {
+                    w.control.signal(*id, libc::SIGKILL).await;
+                }
+                return self.register(&agent.uid, w);
+            }
             let mut kernels = w.kernels.lock().await;
             for (ctx, id) in parked.kernels {
                 if let Ok(events) = w.control.subscribe(id) {
@@ -1068,6 +1115,25 @@ impl Isolator for GvisorRuntime {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn kernels_parked_before_the_frame_protocol_are_not_reattached() {
+        let old: Parked =
+            serde_json::from_str(r#"{"kernels":[["default",3]],"next_id":4,"ports":true}"#)
+                .unwrap();
+        assert!(
+            !old.reattachable(),
+            "a checkpoint from before RFC-0006 runs the old kernel"
+        );
+        let new = Parked {
+            kernels: vec![("default".into(), 3)],
+            next_id: 4,
+            ports: true,
+            kernel_protocol: kernel::PROTOCOL,
+        };
+        let round: Parked = serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
+        assert!(round.reattachable());
+    }
 
     #[test]
     fn runsc_event_stats_become_sandbox_stats() {

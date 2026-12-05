@@ -204,17 +204,47 @@ impl Isolator for Fake {
             }),
         }
     }
+    /// Echoes the context and code; a cell `show` also shows a value, `slow` times out
+    /// keeping its state, and `envs` prints the cell's environment.
     async fn interpreter_run(
         &self,
         _: &WorkerId,
-        ctx: &str,
-        code: &str,
-        _: Duration,
+        req: &basera_platform::InterpreterRequest,
+        sink: Option<basera_platform::InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError> {
-        Ok(InterpreterOutput {
-            stdout: format!("{ctx}:{code}\n"),
+        use basera_platform::{InterpreterEvent, InterpreterResult};
+        let line = match req.code.as_str() {
+            "envs" => format!("{:?}\n", req.envs),
+            code => format!("{}:{code}\n", req.context),
+        };
+        if let Some(s) = &sink {
+            let _ = s.send(InterpreterEvent::Stdout(line.clone())).await;
+        }
+        let mut out = InterpreterOutput {
+            stdout: line,
+            execution_count: Some(1),
             ..Default::default()
-        })
+        };
+        if req.code == "show" {
+            let r = InterpreterResult {
+                data: serde_json::from_value(json!({"text/plain": "42", "text/html": "<b>42</b>"}))
+                    .unwrap(),
+                main: true,
+            };
+            if let Some(s) = &sink {
+                let _ = s.send(InterpreterEvent::Result(r.clone())).await;
+            }
+            out.results.push(r);
+        }
+        if req.code == "slow" {
+            out.timed_out = true;
+            out.error = Some(basera_platform::InterpreterError {
+                name: "KeyboardInterrupt".into(),
+                value: String::new(),
+                traceback: String::new(),
+            });
+        }
+        Ok(out)
     }
     /// Echoes input; `exit` ends the program with code 0, a signal with 128 + 15.
     async fn pty(
@@ -1237,6 +1267,111 @@ async fn interpreter_contexts_and_generation() {
     )
     .await;
     assert_eq!(out["stdout"], "ml:x\n");
+}
+
+#[tokio::test]
+async fn interpreter_results_envs_and_execution_count_come_back() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, out) = tool(&e, "a", "interpreter_run", json!({"code": "show"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["results"][0]["data"]["text/html"], "<b>42</b>");
+    assert_eq!(out["results"][0]["main"], true);
+    assert_eq!(out["execution_count"], 1);
+    let (_, out) = tool(
+        &e,
+        "a",
+        "interpreter_run",
+        json!({"code": "envs", "envs": {"A_1": "one"}}),
+    )
+    .await;
+    assert_eq!(out["stdout"], "[(\"A_1\", \"one\")]\n");
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let call_in = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|x| x["type"] == "tool_call")
+        .unwrap()["payload"]["input"]
+        .clone();
+    assert_eq!(
+        call_in["envs"],
+        json!(["A_1"]),
+        "names journalled, values not: {call_in}"
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_cell_keeps_its_context() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (_, first) = tool(&e, "a", "interpreter_run", json!({"code": "x"})).await;
+    let (_, out) = tool(
+        &e,
+        "a",
+        "interpreter_run",
+        json!({"code": "slow", "timeout_ms": 1000}),
+    )
+    .await;
+    assert_eq!(out["end_reason"], "timeout");
+    assert_eq!(out["error"]["name"], "KeyboardInterrupt");
+    assert_eq!(
+        out["generation"], first["generation"],
+        "an interrupt keeps the state, so the generation stays"
+    );
+}
+
+#[tokio::test]
+async fn interpreter_inputs_are_checked() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let many: serde_json::Map<String, Value> =
+        (0..65).map(|i| (format!("V{i}"), json!("x"))).collect();
+    for bad in [
+        json!({"code": "1", "timeout_ms": 0}),
+        json!({"code": "1", "timeout_ms": 300_001}),
+        json!({"code": "1", "envs": {"1BAD": "x"}}),
+        json!({"code": "1", "envs": {"A": 1}}),
+        json!({"code": "1", "envs": many}),
+    ] {
+        let (code, out) = tool(&e, "a", "interpreter_run", bad.clone()).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{bad} -> {out}");
+    }
+}
+
+#[tokio::test]
+async fn a_streamed_cell_sends_events_as_they_happen_then_its_end() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (status, headers, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/interpreter/run"),
+        &[("content-type", "application/json")],
+        json!({"code": "show", "context_id": "nb"})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "application/x-ndjson");
+    let events = ndjson(&body);
+    assert_eq!(events[0], json!({"stream": "stdout", "text": "nb:show\n"}));
+    assert_eq!(events[1]["result"]["text/html"], "<b>42</b>");
+    assert_eq!(events[1]["main"], true);
+    let end = events.last().unwrap();
+    assert_eq!(end["end"], "completed", "{events:?}");
+    assert_eq!(end["generation"], "1");
+    assert_eq!(end["execution_count"], 1);
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    assert!(
+        evs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["type"] == "tool_call" && x["payload"]["tool"] == "interpreter_run"),
+        "journalled like the tool"
+    );
 }
 
 #[tokio::test]

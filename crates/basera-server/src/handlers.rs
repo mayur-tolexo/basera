@@ -1012,6 +1012,15 @@ async fn stream_target(
     })
 }
 
+pub async fn stream_interpreter(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    crate::streams::interpreter(stream_target(&s, &p, &o).await?, body).await
+}
+
 pub async fn stream_exec(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

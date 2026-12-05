@@ -106,6 +106,64 @@ fn error_event(e: &ApiErr) -> Value {
     json!({"error": {"code": e.1.code, "message": e.1.message}})
 }
 
+// ---- interpreter ----
+
+/// How often a silent streamed cell sends a keepalive, so proxies keep the stream open.
+const CELL_KEEPALIVE: Duration = Duration::from_secs(30);
+
+/// `interpreter_run` as NDJSON: `{"stream": "stdout"|"stderr", "text"}`, `{"result": {mime:
+/// data}, "main"}` and `{"error": {...}}` as they happen, `{"keepalive": true}` after 30 s of
+/// silence, then `{"end": reason, "generation", "execution_count", "truncated"}`.
+pub async fn interpreter(t: Target, body: Bytes) -> Result<Response, ApiErr> {
+    let input = body_json(&body)?;
+    // An unknown agent or a stopped runtime is a plain error, before any stream starts.
+    t.live().await?;
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let (ev_tx, mut ev_rx) = mpsc::channel(256);
+        let run =
+            tools::interpreter_stream(&t.mgr, &t.tenant, &t.agent, &t.principal, input, ev_tx);
+        tokio::pin!(run);
+        let result = loop {
+            tokio::select! {
+                r = &mut run => break r,
+                Some(ev) = ev_rx.recv() => {
+                    if tx.send(cell_event(ev)).await.is_err() {
+                        // The client went away; the cell finishes on its own.
+                    }
+                }
+                _ = tokio::time::sleep(CELL_KEEPALIVE) => {
+                    let _ = tx.send(json!({"keepalive": true})).await;
+                }
+            }
+        };
+        while let Ok(ev) = ev_rx.try_recv() {
+            let _ = tx.send(cell_event(ev)).await;
+        }
+        let last = match result {
+            Ok(v) => json!({
+                "end": v["end_reason"], "generation": v["generation"],
+                "execution_count": v["execution_count"], "truncated": v["truncated"],
+            }),
+            Err(e) => error_event(&e),
+        };
+        let _ = tx.send(last).await;
+    });
+    Ok(ndjson(rx))
+}
+
+fn cell_event(ev: basera_platform::InterpreterEvent) -> Value {
+    use basera_platform::InterpreterEvent as E;
+    match ev {
+        E::Stdout(t) => json!({"stream": "stdout", "text": t}),
+        E::Stderr(t) => json!({"stream": "stderr", "text": t}),
+        E::Result(r) => json!({"result": r.data, "main": r.main}),
+        E::Error(e) => {
+            json!({"error": {"name": e.name, "value": e.value, "traceback": e.traceback.lines().collect::<Vec<_>>()}})
+        }
+    }
+}
+
 // ---- exec ----
 
 #[derive(Debug, Deserialize)]
