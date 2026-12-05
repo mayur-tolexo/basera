@@ -452,6 +452,7 @@ impl ImageStore {
         if !img.rootfs.is_dir() {
             return None;
         }
+        add_etc_hosts(&img.rootfs);
         let _ = std::fs::write(root.join(LAST_USED), now_secs().to_string());
         Some(img)
     }
@@ -665,6 +666,7 @@ impl ImageStore {
         })
         .await
         .map_err(|e| ImageError::Unpack(reference.into(), e.to_string()))??;
+        add_etc_hosts(&unpack_into);
         std::fs::create_dir_all(&root)?;
         // A rename that loses to a concurrent pull of the same digest leaves the winner's tree.
         if std::fs::rename(&unpack_into, &rootfs).is_err() && !rootfs.is_dir() {
@@ -970,6 +972,34 @@ fn unpack_layer(
     Ok(())
 }
 
+/// What a sandbox's /etc/hosts says when its image brings none: images leave the file to the
+/// runtime (Docker writes one), and without it `localhost` doesn't resolve.
+const ETC_HOSTS: &str = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n";
+
+/// Adds [`ETC_HOSTS`] to an unpacked image that lacks one. The tree is the image author's: a
+/// linked `/etc`, or anything already at `/etc/hosts` (a link included), is left alone.
+fn add_etc_hosts(rootfs: &Path) {
+    let etc = rootfs.join("etc");
+    match std::fs::symlink_metadata(&etc) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return,
+        Err(_) => {
+            if std::fs::create_dir(&etc).is_err() {
+                return;
+            }
+        }
+    }
+    // create_new never follows or replaces a link.
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(etc.join("hosts"))
+    {
+        let _ = std::io::Write::write_all(&mut f, ETC_HOSTS.as_bytes());
+        let _ = set_mode(&etc.join("hosts"), 0o644);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -990,6 +1020,51 @@ mod tests {
         std::fs::write(root.join(LAST_USED), (now_secs() - ago).to_string()).unwrap();
         std::fs::create_dir_all(store.dir.join("refs")).unwrap();
         std::fs::write(store.ref_file(reference), digest).unwrap();
+    }
+
+    /// Images leave /etc/hosts to the runtime, as Docker writes one; without it `localhost`
+    /// doesn't resolve in the sandbox.
+    #[test]
+    fn an_image_without_etc_hosts_gets_localhost() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path().to_path_buf(), ImagePolicy::default(), false);
+        cached_image(&store, "docker.io/library/bare:1", "sha256:aa", 10, 0);
+        let img = store.cached("docker.io/library/bare:1").unwrap();
+        let hosts = std::fs::read_to_string(img.rootfs.join("etc/hosts")).unwrap();
+        assert!(
+            hosts.contains("127.0.0.1\tlocalhost") && hosts.contains("::1\tlocalhost"),
+            "{hosts}"
+        );
+
+        // An image's own file is left alone.
+        let own = dir.path().join("own");
+        std::fs::create_dir_all(own.join("etc")).unwrap();
+        std::fs::write(own.join("etc/hosts"), "10.0.0.1 db\n").unwrap();
+        add_etc_hosts(&own);
+        assert_eq!(
+            std::fs::read_to_string(own.join("etc/hosts")).unwrap(),
+            "10.0.0.1 db\n"
+        );
+    }
+
+    /// The tree is the image author's: links in it are never followed out of it.
+    #[test]
+    fn etc_hosts_is_never_written_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let linked_etc = dir.path().join("a");
+        std::fs::create_dir_all(&linked_etc).unwrap();
+        std::os::unix::fs::symlink(&outside, linked_etc.join("etc")).unwrap();
+        add_etc_hosts(&linked_etc);
+        let linked_file = dir.path().join("b");
+        std::fs::create_dir_all(linked_file.join("etc")).unwrap();
+        std::os::unix::fs::symlink(outside.join("hosts"), linked_file.join("etc/hosts")).unwrap();
+        add_etc_hosts(&linked_file);
+        assert!(
+            !outside.join("hosts").exists(),
+            "nothing written outside the image"
+        );
     }
 
     #[test]
@@ -1326,7 +1401,9 @@ mod tests {
         let s = ImageStore::new(tmp.path().to_path_buf(), policy, false);
         match s.ensure("docker.io/library/hello-world:latest", None).await {
             Ok(img) => assert!(img.rootfs.join("hello").exists(), "{img:?}"),
-            Err(ImageError::Pull(_, e)) if e.contains("dns") || e.contains("resolve") => {
+            Err(ImageError::Pull(_, e))
+                if e.contains("dns") || e.contains("resolve") || e.contains("lookup") =>
+            {
                 eprintln!("SKIP: no network: {e}")
             }
             Err(e) => panic!("{e}"),
