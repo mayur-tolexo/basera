@@ -152,6 +152,7 @@ fn named_row(r: &Row) -> Result<NamedSnapshotRow, StoreError> {
         snapshot_ref: r.try_get("snapshot_ref").map_err(db)?,
         size: r.try_get("size").map_err(db)?,
         memory: r.try_get("memory").map_err(db)?,
+        sealed: r.try_get("sealed").map_err(db)?,
         created_at: r.try_get("created_at").map_err(db)?,
     })
 }
@@ -1061,17 +1062,21 @@ impl ClusterStore for PgStore {
         snapshot: &str,
         size: i64,
         memory: bool,
+        sealed: bool,
         claim: &str,
     ) -> Result<Option<NamedSnapshotRow>, StoreError> {
         let c = self.client().await?;
         c.query_opt(
-            "update named_snapshots s set state = 'ready', size = $5, memory = $6, created_at = now()
+            "update named_snapshots s set state = 'ready', size = $5, memory = $6, sealed = $8,
+               created_at = now()
              from agents a
              where s.tenant = $1 and s.agent_uid = $3 and s.name = $4 and s.state = 'pending'
                and s.claim = $7
                and a.tenant = $1 and a.name = $2 and a.uid = $3 and a.epoch = s.epoch
              returning s.*",
-            &[&tenant, &name, &uid, &snapshot, &size, &memory, &claim],
+            &[
+                &tenant, &name, &uid, &snapshot, &size, &memory, &claim, &sealed,
+            ],
         )
         .await
         .map_err(db)?

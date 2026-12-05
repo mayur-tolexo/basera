@@ -471,6 +471,7 @@ struct Keeping {
     router: Option<String>,
     snapshots: Option<Arc<dyn basera_snapshot::SnapshotStore>>,
     snapshot_secret: Option<crate::agents::sealed::SnapshotSecret>,
+    snapshot_keys: Option<basera_snapshot::Keyring>,
 }
 
 async fn env_build(
@@ -486,6 +487,7 @@ async fn env_build(
         router,
         snapshots,
         snapshot_secret,
+        snapshot_keys,
     } = keep;
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = tempfile::tempdir().unwrap();
@@ -509,6 +511,7 @@ async fn env_build(
             snapshots,
             preview_domain: Some("preview.test".into()),
             snapshot_secret,
+            snapshot_keys,
             root_image: Some(ROOT_IMAGE.into()),
             presets: Default::default(),
             warm_concurrency: 2,
@@ -1727,6 +1730,7 @@ async fn restart_marks_running_agents_suspended() {
             snapshots: None,
             preview_domain: None,
             snapshot_secret: None,
+            snapshot_keys: None,
             root_image: None,
             presets: Default::default(),
             warm_concurrency: 2,
@@ -1837,6 +1841,7 @@ async fn restart_marks_frozen_agents_suspended() {
             snapshots: None,
             preview_domain: None,
             snapshot_secret: None,
+            snapshot_keys: None,
             root_image: None,
             presets: Default::default(),
             warm_concurrency: 2,
@@ -4757,6 +4762,7 @@ async fn a_chunk_snapshots_and_rolls_back_through_presigned_urls() {
     let out: Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(out["memory"], false);
+    assert_eq!(out["sealed"], false, "no snapshot key");
     assert_eq!(
         out["size"].as_u64().unwrap(),
         held.lock().unwrap().len() as u64
@@ -5774,4 +5780,214 @@ async fn a_checkpoint_that_wont_restore_starts_over_its_files_and_says_so() {
             .contains(&"restore_failed".to_string()),
         "the loss of its processes is on record"
     );
+}
+
+// ---- Encrypted snapshots (RFC-0008). ----
+
+fn keys(byte: u8) -> basera_snapshot::Keyring {
+    basera_snapshot::Keyring {
+        current: Some(basera_snapshot::Key::from_file_contents(&[byte; 32]).unwrap()),
+        ..Default::default()
+    }
+}
+
+async fn env_encrypting(
+    store: &basera_snapshot::LocalStore,
+    keys: Option<basera_snapshot::Keyring>,
+) -> Env {
+    env_build(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            snapshots: Some(Arc::new(store.clone())),
+            snapshot_keys: keys,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Every object in a local store under `prefix`, as stored.
+async fn stored(
+    store: &basera_snapshot::LocalStore,
+    dir: &std::path::Path,
+    prefix: &str,
+) -> Vec<Vec<u8>> {
+    store
+        .list(prefix)
+        .await
+        .unwrap()
+        .unwrap()
+        .iter()
+        .map(|r| std::fs::read(dir.join(r.0.strip_prefix("local:").unwrap())).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn suspend_snapshots_are_encrypted_and_restore_only_with_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = basera_snapshot::LocalStore::new(dir.path());
+    let old = env_encrypting(&store, Some(keys(7))).await;
+    agent(&old, "a", json!({"class": "default"})).await;
+    write(&old, "a", "notes.txt", "kept-in-the-dark").await;
+    saved(&old, "a", "default").await;
+    drop(old);
+    let objects = stored(&store, dir.path(), "tenants/").await;
+    assert_eq!(objects.len(), 1);
+    assert_eq!(&objects[0][..4], b"BSN1");
+    assert!(!objects[0].windows(16).any(|w| w == b"kept-in-the-dark"));
+
+    let keyless = env_encrypting(&store, None).await;
+    let (code, out) = call(
+        &keyless,
+        "POST",
+        "/snapshots/restore",
+        Some(json!({"all": true})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["restored"], json!([]), "{out}");
+    assert!(
+        out["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("secret_key_file"),
+        "{out}"
+    );
+
+    let new = env_encrypting(&store, Some(keys(7))).await;
+    let (code, out) = call(
+        &new,
+        "POST",
+        "/snapshots/restore",
+        Some(json!({"all": true})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["restored"], json!(["me/a"]), "{out}");
+    agent(&new, "a", json!({"class": "default", "state": "Running"})).await;
+    assert_eq!(read(&new, "a", "notes.txt").await, "kept-in-the-dark");
+}
+
+#[tokio::test]
+async fn encrypted_named_snapshots_roll_back_and_fork() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = basera_snapshot::LocalStore::new(dir.path());
+    let e = env_encrypting(&store, Some(keys(7))).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let (code, out) = snapshot(&e, "a", "s1").await;
+    assert_eq!(code, StatusCode::CREATED, "{out}");
+    let uid = uid_of(&e, "a").await;
+    let objects = stored(&store, dir.path(), &format!("named/me/{uid}/")).await;
+    assert_eq!(&objects[0][..4], b"BSN1");
+
+    write(&e, "a", "notes.txt", "v2").await;
+    let (code, out) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/rollback"),
+        Some(json!({"snapshot": "s1"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(read(&e, "a", "notes.txt").await, "v1");
+
+    // A fork opens its source's snapshot, which is encrypted for the source.
+    agent(
+        &e,
+        "b",
+        json!({"class": "default", "from": {"agent": "a", "snapshot": "s1"}}),
+    )
+    .await;
+    assert_eq!(phase(&e, "b").await, "Suspended");
+    assert_eq!(read(&e, "b", "notes.txt").await, "v1");
+}
+
+#[tokio::test]
+async fn a_chunk_opens_a_snapshot_as_its_cluster_agent_or_a_forks_source() {
+    let e = env_build(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            router: Some("http://127.0.0.1:9".into()),
+            snapshot_keys: Some(keys(7)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (code, out) = put(&e, &format!("{A}/b"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "b", "labels": {crate::agents::UID_LABEL: "cluster-b"}}, "spec": {"class": "default", "state": "Suspended"}})).await;
+    assert!(code.is_success(), "{out}");
+    let src = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(src.path().join("ws")).unwrap();
+    std::fs::write(src.path().join("ws/notes.txt"), "sealed").unwrap();
+    let sealed_for = |bound_to: &str| {
+        let tar = src.path().join("snap.tar");
+        basera_snapshot::pack_sealed(
+            &[("workspace", &src.path().join("ws"))],
+            &tar,
+            Some((&keys(7), bound_to)),
+        )
+        .unwrap();
+        std::fs::read(&tar).unwrap()
+    };
+    let secret = "k".repeat(40);
+    let restore = async |body: Value| {
+        tower::ServiceExt::oneshot(
+            cluster_app(&e, &secret, None),
+            restore_req(Some(&secret), "me", body),
+        )
+        .await
+        .unwrap()
+        .status()
+    };
+
+    let own = serve_snapshot(sealed_for("me/cluster-b")).await;
+    assert_eq!(
+        restore(json!({"snapshot": "s", "url": own})).await,
+        StatusCode::OK,
+        "opened as the cluster agent, not the chunk's local uid"
+    );
+    let fork = serve_snapshot(sealed_for("me/cluster-src")).await;
+    assert_eq!(
+        restore(json!({"snapshot": "s", "url": fork})).await,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "another agent's snapshot"
+    );
+    assert_eq!(
+        restore(json!({"snapshot": "s", "url": fork, "forked_from": "src/s1", "forked_from_uid": "cluster-src"})).await,
+        StatusCode::OK
+    );
+    let uid = uid_of(&e, "b").await;
+    let file = e
+        .state
+        .path()
+        .join("workspaces/me")
+        .join(uid)
+        .join("notes.txt");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "sealed");
+
+    // The router records that b's snapshot is sealed, so a fork of it sends b's uid.
+    let (url, held) = serve_bucket().await;
+    let resp = tower::ServiceExt::oneshot(
+        cluster_app(&e, &secret, None),
+        routed(
+            &secret,
+            "/cluster/v1/agents/b/snapshots",
+            json!({"snapshot": "s2", "url": url}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let out: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(out["sealed"], true);
+    assert_eq!(&held.lock().unwrap()[..4], b"BSN1");
 }

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed |
+| Status | Implemented (ADR-055) |
 | Builds on | ADR-038 (snapshots in object storage), ADR-039 (pools), ADR-044 (snapshots, sealed env), ADR-049 (named snapshots) |
 
 ## Summary
@@ -60,17 +60,18 @@ flowchart LR
 
 ```
 "BSN1"                 magic and version
-key id                 8 bytes: the first 8 of SHA-256 of the wrapping key
+key id                 8 bytes: the first 8 of SHA-256 of the wrapping key, which is
+                       HKDF-SHA256 of the key file ("basera snapshot wrap v1")
 wrapped data key       AES-256-GCM of a random 32-byte data key under the wrapping key,
-                       AAD = the snapshot's store key (tenants/<t>/<uid>/<name>)
+                       AAD = the agent's `<tenant>/<uid>` (its cluster uid on a chunk)
 nonce prefix           7 random bytes
 segments               each 64 KiB of tar (the last one shorter), AES-256-GCM under the data
                        key, nonce = prefix | 4-byte counter | 1 byte "last", 16-byte tag
 ```
 
 This is the STREAM construction: the counter stops reordering, the last flag stops truncation,
-and binding the wrapped key to the store key stops a snapshot being copied to another agent's
-path. AES-256-GCM is what `ring` already provides in the tree and what env sealing uses.
+and binding the wrapped key to the agent stops a snapshot being restored as another agent. A
+fork opens its source's snapshot as the source. AES-256-GCM is what `ring` already provides in the tree and what env sealing uses.
 
 ### Pipeline
 

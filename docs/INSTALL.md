@@ -188,7 +188,10 @@ s3_credentials_file = "/etc/basera/s3"   # access_key = ... and secret_key = ...
   They return as Suspended and wake from their snapshots on their next call. An agent, class or
   policy that already exists is skipped and reported, never overwritten. Work since an agent's
   last suspend is not in its snapshot.
-- A cluster chunk doesn't use `[snapshots]`; its router keeps snapshots (`cluster.snapshots`).
+- With `secret_key_file` set, every snapshot is encrypted before it leaves the node (ADR-055);
+  see [GUIDE.md](GUIDE.md#encrypted-snapshots).
+- A cluster chunk doesn't use `[snapshots]` for a store; its router keeps snapshots
+  (`cluster.snapshots`). It takes only the keys: Helm `cluster.snapshots.keySecretName`.
 
 The same store holds **named snapshots**, which owners take, roll back to and fork from
 ([SNAPSHOTS.md](SNAPSHOTS.md) is the guide):
@@ -462,7 +465,10 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   it to record the snapshot. The router records it only for the agent's current uid and epoch,
   and deletes snapshots that no longer count. A suspend never waits for the upload; a move waits
   for it rather than restore an older snapshot. A chunk that stops cleanly (a rollout, a drain)
-  suspends every agent and waits for the uploads first.
+  suspends every agent and waits for the uploads first. With `cluster.snapshots.keySecretName`
+  (a Secret with key `key`), chunks encrypt every snapshot they upload. Set it only once the
+  routers, then every pool, run a release that reads encrypted snapshots, and use the same Secret
+  for every pool a tenant can reach.
 - **Named snapshots, rollback and fork** (ADR-049) go through routers too. A router records the
   snapshot's name in Postgres before anything is uploaded (a second snapshot of the agent while
   one is uploading is 409), hands the agent's chunk a URL presigned for exactly that snapshot,

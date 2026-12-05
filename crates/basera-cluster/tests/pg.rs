@@ -1623,11 +1623,12 @@ async fn named_snapshots_are_claimed_once_and_fenced_by_uid_and_epoch() {
         "pending is not listed"
     );
     let done = s
-        .finish_named("acme", "a", &uid, "s1", 42, true, &t1)
+        .finish_named("acme", "a", &uid, "s1", 42, true, true, &t1)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((done.size, done.memory), (42, true));
+    assert_eq!((done.size, done.memory, done.sealed), (42, true, true));
+    assert!(s.named_snapshots("acme", &uid).await.unwrap()[0].sealed);
     assert_eq!(claim("s1", uid.clone(), e).await, NamedClaim::Exists);
     let NamedClaim::Reserved(t2) = claim("s2", uid.clone(), e).await else {
         panic!("s2 not claimed");
@@ -1637,7 +1638,7 @@ async fn named_snapshots_are_claimed_once_and_fenced_by_uid_and_epoch() {
         .await
         .unwrap();
     assert!(
-        s.finish_named("acme", "a", &uid, "s2", 1, false, &t2)
+        s.finish_named("acme", "a", &uid, "s2", 1, false, false, &t2)
             .await
             .unwrap()
             .is_none()
@@ -1700,7 +1701,7 @@ async fn a_late_router_never_touches_the_claim_that_replaced_its_own() {
     let new = claim(Duration::ZERO).await;
     assert_ne!(old, new);
     assert!(
-        s.finish_named("acme", "a", &uid, "s1", 1, false, &old)
+        s.finish_named("acme", "a", &uid, "s1", 1, false, false, &old)
             .await
             .unwrap()
             .is_none(),
@@ -1712,7 +1713,7 @@ async fn a_late_router_never_touches_the_claim_that_replaced_its_own() {
         "the late give-up drops nothing"
     );
     let done = s
-        .finish_named("acme", "a", &uid, "s1", 42, true, &new)
+        .finish_named("acme", "a", &uid, "s1", 42, true, false, &new)
         .await
         .unwrap()
         .unwrap();

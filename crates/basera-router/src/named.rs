@@ -270,11 +270,21 @@ impl Claimed {
         };
         let size = out["size"].as_i64().unwrap_or_default();
         let memory = out["memory"].as_bool().unwrap_or_default();
+        let sealed = out["sealed"].as_bool().unwrap_or_default();
         let (tenant, name, uid) = (&self.p.tenant, &self.name, &self.uid);
         let done = match self
             .r
             .store()
-            .finish_named(tenant, name, uid, &self.snapshot, size, memory, &self.token)
+            .finish_named(
+                tenant,
+                name,
+                uid,
+                &self.snapshot,
+                size,
+                memory,
+                sealed,
+                &self.token,
+            )
             .await
         {
             Ok(Some(done)) => done,
@@ -471,6 +481,8 @@ pub(crate) struct ForkPlan {
     pub snapshot_ref: String,
     pub url: String,
     pub from: String,
+    /// The source's uid when its snapshot is encrypted for it, so the new chunk opens it as that.
+    pub source_uid: Option<String>,
     /// A snapshot taken only for this fork: (source uid, name), deleted once the fork is done.
     pub temporary: Option<(String, String)>,
 }
@@ -518,6 +530,7 @@ pub(crate) async fn plan_fork(
         snapshot_ref: found.snapshot_ref,
         url,
         from: format!("{}/{snapshot}", from.agent),
+        source_uid: found.sealed.then(|| src.uid.clone()),
         temporary,
     })
 }

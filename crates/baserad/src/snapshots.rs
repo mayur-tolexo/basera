@@ -58,6 +58,8 @@ struct Inner {
     router: RouterClient,
     http: reqwest::Client,
     exports: PathBuf,
+    /// Encrypts each snapshot for its agent before it leaves the node.
+    keys: Option<basera_snapshot::Keyring>,
     backoff: Duration,
     permits: tokio::sync::Semaphore,
     /// The newest snapshot sequence per agent: an older upload stops retrying.
@@ -88,12 +90,18 @@ fn store_failure(e: basera_cluster::StoreError) -> Failed {
 
 impl Uploader {
     /// Leftovers in `exports` from before a restart are never uploaded: they are removed.
-    pub fn new(router: RouterClient, exports: PathBuf) -> Self {
+    /// Snapshots are encrypted with `keys`; `None` uploads them in the clear.
+    pub fn new(
+        router: RouterClient,
+        exports: PathBuf,
+        keys: Option<basera_snapshot::Keyring>,
+    ) -> Self {
         let _ = std::fs::remove_dir_all(&exports);
         Self(Arc::new(Inner {
             router,
             http: basera_snapshot::presigned::client(),
             exports,
+            keys,
             backoff: Duration::from_secs(1),
             permits: tokio::sync::Semaphore::new(PARALLEL),
             latest: Mutex::default(),
@@ -184,6 +192,8 @@ impl Uploader {
                 a.layer.clone(),
                 tar.clone(),
             );
+            // Bound to the cluster uid, which every chunk the agent moves to opens it as.
+            let (keys, bound_to) = (self.0.keys.clone(), format!("{}/{}", f.tenant, f.uid));
             tokio::task::spawn_blocking(move || {
                 if let Some(parent) = out.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -195,7 +205,8 @@ impl Uploader {
                 if let Some(l) = &layer {
                     parts.push((basera_snapshot::LAYER, l.as_path()));
                 }
-                basera_snapshot::pack(&parts, &out).map_err(std::io::Error::other)
+                let seal = keys.as_ref().map(|k| (k, bound_to.as_str()));
+                basera_snapshot::pack_sealed(&parts, &out, seal).map_err(std::io::Error::other)
             })
             .await
         };

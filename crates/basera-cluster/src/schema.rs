@@ -233,4 +233,6 @@ create table named_snapshots (
 "#,
     // Free warm slots a chunk reported in its last lease renewal, by tenant/class (RFC-0005).
     "alter table chunks add column warm jsonb not null default '{}';",
+    // Named snapshots a chunk encrypted (RFC-0008); every earlier one is in the clear.
+    "alter table named_snapshots add column sealed boolean not null default false;",
 ];

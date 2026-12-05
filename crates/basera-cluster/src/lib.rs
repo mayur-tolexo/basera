@@ -133,6 +133,7 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
         snapshot: &str,
         size: i64,
         memory: bool,
+        sealed: bool,
         claim: &str,
     ) -> Result<Option<NamedSnapshotRow>, StoreError>;
     /// Drops claim `claim` if it is still pending; returns its ref.

@@ -182,7 +182,9 @@ s3_region = "us-east-1"
 s3_prefix = ""                # prepended to every key, like "basera/"
 s3_path_style = false         # true for MinIO and most self-hosted stores
 # s3_credentials_file = "/etc/basera/s3"   # access_key = ... and secret_key = ... lines
-# secret_key_file = "/etc/basera/snapshot-key"   # 32 bytes, raw or base64: encrypts env values in snapshot records; without it they aren't stored
+# secret_key_file = "/etc/basera/snapshot-key"   # 32 bytes, raw or base64: encrypts snapshots and the env values in their records (ADR-055); without it env values aren't stored. A chunk sets it too
+previous_key_files = []       # keys that only decrypt, after secret_key_file is rotated
+require_encryption = false    # refuse to restore a snapshot that isn't encrypted
 
 [janitor]                     # reclaims disk in the background (ADR-044)
 interval = "10m"              # "off" disables it

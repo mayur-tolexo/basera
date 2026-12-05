@@ -71,6 +71,14 @@ cluster:
       credentialsSecretName: ""
     local:
       claimName: ""     # a volume the routers serve snapshots from (ReadWriteMany for 2+ routers)
+    # A Secret with key "key" (32 bytes, raw or base64: `openssl rand -base64 32`), mounted on
+    # chunks only: they encrypt every snapshot before upload and seal env values in its record.
+    # Use the same Secret for every pool a tenant can reach (a fork may land in any of them); a
+    # dedicated pool whose tenant reaches no other can have its own. Set it only once routers,
+    # then every pool, run a release that reads encrypted snapshots.
+    keySecretName: ""
+    previousKeys: []          # keys of that Secret that only decrypt, after a rotation: [previous-1]
+    requireEncryption: false  # refuse to restore a snapshot in the clear
 
   # Lifecycle events (created, running, suspended, moved, deleted, ...), POSTed in order and at
   # least once to each webhook; receivers drop duplicates by event id. Names keep delivery

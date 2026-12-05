@@ -1066,3 +1066,41 @@ on loopback, or a public name that resolves, or redirects, to a private address.
 
 Not chosen: a custom DNS resolver in the registry client (the client library has no hook for
 one), and checking only the first lookup, which redirects and rebinding defeat.
+
+## ADR-055 Encrypted snapshots (2026-12-05)
+
+RFC-0008 has the problem and the format. With `[snapshots] secret_key_file`, every snapshot a
+daemon or chunk writes (suspend copies, named snapshots, cluster uploads, gVisor memory included)
+is AES-256-GCM in 64 KiB segments under a fresh data key, which the file's key wraps.
+
+- **Bound to the agent, not the path.** The data key and every segment are bound to
+  `<tenant>/<uid>`, as sealed env values are: on a chunk the cluster uid, the same on every chunk
+  an agent moves to; on a single daemon its own uid. A fork opens its source's snapshot as the
+  source; in a cluster the router records `sealed` per named snapshot and sends
+  `forked_from_uid` only for a sealed one.
+- **Verified before anything is touched.** A restore decrypts the whole snapshot into a copy
+  and unpacks only once every tag checked, so a damaged snapshot never leaves half an agent. The
+  copy is unlinked as soon as it is made (0600), so no one else can open it and a crash leaves
+  nothing behind. A record read (`basera snapshots restore`) decrypts only as far as the record.
+- **Keys.** `previous_key_files` only decrypt, for rotation; `require_encryption` refuses a
+  snapshot in the clear. Helm mounts `cluster.snapshots.keySecretName` on chunks: the same
+  Secret for every pool a tenant can reach, since a fork may land in any of them. Rotation takes
+  two rollouts (the new key decrypt-only everywhere, then current).
+- **Key separation.** The wrapping key is HKDF-SHA256 of the file's key ("basera snapshot wrap
+  v1"), so a wrapped data key and a sealed env value are never under the same key.
+- **Compatibility.** Snapshots in the clear restore as before. Routers record `sealed` for named
+  snapshots and chunks read encrypted ones only from this release: upgrade routers, then pools,
+  then set the key (a snapshot taken through an older router is recorded unsealed, and its forks
+  fail). A fork of a snapshot in the clear sends exactly what it sent before, so a new router
+  works with old chunks.
+
+Measured: 2.9 GB/s to encrypt and 2.4 GB/s to decrypt on one core (Apple M4 Pro, 256 MiB in
+memory), against N1's 1 GB/s.
+
+Known limits, both needing write access to the store: without `require_encryption` a plain tar
+put in a snapshot's place restores, and an agent's own snapshots open under the same binding, so
+one can be swapped for another.
+
+Not chosen: binding to the store key as RFC-0008 proposed (a fork and a move read the snapshot
+under another agent's path), and streaming decryption straight into the unpacker, which would
+leave a partly restored agent when a later segment fails.

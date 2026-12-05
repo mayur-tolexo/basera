@@ -465,13 +465,16 @@ name = "basera-snapshot"
 version = "0.3.18"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "cap-fs-ext",
  "cap-std",
  "futures-util",
+ "getrandom 0.4.3",
  "hmac",
  "libc",
  "reqwest",
+ "ring",
  "rustls",
  "rusty-s3",
  "sha2",

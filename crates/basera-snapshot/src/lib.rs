@@ -1,15 +1,17 @@
 //! Where agent snapshots live between chunks: a local directory or S3-compatible object storage,
 //! and a tar format for an agent's workspace and checkpoint that refuses to unpack outside its
-//! target.
+//! target, optionally encrypted ([`seal`]).
 
 mod local;
 mod pack;
 pub mod presigned;
 mod s3;
+pub mod seal;
 
 pub use local::{BLOB_PATH, BlobMethod, LocalStore};
-pub use pack::{LAYER, pack, read_file, unpack};
+pub use pack::{LAYER, pack, pack_sealed, read_file, read_file_sealed, unpack, unpack_sealed};
 pub use s3::{S3Config, S3Store};
+pub use seal::{Key, Keyring};
 
 use std::path::Path;
 use std::time::Duration;

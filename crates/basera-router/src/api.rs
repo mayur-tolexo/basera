@@ -940,7 +940,12 @@ async fn fork_onto(
             }
         }
     };
-    let restore = json!({"snapshot": plan.snapshot_ref, "url": plan.url, "forked_from": plan.from});
+    let mut restore =
+        json!({"snapshot": plan.snapshot_ref, "url": plan.url, "forked_from": plan.from});
+    // Only for a sealed snapshot: a chunk older than encryption refuses the field.
+    if let Some(uid) = &plan.source_uid {
+        restore["forked_from_uid"] = json!(uid);
+    }
     let mut done = send(
         Method::POST,
         format!("/cluster/v1/agents/{name}/restore"),

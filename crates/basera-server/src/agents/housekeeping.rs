@@ -7,7 +7,7 @@ use crate::error::ApiErr;
 use axum::http::StatusCode;
 use basera_api::GROUP;
 use basera_core::Phase;
-use basera_snapshot::{SnapshotError, SnapshotKey, SnapshotRef, SnapshotStore};
+use basera_snapshot::{Keyring, SnapshotError, SnapshotKey, SnapshotRef, SnapshotStore};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ pub struct Record {
 }
 
 /// What a sealed record is bound to: its agent.
-fn sealed_for(tenant: &str, uid: &str) -> String {
+pub(super) fn sealed_for(tenant: &str, uid: &str) -> String {
     format!("{tenant}/{uid}")
 }
 
@@ -183,13 +183,14 @@ fn per_tenant(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// Packs `record`, the workspace, a checkpoint and a root agent's layer into the snapshot tar
-/// `out`; returns its size.
+/// `out`, encrypted when `seal` gives keys and the agent it is for; returns its size.
 pub(super) async fn pack_with_record(
     record: Vec<u8>,
     workspace: PathBuf,
     checkpoint: Option<PathBuf>,
     layer: PathBuf,
     out: PathBuf,
+    seal: Option<(Keyring, String)>,
 ) -> Result<std::io::Result<u64>, tokio::task::JoinError> {
     let record_dir = out.with_extension("record");
     let rec_dir = record_dir.clone();
@@ -210,7 +211,8 @@ pub(super) async fn pack_with_record(
         // Absent for agents without root: the packer skips a missing part.
         parts.push((basera_snapshot::LAYER, layer.as_path()));
         // An I/O error keeps its kind, so a full disk can be told apart.
-        let packed = basera_snapshot::pack(&parts, &out).map_err(|e| match e {
+        let seal = seal.as_ref().map(|(k, b)| (k, b.as_str()));
+        let packed = basera_snapshot::pack_sealed(&parts, &out, seal).map_err(|e| match e {
             SnapshotError::Io(io) => io,
             other => std::io::Error::other(other),
         });
@@ -233,6 +235,26 @@ fn older_than(path: &Path, grace: Duration) -> bool {
 impl AgentManager {
     fn snapshot_store(&self) -> Option<Arc<dyn SnapshotStore>> {
         self.cfg.snapshots.clone()
+    }
+
+    /// The agent a snapshot of `agent` is encrypted for: on a chunk its cluster uid, the same on
+    /// every chunk it moves to; elsewhere its own uid, as its labels are the tenant's to set.
+    pub(super) fn snapshot_binding(&self, tenant: &str, agent: &basera_api::Object) -> String {
+        let own = agent.metadata.uid.as_deref().unwrap_or_default();
+        let uid = match &self.cfg.router {
+            Some(_) => agent
+                .metadata
+                .labels
+                .get(super::UID_LABEL)
+                .map_or(own, String::as_str),
+            None => own,
+        };
+        sealed_for(tenant, uid)
+    }
+
+    /// What `pack_with_record` encrypts with, for agent `bound_to`.
+    pub(super) fn seal_for(&self, bound_to: String) -> Option<(Keyring, String)> {
+        self.cfg.snapshot_keys.clone().map(|k| (k, bound_to))
     }
 
     /// Called as an agent starts, before its sandbox runs.
@@ -347,7 +369,9 @@ impl AgentManager {
         };
         let checkpoint = checkpoint.is_dir().then_some(checkpoint);
         let layer = self.layer_dir(tenant, uid);
-        let packed = pack_with_record(record, workspace, checkpoint, layer, tar.clone()).await;
+        let seal = self.seal_for(sealed_for(tenant, uid));
+        let packed =
+            pack_with_record(record, workspace, checkpoint, layer, tar.clone(), seal).await;
         let result = match packed {
             Ok(Ok(_)) if self.snaps.runs(uid) != runs || self.get_live(uid).is_some() => {
                 // It ran while being packed: the copy may be torn. Its next suspend saves again.
@@ -446,7 +470,10 @@ impl AgentManager {
             .get(&store.ref_for(&snapshot_key(tenant, uid)), &tar)
             .await;
         let result = match got {
-            Ok(()) => self.install(tenant, uid, &tar, &unpacked).await,
+            Ok(()) => {
+                self.install(tenant, uid, &tar, &unpacked, &sealed_for(tenant, uid))
+                    .await
+            }
             Err(SnapshotError::NotFound(_)) => {
                 self.journal
                     .append(
@@ -825,11 +852,14 @@ impl AgentManager {
             let record = match store.get(&r, &tar).await {
                 Ok(()) => {
                     let t = tar.clone();
+                    let (keys, bound_to) =
+                        (self.cfg.snapshot_keys.clone(), sealed_for(&tenant, &uid));
                     blocking_io(move || {
-                        basera_snapshot::read_file(
+                        basera_snapshot::read_file_sealed(
                             &t,
                             &format!("{RECORD_PART}/{MANIFEST_FILE}"),
                             MANIFEST_MAX,
+                            keys.as_ref().map(|k| (k, bound_to.as_str())),
                         )
                     })
                     .await

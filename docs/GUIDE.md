@@ -187,6 +187,23 @@ written to the store in readable form:
   Apply the agent's spec again, values included, before using it.
 - `RegistryCredential`s are not in snapshots: after a restore, apply them again.
 
+### Encrypted snapshots
+
+With `secret_key_file` set, every snapshot is encrypted before it is written to the store:
+suspend copies, named snapshots and a cluster chunk's uploads, memory checkpoints included
+(ADR-055). A snapshot opens only with a key it was written for, only as the agent it belongs to
+(or a fork of it), and only whole: a changed, truncated or copied snapshot fails with
+`bad_snapshot` before the agent's files are touched.
+
+- **Rotating the key** takes two rollouts, so no daemon meets a snapshot under a key it lacks:
+  first add the new key to `previous_key_files` everywhere; then make it `secret_key_file` and
+  move the old one to `previous_key_files`, until every snapshot written with it is gone or
+  rewritten.
+- **In a cluster**, upgrade the routers, then every pool, before setting a key; use the same key
+  for every pool a tenant can reach, since a fork may land in any of them.
+- **Old snapshots** in the clear still restore. `require_encryption = true` refuses them.
+- **Losing the key** loses every snapshot written with it; keep a copy outside the store.
+
 If a disk-sized agent's workspace is restored from its snapshot while an old disk image is still
 on the host, the old image is thrown away and a fresh one of `spec.resources.disk` holds the
 restored files.

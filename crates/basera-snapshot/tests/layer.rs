@@ -60,12 +60,21 @@ fn an_upper_layer_keeps_owners_whiteouts_and_opaque_dirs() {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(ws.join(".wh.notes"), "a workspace file, not a whiteout").unwrap();
 
-    let tar = src.path().join("s.tar");
-    basera_snapshot::pack(&[("workspace", &ws), ("upper", &up)], &tar).unwrap();
-    let dst = tempfile::tempdir().unwrap();
-    basera_snapshot::unpack(&tar, dst.path()).unwrap();
+    let keys = basera_snapshot::Keyring {
+        current: Some(basera_snapshot::Key::from_file_contents(&[7; 32]).unwrap()),
+        ..Default::default()
+    };
+    for seal in [None, Some((&keys, "acme/uid-1"))] {
+        let tar = src.path().join("s.tar");
+        basera_snapshot::pack_sealed(&[("workspace", &ws), ("upper", &up)], &tar, seal).unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        basera_snapshot::unpack_sealed(&tar, dst.path(), seal).unwrap();
+        check(dst.path());
+    }
+}
 
-    let got = dst.path().join("upper");
+fn check(dst: &Path) {
+    let got = dst.join("upper");
     assert_eq!(
         std::fs::read_to_string(got.join("usr/bin/tool")).unwrap(),
         "#!/bin/sh\necho hi\n"
@@ -87,7 +96,7 @@ fn an_upper_layer_keeps_owners_whiteouts_and_opaque_dirs() {
     );
     assert!(!got.join("etc/apt/.wh..wh..opq").exists());
     assert_eq!(
-        std::fs::read_to_string(dst.path().join("workspace/.wh.notes")).unwrap(),
+        std::fs::read_to_string(dst.join("workspace/.wh.notes")).unwrap(),
         "a workspace file, not a whiteout",
         "markers mean something only in the upper layer"
     );
