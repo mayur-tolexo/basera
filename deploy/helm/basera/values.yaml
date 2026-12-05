@@ -202,7 +202,8 @@ images:
   credentialsSecretName: ""
   # Registries agents may pull images from; empty keeps Basera's default list (docker.io,
   # ghcr.io, quay.io, registry.k8s.io, public.ecr.aws, mcr.microsoft.com, gcr.io). Naming
-  # any replaces that list, so include the defaults you still want.
+  # any replaces that list, so include the defaults you still want. "*" admits any other
+  # registry too, reached only at public addresses (never loopback, private or metadata).
   registries: []
   # Images every daemon or chunk pulls in the background at start, so the first agent on each
   # doesn't wait for the pull (the platform's credentials apply).

@@ -125,7 +125,8 @@ spec: {runtimeClass: gvisor, image: docker.io/library/python:3.12, resources: {c
 - **Untrusted input.** Images are treated as untrusted. Every path is resolved inside the image
   root, so symlinks can't reach the host. Downloads stop at the declared size. Unpacked size and
   file count are bounded. Only the registries in `[images] registries` (Helm:
-  `images.registries`) are allowed.
+  `images.registries`) are allowed; `"*"` adds any registry at a public address, checked on every
+  connection.
 - **Private registries.** Platform credentials go in a Docker `config.json` named by
   `[images] credentials_file` (Helm: `images.credentialsSecretName`, a Secret with key
   `config.json`). A tenant brings its own as a `RegistryCredential` named by the agent's
@@ -361,7 +362,7 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `persistence.size`, `persistence.storageClassName` | `10Gi`, cluster default | The volume for agents and journals |
 | `api.tlsSecretName`, `api.adminTokenSecretName` | | Bring your own TLS certificate or admin token |
 | `resources`, `nodeSelector`, `tolerations`, `affinity` | | Usual pod placement and sizing (daemons and chunks) |
-| `images.registries` | Basera's list | The registries agents may pull from; naming any replaces the default list |
+| `images.registries` | Basera's list | The registries agents may pull from; naming any replaces the default list, and `"*"` adds any public registry |
 | `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait |
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
 | `chunk.stateDir` | | A node directory for chunks' workspaces and image cache, instead of an `emptyDir` |

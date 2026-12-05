@@ -1621,7 +1621,8 @@ impl AgentManager {
                         .ensure(r, credential.as_ref())
                         .await
                         .map_err(|e| match e {
-                            basera_image::ImageError::Registry(..) => {
+                            basera_image::ImageError::Registry(..)
+                            | basera_image::ImageError::NotPublic(..) => {
                                 ApiErr::forbidden("registry_not_allowed", e.to_string())
                             }
                             _ => ApiErr::new(

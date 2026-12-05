@@ -1031,3 +1031,23 @@ the spec's version, a resume landed on another node.
 
 Not chosen: converting checkpoints between versions (gVisor's format is neither stable nor
 documented), and relaxing runsc's restore validation, which would hide real incompatibilities.
+
+## ADR-054 Any public registry (2026-12-05)
+
+Operators asked to let agents bring images from any registry without listing each one. A plain
+wildcard would let an image reference reach the host's network: `169.254.169.254/x`, a service
+on loopback, or a public name that resolves, or redirects, to a private address.
+
+- **`*` in `[images] registries`.** A listed registry is reached as before. One admitted only by
+  `*` is refused with `registry_not_allowed` if its name resolves to any internal address. The
+  check runs when a pull needs the registry, so an image already cached still starts offline.
+- **Every connection checked.** Its pulls go through a CONNECT proxy inside the daemon, on
+  loopback with a per-process secret. The proxy resolves each target, refuses it unless every
+  address is public, and connects to the addresses it checked. That covers blob redirects to
+  other hosts and a DNS answer that changes after the first check. Plain HTTP is refused, so a
+  redirect to `http://` can't go around it.
+- **Internal** means loopback, private, link-local, shared (100.64/10), reserved, multicast and
+  documentation ranges, and the same inside IPv4-mapped, NAT64 and 6to4 IPv6 addresses.
+
+Not chosen: a custom DNS resolver in the registry client (the client library has no hook for
+one), and checking only the first lookup, which redirects and rebinding defeat.
