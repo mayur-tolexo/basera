@@ -79,7 +79,15 @@ pub struct AgentsConfig {
     pub warm_concurrency: usize,
     /// How long claims must pause before a pool refills ([`WARM_QUIET`] in the daemon).
     pub warm_quiet: Duration,
+    /// The most a root agent may write outside its workspace, unless `spec.resources.rootDisk`
+    /// says otherwise: its upper layer lives on an image of this size. 0: no limit.
+    pub root_disk: u64,
 }
+
+/// [`AgentsConfig::root_disk`] in the daemon unless configured.
+pub const ROOT_DISK: u64 = 10 << 30;
+/// A root agent's upper-layer image is `disks/<tenant>/<uid>` plus this.
+const ROOT_IMAGE_SUFFIX: &str = ".root.ext4";
 
 pub use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
 pub use housekeeping::{
@@ -754,6 +762,28 @@ fn effective_resources(class: Option<&Resources>, agent: Option<&Resources>) -> 
         cpu: pick(|r| r.cpu.as_ref()),
         memory: pick(|r| r.memory.as_ref()),
         disk: pick(|r| r.disk.as_ref()),
+        root_disk: pick(|r| r.root_disk.as_ref()),
+    }
+}
+
+/// The size to give a root agent's upper-layer image: what it asks for, but never less than the
+/// image it already has (a root disk never shrinks, so lowering the default can't stop agents
+/// starting), and for a fresh image, room for the layer moved onto it (from before root disks,
+/// or a restored snapshot) with a quarter and 64 MiB to spare.
+fn root_disk_size(want: u64, image_len: Option<u64>, carried: u64) -> u64 {
+    match image_len {
+        Some(have) => want.max(have),
+        None if carried > 0 => want.max(carried + carried / 4 + (64 << 20)),
+        None => want,
+    }
+}
+
+/// `rootDisk` in bytes, or `default` when unset; 0 is no limit.
+fn root_disk_bytes(r: &Resources, default: u64) -> Result<u64, ApiErr> {
+    match r.root_disk.as_deref() {
+        None => Ok(default),
+        Some(d) => parse_memory(d)
+            .ok_or_else(|| ApiErr::invalid(format!("cannot parse rootDisk {d:?}"), vec![])),
     }
 }
 
@@ -772,6 +802,14 @@ fn disk_bytes(r: &Resources) -> Result<Option<u64>, ApiErr> {
 #[cfg(target_os = "linux")]
 pub fn disk_supported() -> bool {
     disk::supported()
+}
+
+/// [`disk_supported`] on any OS: false off Linux.
+pub fn disk_supported_here() -> bool {
+    #[cfg(target_os = "linux")]
+    return disk::supported();
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// Sets up the workspace's size limit, or refuses where it can't be enforced.
@@ -1724,6 +1762,19 @@ impl AgentManager {
                 Some(i) => {
                     let overlay = self.overlay_dir(tenant, uid);
                     std::fs::create_dir_all(&overlay).map_err(ApiErr::internal)?;
+                    // A root agent's writes outside its workspace are files on this node: on an
+                    // image of their own, so they can't fill the node's disk.
+                    let want = root_disk_bytes(&applied, self.cfg.root_disk)?;
+                    if root && want > 0 {
+                        let img = self.root_image(tenant, uid);
+                        let image_len = std::fs::metadata(&img).ok().map(|m| m.len());
+                        let carried = match image_len {
+                            Some(_) => 0,
+                            None => housekeeping::size_of(&overlay),
+                        };
+                        let bytes = root_disk_size(want, image_len, carried);
+                        ensure_disk(overlay.clone(), img, bytes).await?;
+                    }
                     Some(basera_platform::SandboxImage {
                         rootfs: i.rootfs.clone(),
                         overlay,
@@ -2285,6 +2336,15 @@ impl AgentManager {
             .join(format!("{uid}.ext4"))
     }
 
+    /// The image a root agent's upper layer lives on, mounted on its overlay directory.
+    fn root_image(&self, tenant: &str, uid: &str) -> PathBuf {
+        self.cfg
+            .state_dir
+            .join("disks")
+            .join(tenant)
+            .join(format!("{uid}{ROOT_IMAGE_SUFFIX}"))
+    }
+
     /// Brings a running agent in line with its changed spec: its environment for new commands,
     /// and the resources its runtime can change live. The rest wait for its next start.
     async fn spec_changed(&self, uid: &str) {
@@ -2525,6 +2585,7 @@ impl AgentManager {
             })
         })
         .await?;
+        let layer = unpacked.join(basera_snapshot::LAYER);
         let parts = [
             (unpacked.join("workspace"), self.workspace_dir(tenant, uid)),
             (
@@ -2536,7 +2597,19 @@ impl AgentManager {
                 self.layer_dir(tenant, uid),
             ),
         ];
-        // An old layer's overlay work directory belongs to the layer being replaced.
+        // An old layer's overlay work directory, and the image it lived on, belong to the layer
+        // being replaced: the next start makes a fresh image and moves the restored layer in.
+        if layer.exists() {
+            let (overlay, img) = (self.overlay_dir(tenant, uid), self.root_image(tenant, uid));
+            #[cfg(target_os = "linux")]
+            blocking(move || {
+                disk::remove(&overlay, &img);
+                Ok(())
+            })
+            .await?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = (overlay, img);
+        }
         let _ = std::fs::remove_dir_all(self.overlay_dir(tenant, uid).join("work"));
         // The tar is tenant data: each part must be a real directory, never a link.
         for (from, _) in &parts {
@@ -2604,7 +2677,13 @@ impl AgentManager {
         for rt in self.cfg.runtimes.values() {
             let _ = rt.stop(&WorkerId(uid.to_owned())).await;
         }
-        let _ = std::fs::remove_dir_all(self.cfg.state_dir.join("overlays").join(tenant).join(uid));
+        let overlay = self.overlay_dir(tenant, uid);
+        #[cfg(target_os = "linux")]
+        {
+            let (o, img) = (overlay.clone(), self.root_image(tenant, uid));
+            let _ = tokio::task::spawn_blocking(move || disk::remove(&o, &img)).await;
+        }
+        let _ = std::fs::remove_dir_all(&overlay);
         let ws = self.cfg.state_dir.join("workspaces").join(tenant).join(uid);
         #[cfg(target_os = "linux")]
         {
@@ -2831,6 +2910,28 @@ impl AgentManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_disk_never_shrinks_and_fits_what_moves_onto_it() {
+        const G: u64 = 1 << 30;
+        assert_eq!(
+            root_disk_size(10 * G, None, 0),
+            10 * G,
+            "fresh and empty: as asked"
+        );
+        assert_eq!(
+            root_disk_size(5 * G, Some(10 * G), 0),
+            10 * G,
+            "a lower default keeps the image"
+        );
+        assert_eq!(root_disk_size(20 * G, Some(10 * G), 0), 20 * G, "grows");
+        assert_eq!(
+            root_disk_size(10 * G, None, 16 * G),
+            20 * G + (64 << 20),
+            "a 16G layer from before gets room for itself"
+        );
+        assert_eq!(root_disk_size(10 * G, None, G), 10 * G);
+    }
 
     #[test]
     fn parsing() {

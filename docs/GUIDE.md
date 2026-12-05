@@ -269,6 +269,12 @@ basera fork dev dev-2 --snapshot with-jq
 - **What persists.** Everything the agent writes outside `/workspace` and `/tmp` lives in its own
   layer next to the shared image, as plain files on the node. Snapshots carry it with the
   workspace, so its size counts toward the snapshot.
+- **How much.** That layer is on a filesystem of its own, `spec.resources.rootDisk` in size, or
+  the daemon's `[agents] root_disk` (10Gi) when the agent doesn't say: past it, writes fail with
+  "no space left on device", so an agent can't fill the node's disk. It is mounted `nosuid` and
+  `nodev` on the node. A larger size takes effect at the next start; it never shrinks, and a layer
+  from before, or a restored one bigger than the size, gets room for itself. `root_disk = "0"`
+  lifts the limit for agents that don't set one.
 - **Without root** (the default), agents run as an unprivileged user; their own installs go in
   `/workspace` (`pip install --user`, a virtualenv, `npm install`).
 
@@ -276,6 +282,7 @@ basera fork dev dev-2 --snapshot with-jq
 |---|---|
 | 422 `invalid` | `root` on a runtime that can't run images (Light) |
 | 503 `no_root_image` | A root agent without an image on a daemon with an empty `root_image` |
+| 422 `disk_unsupported` | A root disk on a daemon that can't mount one (it needs root with `CAP_SYS_ADMIN` and e2fsprogs) |
 | 403 `policy_denied` / connection refused | The registry's hosts aren't granted: add a preset |
 
 ## Working with a running agent

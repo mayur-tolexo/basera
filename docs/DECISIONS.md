@@ -989,8 +989,15 @@ opening the sandbox's network.
   package registries, `internet` (any host on 80 and 443), and the operator's own under
   `[policy.presets]`, which can't replace a built-in name. It intersects like the hosts would;
   the gateway's refusal of private, loopback and link-local addresses still applies.
-- **Not covered.** Light agents keep installs in `/workspace` only. The upper layer counts toward
-  no disk quota yet (`spec.resources.disk` covers the workspace).
+- **Not covered.** Light agents keep installs in `/workspace` only.
+- **Root disks (2026-12-05).** The upper layer lives on an ext4 image of its own, loop-mounted
+  `nosuid,nodev` on the agent's overlay directory, `resources.rootDisk` or `[agents] root_disk`
+  (10Gi; `0` for none) in size, so an agent can't fill the node's disk or inodes and nothing it
+  writes is a setuid binary or device on the node. Not `noexec`: gVisor maps installed binaries
+  from those files. A layer from before, or restored from a snapshot, is moved onto a fresh
+  image at the next start, keeping its whiteouts and opaque directories; that image is made big
+  enough for it. The image never shrinks, so lowering the default can't stop an agent starting. The image also gives
+  overlayfs a real upper filesystem where the state directory itself is an overlay.
 
 
 ## ADR-052 Group commit for resource writes (2026-12-02)

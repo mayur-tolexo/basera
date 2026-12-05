@@ -327,6 +327,74 @@ mod tests {
         remove(&ws, &img);
     }
 
+    fn c(p: &Path) -> std::ffi::CString {
+        std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap()
+    }
+
+    /// A root agent's upper layer moved onto its own image (an agent from before root disks,
+    /// or one restored from a snapshot) keeps its deletions and opaque directories, and the
+    /// overlay over it honours them though the image is mounted nodev.
+    #[test]
+    fn an_upper_layer_moved_onto_an_image_still_hides_what_it_deleted() {
+        if !root_with_tools() {
+            eprintln!("skipped: needs root with e2fsprogs and util-linux");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (lower, overlay, merged) = (
+            tmp.path().join("lower"),
+            tmp.path().join("overlay"),
+            tmp.path().join("merged"),
+        );
+        for d in [&lower.join("d"), &overlay.join("upper/d"), &merged] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(lower.join("gone"), "lower").unwrap();
+        std::fs::write(lower.join("d/old"), "lower").unwrap();
+        std::fs::write(overlay.join("upper/installed"), "upper").unwrap();
+        // As overlayfs writes them: a 0/0 character device for a deletion, an xattr for an
+        // opaque directory.
+        // SAFETY: valid path; a whiteout is a 0/0 character device.
+        assert_eq!(
+            unsafe { libc::mknod(c(&overlay.join("upper/gone")).as_ptr(), libc::S_IFCHR, 0,) },
+            0
+        );
+        // SAFETY: valid path and value.
+        assert_eq!(
+            unsafe {
+                libc::setxattr(
+                    c(&overlay.join("upper/d")).as_ptr(),
+                    c"trusted.overlay.opaque".as_ptr(),
+                    b"y".as_ptr().cast(),
+                    1,
+                    0,
+                )
+            },
+            0
+        );
+        let img = tmp.path().join("u.root.ext4");
+        ensure(&overlay, &img, 64 << 20).unwrap();
+        std::fs::create_dir_all(overlay.join("work")).unwrap();
+        let opts = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            lower.display(),
+            overlay.join("upper").display(),
+            overlay.join("work").display()
+        );
+        run(Command::new("mount")
+            .args(["-t", "overlay", "overlay", "-o", &opts])
+            .arg(&merged))
+        .unwrap();
+        let seen = (
+            merged.join("gone").exists(),
+            merged.join("d/old").exists(),
+            std::fs::read_to_string(merged.join("installed")).ok(),
+        );
+        let _ = run(Command::new("umount").arg(&merged));
+        remove(&overlay, &img);
+        assert_eq!(seen, (false, false, Some("upper".to_owned())));
+    }
+
     #[test]
     fn writes_past_the_size_fail_and_files_carry_over() {
         if !root_with_tools() {

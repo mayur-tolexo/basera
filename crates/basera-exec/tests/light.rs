@@ -727,13 +727,12 @@ async fn interpreter_cells_show_values_capture_children_and_survive_a_timeout() 
         t.elapsed() < Duration::from_secs(5),
         "interrupted at the timeout"
     );
-    assert_eq!(
-        rx.recv().await,
-        Some(basera_platform::InterpreterEvent::Stdout(
-            "working\n".into()
-        )),
-        "streamed as it happened"
-    );
+    // Output may arrive in pieces (`print` writes the text and its newline separately).
+    let mut streamed = String::new();
+    while let Ok(basera_platform::InterpreterEvent::Stdout(t)) = rx.try_recv() {
+        streamed.push_str(&t);
+    }
+    assert_eq!(streamed, "working\n", "streamed as it happened");
     let kept = cell(&*rt, &a.id, "default", "n", d).await.unwrap();
     assert_eq!(
         kept.results[0].data["text/plain"], "6",

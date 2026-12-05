@@ -148,7 +148,7 @@ struct Known {
     image: Option<String>,
 }
 
-fn size_of(path: &Path) -> u64 {
+pub(super) fn size_of(path: &Path) -> u64 {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => basera_image::tree_bytes(path),
         Ok(m) => m.len(),
@@ -544,10 +544,13 @@ impl AgentManager {
         let mut orphans: Vec<(String, PathBuf)> = per_tenant(&root.join("disks"))
             .into_iter()
             .filter_map(|(file, path)| {
-                // `<uid>.ext4`, and `<uid>.mnt` where a crash interrupted moving files in.
-                let (uid, ext) = file.rsplit_once('.')?;
-                (matches!(ext, "ext4" | "mnt") && !known.contains_key(uid))
-                    .then(|| (uid.to_owned(), path))
+                // `<uid>.ext4` and a root agent's `<uid>.root.ext4`, with `.mnt` beside either
+                // where a crash interrupted moving files in.
+                let stem = file
+                    .strip_suffix(".ext4")
+                    .or_else(|| file.strip_suffix(".mnt"))?;
+                let uid = stem.strip_suffix(".root").unwrap_or(stem);
+                (!known.contains_key(uid)).then(|| (uid.to_owned(), path))
             })
             .collect();
         for dir in ["workspaces", "checkpoints", "overlays"] {
@@ -652,7 +655,12 @@ impl AgentManager {
         if path.extension().is_some_and(|x| x == "ext4")
             && let Some(tenant) = path.parent().and_then(Path::file_name)
         {
-            super::disk::unmount(&self.workspace_dir(&tenant.to_string_lossy(), uid));
+            let tenant = tenant.to_string_lossy();
+            if path.to_string_lossy().ends_with(super::ROOT_IMAGE_SUFFIX) {
+                super::disk::unmount(&self.overlay_dir(&tenant, uid));
+            } else {
+                super::disk::unmount(&self.workspace_dir(&tenant, uid));
+            }
         }
     }
 

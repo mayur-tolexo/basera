@@ -133,6 +133,9 @@ spec: {runtimeClass: gvisor, image: docker.io/library/python:3.12, resources: {c
   `spec.imagePullSecret`. A private image cached on the node is served only to callers whose
   credentials still pull it. In a cluster, a tenant's credentials reach only the chunks of pools
   that serve it.
+- **Root disks.** A root agent's writes outside its workspace go on a filesystem of their own,
+  `[agents] root_disk` (default `10Gi`, `"0"` for no limit) unless the agent sets
+  `resources.rootDisk`, so one agent can't fill the node.
 - **Disk sizes.** `spec.resources.disk` puts the workspace on its own size-limited filesystem,
   which takes root with `CAP_SYS_ADMIN` and e2fsprogs: gVisor hosts and privileged pods have
   both (the official images ship e2fsprogs); unprivileged Light daemons refuse such agents.

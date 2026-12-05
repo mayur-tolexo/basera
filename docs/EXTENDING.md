@@ -279,6 +279,7 @@ An Agent can also set, for itself:
 | `env` | `[{name, value}]` after the class's `env`. Values never reach the journal and are left out of reads by anyone but a platform admin; writing an entry without a value keeps the stored one. A change reaches new commands at once. |
 | `imagePullSecret` | A `RegistryCredential` in the tenant to pull `image` with |
 | `resources.disk` | The workspace's size (`10Gi`); writes past it fail with "no space left on device". Needs a root daemon that can mount (gVisor hosts, privileged pods); refused elsewhere. Grows in place, never shrinks. |
+| `resources.rootDisk` | A root agent's room outside its workspace (`10Gi`), for what it installs; `[agents] root_disk` when unset. Same mounting needs as `disk`. |
 
 `resources` can change on a running agent: CPU applies live, memory live on Light (at the next
 start under gVisor), and a read of the agent shows `status.resources.applied` and what's
