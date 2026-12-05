@@ -1021,6 +1021,75 @@ pub async fn stream_interpreter(
     crate::streams::interpreter(stream_target(&s, &p, &o).await?, body).await
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ContextPath {
+    group: String,
+    version: String,
+    plural: String,
+    name: String,
+    context: String,
+}
+
+impl ContextPath {
+    fn agent(&self) -> AgentPath {
+        AgentPath {
+            group: self.group.clone(),
+            version: self.version.clone(),
+            plural: self.plural.clone(),
+            name: self.name.clone(),
+        }
+    }
+}
+
+/// `GET .../interpreters`: the agent's interpreter contexts.
+pub async fn interpreters_list(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+) -> Result<Json<Value>, ApiErr> {
+    let t = stream_target(&s, &p, &o).await?;
+    crate::agents::interpreters::list(&t.mgr, &t.tenant, &t.agent)
+        .await
+        .map(Json)
+}
+
+/// `POST .../interpreters`: a context with its own working directory.
+pub async fn interpreter_create(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    Json(b): Json<crate::agents::interpreters::CreateBody>,
+) -> Result<Response, ApiErr> {
+    let t = stream_target(&s, &p, &o).await?;
+    let v =
+        crate::agents::interpreters::create(&t.mgr, &t.tenant, &t.agent, &t.principal, b).await?;
+    Ok((StatusCode::CREATED, Json(v)).into_response())
+}
+
+/// `POST .../interpreters/{context}/restart`: a fresh interpreter, its state gone.
+pub async fn interpreter_restart(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ContextPath>,
+) -> Result<Json<Value>, ApiErr> {
+    let t = stream_target(&s, &p, &o.agent()).await?;
+    crate::agents::interpreters::stop(&t.mgr, &t.tenant, &t.agent, &t.principal, &o.context, true)
+        .await
+        .map(Json)
+}
+
+/// `DELETE .../interpreters/{context}`; the default context is restarted instead.
+pub async fn interpreter_delete(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ContextPath>,
+) -> Result<Json<Value>, ApiErr> {
+    let t = stream_target(&s, &p, &o.agent()).await?;
+    crate::agents::interpreters::stop(&t.mgr, &t.tenant, &t.agent, &t.principal, &o.context, false)
+        .await
+        .map(Json)
+}
+
 pub async fn stream_exec(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

@@ -47,10 +47,10 @@ Goals, each testable:
 6. **F6.** Contexts can be created with a `cwd`, listed (state, generation, memory), restarted and
    deleted. Deleting `default` restarts it. An agent has at most 16 contexts; one more is
    `429 too_many_contexts`, since on Light without cgroups no memory limit bounds them.
-7. **F7.** Contexts of one agent run concurrently. On the HTTP API and the streamed run, a call
-   on a busy context answers `409 context_busy` rather than queueing, as notebook APIs do; the
-   `interpreter_run` tool waits for the context, as it does today, so MCP clients that send cells
-   back to back see no change.
+7. **F7.** Contexts of one agent run concurrently. The streamed run on a busy context answers
+   `context_busy` (as its only event, the stream having started) rather than queueing, as
+   notebook APIs do; the `interpreter_run` tool waits for the context, as it does today, so MCP
+   clients that send cells back to back see no change.
 8. **F8.** `generation` changes whenever a context loses its state, including across an agent
    restart, so a caller can always tell.
 9. **F9.** Output written to file descriptors 1 and 2, by the cell or its subprocesses, reaches
@@ -88,9 +88,9 @@ nothing but `python3` in the image. Three changes inside it:
 | Frames are read and forwarded as they arrive; the tool collects them into one reply | `Isolator::interpreter_run` gets an event sink, as `exec` has one |
 | `POST /agents/{name}/interpreter/run` streams NDJSON events, with `keepalive` | `streams.rs`, beside streamed `exec` |
 | `timeout_ms`: `SIGINT` at the deadline, a kill 5 s later | the drivers |
-| A lock per context instead of per sandbox; a busy context is `409 context_busy`, except for the tool, which waits | the drivers |
+| A lock per context instead of per sandbox; a busy context is `context_busy` on the streamed run, while the tool waits | the drivers |
 | `GET /agents/{name}/interpreters`, `POST .../interpreters` (`context_id`, `cwd`), `POST .../interpreters/{id}/restart`, `DELETE .../interpreters/{id}` | `handlers.rs`, `streams.rs` |
-| `generation` is `<agent start>.<n>`, where the agent start is the time of the agent's current start: unique across restarts without storing anything | `agents/mod.rs` |
+| `generation` is `<context start>.<n>`: when the context was made and how many interpreters it has lost. A checkpoint keeps both, so a resume that keeps the state keeps the generation, and a context made again after a restart has a new one | the drivers |
 | Output is capped at 1 MiB per cell, streamed or not: past it, output frames are dropped and `end` says `truncated` | the drivers |
 | A context's memory in the list: the kernel reports its own resident size in each `end` frame, so every runtime can show it | the kernel |
 
@@ -120,7 +120,9 @@ should stay within 2× of today's. The implementation PR measures both.
   running kernel, so a sandbox restored after an upgrade may still run the old script. Parked
   interpreters now record their protocol version; one without it is restarted on its next cell
   and reports a new generation, so its variables are lost once, visibly, rather than misread.
-- Concurrency: the tool still waits for a busy context; the new HTTP and streamed endpoints
-  answer 409 instead.
+- Concurrency: the tool still waits for a busy context; the streamed endpoint answers
+  `context_busy` instead.
+- `generation` was always a string, but read `"1"`, `"2"`, ...; it now reads like
+  `"1764950400000.0"`. Callers that compare it, as documented, see no change.
 - The context cap is the one change for existing callers: a 17th context, made by the tool on
   first use or by the API, is refused with 429.

@@ -49,6 +49,11 @@ pub(crate) fn platform_err(e: PlatformError) -> ApiErr {
         PlatformError::Unsupported { .. } => {
             ApiErr::new(StatusCode::NOT_IMPLEMENTED, "unsupported", e.to_string())
         }
+        PlatformError::Busy(m) => ApiErr::new(StatusCode::CONFLICT, "context_busy", m),
+        PlatformError::Exists(m) => ApiErr::new(StatusCode::CONFLICT, "conflict", m),
+        PlatformError::Exhausted(m) => {
+            ApiErr::new(StatusCode::TOO_MANY_REQUESTS, "too_many_contexts", m)
+        }
         other => ApiErr::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "sandbox_error",
@@ -307,11 +312,13 @@ struct CellIn {
 const MAX_CELL_ENVS: usize = 64;
 
 /// Runs one interpreter cell, streaming its events to `sink`, and answers what the tool returns:
-/// output, results, error, `end_reason` and the context's `generation`.
+/// output, results, error, `end_reason` and the context's `generation`. A busy context is
+/// waited for if `wait`, else `409 context_busy`.
 async fn interpreter_cell(
     live: &Arc<Live>,
     input: Value,
     sink: Option<mpsc::Sender<basera_platform::InterpreterEvent>>,
+    wait: bool,
 ) -> Result<Value, ApiErr> {
     let i: CellIn = parse("interpreter_run", input)?;
     let timeout = match i.timeout_ms {
@@ -353,6 +360,7 @@ async fn interpreter_cell(
         code: i.code,
         envs,
         timeout,
+        wait,
     };
     match live.runtime.interpreter_run(&live.worker, &req, sink).await {
         Ok(out) => {
@@ -371,22 +379,22 @@ async fn interpreter_cell(
                 .collect();
             Ok(json!({
                 "stdout": out.stdout, "stderr": out.stderr, "results": results, "error": error,
-                "end_reason": end, "generation": live.generation(&ctx, false).to_string(),
+                "end_reason": end, "generation": out.generation,
                 "execution_count": out.execution_count, "truncated": out.truncated,
             }))
         }
-        Err(PlatformError::Timeout(m)) => {
-            let g = live.generation(&ctx, true);
-            Ok(json!({
-                "stdout": "", "stderr": m, "results": [], "error": null, "end_reason": "timeout",
-                "generation": g.to_string(), "execution_count": null, "truncated": false,
-            }))
-        }
-        Err(e) => {
-            live.generation(&ctx, true);
-            Err(platform_err(e))
-        }
+        Err(PlatformError::Timeout(m)) => Ok(json!({
+            "stdout": "", "stderr": m, "results": [], "error": null, "end_reason": "timeout",
+            "generation": generation(live, &ctx).await, "execution_count": null, "truncated": false,
+        })),
+        Err(e) => Err(platform_err(e)),
     }
+}
+
+/// A context's generation now, after its interpreter was killed.
+async fn generation(live: &Live, ctx: &str) -> Option<String> {
+    let all = live.runtime.interpreter_contexts(&live.worker).await.ok()?;
+    all.into_iter().find(|c| c.id == ctx).map(|c| c.generation)
 }
 
 /// An environment variable name a shell accepts.
@@ -417,7 +425,7 @@ pub async fn interpreter_stream(
         }
         let _busy = live.busy();
         mgr.journal(&live, "tool_call", principal, json!({"tool": "interpreter_run", "input": redact("interpreter_run", &input)})).await;
-        let result = interpreter_cell(&live, input, Some(sink)).await;
+        let result = interpreter_cell(&live, input, Some(sink), false).await;
         let summary = match &result {
             Ok(v) => json!({"tool": "interpreter_run", "ok": true, "output": summarize("interpreter_run", v)}),
             Err(e) => json!({"tool": "interpreter_run", "ok": false, "error": e.1.code, "message": e.1.message}),
@@ -591,7 +599,7 @@ async fn dispatch(
                 json!({"stdout": out.stdout, "stderr": out.stderr, "exit_code": out.exit_code, "truncated": out.truncated}),
             )
         }
-        "interpreter_run" => interpreter_cell(live, input, None).await,
+        "interpreter_run" => interpreter_cell(live, input, None, true).await,
         "fs_read" => {
             let i: PathIn = parse(tool, input)?;
             let rel = files::resolve(&i.path, i.cwd.as_deref()).map_err(fs_err)?;

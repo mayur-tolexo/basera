@@ -67,7 +67,7 @@ struct Worker {
     ingress: Arc<crate::ingress::Ingress>,
     /// False when restored from a checkpoint whose pid 1 predates ports.
     ports: std::sync::atomic::AtomicBool,
-    kernels: tokio::sync::Mutex<HashMap<String, Kernel>>,
+    kernels: crate::contexts::Contexts<Kernel>,
     /// The runsc that started it: every later command, and its checkpoint, use the same one.
     runsc: PathBuf,
     stamp: Option<stamp::Stamp>,
@@ -78,6 +78,9 @@ struct Worker {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Parked {
     kernels: Vec<(String, u64)>,
+    /// Each context's directory and generation, so a restore keeps them, run or not.
+    #[serde(default)]
+    contexts: HashMap<String, crate::contexts::Saved>,
     next_id: u64,
     /// Its pid 1 understands `Connect`. A checkpoint from before ports restores a pid 1 that
     /// would take the frame for a broken connection and drop its control socket.
@@ -572,7 +575,7 @@ impl GvisorRuntime {
             control,
             ingress,
             ports: std::sync::atomic::AtomicBool::new(true),
-            kernels: tokio::sync::Mutex::new(HashMap::new()),
+            kernels: Default::default(),
             runsc: bin.to_path_buf(),
             stamp,
         });
@@ -795,9 +798,18 @@ impl Isolator for GvisorRuntime {
         sink: Option<basera_platform::InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError> {
         let w = self.worker(worker)?;
-        let mut kernels = w.kernels.lock().await;
-        let context = req.context.as_str();
-        if !kernels.contains_key(context) {
+        let ctx = w.kernels.get(&req.context).await?;
+        let mut slot = if req.wait {
+            ctx.slot.lock().await
+        } else {
+            ctx.slot.try_lock().map_err(|_| {
+                PlatformError::Busy(format!(
+                    "interpreter context {:?} is running a cell",
+                    req.context
+                ))
+            })?
+        };
+        if slot.is_none() {
             let argv = vec![
                 "python3".into(),
                 "-u".into(),
@@ -806,19 +818,17 @@ impl Isolator for GvisorRuntime {
             ];
             let (id, events) = w
                 .control
-                .spawn(argv, base_env(&[]), PathBuf::from("/workspace"), true)
+                .spawn(argv, base_env(&[]), ctx.cwd.clone(), true)
                 .await
                 .map_err(driver)?;
-            kernels.insert(
-                context.to_owned(),
-                Kernel {
-                    id,
-                    events,
-                    line: Vec::new(),
-                },
-            );
+            ctx.started(id);
+            *slot = Some(Kernel {
+                id,
+                events,
+                line: Vec::new(),
+            });
         }
-        let Some(k) = kernels.get_mut(context) else {
+        let Some(k) = slot.as_mut() else {
             return Err(driver("interpreter missing"));
         };
         w.control
@@ -871,9 +881,14 @@ impl Isolator for GvisorRuntime {
             }
         };
         match outcome {
-            Ok(out) => Ok(out),
+            Ok(mut out) => {
+                ctx.ran(out.memory_bytes);
+                out.generation = Some(ctx.generation());
+                Ok(out)
+            }
             Err(why) => {
-                if let Some(k) = kernels.remove(context) {
+                ctx.lose_kernel();
+                if let Some(k) = slot.take() {
                     w.control.signal(k.id, libc::SIGKILL).await;
                 }
                 Err(match why {
@@ -888,6 +903,46 @@ impl Isolator for GvisorRuntime {
                 })
             }
         }
+    }
+
+    async fn interpreter_contexts(
+        &self,
+        worker: &WorkerId,
+    ) -> Result<Vec<basera_platform::InterpreterContext>, PlatformError> {
+        Ok(self.worker(worker)?.kernels.list().await)
+    }
+
+    async fn interpreter_create(
+        &self,
+        worker: &WorkerId,
+        context: &str,
+        cwd: Option<&Path>,
+    ) -> Result<(), PlatformError> {
+        let cwd = crate::contexts::context_cwd(cwd)?;
+        self.worker(worker)?.kernels.create(context, cwd).await
+    }
+
+    async fn interpreter_stop(
+        &self,
+        worker: &WorkerId,
+        context: &str,
+        remove: bool,
+    ) -> Result<bool, PlatformError> {
+        let w = self.worker(worker)?;
+        let Some(ctx) = w.kernels.find(context).await else {
+            return Ok(false);
+        };
+        // A cell running there sees its interpreter exit and clears its own slot.
+        if let Some(id) = ctx.lose_kernel() {
+            w.control.signal(id, libc::SIGKILL).await;
+        }
+        if let Ok(mut slot) = ctx.slot.try_lock() {
+            *slot = None;
+        }
+        if remove {
+            w.kernels.remove(context).await;
+        }
+        Ok(true)
     }
 
     async fn connect_port(
@@ -1008,18 +1063,24 @@ impl Isolator for GvisorRuntime {
         let _ = self
             .run_runsc_on(&w.runsc, &["resume", &w.cid], "resume")
             .await;
+        // Not mid-cell: a restored interpreter would finish that cell into the next one's reply.
+        let quiet = w.kernels.quiesce().await;
         let img = format!("--image-path={}", dir.display());
         self.run_runsc_on(&w.runsc, &["checkpoint", &img, &w.cid], "checkpoint")
             .await?;
-        let kernels = w
-            .kernels
-            .lock()
-            .await
+        let snapshot = quiet.snapshot();
+        drop(quiet);
+        let kernels = snapshot
             .iter()
-            .map(|(ctx, k)| (ctx.clone(), k.id))
+            .filter_map(|(ctx, id, _)| Some((ctx.clone(), (*id)?)))
+            .collect();
+        let contexts = snapshot
+            .into_iter()
+            .map(|(ctx, _, saved)| (ctx, saved))
             .collect();
         let parked = Parked {
             kernels,
+            contexts,
             next_id: w.control.next_id(),
             ports: w.ports.load(std::sync::atomic::Ordering::Relaxed),
             kernel_protocol: kernel::PROTOCOL,
@@ -1093,18 +1154,32 @@ impl Isolator for GvisorRuntime {
                 }
                 return self.register(&agent.uid, w);
             }
-            let mut kernels = w.kernels.lock().await;
+            let mut contexts = parked.contexts;
             for (ctx, id) in parked.kernels {
-                if let Ok(events) = w.control.subscribe(id) {
-                    kernels.insert(
-                        ctx,
-                        Kernel {
-                            id,
-                            events,
-                            line: Vec::new(),
-                        },
-                    );
+                // From before contexts were kept: a new generation, so a caller re-runs its setup.
+                let mut saved = contexts
+                    .remove(&ctx)
+                    .unwrap_or_else(|| crate::contexts::Saved {
+                        cwd: PathBuf::from("/workspace"),
+                        epoch: crate::contexts::now_ms(),
+                        losses: 0,
+                    });
+                let kernel = w.control.subscribe(id).ok().map(|events| {
+                    let k = Kernel {
+                        id,
+                        events,
+                        line: Vec::new(),
+                    };
+                    (id, k)
+                });
+                if kernel.is_none() {
+                    saved.losses += 1;
                 }
+                w.kernels.restore(ctx, saved, kernel).await;
+            }
+            // Contexts made but not running come back too, with their directories and generations.
+            for (ctx, saved) in contexts {
+                w.kernels.restore(ctx, saved, None).await;
             }
         }
         self.register(&agent.uid, w)
@@ -1127,6 +1202,7 @@ mod tests {
         );
         let new = Parked {
             kernels: vec![("default".into(), 3)],
+            contexts: HashMap::new(),
             next_id: 4,
             ports: true,
             kernel_protocol: kernel::PROTOCOL,

@@ -249,7 +249,7 @@ flowchart LR
 |---|---|---|
 | `exec` | In the sandbox | Waits for the program. A non-zero exit is a result, not an error. Default timeout 300 s, after which the whole process group is killed. Output capped at 1 MiB. |
 | `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process keeps its agent from being parked. |
-| `interpreter_run` | In the sandbox | A persistent `python3` per `context_id` running Basera's kernel (RFC-0006): results as MIME bundles, output from any process on fd 1 and 2, frames on the kernel's own stdout. A timeout interrupts the cell and keeps the context; one that doesn't stop 5 s later is killed, which bumps its `generation`. |
+| `interpreter_run` | In the sandbox | A persistent `python3` per `context_id` running Basera's kernel (RFC-0006): results as MIME bundles, output from any process on fd 1 and 2, frames on the kernel's own stdout. Contexts run side by side, at most 16, each with its own directory; they can be listed, restarted and deleted. A timeout interrupts the cell and keeps the context; one that doesn't stop 5 s later is killed, which changes its `generation`. |
 | `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`, `fs_remove`, `fs_move` | In the daemon | Through a `cap-std` handle on the workspace, so `..`, absolute paths and symlinks can't leave it. Checked against the agent's effective policy first. |
 
 Beside the tools, a running agent serves exec, attach and file transfer (ADR-045, and
@@ -512,6 +512,7 @@ flowchart LR
 | `policy_denied` | Tools | Tool, path or program, action, the layer that refused |
 | `fs_write`, `fs_remove`, `fs_move` | File tools | Paths and sizes |
 | `process_start`, `process_exit` | Process tools | Process id, program, final state and exit code |
+| `interpreter_created`, `interpreter_restarted`, `interpreter_deleted` | Interpreter contexts API | Context id, and the directory for a new one |
 | `net_allowed`, `net_denied` | Egress gateway | Host, port, reason |
 | `lifecycle` | Manager | Phase and reason, for example `Suspended (idle)` |
 

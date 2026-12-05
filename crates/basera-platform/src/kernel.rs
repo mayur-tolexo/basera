@@ -125,6 +125,12 @@ def figures():
         sync()
         send({"result": {"image/png": base64.b64encode(b.getvalue()).decode(), "text/plain": repr(fig)}, "main": False})
     plt.close("all")
+def rss():
+    try:
+        with open("/proc/self/statm") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except Exception:
+        return None
 running = False
 def on_int(s, f):
     if running:
@@ -179,7 +185,7 @@ for line in sys.stdin:
         else:
             os.environ[k] = v
     sync()
-    send({"end": "ok" if ok else "error", "count": count})
+    send({"end": "ok" if ok else "error", "count": count, "rss": rss()})
 "#;
 
 #[derive(Serialize)]
@@ -202,10 +208,17 @@ pub fn request_line(code: &str, envs: &[(String, String)]) -> String {
 /// One frame from the kernel.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Frame {
-    Stream { stdout: bool, text: String },
+    Stream {
+        stdout: bool,
+        text: String,
+    },
     Result(InterpreterResult),
     Error(InterpreterError),
-    End { ok: bool, count: u64 },
+    End {
+        ok: bool,
+        count: u64,
+        memory: Option<u64>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -219,6 +232,7 @@ struct RawFrame {
     end: Option<String>,
     #[serde(default)]
     count: u64,
+    rss: Option<u64>,
 }
 
 pub fn parse_frame(line: &str) -> Result<Frame, String> {
@@ -238,6 +252,7 @@ pub fn parse_frame(line: &str) -> Result<Frame, String> {
         RawFrame { end: Some(e), .. } => Frame::End {
             ok: e == "ok",
             count: f.count,
+            memory: f.rss,
         },
         _ => return Err("interpreter sent an empty frame".into()),
     })
@@ -304,8 +319,9 @@ impl Collector {
                 self.out.error = Some(e.clone());
                 Some(InterpreterEvent::Error(e))
             }
-            Frame::End { count, .. } => {
+            Frame::End { count, memory, .. } => {
                 self.out.execution_count = Some(count);
+                self.out.memory_bytes = memory;
                 None
             }
         }
@@ -342,7 +358,11 @@ mod tests {
         ));
         assert!(matches!(
             parse_frame("{\"end\":\"ok\",\"count\":3}"),
-            Ok(Frame::End { ok: true, count: 3 })
+            Ok(Frame::End {
+                ok: true,
+                count: 3,
+                ..
+            })
         ));
         assert!(parse_frame("garbage").is_err());
     }
@@ -364,7 +384,11 @@ mod tests {
             })
             .is_none()
         );
-        c.push(Frame::End { ok: true, count: 1 });
+        c.push(Frame::End {
+            ok: true,
+            count: 1,
+            memory: None,
+        });
         let out = c.finish();
         assert_eq!(out.stdout, "0123456789");
         assert!(out.truncated);
@@ -521,6 +545,16 @@ mod tests {
         assert_eq!(plain(&k.run("x").results[0]), "1");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_cell_reports_the_interpreters_memory() {
+        let Some(mut k) = Kernel::start() else {
+            return eprintln!("SKIP: no python3");
+        };
+        let out = k.run("x = bytearray(32 << 20)");
+        assert!(out.memory_bytes.unwrap() > 32 << 20, "{out:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_cell_that_breaks_stdout_does_not_kill_the_kernel() {
@@ -594,15 +628,20 @@ mod tests {
         };
         k.send("print('one')\ndisplay(2)\nprint('three')\n4", &[]);
         let (_, events) = k.collect();
-        let kinds: Vec<String> = events
-            .iter()
-            .map(|e| match e {
-                InterpreterEvent::Stdout(t) => format!("out:{}", t.trim()),
-                InterpreterEvent::Stderr(t) => format!("err:{}", t.trim()),
-                InterpreterEvent::Result(r) => format!("result:{}", plain(r)),
-                InterpreterEvent::Error(e) => format!("error:{}", e.name),
-            })
-            .collect();
-        assert_eq!(kinds, ["out:one", "result:2", "out:three", "result:4"]);
+        // Output may arrive in several pieces (`print` writes the text and its newline
+        // separately); what matters is its place among the results.
+        let mut kinds: Vec<String> = vec![];
+        for e in &events {
+            match e {
+                InterpreterEvent::Stdout(t) => match kinds.last_mut() {
+                    Some(last) if last.starts_with("out:") => last.push_str(t),
+                    _ => kinds.push(format!("out:{t}")),
+                },
+                InterpreterEvent::Stderr(t) => kinds.push(format!("err:{t}")),
+                InterpreterEvent::Result(r) => kinds.push(format!("result:{}", plain(r))),
+                InterpreterEvent::Error(e) => kinds.push(format!("error:{}", e.name)),
+            }
+        }
+        assert_eq!(kinds, ["out:one\n", "result:2", "out:three\n", "result:4"]);
     }
 }

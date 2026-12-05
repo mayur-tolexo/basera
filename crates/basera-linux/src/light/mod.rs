@@ -80,7 +80,7 @@ struct Worker {
     /// Gone with the worker, which removes its socket.
     ingress: Option<Arc<crate::ingress::Ingress>>,
     cgroup: Option<PathBuf>,
-    kernels: tokio::sync::Mutex<HashMap<String, Kernel>>,
+    kernels: crate::contexts::Contexts<Kernel>,
     trace: Mutex<Option<tokio::sync::mpsc::Receiver<TraceEvent>>>,
 }
 
@@ -402,7 +402,7 @@ impl Isolator for LightRuntime {
             control,
             ingress,
             cgroup,
-            kernels: tokio::sync::Mutex::new(HashMap::new()),
+            kernels: Default::default(),
             trace: Mutex::new(trace_rx),
         });
         self.workers
@@ -546,9 +546,18 @@ impl Isolator for LightRuntime {
         sink: Option<basera_platform::InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError> {
         let w = self.worker(worker)?;
-        let mut kernels = w.kernels.lock().await;
-        let context = req.context.as_str();
-        if !kernels.contains_key(context) {
+        let ctx = w.kernels.get(&req.context).await?;
+        let mut slot = if req.wait {
+            ctx.slot.lock().await
+        } else {
+            ctx.slot.try_lock().map_err(|_| {
+                PlatformError::Busy(format!(
+                    "interpreter context {:?} is running a cell",
+                    req.context
+                ))
+            })?
+        };
+        if slot.is_none() {
             let argv = vec![
                 "python3".into(),
                 "-u".into(),
@@ -560,25 +569,18 @@ impl Isolator for LightRuntime {
             let null = dev_null()?;
             let (id, events) = w
                 .control
-                .spawn(
-                    argv,
-                    base_env(&[]),
-                    PathBuf::from("/workspace"),
-                    [&in_r, &out_w, &null],
-                )
+                .spawn(argv, base_env(&[]), ctx.cwd.clone(), [&in_r, &out_w, &null])
                 .await?;
             drop((in_r, out_w, null));
-            kernels.insert(
-                context.to_owned(),
-                Kernel {
-                    id,
-                    events,
-                    stdin: pipe::Sender::from_owned_fd(in_w)?,
-                    stdout: BufReader::new(pipe::Receiver::from_owned_fd(out_r)?),
-                },
-            );
+            ctx.started(id);
+            *slot = Some(Kernel {
+                id,
+                events,
+                stdin: pipe::Sender::from_owned_fd(in_w)?,
+                stdout: BufReader::new(pipe::Receiver::from_owned_fd(out_r)?),
+            });
         }
-        let Some(k) = kernels.get_mut(context) else {
+        let Some(k) = slot.as_mut() else {
             return Err(driver("interpreter missing"));
         };
         let id = k.id;
@@ -630,10 +632,15 @@ impl Isolator for LightRuntime {
         }
         .await;
         match outcome {
-            Ok(out) => Ok(out),
+            Ok(mut out) => {
+                ctx.ran(out.memory_bytes);
+                out.generation = Some(ctx.generation());
+                Ok(out)
+            }
             Err(why) => {
                 let mut failure = None;
-                if let Some(mut k) = kernels.remove(context) {
+                ctx.lose_kernel();
+                if let Some(mut k) = slot.take() {
                     w.control.signal(k.id, libc::SIGKILL).await;
                     // If python3 never started, pid 1 sent the reason before the exit.
                     let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -663,6 +670,46 @@ impl Isolator for LightRuntime {
         }
     }
 
+    async fn interpreter_contexts(
+        &self,
+        worker: &WorkerId,
+    ) -> Result<Vec<basera_platform::InterpreterContext>, PlatformError> {
+        Ok(self.worker(worker)?.kernels.list().await)
+    }
+
+    async fn interpreter_create(
+        &self,
+        worker: &WorkerId,
+        context: &str,
+        cwd: Option<&Path>,
+    ) -> Result<(), PlatformError> {
+        let cwd = crate::contexts::context_cwd(cwd)?;
+        self.worker(worker)?.kernels.create(context, cwd).await
+    }
+
+    async fn interpreter_stop(
+        &self,
+        worker: &WorkerId,
+        context: &str,
+        remove: bool,
+    ) -> Result<bool, PlatformError> {
+        let w = self.worker(worker)?;
+        let Some(ctx) = w.kernels.find(context).await else {
+            return Ok(false);
+        };
+        // A cell running there sees its interpreter exit and clears its own slot.
+        if let Some(id) = ctx.lose_kernel() {
+            w.control.signal(id, libc::SIGKILL).await;
+        }
+        if let Ok(mut slot) = ctx.slot.try_lock() {
+            *slot = None;
+        }
+        if remove {
+            w.kernels.remove(context).await;
+        }
+        Ok(true)
+    }
+
     async fn connect_port(
         &self,
         worker: &WorkerId,
@@ -688,7 +735,7 @@ impl Isolator for LightRuntime {
             .remove(&worker.0);
         let Some(w) = w else { return Ok(()) };
         // Killing pid 1 below ends the interpreters along with everything else.
-        w.kernels.lock().await.clear();
+        w.kernels.clear().await;
         // Killing pid 1 of the namespace kills every process in it.
         kill(w.init_pid, libc::SIGKILL);
         if let Some(mut init) = w.init.lock().await.take() {

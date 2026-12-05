@@ -170,6 +170,18 @@ fn api(
             axum::routing::post(handlers::stream_interpreter),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/interpreters",
+            get(handlers::interpreters_list).post(handlers::interpreter_create),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/interpreters/{context}",
+            axum::routing::delete(handlers::interpreter_delete),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/interpreters/{context}/restart",
+            axum::routing::post(handlers::interpreter_restart),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/processes/logs",
             axum::routing::post(handlers::stream_logs),
         )

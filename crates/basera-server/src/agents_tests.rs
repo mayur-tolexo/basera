@@ -53,6 +53,20 @@ struct Fake {
     fail_restore: std::sync::atomic::AtomicBool,
     /// While set, warm slots stay booting.
     hold_warm: std::sync::atomic::AtomicBool,
+    /// Interpreter contexts: id → (cwd, interpreters lost).
+    contexts: Mutex<std::collections::BTreeMap<String, (std::path::PathBuf, u64)>>,
+}
+
+impl Fake {
+    /// The context, made in the workspace on first use as the runtimes do.
+    fn context(&self, id: &str) -> Result<String, PlatformError> {
+        let mut c = self.contexts.lock().unwrap();
+        if !c.contains_key(id) && c.len() >= MAX_CONTEXTS {
+            return Err(PlatformError::Exhausted("too many".into()));
+        }
+        let (_, losses) = c.entry(id.to_owned()).or_insert(("/workspace".into(), 0));
+        Ok(format!("1.{losses}"))
+    }
 }
 
 impl Fake {
@@ -205,7 +219,8 @@ impl Isolator for Fake {
         }
     }
     /// Echoes the context and code; a cell `show` also shows a value, `slow` times out
-    /// keeping its state, and `envs` prints the cell's environment.
+    /// keeping its state, `hang` is killed losing it, `busy` finds its context running a cell
+    /// and `envs` prints the cell's environment.
     async fn interpreter_run(
         &self,
         _: &WorkerId,
@@ -213,6 +228,16 @@ impl Isolator for Fake {
         sink: Option<basera_platform::InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError> {
         use basera_platform::{InterpreterEvent, InterpreterResult};
+        let generation = self.context(&req.context)?;
+        if req.code == "busy" && !req.wait {
+            return Err(PlatformError::Busy("running a cell".into()));
+        }
+        if req.code == "hang" {
+            if let Some((_, losses)) = self.contexts.lock().unwrap().get_mut(&req.context) {
+                *losses += 1;
+            }
+            return Err(PlatformError::Timeout("killed".into()));
+        }
         let line = match req.code.as_str() {
             "envs" => format!("{:?}\n", req.envs),
             code => format!("{}:{code}\n", req.context),
@@ -223,6 +248,7 @@ impl Isolator for Fake {
         let mut out = InterpreterOutput {
             stdout: line,
             execution_count: Some(1),
+            generation: Some(generation),
             ..Default::default()
         };
         if req.code == "show" {
@@ -245,6 +271,53 @@ impl Isolator for Fake {
             });
         }
         Ok(out)
+    }
+    async fn interpreter_contexts(
+        &self,
+        _: &WorkerId,
+    ) -> Result<Vec<InterpreterContext>, PlatformError> {
+        Ok(self
+            .contexts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, (cwd, losses))| InterpreterContext {
+                id: id.clone(),
+                busy: false,
+                cwd: cwd.clone(),
+                memory_bytes: None,
+                generation: format!("1.{losses}"),
+            })
+            .collect())
+    }
+    async fn interpreter_create(
+        &self,
+        _: &WorkerId,
+        context: &str,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<(), PlatformError> {
+        let mut c = self.contexts.lock().unwrap();
+        if c.contains_key(context) {
+            return Err(PlatformError::Exists(format!("{context} exists")));
+        }
+        if c.len() >= MAX_CONTEXTS {
+            return Err(PlatformError::Exhausted("too many".into()));
+        }
+        let cwd = cwd.map_or("/workspace".into(), std::path::Path::to_path_buf);
+        c.insert(context.to_owned(), (cwd, 0));
+        Ok(())
+    }
+    async fn interpreter_stop(
+        &self,
+        _: &WorkerId,
+        context: &str,
+        remove: bool,
+    ) -> Result<bool, PlatformError> {
+        let mut c = self.contexts.lock().unwrap();
+        if remove {
+            return Ok(c.remove(context).is_some());
+        }
+        Ok(c.get_mut(context).map(|(_, losses)| *losses += 1).is_some())
     }
     /// Echoes input; `exit` ends the program with code 0, a signal with 128 + 15.
     async fn pty(
@@ -1257,7 +1330,7 @@ async fn interpreter_contexts_and_generation() {
             out["end_reason"].as_str(),
             out["generation"].as_str()
         ),
-        (Some("default:1+1\n"), Some("completed"), Some("1"))
+        (Some("default:1+1\n"), Some("completed"), Some("1.0"))
     );
     let (_, out) = tool(
         &e,
@@ -1322,6 +1395,142 @@ async fn an_interrupted_cell_keeps_its_context() {
 }
 
 #[tokio::test]
+async fn interpreter_contexts_are_made_listed_restarted_and_deleted() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let ctxs = format!("{A}/a/interpreters");
+    let (code, out) = call(
+        &e,
+        "POST",
+        &ctxs,
+        Some(json!({"context_id": "nb", "cwd": "sub"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "no such directory yet: {out}");
+    let (code, _) = call(
+        &e,
+        "POST",
+        &ctxs,
+        Some(json!({"context_id": "nb", "cwd": "../etc"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    tool(
+        &e,
+        "a",
+        "fs_write",
+        json!({"path": "sub/x", "content": "x"}),
+    )
+    .await;
+    let (code, out) = call(
+        &e,
+        "POST",
+        &ctxs,
+        Some(json!({"context_id": "nb", "cwd": "sub"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{out}");
+    assert_eq!(
+        (out["context_id"].as_str(), out["cwd"].as_str()),
+        (Some("nb"), Some("/workspace/sub"))
+    );
+    let (code, out) = call(&e, "POST", &ctxs, Some(json!({"context_id": "nb"}))).await;
+    assert_eq!(
+        (code, out["code"].as_str()),
+        (StatusCode::CONFLICT, Some("conflict"))
+    );
+    let (code, _) = call(&e, "POST", &ctxs, Some(json!({"context_id": "a b"}))).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (_, first) = tool(&e, "a", "interpreter_run", json!({"code": "x"})).await;
+    let (_, out) = call(&e, "GET", &ctxs, None).await;
+    let ids: Vec<&str> = out["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["context_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["default", "nb"]);
+
+    let (code, out) = call(&e, "POST", &format!("{ctxs}/default/restart"), None).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_ne!(
+        out["generation"], first["generation"],
+        "a restart loses the state"
+    );
+    let (_, out) = call(&e, "DELETE", &format!("{ctxs}/default"), None).await;
+    assert_eq!(
+        out["context_id"], "default",
+        "deleting the default restarts it: {out}"
+    );
+    let (_, out) = call(&e, "DELETE", &format!("{ctxs}/nb"), None).await;
+    assert_eq!(out["deleted"], "nb");
+    let (code, _) = call(&e, "DELETE", &format!("{ctxs}/nb"), None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let types = journal_types(&e, "a").await;
+    for t in [
+        "interpreter_created",
+        "interpreter_restarted",
+        "interpreter_deleted",
+    ] {
+        assert!(types.contains(&t.to_string()), "{t} journalled: {types:?}");
+    }
+
+    for i in 0..MAX_CONTEXTS - 1 {
+        call(
+            &e,
+            "POST",
+            &ctxs,
+            Some(json!({"context_id": format!("c{i}")})),
+        )
+        .await;
+    }
+    let (code, out) = tool(
+        &e,
+        "a",
+        "interpreter_run",
+        json!({"code": "x", "context_id": "more"}),
+    )
+    .await;
+    assert_eq!(
+        (code, out["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("too_many_contexts"))
+    );
+}
+
+#[tokio::test]
+async fn a_busy_context_is_waited_for_by_the_tool_and_refused_when_streamed() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, out) = tool(&e, "a", "interpreter_run", json!({"code": "busy"})).await;
+    assert_eq!(code, StatusCode::OK, "the tool waits: {out}");
+    let (status, _, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/interpreter/run"),
+        &[("content-type", "application/json")],
+        json!({"code": "busy"}).to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events = ndjson(&body);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["error"]["code"], "context_busy", "{events:?}");
+}
+
+#[tokio::test]
+async fn a_killed_cell_reports_a_new_generation() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (_, first) = tool(&e, "a", "interpreter_run", json!({"code": "x"})).await;
+    let (_, out) = tool(&e, "a", "interpreter_run", json!({"code": "hang"})).await;
+    assert_eq!(out["end_reason"], "timeout");
+    assert_ne!(out["generation"], first["generation"], "{out}");
+    let (_, next) = tool(&e, "a", "interpreter_run", json!({"code": "x"})).await;
+    assert_eq!(next["generation"], out["generation"]);
+}
+
+#[tokio::test]
 async fn interpreter_inputs_are_checked() {
     let e = env().await;
     agent(&e, "a", json!({"class": "default"})).await;
@@ -1361,7 +1570,7 @@ async fn a_streamed_cell_sends_events_as_they_happen_then_its_end() {
     assert_eq!(events[1]["main"], true);
     let end = events.last().unwrap();
     assert_eq!(end["end"], "completed", "{events:?}");
-    assert_eq!(end["generation"], "1");
+    assert_eq!(end["generation"], "1.0");
     assert_eq!(end["execution_count"], 1);
     let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
     assert!(

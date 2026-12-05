@@ -29,6 +29,15 @@ pub enum PlatformError {
     /// Nothing accepted the connection: no program listens on the agent's port.
     #[error("{0}")]
     Refused(String),
+    /// What was asked for is in use: an interpreter context running a cell.
+    #[error("{0}")]
+    Busy(String),
+    /// What was asked for already exists: an interpreter context of that name.
+    #[error("{0}")]
+    Exists(String),
+    /// A limit was reached: the interpreter contexts an agent may have.
+    #[error("{0}")]
+    Exhausted(String),
 }
 
 /// The agent a call acts on. `uid` separates an agent from a deleted one that had the same name.
@@ -195,6 +204,12 @@ pub struct InterpreterOutput {
     /// The cell ran past its timeout and was interrupted; the context's state was kept.
     #[serde(default)]
     pub timed_out: bool,
+    /// The interpreter's resident memory when the cell ended, where it can tell.
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
+    /// The context's [`InterpreterContext::generation`] after the cell.
+    #[serde(default)]
+    pub generation: Option<String>,
 }
 
 /// One value a cell showed, as MIME type → data: `text/plain` always, and `text/html`,
@@ -228,7 +243,28 @@ pub struct InterpreterRequest {
     /// Interrupted at this, then killed with its state if it hasn't stopped [`INTERRUPT_GRACE`]
     /// later.
     pub timeout: Duration,
+    /// Wait for a context that is running another cell, rather than fail with `Busy`.
+    pub wait: bool,
 }
+
+/// One interpreter context of an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterpreterContext {
+    pub id: String,
+    /// Running a cell now.
+    pub busy: bool,
+    /// Its working directory.
+    pub cwd: PathBuf,
+    /// The interpreter's resident memory after its last cell; `None` before its first, or where
+    /// the runtime can't tell.
+    pub memory_bytes: Option<u64>,
+    /// Changes whenever the context loses its state (its interpreter killed, restarted or
+    /// gone with the agent), so a caller can tell its variables are gone.
+    pub generation: String,
+}
+
+/// The most interpreter contexts an agent may have at once.
+pub const MAX_CONTEXTS: usize = 16;
 
 /// How long an interrupted cell has to stop before its kernel is killed.
 pub const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
@@ -402,6 +438,46 @@ pub trait Isolator: Send + Sync {
         req: &InterpreterRequest,
         sink: Option<InterpreterSink>,
     ) -> Result<InterpreterOutput, PlatformError>;
+    /// The agent's interpreter contexts.
+    async fn interpreter_contexts(
+        &self,
+        _worker: &WorkerId,
+    ) -> Result<Vec<InterpreterContext>, PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "interpreter contexts",
+            platform: "this runtime",
+            hint: "use interpreter_run, which creates contexts on first use",
+        })
+    }
+    /// Creates a context that starts in `cwd` (the workspace when `None`). `Exists` if it does,
+    /// `Exhausted` past [`MAX_CONTEXTS`].
+    async fn interpreter_create(
+        &self,
+        _worker: &WorkerId,
+        _context: &str,
+        _cwd: Option<&Path>,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "interpreter contexts",
+            platform: "this runtime",
+            hint: "use interpreter_run, which creates contexts on first use",
+        })
+    }
+    /// Ends a context's interpreter, running or not, losing its state. With `remove` the context
+    /// goes too; without, its next cell starts a fresh interpreter in the same `cwd`. False if
+    /// there was no such context.
+    async fn interpreter_stop(
+        &self,
+        _worker: &WorkerId,
+        _context: &str,
+        _remove: bool,
+    ) -> Result<bool, PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "interpreter contexts",
+            platform: "this runtime",
+            hint: "use interpreter_run, which creates contexts on first use",
+        })
+    }
     /// Runs a program on a new terminal of `size`. Only called when `capabilities().pty`.
     async fn pty(
         &self,
