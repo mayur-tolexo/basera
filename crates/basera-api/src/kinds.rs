@@ -244,19 +244,107 @@ mod tests {
         let a: AgentSpec = serde_json::from_str(r#"{"class":"python-dev"}"#).unwrap();
         assert_eq!(a.state, DesiredState::Running);
     }
+
+    fn class(v: serde_json::Value) -> AgentClassSpec {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn agent(v: serde_json::Value) -> AgentSpec {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn an_agent_repeating_its_class_takes_a_warm_slot() {
+        let c = class(serde_json::json!({
+            "runtimeClass": "gvisor", "warmPool": 4, "image": "img:1", "root": true,
+            "policy": {"net": []},
+            "resources": {"cpu": "500m", "memory": "2048Mi", "disk": "10Gi"},
+        }));
+        let same = agent(serde_json::json!({
+            "class": "c", "image": "img:1", "root": true, "policy": {"net": []},
+            "resources": {"cpu": "500m", "memory": "2048Mi", "disk": "10Gi"},
+            "idleTimeout": "off", "suspendAfter": "off",
+        }));
+        assert!(same.takes_warm_slot(&c), "the class's own values");
+        assert!(
+            agent(serde_json::json!({"class": "c"})).takes_warm_slot(&c),
+            "nothing set"
+        );
+        assert!(
+            agent(serde_json::json!({"class": "c", "resources": {"memory": "2048Mi"}}))
+                .takes_warm_slot(&c),
+            "some of the class's resources"
+        );
+    }
+
+    #[test]
+    fn an_agent_differing_from_its_class_boots_its_own() {
+        let c = class(serde_json::json!({
+            "runtimeClass": "gvisor", "warmPool": 4, "image": "img:1", "root": true,
+            "resources": {"cpu": "500m", "memory": "2048Mi", "disk": "10Gi"},
+        }));
+        for (why, v) in [
+            ("image", serde_json::json!({"class": "c", "image": "img:2"})),
+            ("root", serde_json::json!({"class": "c", "root": false})),
+            (
+                "policy",
+                serde_json::json!({"class": "c", "policy": {"net": []}}),
+            ),
+            (
+                "memory",
+                serde_json::json!({"class": "c", "resources": {"memory": "4Gi"}}),
+            ),
+            (
+                "disk",
+                serde_json::json!({"class": "c", "resources": {"disk": "20Gi"}}),
+            ),
+            (
+                "root disk",
+                serde_json::json!({"class": "c", "resources": {"rootDisk": "5Gi"}}),
+            ),
+            (
+                "pull secret",
+                serde_json::json!({"class": "c", "imagePullSecret": "s"}),
+            ),
+            (
+                "asleep",
+                serde_json::json!({"class": "c", "state": "Suspended"}),
+            ),
+        ] {
+            assert!(!agent(v).takes_warm_slot(&c), "{why}");
+        }
+        let no_pool = class(serde_json::json!({"runtimeClass": "gvisor"}));
+        assert!(!agent(serde_json::json!({"class": "c"})).takes_warm_slot(&no_pool));
+    }
+
+    #[test]
+    fn root_false_matches_a_class_without_root() {
+        let c = class(serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1}));
+        assert!(agent(serde_json::json!({"class": "c", "root": false})).takes_warm_slot(&c));
+        assert!(!agent(serde_json::json!({"class": "c", "root": true})).takes_warm_slot(&c));
+    }
 }
 
 impl AgentSpec {
     /// Whether this agent can take a warm slot of `class` (RFC-0005): the class keeps a pool and
-    /// the agent sets nothing a slot fixed when it booted. One created asleep (a fork or a
-    /// restore) comes back from its snapshot instead.
+    /// what the agent sets that a slot fixed when it booted is the class's own value. One created
+    /// asleep (a fork or a restore) comes back from its snapshot instead.
     pub fn takes_warm_slot(&self, class: &AgentClassSpec) -> bool {
+        fn same<T: PartialEq>(mine: &Option<T>, class: &Option<T>) -> bool {
+            mine.is_none() || mine == class
+        }
+        let resources = self.resources.as_ref().is_none_or(|r| {
+            let c = class.resources.clone().unwrap_or_default();
+            same(&r.cpu, &c.cpu)
+                && same(&r.memory, &c.memory)
+                && same(&r.disk, &c.disk)
+                && same(&r.root_disk, &c.root_disk)
+        });
         class.warm_pool.unwrap_or(0) > 0
-            && !class.root.unwrap_or(false)
-            && self.policy.is_none()
-            && self.resources.is_none()
-            && self.image.is_none()
-            && self.root.is_none()
+            && same(&self.policy, &class.policy)
+            && resources
+            && same(&self.image, &class.image)
+            && self.root.unwrap_or(class.root.unwrap_or(false)) == class.root.unwrap_or(false)
             && self.image_pull_secret.is_none()
             && self.state != basera_core::DesiredState::Suspended
     }

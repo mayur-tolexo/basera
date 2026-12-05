@@ -577,14 +577,14 @@ impl AgentManager {
                     .strip_suffix(".ext4")
                     .or_else(|| file.strip_suffix(".mnt"))?;
                 let uid = stem.strip_suffix(".root").unwrap_or(stem);
-                (!known.contains_key(uid)).then(|| (uid.to_owned(), path))
+                (!known.contains_key(uid) && !self.warm.holds(uid)).then(|| (uid.to_owned(), path))
             })
             .collect();
         for dir in ["workspaces", "checkpoints", "overlays"] {
             orphans.extend(
                 per_tenant(&root.join(dir))
                     .into_iter()
-                    .filter(|(uid, _)| !known.contains_key(uid)),
+                    .filter(|(uid, _)| !known.contains_key(uid) && !self.warm.holds(uid)),
             );
         }
         if let Ok(socks) = std::fs::read_dir(root.join("egress")) {
@@ -596,6 +596,7 @@ impl AgentManager {
                     .and(path.file_stem())
                     .map(|u| u.to_string_lossy().into_owned())
                     && !known.contains_key(&uid)
+                    && !self.warm.holds(&uid)
                 {
                     orphans.push((uid, path));
                 }
@@ -619,7 +620,10 @@ impl AgentManager {
                 return report;
             };
             for (uid, path) in orphans {
-                if fresh.contains_key(&uid) || self.get_live(&uid).is_some() {
+                if fresh.contains_key(&uid)
+                    || self.get_live(&uid).is_some()
+                    || self.warm.holds(&uid)
+                {
                     continue;
                 }
                 #[cfg(target_os = "linux")]

@@ -101,6 +101,11 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             root_disk: basera_server::agents::parse_memory(&config.agents.root_disk).ok_or_else(
                 || anyhow::anyhow!("agents.root_disk {:?}: not a size", config.agents.root_disk),
             )?,
+            labels: config
+                .cluster
+                .router
+                .is_some()
+                .then(|| chunk_labels(&config.cluster)),
         },
     );
     if let Some((every, cfg)) = janitor {
@@ -454,6 +459,13 @@ fn host_labels(cpuinfo: &str) -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
+/// A chunk's labels: what the host is, then the operator's, which win.
+fn chunk_labels(c: &crate::config::ClusterSection) -> std::collections::BTreeMap<String, String> {
+    let mut labels = host_labels(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default());
+    labels.extend(c.labels.clone());
+    labels
+}
+
 /// This daemon's chunk registration when `[cluster] router` is set.
 fn registration(
     c: &crate::config::ClusterSection,
@@ -479,9 +491,7 @@ fn registration(
         })
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow::anyhow!("set [cluster] chunk_id"))?;
-    // What the host is, then the operator's labels, which win.
-    let mut labels = host_labels(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default());
-    labels.extend(c.labels.clone());
+    let labels = chunk_labels(c);
     Ok(Some(basera_cluster::ChunkRegistration {
         id,
         pool: c.pool.clone(),

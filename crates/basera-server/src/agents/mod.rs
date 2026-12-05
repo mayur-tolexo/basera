@@ -84,6 +84,9 @@ pub struct AgentsConfig {
     /// The most a root agent may write outside its workspace, unless `spec.resources.rootDisk`
     /// says otherwise: its upper layer lives on an image of this size. 0: no limit.
     pub root_disk: u64,
+    /// A cluster chunk's labels: a class placed off this chunk keeps no warm pool here. `None`
+    /// outside a cluster, where placement doesn't apply.
+    pub labels: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// [`AgentsConfig::root_disk`] in the daemon unless configured.
@@ -2709,6 +2712,16 @@ impl AgentManager {
         for rt in self.cfg.runtimes.values() {
             let _ = rt.stop(&WorkerId(uid.to_owned())).await;
         }
+        self.remove_files(tenant, uid).await;
+        if let Ok(mut s) = self.starting.lock() {
+            s.remove(uid);
+        }
+        self.forget_snapshot(tenant, uid);
+        self.forget_named(tenant, uid).await;
+    }
+
+    /// Removes `uid`'s overlay, workspace and the disk images under them.
+    async fn remove_files(&self, tenant: &str, uid: &str) {
         let overlay = self.overlay_dir(tenant, uid);
         #[cfg(target_os = "linux")]
         {
@@ -2716,7 +2729,7 @@ impl AgentManager {
             let _ = tokio::task::spawn_blocking(move || disk::remove(&o, &img)).await;
         }
         let _ = std::fs::remove_dir_all(&overlay);
-        let ws = self.cfg.state_dir.join("workspaces").join(tenant).join(uid);
+        let ws = self.workspace_dir(tenant, uid);
         #[cfg(target_os = "linux")]
         {
             let (w, img) = (ws.clone(), self.disk_image(tenant, uid));
@@ -2727,11 +2740,6 @@ impl AgentManager {
         {
             tracing::warn!(workspace = %ws.display(), error = %e, "could not scrub workspace");
         }
-        if let Ok(mut s) = self.starting.lock() {
-            s.remove(uid);
-        }
-        self.forget_snapshot(tenant, uid);
-        self.forget_named(tenant, uid).await;
     }
 
     /// Agents that were running when the daemon stopped have lost their sandboxes.
