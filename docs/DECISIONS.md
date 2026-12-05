@@ -1039,6 +1039,14 @@ the spec's version, a resume landed on another node.
 Not chosen: converting checkpoints between versions (gVisor's format is neither stable nor
 documented), and relaxing runsc's restore validation, which would hide real incompatibilities.
 
+- **Pod restarts (2026-12-05).** A file the daemon hides inside a hidden directory (a token
+  under `/etc/basera`) got a mount of its own, and Kubernetes serves Secrets from a timestamped
+  directory that changes with every pod. runsc then saw different mounts and refused every
+  restore after a restart, so suspended agents came back from their files. Files under a hidden
+  directory now get no mount of their own. `scripts/k8s-upgrade.sh` (CI job `upgrade`) upgrades
+  from the previous release and restarts the pod with a suspended agent, checking files and
+  memory; checkpoints written by 0.3.18 or earlier still come back from their files once.
+
 ## ADR-054 Any public registry (2026-12-05)
 
 Operators asked to let agents bring images from any registry without listing each one. A plain

@@ -565,6 +565,10 @@ them all. Where nodes' CPUs differ (x86_64), give every node the same baseline: 
 `gvisor.cpuFeatures` (chart) or `[gvisor] cpu_features`. A node that lacks one logs a warning at
 start. Agents started before the change keep their host's features until they next start fresh.
 
+On Kubernetes, checkpoints written by 0.3.18 or earlier don't restore after the pod restarts (an
+upgrade, an eviction): those agents come back from their files, once. Later releases keep memory
+across pod restarts, and CI checks an upgrade from the previous release (`scripts/k8s-upgrade.sh`).
+
 Uninstalling removes Basera; the last command of each block also deletes the agents.
 
 ### Linux (the install script)

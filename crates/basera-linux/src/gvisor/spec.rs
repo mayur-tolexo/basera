@@ -125,6 +125,14 @@ pub fn config(
         let (Some(dest), true) = (h.to_str(), bound.iter().any(|b| h.starts_with(b))) else {
             continue;
         };
+        // Inside a hidden directory it is already out of sight; a mount of its own would follow
+        // links that change (a Secret's timestamped directory) and break restores.
+        if hidden
+            .iter()
+            .any(|(d, dir)| *dir && d != h && h.starts_with(d))
+        {
+            continue;
+        }
         if *is_dir {
             mounts.push(json!({"destination": dest, "type": "tmpfs", "source": "tmpfs", "options": ["ro", "nosuid", "nodev", "noexec", "size=4k", "mode=0755"]}));
         } else if let Some(empty) = empty_file {
@@ -313,6 +321,49 @@ mod tests {
             spec(Host::default()).get("annotations").is_none(),
             "no baseline: the spec is as it was"
         );
+    }
+
+    /// A file inside a hidden directory is already out of sight: no mount of its own, so the
+    /// mounts don't change when a Kubernetes Secret's timestamped directory does, and a
+    /// checkpoint restores after the pod restarts.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn files_inside_a_hidden_directory_get_no_mount_of_their_own() {
+        let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let conf = root.path().join("basera");
+        std::fs::create_dir_all(conf.join("admin")).unwrap();
+        let token = conf.join("admin/token");
+        std::fs::write(&token, "s3cret").unwrap();
+        let eff = Layer {
+            fs: Some(vec![basera_policy::Grant {
+                path: root.path().to_path_buf(),
+                access: Access::READ,
+            }]),
+            net: None,
+        };
+        let hidden = vec![(conf.clone(), true), (token.clone(), false)];
+        let c = config(
+            "a",
+            Path::new("/r"),
+            Path::new("/ws"),
+            Path::new("/run-a"),
+            None,
+            &eff,
+            Host {
+                hidden: &hidden,
+                empty_file: Some(Path::new("/run-a/empty")),
+                ..Default::default()
+            },
+        );
+        assert_eq!(find(&c, conf.to_str().unwrap()).unwrap()["type"], "tmpfs");
+        let inside: Vec<_> = c["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["destination"].as_str())
+            .filter(|d| Path::new(d).starts_with(&conf) && Path::new(d) != conf)
+            .collect();
+        assert!(inside.is_empty(), "covered by the directory: {inside:?}");
     }
 
     #[test]

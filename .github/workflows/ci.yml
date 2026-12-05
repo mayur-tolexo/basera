@@ -133,6 +133,19 @@ jobs:
       - name: install the chart and run agents
         run: RUNTIME=${{ matrix.runtime }} scripts/k8s-smoke.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
+  upgrade:
+    name: upgrade (previous release to this one, gVisor on kind)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v4
+      - uses: helm/kind-action@v1
+        with:
+          install_only: true
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: agents keep their files and memory across the upgrade and a pod restart
+        run: scripts/k8s-upgrade.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
   cluster:
     name: cluster (Postgres, two chunks, router)
     runs-on: ubuntu-24.04
