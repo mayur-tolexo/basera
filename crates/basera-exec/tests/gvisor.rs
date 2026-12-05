@@ -91,6 +91,7 @@ fn spec(tenant: Option<Vec<FsRule>>) -> SandboxSpec {
         ports_socket: None,
         image: None,
         root: false,
+        background: false,
     }
 }
 
