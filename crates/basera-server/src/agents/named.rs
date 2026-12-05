@@ -502,8 +502,13 @@ impl AgentManager {
         let dir = self.scratch("exports", &format!("{}-checkpoint", l.uid))?;
         // From here the sandbox may stop: its watcher must not take that for a death.
         l.sandbox_gen.fetch_add(1, Ordering::SeqCst);
-        if let Err(e) = l.runtime.checkpoint(&l.worker, &dir.0).await {
+        let parked = super::park_procs(l);
+        let saved = l.runtime.checkpoint(&l.worker, &dir.0).await;
+        let saved =
+            saved.and_then(|()| super::write_parked(&dir.0, &parked).map_err(super::driver_err));
+        if let Err(e) = saved {
             // A checkpoint that failed may still have stopped it; the new watcher sees that.
+            super::unpark_procs(l, &parked, false);
             self.watch(l);
             return Err(ApiErr::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -534,6 +539,7 @@ impl AgentManager {
             Ok(Ok(w)) if w == l.worker => {
                 *park = None;
                 drop(park);
+                self.reattach_procs(l, parked);
                 if was_frozen {
                     self.journal
                         .phase(

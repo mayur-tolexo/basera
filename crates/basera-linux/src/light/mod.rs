@@ -446,7 +446,9 @@ impl Isolator for LightRuntime {
                 let _ = tx.write_all(&data).await;
             });
         }
-        let ExecIo { sink, mut signals } = io;
+        let ExecIo {
+            sink, mut signals, ..
+        } = io;
         let (stop_tx, stop) = tokio::sync::watch::channel(false);
         let out_task = tokio::spawn(read_capped(
             pipe::Receiver::from_owned_fd(out_r)?,

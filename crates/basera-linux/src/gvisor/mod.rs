@@ -68,6 +68,10 @@ struct Worker {
     /// False when restored from a checkpoint whose pid 1 predates ports.
     ports: std::sync::atomic::AtomicBool,
     kernels: crate::contexts::Contexts<Kernel>,
+    /// Commands from `exec` that haven't exited: a checkpoint keeps them running.
+    commands: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    /// Commands that outlived the checkpoint this sandbox was restored from, until reattached.
+    survivors: std::sync::Mutex<std::collections::BTreeSet<u64>>,
     /// The runsc that started it: every later command, and its checkpoint, use the same one.
     runsc: PathBuf,
     stamp: Option<stamp::Stamp>,
@@ -89,6 +93,74 @@ struct Parked {
     /// The kernel protocol its interpreters speak; 0 before RFC-0006.
     #[serde(default)]
     kernel_protocol: u32,
+    /// Commands from `exec` still running, to reattach after a restore.
+    #[serde(default)]
+    commands: Vec<u64>,
+}
+
+/// Streams a running command's output to `sink`, forwards `signals` to it, and returns when it
+/// exits. A command still running when the sandbox stops (a checkpoint) stays in
+/// `w.commands`, so the checkpoint can keep it.
+async fn follow(
+    w: &Worker,
+    id: u64,
+    mut events: control::Events,
+    limits: ExecLimits,
+    sink: Option<tokio::sync::mpsc::Sender<Chunk>>,
+    mut signals: Option<tokio::sync::mpsc::Receiver<basera_platform::Signal>>,
+) -> Result<ExecOutput, PlatformError> {
+    if let Ok(mut c) = w.commands.lock() {
+        c.insert(id);
+    }
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut truncated = false;
+    let mut failure = None;
+    let mut timed_out = false;
+    let deadline = tokio::time::sleep(limits.timeout);
+    tokio::pin!(deadline);
+    let code = loop {
+        tokio::select! {
+            ev = events.recv() => match ev {
+                Some(FromInit::Output { fd, data, .. }) => {
+                    let bytes = B64.decode(data).unwrap_or_default();
+                    if let Some(s) = &sink {
+                        let _ = s.send(if fd == 1 { Chunk::Stdout(bytes.clone()) } else { Chunk::Stderr(bytes.clone()) }).await;
+                    }
+                    let buf = if fd == 1 { &mut out } else { &mut err };
+                    let room = limits.max_output.saturating_sub(buf.len());
+                    truncated |= bytes.len() > room;
+                    buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                }
+                Some(FromInit::Failed { failure: f, .. }) => failure = Some(f),
+                Some(FromInit::Started { .. }) => {}
+                Some(FromInit::Exited { code, .. }) => break code,
+                None => return Err(driver("the agent's sandbox stopped")),
+            },
+            _ = &mut deadline, if !timed_out => {
+                timed_out = true;
+                w.control.signal(id, libc::SIGKILL).await;
+            }
+            Some(sig) = async { match signals.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
+                let n = sig.number();
+                w.control.signal(id, n).await;
+            }
+        }
+    };
+    if let Ok(mut c) = w.commands.lock() {
+        c.remove(&id);
+    }
+    Ok(ExecOutput {
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
+        exit_code: code,
+        truncated,
+        timed_out,
+        setup_failure: failure.map(|f| SetupFailure {
+            stage: f.stage,
+            errno: f.errno,
+            message: f.message,
+        }),
+    })
 }
 
 impl Parked {
@@ -586,6 +658,8 @@ impl GvisorRuntime {
             ingress,
             ports: std::sync::atomic::AtomicBool::new(true),
             kernels: Default::default(),
+            commands: Default::default(),
+            survivors: Default::default(),
             runsc: bin.to_path_buf(),
             stamp,
         });
@@ -650,7 +724,7 @@ impl Isolator for GvisorRuntime {
         let cwd = resolve_cwd(spec.cwd.as_deref())?;
         let mut argv = vec![spec.program.clone()];
         argv.extend(spec.args.iter().cloned());
-        let (id, mut events) = w
+        let (id, events) = w
             .control
             .spawn(argv, base_env(&spec.env), cwd, spec.stdin.is_some())
             .await
@@ -662,53 +736,41 @@ impl Isolator for GvisorRuntime {
             }
             w.control.close_input(id).await.map_err(driver)?;
         }
-        let ExecIo { sink, mut signals } = io;
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut truncated = false;
-        let mut failure = None;
-        let mut timed_out = false;
-        let deadline = tokio::time::sleep(limits.timeout);
-        tokio::pin!(deadline);
-        let code = loop {
-            tokio::select! {
-                ev = events.recv() => match ev {
-                    Some(FromInit::Output { fd, data, .. }) => {
-                        let bytes = B64.decode(data).unwrap_or_default();
-                        if let Some(s) = &sink {
-                            let _ = s.send(if fd == 1 { Chunk::Stdout(bytes.clone()) } else { Chunk::Stderr(bytes.clone()) }).await;
-                        }
-                        let buf = if fd == 1 { &mut out } else { &mut err };
-                        let room = limits.max_output.saturating_sub(buf.len());
-                        truncated |= bytes.len() > room;
-                        buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
-                    }
-                    Some(FromInit::Failed { failure: f, .. }) => failure = Some(f),
-                    Some(FromInit::Started { .. }) => {}
-                    Some(FromInit::Exited { code, .. }) => break code,
-                    None => return Err(driver("the agent's sandbox stopped")),
-                },
-                _ = &mut deadline, if !timed_out => {
-                    timed_out = true;
-                    w.control.signal(id, libc::SIGKILL).await;
-                }
-                Some(sig) = async { match signals.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
-                    let n = sig.number();
-                    w.control.signal(id, n).await;
-                }
-            }
-        };
-        Ok(ExecOutput {
-            stdout: String::from_utf8_lossy(&out).into_owned(),
-            stderr: String::from_utf8_lossy(&err).into_owned(),
-            exit_code: code,
-            truncated,
-            timed_out,
-            setup_failure: failure.map(|f| SetupFailure {
-                stage: f.stage,
-                errno: f.errno,
-                message: f.message,
-            }),
-        })
+        let ExecIo {
+            sink,
+            signals,
+            started,
+        } = io;
+        if let Some(tx) = started {
+            let _ = tx.send(id);
+        }
+        follow(&w, id, events, limits, sink, signals).await
+    }
+
+    fn surviving(&self, worker: &WorkerId) -> Vec<u64> {
+        self.worker(worker)
+            .ok()
+            .and_then(|w| w.survivors.lock().ok().map(|s| s.iter().copied().collect()))
+            .unwrap_or_default()
+    }
+
+    async fn reattach(
+        &self,
+        worker: &WorkerId,
+        id: u64,
+        limits: ExecLimits,
+        io: ExecIo,
+    ) -> Result<ExecOutput, PlatformError> {
+        let w = self.worker(worker)?;
+        let survived = w.survivors.lock().is_ok_and(|mut s| s.remove(&id));
+        if !survived {
+            return Err(driver(format!("no command {id} survived the checkpoint")));
+        }
+        let events = w.control.subscribe(id).map_err(driver)?;
+        if let Ok(mut c) = w.commands.lock() {
+            c.insert(id);
+        }
+        follow(&w, id, events, limits, io.sink, io.signals).await
     }
 
     async fn pty(
@@ -1099,12 +1161,19 @@ impl Isolator for GvisorRuntime {
             .into_iter()
             .map(|(ctx, _, saved)| (ctx, saved))
             .collect();
+        // After the checkpoint nothing more exits: what never did lives on inside it.
+        let commands = w
+            .commands
+            .lock()
+            .map(|c| c.iter().copied().collect())
+            .unwrap_or_default();
         let parked = Parked {
             kernels,
             contexts,
             next_id: w.control.next_id(),
             ports: w.ports.load(std::sync::atomic::Ordering::Relaxed),
             kernel_protocol: kernel::PROTOCOL,
+            commands,
         };
         if let Ok(json) = serde_json::to_vec(&parked) {
             std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
@@ -1166,6 +1235,9 @@ impl Isolator for GvisorRuntime {
             parked.as_ref().is_some_and(|p| p.ports),
             std::sync::atomic::Ordering::Relaxed,
         );
+        if let (Some(p), Ok(mut s)) = (&parked, w.survivors.lock()) {
+            s.extend(p.commands.iter().copied());
+        }
         if let Some(parked) = parked {
             if !parked.reattachable() {
                 // An older kernel: end it, so the context's next cell starts one that speaks
@@ -1227,9 +1299,15 @@ mod tests {
             next_id: 4,
             ports: true,
             kernel_protocol: kernel::PROTOCOL,
+            commands: vec![7],
         };
         let round: Parked = serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
         assert!(round.reattachable());
+        assert_eq!(round.commands, [7], "running commands are kept to reattach");
+        assert!(
+            old.commands.is_empty(),
+            "a checkpoint from before kept none"
+        );
     }
 
     #[test]

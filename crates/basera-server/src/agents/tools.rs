@@ -562,7 +562,16 @@ async fn dispatch(
             let spec = exec_spec(i.program, i.args, i.env, i.cwd, i.stdin, &live.env())?;
             let out = live
                 .runtime
-                .exec(&live.worker, &spec, limits, ExecIo { sink, signals })
+                .exec(
+                    &live.worker,
+                    &spec,
+                    limits,
+                    ExecIo {
+                        sink,
+                        signals,
+                        started: None,
+                    },
+                )
                 .await
                 .map_err(platform_err)?;
             if out.timed_out {
@@ -804,6 +813,45 @@ async fn dispatch(
     }
 }
 
+/// Waits for a background process in the background and records its end, unless the agent is
+/// checkpointed meanwhile: the command lives on in the checkpoint, to be reattached.
+pub(super) fn follow_process(
+    mgr: &Arc<AgentManager>,
+    live: &Arc<Live>,
+    p: &Arc<procs::Proc>,
+    principal: &str,
+    run: impl std::future::Future<
+        Output = Result<basera_platform::ExecOutput, basera_platform::PlatformError>,
+    > + Send
+    + 'static,
+) {
+    let (mgr, live, p, principal) = (mgr.clone(), live.clone(), p.clone(), principal.to_owned());
+    tokio::spawn(async move {
+        let out = run.await;
+        if p.parking.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let (state, code, detail) = match out {
+            Ok(o) if o.setup_failure.is_some() => {
+                (State::Failed, None, o.setup_failure.map(|f| f.message))
+            }
+            Ok(o) if o.timed_out || p.kill_requested.load(std::sync::atomic::Ordering::SeqCst) => {
+                (State::Killed, Some(o.exit_code), None)
+            }
+            Ok(o) => (State::Exited, Some(o.exit_code), None),
+            Err(e) => (State::Failed, None, Some(e.to_string())),
+        };
+        p.finish(state, code);
+        mgr.journal(
+            &live,
+            "process_exit",
+            &principal,
+            json!({"process_id": p.id, "state": state, "exit_code": code, "detail": detail}),
+        )
+        .await;
+    });
+}
+
 async fn start_process(
     mgr: &Arc<AgentManager>,
     live: &Arc<Live>,
@@ -833,14 +881,16 @@ async fn start_process(
             logger.push(c);
         }
     });
-    let (mgr2, live2, p2, principal2) = (
-        mgr.clone(),
-        live.clone(),
-        proc_.clone(),
-        principal.to_owned(),
-    );
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let p = proc_.clone();
     tokio::spawn(async move {
-        let out = live2
+        if let Ok(id) = started_rx.await {
+            p.cmd.store(id, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let live2 = live.clone();
+    follow_process(mgr, live, &proc_, principal, async move {
+        live2
             .runtime
             .exec(
                 &live2.worker,
@@ -849,27 +899,10 @@ async fn start_process(
                 ExecIo {
                     sink: Some(chunk_tx),
                     signals: Some(sig_rx),
+                    started: Some(started_tx),
                 },
             )
-            .await;
-        let (state, code, detail) = match out {
-            Ok(o) if o.setup_failure.is_some() => {
-                (State::Failed, None, o.setup_failure.map(|f| f.message))
-            }
-            Ok(o) if o.timed_out || p2.kill_requested.load(std::sync::atomic::Ordering::SeqCst) => {
-                (State::Killed, Some(o.exit_code), None)
-            }
-            Ok(o) => (State::Exited, Some(o.exit_code), None),
-            Err(e) => (State::Failed, None, Some(e.to_string())),
-        };
-        p2.finish(state, code);
-        mgr2.journal(
-            &live2,
-            "process_exit",
-            &principal2,
-            json!({"process_id": p2.id, "state": state, "exit_code": code, "detail": detail}),
-        )
-        .await;
+            .await
     });
     mgr.journal(
         live,
