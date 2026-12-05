@@ -2791,15 +2791,18 @@ impl AgentManager {
                         tokio::spawn(async move { me.suspend(&e.uid, "suspended by owner").await });
                     }
                     EVENT_APPLIED if me.get_live(&e.uid).is_some() => me.spec_changed(&e.uid).await,
-                    // Created asking to run: start now, so the first call finds it booted.
+                    // Created asking to run, or resumed by its owner: start now, so the first
+                    // call finds it booted (or restored). One suspended for idleness still waits
+                    // for a call, so editing its spec doesn't wake it.
                     EVENT_APPLIED
                         if e.payload["spec"]["state"] == "Running"
-                            && e.payload["metadata"]["generation"] == 1 =>
+                            && (e.payload["metadata"]["generation"] == 1
+                                || e.payload["status"]["message"] == "suspended by owner") =>
                     {
                         let me = me.clone();
                         tokio::spawn(async move {
                             if let Err(err) = me.live(&e.tenant, &e.name).await {
-                                tracing::debug!(agent = %e.name, error = %err.1.message, "start at create failed; the first call starts it");
+                                tracing::debug!(agent = %e.name, error = %err.1.message, "start at once failed; the first call starts it");
                             }
                         });
                     }
