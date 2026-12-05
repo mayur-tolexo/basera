@@ -243,6 +243,11 @@ impl Isolator for Fake {
                 }
                 self.serve(w, id, limits, sink, signals.take()).await
             }
+            // Runs its sandbox out of memory: the kernel (or Basera) kills it mid-call.
+            "oom" => {
+                self.kill(&w.0, true);
+                Err(PlatformError::Driver("the agent's sandbox stopped".into()))
+            }
             "env" => Ok(ExecOutput {
                 stdout: spec.env.join("\n"),
                 ..Default::default()
@@ -806,6 +811,25 @@ async fn an_agent_its_owner_resumes_starts_without_waiting_for_a_call() {
     );
 }
 
+/// A fork is created asleep; its owner setting it running starts it, as for an agent it resumed.
+#[tokio::test]
+async fn a_fork_its_owner_sets_running_starts_without_waiting_for_a_call() {
+    let (e, _store, _dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let (code, snap) = snapshot(&e, "a", "s1").await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    agent(
+        &e,
+        "b",
+        json!({"class": "default", "state": "Suspended", "from": {"agent": "a", "snapshot": "s1"}}),
+    )
+    .await;
+    reach(&e, "b", "Suspended").await;
+    agent(&e, "b", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "b", "Running").await;
+}
+
 #[tokio::test]
 async fn an_agent_suspended_for_idleness_waits_for_a_call_after_a_spec_change() {
     let e = env().await;
@@ -987,6 +1011,23 @@ async fn a_dead_sandbox_fails_the_agent_and_restarts_on_demand() {
     let (code, _) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
     assert_eq!(code, StatusCode::OK, "the next call starts it again");
     assert_eq!(e.fake.created.lock().unwrap().len(), 2);
+}
+
+/// The call that ran its sandbox out of memory says so, not only that the sandbox stopped.
+#[tokio::test]
+async fn a_call_that_runs_out_of_memory_says_so() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "oom"})).await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{out}");
+    assert_eq!(
+        out["code"], "sandbox_error",
+        "the code clients match on is unchanged"
+    );
+    assert!(
+        out["message"].as_str().unwrap().contains("out of memory"),
+        "{out}"
+    );
 }
 
 #[tokio::test]

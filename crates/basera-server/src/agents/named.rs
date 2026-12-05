@@ -72,6 +72,9 @@ impl Drop for Scratch {
     }
 }
 
+/// How a fork's status begins until it first runs.
+pub(super) const FORKED_FROM: &str = "forked from ";
+
 pub fn check_snapshot_name(name: &str) -> Result<(), ApiErr> {
     AgentName::new(name).map(drop).map_err(|_| {
         ApiErr::new(
@@ -863,7 +866,7 @@ impl AgentManager {
             image: None,
             worker: None,
             snapshot: memory.then(|| ckpt.to_string_lossy().into_owned()),
-            message: Some(format!("forked from {agent}/{snapshot}")),
+            message: Some(format!("{FORKED_FROM}{agent}/{snapshot}")),
         };
         self.journal.status(tenant, name, status, true).await;
         self.journal
