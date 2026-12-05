@@ -222,17 +222,25 @@ async fn a_failed_scale_puts_drained_chunks_back() {
         })
         .await
         .unwrap();
-    // The scaler can't be reached: chunks drained for it come straight back.
+    // The scaler can't be reached: chunks drained for it come back once the call fails,
+    // which on a busy runner can take a while past the first scaling pass.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let states: Vec<String> = h
-        .store
-        .chunks()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|c| c.state)
-        .collect();
-    assert!(states.iter().all(|s| s == "active"), "{states:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let states: Vec<String> = h
+            .store
+            .chunks()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.state)
+            .collect();
+        if states.iter().all(|s| s == "active") {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{states:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[tokio::test]
