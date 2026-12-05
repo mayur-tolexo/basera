@@ -421,6 +421,7 @@ impl GvisorRuntime {
                 let leaf = c
                     .create(&format!("agent-{}", agent.uid), &spec.resources)
                     .map_err(driver)?;
+                c.set_background(&leaf, spec.background).map_err(driver)?;
                 c.oci_path(&leaf)
             }
             // Asked for and unavailable: refuse rather than run unbounded.
@@ -1047,6 +1048,17 @@ impl Isolator for GvisorRuntime {
         }
         // The Sentry sizes the memory it shows the workload at boot: only CPU changes live.
         c.update(&leaf, limits, false).map_err(driver)
+    }
+
+    async fn foreground(&self, worker: &WorkerId) -> Result<(), PlatformError> {
+        let Some(c) = &self.cgroups else {
+            return Ok(());
+        };
+        let leaf = c.dir(&format!("agent-{}", worker.0));
+        if !leaf.exists() {
+            return Ok(());
+        }
+        c.set_background(&leaf, false).map_err(driver)
     }
 
     async fn thaw(&self, worker: &WorkerId) -> Result<(), PlatformError> {

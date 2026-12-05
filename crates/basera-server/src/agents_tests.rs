@@ -53,6 +53,8 @@ struct Fake {
     fail_restore: std::sync::atomic::AtomicBool,
     /// While set, warm slots stay booting.
     hold_warm: std::sync::atomic::AtomicBool,
+    /// Every sandbox raised to normal CPU priority.
+    foregrounded: Mutex<Vec<String>>,
     /// Interpreter contexts: id → (cwd, interpreters lost).
     contexts: Mutex<std::collections::BTreeMap<String, (std::path::PathBuf, u64)>>,
 }
@@ -423,6 +425,10 @@ impl Isolator for Fake {
     async fn resize(&self, _: &WorkerId, l: &ResourceLimits) -> Result<Resized, PlatformError> {
         self.resized.lock().unwrap().push(*l);
         Ok(self.resizes)
+    }
+    async fn foreground(&self, w: &WorkerId) -> Result<(), PlatformError> {
+        self.foregrounded.lock().unwrap().push(w.0.clone());
+        Ok(())
     }
 }
 
@@ -5572,6 +5578,33 @@ async fn a_warm_pool_hands_new_agents_a_booted_sandbox_and_refills() {
 }
 
 /// Boots started mid-burst would take the CPU the new agents' first commands need.
+/// A refill must not take the CPU the agents that just claimed slots need.
+#[tokio::test]
+async fn slots_boot_in_the_background_and_a_claim_brings_its_slot_forward() {
+    let e = env().await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    let specs = e.fake.specs.lock().unwrap().clone();
+    assert!(
+        specs
+            .iter()
+            .all(|(n, s)| !n.starts_with("warm-") || s.background)
+    );
+
+    agent(&e, "a", json!({"class": "warm", "state": "Running"})).await;
+    wait_phase(&e, "a", "Running").await;
+    let uid = uid_of(&e, "a").await;
+    assert_eq!(*e.fake.foregrounded.lock().unwrap(), vec![uid]);
+
+    agent(&e, "b", json!({"class": "default", "state": "Running"})).await;
+    wait_phase(&e, "b", "Running").await;
+    let specs = e.fake.specs.lock().unwrap().clone();
+    assert!(
+        !specs.iter().find(|(n, _)| n == "b").unwrap().1.background,
+        "an agent's own boot"
+    );
+}
+
 #[tokio::test]
 async fn a_burst_refills_its_pool_once_its_claims_pause() {
     let e = env().await;
