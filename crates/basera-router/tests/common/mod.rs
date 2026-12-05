@@ -460,6 +460,20 @@ async fn stats(State(f): State<Arc<Fake>>, Path(name): Path<String>, h: HeaderMa
         .into_response()
 }
 
+/// Interpreter context calls: which chunk answered, and the method and path it saw.
+async fn interpreters(
+    State(f): State<Arc<Fake>>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    h: HeaderMap,
+) -> Response {
+    if let Err(r) = who_at(&f, &h) {
+        return r;
+    }
+    axum::Json(serde_json::json!({"chunk": f.id, "method": method.as_str(), "path": uri.path()}))
+        .into_response()
+}
+
 /// An exec stream: one line now, the next a second later, so a buffering proxy shows.
 async fn stream_exec(
     State(f): State<Arc<Fake>>,
@@ -803,6 +817,14 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
             axum::routing::any(port_proxy),
         )
         .route(&format!("{g}/{{name}}/stats"), get(stats))
+        .route(
+            &format!("{g}/{{name}}/interpreters"),
+            get(interpreters).post(interpreters),
+        )
+        .route(
+            &format!("{g}/{{name}}/interpreters/{{*rest}}"),
+            post(interpreters).delete(interpreters),
+        )
         .route("/cluster/v1/agents/{name}/restore", post(restore))
         .route("/cluster/v1/agents/{name}/snapshots", post(take_snapshot))
         .route("/cluster/v1/agents/{name}/rollback", post(roll_back))

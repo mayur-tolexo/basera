@@ -47,6 +47,43 @@ async fn streams_pass_through_unbuffered() {
 }
 
 #[tokio::test]
+async fn interpreter_context_calls_reach_the_agents_chunk() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    running(&h).await;
+    for (method, path) in [
+        ("GET", "/interpreters"),
+        ("POST", "/interpreters"),
+        ("POST", "/interpreters/nb/restart"),
+        ("DELETE", "/interpreters/nb"),
+    ] {
+        let resp = h
+            .http
+            .request(method.parse().unwrap(), format!("{}{A}/a{path}", h.base))
+            .bearer_auth(&h.tokens["acme"])
+            .json(&json!({"context_id": "nb"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{method} {path}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            (
+                v["chunk"].as_str(),
+                v["method"].as_str(),
+                v["path"].as_str()
+            ),
+            (
+                Some("c1"),
+                Some(method),
+                Some(format!("{A}/a{path}").as_str())
+            ),
+        );
+    }
+}
+
+#[tokio::test]
 async fn ranged_file_transfers_keep_their_headers() {
     let Some(h) = common::harness(&[("c1", 8)]).await else {
         return;
