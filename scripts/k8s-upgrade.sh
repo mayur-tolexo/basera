@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Upgrades a running install from the previous release to this checkout and checks that agents
-# keep what they had: a running agent its files, and a suspended gVisor agent its files and
-# memory (its checkpoint restores under the new release, or with the runsc the new image keeps
-# beside it). Checkpoints from before MEMORY_FROM (0.4.0) named a Secret's timestamped file in
-# their mounts, so they come back from their files once; the test checks that instead. Then a
-# pod restart on this checkout must keep memory.
+# keep what they had: a running agent its files, and suspended gVisor agents (on the host's
+# directories, on an image, and a root agent on an image) their files and memory (each
+# checkpoint restores under the new release, or with the runsc the new image keeps beside it).
+# Checkpoints from before MEMORY_FROM (0.4.0) named a Secret's timestamped file in their mounts,
+# and root agents' from before ROOT_MEMORY_FROM (0.4.1) had /tmp in memory, so they come back
+# from their files once; the test checks that instead. Then a pod restart on this checkout must
+# keep memory.
 #
 #   scripts/k8s-upgrade.sh                     # from the latest release below this version
 #   FROM=0.3.18 scripts/k8s-upgrade.sh         # from a given release
@@ -21,11 +23,24 @@ REPO=${REPO:-ghcr.io/mayur-tolexo}
 IMAGE=basera:upgrade-gvisor
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 MEMORY_FROM=${MEMORY_FROM:-0.4.0}
+ROOT_MEMORY_FROM=${ROOT_MEMORY_FROM:-0.4.1}
+IMG=${IMG:-docker.io/library/python:3.12-slim}
 older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }
 
 step() { printf '== %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; kubectl logs basera-0 --tail 80 >&2 || true; exit 1; }
 in_pod() { kubectl exec basera-0 -- "$@"; }
+# An interpreter in agent $1 keeps memory (prints 42 for secret + 1), or starts over (no secret),
+# as a checkpoint from $FROM should when $2 is the first release whose checkpoints keep it.
+check_memory() {
+  if older "$FROM" "$2"; then
+    out=$(in_pod basera python "$1" -c "print('secret' in dir())") || fail "$1's interpreter"
+    echo "$out" | grep -qx False || fail "$1: a checkpoint from $FROM restored though it can't: $out"
+  else
+    out=$(in_pod basera python "$1" -c 'print(secret + 1)') || fail "$1's interpreter"
+    echo "$out" | grep -qx 42 || fail "$1: memory across the upgrade: interpreter printed $out (want 42)"
+  fi
+}
 
 if [ -z "${FROM:-}" ]; then
   # The highest release tag below this version.
@@ -65,6 +80,24 @@ in_pod basera exec running -- sh -c 'echo kept-running > /workspace/f' >/dev/nul
 in_pod basera exec sleeper -- sh -c 'echo kept-files > /workspace/f' >/dev/null
 in_pod basera python sleeper -c 'secret = 41' >/dev/null
 in_pod basera suspend sleeper >/dev/null || fail "suspend on $FROM"
+kubectl exec -i basera-0 -- basera apply -f - >/dev/null <<EOF || fail "image agents on $FROM"
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: imaged}
+spec: {class: default, image: "$IMG"}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: rooted}
+spec: {class: default, image: "$IMG", root: true}
+EOF
+in_pod basera exec imaged -- sh -c 'echo kept-image > /workspace/f' >/dev/null || fail "image agent on $FROM"
+in_pod basera exec rooted -- sh -c 'echo kept-root > /workspace/f && echo installed > /usr/local/marker' >/dev/null \
+  || fail "root agent on $FROM"
+for a in imaged rooted; do
+  in_pod basera python $a -c 'secret = 41' >/dev/null || fail "$a's interpreter on $FROM"
+  in_pod basera suspend $a >/dev/null || fail "suspend $a on $FROM"
+done
 
 step "helm upgrade to this checkout"
 helm upgrade basera "$ROOT/deploy/helm/basera" --reuse-values \
@@ -78,14 +111,19 @@ out=$(in_pod basera exec running -- cat /workspace/f) || fail "running agent aft
 in_pod basera resume sleeper >/dev/null || fail "resume after the upgrade"
 out=$(in_pod basera exec sleeper -- cat /workspace/f) || fail "resumed agent's files"
 [ "$out" = kept-files ] || fail "resumed agent's file: $out"
+check_memory sleeper "$MEMORY_FROM"
+for a in imaged rooted; do
+  in_pod basera resume $a >/dev/null || fail "resume $a after the upgrade"
+done
+out=$(in_pod basera exec imaged -- cat /workspace/f) || fail "image agent's files"
+[ "$out" = kept-image ] || fail "image agent's file: $out"
+out=$(in_pod basera exec rooted -- cat /workspace/f /usr/local/marker) || fail "root agent's files"
+[ "$out" = "$(printf 'kept-root\ninstalled')" ] || fail "root agent's files and install: $out"
+check_memory imaged "$MEMORY_FROM"
+check_memory rooted "$ROOT_MEMORY_FROM"
 if older "$FROM" "$MEMORY_FROM"; then
-  # Its checkpoint can't restore: the agent starts over its files, with a fresh interpreter.
-  out=$(in_pod basera python sleeper -c "print('secret' in dir())") || fail "resumed agent's interpreter"
-  echo "$out" | grep -qx False || fail "a checkpoint from $FROM restored though it can't: $out"
   memory="files kept; memory starts over, as checkpoints from before $MEMORY_FROM do"
 else
-  out=$(in_pod basera python sleeper -c 'print(secret + 1)') || fail "resumed agent's interpreter"
-  echo "$out" | grep -qx 42 || fail "memory across the upgrade: interpreter printed $out (want 42)"
   memory="files and memory kept"
 fi
 
