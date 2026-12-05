@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 base64 = "0.23"
+basera-policy.workspace = true
 flate2 = "1.1.11"
 futures = "0.3.34"
 hex = "0.4.3"

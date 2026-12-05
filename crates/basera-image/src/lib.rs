@@ -452,7 +452,7 @@ impl ImageStore {
         if !img.rootfs.is_dir() {
             return None;
         }
-        add_etc_hosts(&img.rootfs);
+        complete(&img.rootfs);
         let _ = std::fs::write(root.join(LAST_USED), now_secs().to_string());
         Some(img)
     }
@@ -666,7 +666,7 @@ impl ImageStore {
         })
         .await
         .map_err(|e| ImageError::Unpack(reference.into(), e.to_string()))??;
-        add_etc_hosts(&unpack_into);
+        complete(&unpack_into);
         std::fs::create_dir_all(&root)?;
         // A rename that loses to a concurrent pull of the same digest leaves the winner's tree.
         if std::fs::rename(&unpack_into, &rootfs).is_err() && !rootfs.is_dir() {
@@ -976,6 +976,71 @@ fn unpack_layer(
 /// runtime (Docker writes one), and without it `localhost` doesn't resolve.
 const ETC_HOSTS: &str = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n";
 
+/// What a runtime gives an image's tree and images leave out: `/etc/hosts`, and an entry for
+/// the agent user.
+fn complete(rootfs: &Path) {
+    add_etc_hosts(rootfs);
+    add_agent_user(rootfs);
+}
+
+/// The image's `/etc`, made if missing; `None` when it is a link or can't be made.
+fn real_etc(rootfs: &Path) -> Option<PathBuf> {
+    let etc = rootfs.join("etc");
+    match std::fs::symlink_metadata(&etc) {
+        Ok(m) if m.is_dir() => Some(etc),
+        Ok(_) => None,
+        Err(_) => std::fs::create_dir_all(&etc).ok().map(|()| etc),
+    }
+}
+
+/// Adds the agent user (`SANDBOX_UID`, home `/workspace`) to `/etc/passwd` and its group to
+/// `/etc/group` where the image names no such id, so `whoami` and getpwuid(3) work. A file
+/// that is a link is left alone; a missing one is made with root and the agent.
+fn add_agent_user(rootfs: &Path) {
+    let Some(etc) = real_etc(rootfs) else { return };
+    let id = basera_policy::wire::SANDBOX_UID;
+    let entries = [
+        (
+            "passwd",
+            format!("agent:x:{id}:{id}:agent:/workspace:/bin/sh\n"),
+            "root:x:0:0:root:/root:/bin/sh\n",
+        ),
+        ("group", format!("agent:x:{id}:\n"), "root:x:0:\n"),
+    ];
+    for (file, line, root) in entries {
+        let path = etc.join(file);
+        let existing = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => std::fs::read_to_string(&path).unwrap_or_default(),
+            Ok(_) => continue,
+            Err(_) => {
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    let _ = std::io::Write::write_all(&mut f, format!("{root}{line}").as_bytes());
+                    let _ = set_mode(&path, 0o644);
+                }
+                continue;
+            }
+        };
+        let taken = existing
+            .lines()
+            .any(|l| l.split(':').nth(2) == Some(id.to_string().as_str()));
+        if taken {
+            continue;
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&path) {
+            let sep = if existing.is_empty() || existing.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            let _ = std::io::Write::write_all(&mut f, format!("{sep}{line}").as_bytes());
+        }
+    }
+}
+
 /// Adds [`ETC_HOSTS`] to an unpacked image that lacks one. The tree is the image author's: a
 /// linked `/etc`, or anything already at `/etc/hosts` (a link included), is left alone.
 fn add_etc_hosts(rootfs: &Path) {
@@ -1044,6 +1109,70 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(own.join("etc/hosts")).unwrap(),
             "10.0.0.1 db\n"
+        );
+    }
+
+    /// Agents run as uid 1000, which images rarely name: without an entry `whoami` fails and
+    /// Python's getpass.getuser() raises.
+    #[test]
+    fn an_image_without_the_agent_user_gets_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/bash\n").unwrap();
+        std::fs::write(root.join("etc/group"), "root:x:0:").unwrap();
+        add_agent_user(root);
+        add_agent_user(root);
+        let passwd = std::fs::read_to_string(root.join("etc/passwd")).unwrap();
+        assert_eq!(
+            passwd,
+            "root:x:0:0:root:/root:/bin/bash\nagent:x:1000:1000:agent:/workspace:/bin/sh\n"
+        );
+        let group = std::fs::read_to_string(root.join("etc/group")).unwrap();
+        assert_eq!(
+            group, "root:x:0:\nagent:x:1000:\n",
+            "a missing last newline is added first"
+        );
+    }
+
+    #[test]
+    fn an_image_that_names_uid_1000_keeps_its_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let passwd = "node:x:1000:1000::/home/node:/bin/sh\n";
+        std::fs::write(root.join("etc/passwd"), passwd).unwrap();
+        std::fs::write(root.join("etc/group"), "node:x:1000:\n").unwrap();
+        add_agent_user(root);
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/passwd")).unwrap(),
+            passwd
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/group")).unwrap(),
+            "node:x:1000:\n"
+        );
+    }
+
+    #[test]
+    fn the_agent_user_is_never_written_through_a_link_and_made_where_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "root:x:0:0::/:/bin/sh\n").unwrap();
+        let linked = dir.path().join("a");
+        std::fs::create_dir_all(linked.join("etc")).unwrap();
+        std::os::unix::fs::symlink(&outside, linked.join("etc/passwd")).unwrap();
+        add_agent_user(&linked);
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "root:x:0:0::/:/bin/sh\n"
+        );
+        let bare = dir.path().join("b");
+        add_agent_user(&bare);
+        let passwd = std::fs::read_to_string(bare.join("etc/passwd")).unwrap();
+        assert!(
+            passwd.starts_with("root:x:0:0:") && passwd.contains("agent:x:1000:"),
+            "{passwd}"
         );
     }
 
