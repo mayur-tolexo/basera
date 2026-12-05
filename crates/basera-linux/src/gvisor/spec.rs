@@ -203,6 +203,21 @@ mod tests {
     use super::*;
     use basera_policy::Grant;
 
+    /// The hidden-path tests use real directories under the checkout, which must not be under
+    /// a path the sandbox provides itself (as when these tests run inside a Basera agent).
+    fn provided_checkout() -> bool {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let provided =
+            here.starts_with("/workspace") || PROVIDED.iter().any(|p| here.starts_with(p));
+        if provided {
+            eprintln!(
+                "SKIP: the checkout is under a path the sandbox provides: {}",
+                here.display()
+            );
+        }
+        provided
+    }
+
     fn find<'a>(c: &'a Value, dest: &str) -> Option<&'a Value> {
         c["mounts"]
             .as_array()
@@ -369,6 +384,9 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn files_inside_a_hidden_directory_get_no_mount_of_their_own() {
+        if provided_checkout() {
+            return;
+        }
         let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let conf = root.path().join("basera");
         std::fs::create_dir_all(conf.join("admin")).unwrap();
@@ -409,7 +427,9 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn hidden_paths_are_covered_inside_grants() {
-        // Not under /tmp, which the sandbox provides itself.
+        if provided_checkout() {
+            return;
+        }
         let secret_dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let secret_file = secret_dir.path().join("token");
         std::fs::write(&secret_file, "s3cret").unwrap();
