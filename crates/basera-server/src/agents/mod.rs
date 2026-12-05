@@ -10,6 +10,7 @@ mod disk;
 pub mod egress;
 pub mod files;
 mod housekeeping;
+pub mod interpreters;
 mod named;
 pub mod procs;
 pub mod sealed;
@@ -221,7 +222,6 @@ pub struct Live {
     /// Unique per sandbox started on this node, so usage samples know which one they read.
     sandbox_id: u64,
     inflight: AtomicUsize,
-    generations: Mutex<HashMap<String, u64>>,
 }
 
 #[derive(Debug, Default)]
@@ -323,18 +323,6 @@ impl Live {
             .lock()
             .map(|t| t.elapsed())
             .unwrap_or_default()
-    }
-
-    /// Interpreter generation for a context; bumped whenever its state is lost.
-    pub fn generation(&self, context: &str, reset: bool) -> u64 {
-        let Ok(mut g) = self.generations.lock() else {
-            return 1;
-        };
-        let e = g.entry(context.to_owned()).or_insert(1);
-        if reset {
-            *e += 1;
-        }
-        *e
     }
 }
 
@@ -1895,7 +1883,6 @@ impl AgentManager {
             last_activity_ms: std::sync::atomic::AtomicI64::new(usage::now_ms()),
             sandbox_id: next_sandbox_id(),
             inflight: AtomicUsize::new(0),
-            generations: Mutex::default(),
         });
         self.live
             .lock()

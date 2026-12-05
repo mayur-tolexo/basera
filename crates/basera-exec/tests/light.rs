@@ -28,6 +28,7 @@ async fn cell(
         code: code.into(),
         envs: vec![],
         timeout,
+        wait: true,
     };
     rt.interpreter_run(worker, &req, None).await
 }
@@ -542,6 +543,135 @@ async fn interpreter_keeps_state() {
     a.stop().await;
 }
 
+/// Contexts of one agent run side by side, each with its own lock, working directory and
+/// memory figure, up to a cap, and can be ended with or without removing them.
+#[tokio::test]
+async fn interpreter_contexts_run_in_parallel_and_can_be_managed() {
+    use basera_platform::{InterpreterRequest, PlatformError};
+    let Some(rt) = runtime() else { return };
+    if !Path::new("/usr/bin/python3").exists() {
+        eprintln!("SKIP: python3 not installed");
+        return;
+    }
+    let a = Agent::start(&rt, "contexts", None, None, None).await;
+    let d = Duration::from_secs(10);
+    let req = |ctx: &str, code: &str, wait: bool| InterpreterRequest {
+        context: ctx.into(),
+        code: code.into(),
+        envs: vec![],
+        timeout: d,
+        wait,
+    };
+
+    // Two contexts sleeping a second each finish together.
+    let (one, two) = (
+        req("one", "import time\ntime.sleep(1)\n1", true),
+        req("two", "import time\ntime.sleep(1)\n2", true),
+    );
+    let t = Instant::now();
+    let (x, y) = tokio::join!(
+        rt.interpreter_run(&a.id, &one, None),
+        rt.interpreter_run(&a.id, &two, None),
+    );
+    assert_eq!((x.unwrap().results.len(), y.unwrap().results.len()), (1, 1));
+    assert!(
+        t.elapsed() < Duration::from_millis(1800),
+        "ran in parallel: {:?}",
+        t.elapsed()
+    );
+
+    // A busy context answers at once unless the caller waits.
+    let (sleeping, quick) = (
+        req("one", "import time\ntime.sleep(1)", true),
+        req("one", "1", false),
+    );
+    let long = rt.interpreter_run(&a.id, &sleeping, None);
+    let probe = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        rt.interpreter_run(&a.id, &quick, None).await
+    };
+    let (_, busy) = tokio::join!(long, probe);
+    assert!(matches!(busy, Err(PlatformError::Busy(_))), "{busy:?}");
+
+    // A context made with a working directory starts there; making it again is refused.
+    std::fs::create_dir_all(a.workspace.path().join("sub")).unwrap();
+    rt.interpreter_create(&a.id, "nb", Some(Path::new("/workspace/sub")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rt.interpreter_create(&a.id, "nb", None).await,
+        Err(PlatformError::Exists(_))
+    ));
+    let cwd = rt
+        .interpreter_run(&a.id, &req("nb", "import os\nos.getcwd()", true), None)
+        .await
+        .unwrap();
+    assert_eq!(cwd.results[0].data["text/plain"], "'/workspace/sub'");
+
+    // The list shows each context, idle, with its memory once it has run a cell.
+    let list = rt.interpreter_contexts(&a.id).await.unwrap();
+    let nb = list.iter().find(|c| c.id == "nb").unwrap();
+    assert!(!nb.busy);
+    assert_eq!(nb.cwd, Path::new("/workspace/sub"));
+    assert!(nb.memory_bytes.unwrap_or(0) > 0, "{nb:?}");
+
+    // Stopping without removing loses the state, and says so with a new generation, but
+    // keeps the context and its directory.
+    let kept = rt
+        .interpreter_run(&a.id, &req("nb", "v = 1", true), None)
+        .await
+        .unwrap();
+    assert_eq!(kept.generation.as_deref(), Some(nb.generation.as_str()));
+    assert!(rt.interpreter_stop(&a.id, "nb", false).await.unwrap());
+    let gone = rt
+        .interpreter_run(&a.id, &req("nb", "'v' in dir()", true), None)
+        .await
+        .unwrap();
+    assert_eq!(gone.results[0].data["text/plain"], "False");
+    assert_ne!(gone.generation, kept.generation);
+    let cwd = rt
+        .interpreter_run(
+            &a.id,
+            &req(
+                "nb",
+                "os.getcwd() if 'os' in dir() else __import__('os').getcwd()",
+                true,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cwd.results[0].data["text/plain"], "'/workspace/sub'");
+
+    // Removing deletes it; an unknown one is false.
+    assert!(rt.interpreter_stop(&a.id, "nb", true).await.unwrap());
+    assert!(
+        !rt.interpreter_contexts(&a.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.id == "nb")
+    );
+    assert!(!rt.interpreter_stop(&a.id, "nb", true).await.unwrap());
+
+    // At most MAX_CONTEXTS: "one" and "two" exist, so 14 more fit and the next is refused.
+    for i in 0..basera_platform::MAX_CONTEXTS - 2 {
+        rt.interpreter_create(&a.id, &format!("c{i}"), None)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        rt.interpreter_create(&a.id, "one-too-many", None).await,
+        Err(PlatformError::Exhausted(_))
+    ));
+    assert!(matches!(
+        rt.interpreter_run(&a.id, &req("one-too-many", "1", true), None)
+            .await,
+        Err(PlatformError::Exhausted(_))
+    ));
+    a.stop().await;
+}
+
 /// What a notebook shows, inside a sandbox: a cell's value after other statements, output from
 /// child processes on fd 1 and 2, per-cell `envs`, and a timeout that interrupts the cell but
 /// keeps the context.
@@ -573,6 +703,7 @@ async fn interpreter_cells_show_values_capture_children_and_survive_a_timeout() 
         code: "os.environ['NB_VAR']".into(),
         envs: vec![("NB_VAR".into(), "set".into())],
         timeout: d,
+        wait: true,
     };
     let out = rt.interpreter_run(&a.id, &req, None).await.unwrap();
     assert_eq!(out.results[0].data["text/plain"], "'set'");
@@ -583,6 +714,7 @@ async fn interpreter_cells_show_values_capture_children_and_survive_a_timeout() 
         code: "import time\nprint('working')\ntime.sleep(60)".into(),
         envs: vec![],
         timeout: Duration::from_secs(1),
+        wait: true,
     };
     let t = Instant::now();
     let out = rt.interpreter_run(&a.id, &req, Some(tx)).await.unwrap();

@@ -22,6 +22,7 @@ async fn cell(
         code: code.into(),
         envs: vec![],
         timeout,
+        wait: true,
     };
     rt.interpreter_run(worker, &req, None).await
 }
@@ -508,6 +509,65 @@ async fn checkpoint_and_restore_keep_memory() {
     eprintln!(
         "MEASURE gvisor pause_resume_ms={pause_ms:.1} checkpoint_ms={ck_ms:.1} restore_ms={rs_ms:.1}"
     );
+    rt.stop(&w2).await.unwrap();
+}
+
+/// Contexts come back from a checkpoint as they were: a running one with its state and
+/// generation, one never run with its directory, and none lost along the way.
+#[tokio::test]
+async fn interpreter_contexts_survive_a_checkpoint() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("sub")).unwrap();
+    let a = agent("ctxckpt");
+    let sp = spec(None);
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    let d = Duration::from_secs(20);
+    let ran = cell(&rt, &w, "default", "kept = 41", d).await.unwrap();
+    rt.interpreter_create(&w, "nb", Some(std::path::Path::new("sub")))
+        .await
+        .unwrap();
+    let before = rt.interpreter_contexts(&w).await.unwrap();
+
+    // A checkpoint asked for mid-cell waits for the cell, so the restored interpreter has no
+    // half-finished reply to hand the next cell.
+    let img = state.path().join("img");
+    let slow = async { cell(&rt, &w, "slow", "import time\ntime.sleep(1)\n'slow'", d).await };
+    let ckpt = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        rt.checkpoint(&w, &img).await
+    };
+    let (slow, ckpt) = tokio::join!(slow, ckpt);
+    assert_eq!(slow.unwrap().results[0].data["text/plain"], "'slow'");
+    ckpt.unwrap();
+    let w2 = rt.restore(&a, ws.path(), &sp, &img).await.unwrap();
+    let next = cell(&rt, &w2, "slow", "1 + 1", d).await.unwrap();
+    assert_eq!(next.results[0].data["text/plain"], "2", "{next:?}");
+
+    let after: Vec<_> = rt
+        .interpreter_contexts(&w2)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.id != "slow")
+        .collect();
+    let strip = |l: Vec<basera_platform::InterpreterContext>| -> Vec<_> {
+        l.into_iter().map(|c| (c.id, c.cwd, c.generation)).collect()
+    };
+    assert_eq!(strip(after), strip(before));
+    let out = cell(&rt, &w2, "default", "kept + 1", d).await.unwrap();
+    assert_eq!(out.results[0].data["text/plain"], "42");
+    assert_eq!(
+        out.generation, ran.generation,
+        "state kept, so the generation is"
+    );
+    let cwd = cell(&rt, &w2, "nb", "import os\nos.getcwd()", d)
+        .await
+        .unwrap();
+    assert_eq!(cwd.results[0].data["text/plain"], "'/workspace/sub'");
     rt.stop(&w2).await.unwrap();
 }
 

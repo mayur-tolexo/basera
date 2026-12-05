@@ -451,6 +451,26 @@ To see output while a cell runs, `POST interpreter/run` takes the same body and 
 | `{"keepalive": true}` | After 30 s with nothing to send, so proxies keep the stream open |
 | `{"end": REASON, "generation", "execution_count", "truncated"}` | The last line; or `{"error": {"code", "message"}}` if the call itself failed |
 
+The tool waits for a context that is running another cell; the streamed call doesn't, and
+answers `{"error": {"code": "context_busy"}}` at once. Contexts of one agent run side by side.
+
+**Contexts.** A context is made on its first cell, in `/workspace`, or ahead of time with its own
+directory. An agent has at most 16; one more is `429 too_many_contexts`.
+
+```sh
+curl -s --unix-socket $S -X POST $A/demo/interpreters -d '{"context_id": "nb", "cwd": "notebooks"}'
+curl -s --unix-socket $S $A/demo/interpreters
+# {"items":[{"context_id":"nb","busy":false,"cwd":"/workspace/notebooks","memory_bytes":null,"generation":"1764950400000.0"}]}
+curl -s --unix-socket $S -X POST $A/demo/interpreters/nb/restart   # a fresh session, same directory
+curl -s --unix-socket $S -X DELETE $A/demo/interpreters/nb         # gone; `default` is restarted instead
+```
+
+`memory_bytes` is the session's resident memory after its last cell. `generation` changes
+whenever a session loses its variables: a restart, a kill after a timeout, or the agent
+restarting. It stays the same across a suspend and resume, which keep the session (gVisor).
+Creating, restarting and deleting are journalled as `interpreter_created`,
+`interpreter_restarted` and `interpreter_deleted`.
+
 ### Upload and download files
 
 For small text files the file tools are simplest: `basera cp app.py demo:app.py`, or the
@@ -547,8 +567,10 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 404 | `not_found` | No such agent, process or file |
 | 409 | `agent_suspended`, `agent_failed` | The agent is suspended by its owner, or its sandbox died and won't restart |
 | 409 | `offset_mismatch` | An upload piece starts past what has arrived |
+| 409 | `conflict` | An interpreter context of that name exists |
 | 413 | `too_large` | A request body over 4 GiB |
 | 416 | `range_not_satisfiable` | A download range starts past the end of the file |
+| 429 | `too_many_contexts` | The agent has 16 interpreter contexts |
 | 422 | `validation_failed` | An unknown or mistyped field, or a path that is not a regular file |
 | 501 | `unsupported` | The agent's runtime has no terminals |
 

@@ -2,6 +2,8 @@
 //! on macOS and Windows.
 
 #[cfg(target_os = "linux")]
+pub mod contexts;
+#[cfg(target_os = "linux")]
 pub mod gvisor;
 #[cfg(target_os = "linux")]
 pub mod ingress;
