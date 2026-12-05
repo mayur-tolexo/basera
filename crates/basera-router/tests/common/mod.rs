@@ -259,6 +259,8 @@ pub struct StandIn {
     pub fake: Arc<Fake>,
     pub renewing: Arc<AtomicBool>,
     pub shutdown: Arc<tokio::sync::Notify>,
+    /// Held while a lease renewal is in flight, so stopping can wait one out.
+    pub renewal: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl StandIn {
@@ -276,6 +278,12 @@ impl StandIn {
     pub fn stop(&self) {
         self.renewing.store(false, Ordering::SeqCst);
         self.shutdown.notify_one();
+    }
+    /// [`Self::stop`], then waits out a renewal already under way, which would otherwise land
+    /// after a replacement registered under the same id and point it back here.
+    pub async fn stopped(&self) {
+        self.stop();
+        let _ = self.renewal.lock().await;
     }
     pub fn restores(&self) -> Vec<(String, String, String)> {
         self.fake.restores.lock().unwrap().clone()
@@ -854,6 +862,7 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
         fake,
         renewing: Arc::new(AtomicBool::new(true)),
         shutdown,
+        renewal: Arc::default(),
     }
 }
 
@@ -1264,6 +1273,7 @@ fn renew_loop(store: Arc<PgStore>, s: StandIn, pool: String, gib: i64, ttl: Dura
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
+            let _renewal = s.renewal.lock().await;
             if s.renewing.load(Ordering::SeqCst) {
                 register_in(&store, &s.id, &pool, &s.endpoint, gib, ttl).await;
             }
@@ -1284,7 +1294,7 @@ const G: &str = "/apis/basera.dev/v1alpha1/agents";
 impl Harness {
     /// The chunk dies and the controller's verdict lands at once: its lease ended a minute ago.
     pub async fn lose(&self, chunk: &str) {
-        self.chunk(chunk).stop();
+        self.chunk(chunk).stopped().await;
         self.store
             .exec_for_tests(
                 "update chunks set lease_until = now() - interval '1 minute' where id = $1",
