@@ -272,6 +272,7 @@ async fn signals_and_timeouts_reach_a_running_command() {
             ExecIo {
                 sink: None,
                 signals: Some(rx),
+                started: None,
             },
         );
         let send = async {
@@ -298,6 +299,7 @@ async fn signals_and_timeouts_reach_a_running_command() {
             ExecIo {
                 sink: None,
                 signals: Some(rx),
+                started: None,
             },
         );
         let send = async {
@@ -448,6 +450,80 @@ async fn tenant_layer_narrows_the_mounts() {
     let write = sh(&rt, &w, "echo x > /workspace/f").await;
     assert_ne!(write.exit_code, 0, "{write:?}");
     assert!(!ws.path().join("f").exists());
+    rt.stop(&w).await.unwrap();
+}
+
+/// A command still running at a checkpoint lives on in the restored sandbox, and can be
+/// followed again: its output flows and signals reach it.
+#[tokio::test]
+async fn a_command_running_across_a_checkpoint_is_reattached() {
+    use basera_platform::{Chunk, ExecIo, Signal};
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("reattach");
+    let w = rt.create(&a, ws.path(), &spec(None)).await.unwrap();
+    let count = ExecSpec {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "i=0; while :; do i=$((i+1)); echo $i; sleep 0.2; done".into(),
+        ],
+        ..Default::default()
+    };
+    let limits = ExecLimits {
+        timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let (started, id) = tokio::sync::oneshot::channel();
+    let run = rt.exec(
+        &w,
+        &count,
+        limits,
+        ExecIo {
+            sink: None,
+            signals: None,
+            started: Some(started),
+        },
+    );
+    let ck = state.path().join("ck");
+    let park = async {
+        let id = id.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rt.checkpoint(&w, &ck).await.unwrap();
+        id
+    };
+    let (out, id) = tokio::join!(run, park);
+    assert!(out.is_err(), "stopped with the sandbox, not ended: {out:?}");
+
+    let w = rt.restore(&a, ws.path(), &spec(None), &ck).await.unwrap();
+    assert_eq!(rt.surviving(&w), vec![id]);
+    let (sink, mut output) = tokio::sync::mpsc::channel(16);
+    let (signal, signals) = tokio::sync::mpsc::channel(1);
+    let follow = rt.reattach(
+        &w,
+        id,
+        limits,
+        ExecIo {
+            sink: Some(sink),
+            signals: Some(signals),
+            started: None,
+        },
+    );
+    let stop = async {
+        let first = output.recv().await;
+        signal.send(Signal::Kill).await.unwrap();
+        first
+    };
+    let (out, first) = tokio::join!(follow, stop);
+    assert!(
+        matches!(first, Some(Chunk::Stdout(_))),
+        "its output flows again"
+    );
+    assert_eq!(out.unwrap().exit_code, 137, "and a signal reaches it");
+    assert!(rt.surviving(&w).is_empty());
     rt.stop(&w).await.unwrap();
 }
 

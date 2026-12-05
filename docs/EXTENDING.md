@@ -489,7 +489,10 @@ To test it:
 
 Optional trait methods default to `Unsupported`, and a capability flag advertises each: `freeze`
 and `thaw` (`capabilities().freeze`), `checkpoint` and `restore`
-(`capabilities().checkpoint == Checkpoint::Memory`). A warm slot is created with
+(`capabilities().checkpoint == Checkpoint::Memory`). A runtime whose
+checkpoints keep processes reports each exec's id through `ExecIo::started`, lists the commands
+a restored sandbox still runs in `surviving`, and follows one again with `reattach`; background
+processes then survive a suspend (both default to none). A warm slot is created with
 `SandboxSpec.background` and given `foreground` when an agent claims it; a driver that can, runs
 it at its lowest CPU priority in between (both default to doing nothing).
 

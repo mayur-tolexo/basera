@@ -55,11 +55,59 @@ struct Fake {
     hold_warm: std::sync::atomic::AtomicBool,
     /// Every sandbox raised to normal CPU priority.
     foregrounded: Mutex<Vec<String>>,
+    /// `serve` commands: the last id given, those running per worker, and those a restored
+    /// worker kept from its checkpoint.
+    next_cmd: std::sync::atomic::AtomicU64,
+    serving: Mutex<HashMap<String, std::collections::BTreeSet<u64>>>,
+    survivors: Mutex<HashMap<String, std::collections::BTreeSet<u64>>>,
     /// Interpreter contexts: id → (cwd, interpreters lost).
     contexts: Mutex<std::collections::BTreeMap<String, (std::path::PathBuf, u64)>>,
 }
 
 impl Fake {
+    fn started_serves(&self) -> u64 {
+        self.next_cmd.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A long-running server: ends on a signal or its timeout, and stops with its sandbox
+    /// (a checkpoint), when it stays running inside the checkpoint.
+    async fn serve(
+        &self,
+        w: &WorkerId,
+        id: u64,
+        limits: ExecLimits,
+        sink: Option<tokio::sync::mpsc::Sender<Chunk>>,
+        mut signals: Option<tokio::sync::mpsc::Receiver<Signal>>,
+    ) -> Result<ExecOutput, PlatformError> {
+        self.serving
+            .lock()
+            .unwrap()
+            .entry(w.0.clone())
+            .or_default()
+            .insert(id);
+        if let Some(s) = &sink {
+            let _ = s.send(Chunk::Stdout(b"listening\n".to_vec())).await;
+        }
+        let mut death = self.deaths.lock().unwrap().get(&w.0).map(|d| d.subscribe());
+        let out = tokio::select! {
+            sig = async { match signals.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {
+                if let Some(sig) = sig {
+                    self.signalled.lock().unwrap().push(sig);
+                }
+                self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(ExecOutput { exit_code: 143, ..Default::default() })
+            }
+            _ = tokio::time::sleep(limits.timeout) => Ok(ExecOutput { timed_out: true, ..Default::default() }),
+            _ = async { match death.as_mut() { Some(d) => { let _ = d.wait_for(|gone| *gone).await; } None => std::future::pending().await } } => {
+                return Err(PlatformError::Driver("the agent's sandbox stopped".into()));
+            }
+        };
+        if let Some(set) = self.serving.lock().unwrap().get_mut(&w.0) {
+            set.remove(&id);
+        }
+        out
+    }
+
     /// The context, made in the workspace on first use as the runtimes do.
     fn context(&self, id: &str) -> Result<String, PlatformError> {
         let mut c = self.contexts.lock().unwrap();
@@ -152,12 +200,16 @@ impl Isolator for Fake {
     }
     async fn exec(
         &self,
-        _: &WorkerId,
+        w: &WorkerId,
         spec: &ExecSpec,
         limits: ExecLimits,
         io: ExecIo,
     ) -> Result<ExecOutput, PlatformError> {
-        let ExecIo { sink, mut signals } = io;
+        let ExecIo {
+            sink,
+            mut signals,
+            started,
+        } = io;
         match spec.program.as_str() {
             "cat" => {
                 let input = spec.stdin.clone().unwrap_or_default();
@@ -182,19 +234,14 @@ impl Isolator for Fake {
                 })
             }
             "serve" => {
-                if let Some(s) = &sink {
-                    let _ = s.send(Chunk::Stdout(b"listening\n".to_vec())).await;
+                let id = self
+                    .next_cmd
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                if let Some(tx) = started {
+                    let _ = tx.send(id);
                 }
-                tokio::select! {
-                    sig = async { match signals.as_mut() { Some(r) => r.recv().await, None => std::future::pending().await } } => {
-                        if let Some(sig) = sig {
-                            self.signalled.lock().unwrap().push(sig);
-                        }
-                        self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
-                        Ok(ExecOutput { exit_code: 143, ..Default::default() })
-                    }
-                    _ = tokio::time::sleep(limits.timeout) => Ok(ExecOutput { timed_out: true, ..Default::default() }),
-                }
+                self.serve(w, id, limits, sink, signals.take()).await
             }
             "env" => Ok(ExecOutput {
                 stdout: spec.env.join("\n"),
@@ -395,6 +442,14 @@ impl Isolator for Fake {
         tokio::time::sleep(delay).await;
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("memory"), &w.0)?;
+        let running: Vec<u64> = self
+            .serving
+            .lock()
+            .unwrap()
+            .get(&w.0)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        std::fs::write(dir.join("commands"), serde_json::to_vec(&running).unwrap())?;
         // As with runsc, the checkpointed sandbox is gone.
         if let Some(tx) = self.deaths.lock().unwrap().get(&w.0) {
             tx.send_replace(true);
@@ -416,6 +471,14 @@ impl Isolator for Fake {
             ));
         }
         self.restored.lock().unwrap().push(agent.name.to_string());
+        let kept: Vec<u64> = std::fs::read(dir.join("commands"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        self.survivors
+            .lock()
+            .unwrap()
+            .insert(agent.uid.clone(), kept.into_iter().collect());
         self.deaths
             .lock()
             .unwrap()
@@ -425,6 +488,30 @@ impl Isolator for Fake {
     async fn resize(&self, _: &WorkerId, l: &ResourceLimits) -> Result<Resized, PlatformError> {
         self.resized.lock().unwrap().push(*l);
         Ok(self.resizes)
+    }
+    fn surviving(&self, w: &WorkerId) -> Vec<u64> {
+        self.survivors
+            .lock()
+            .unwrap()
+            .get(&w.0)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default()
+    }
+    async fn reattach(
+        &self,
+        w: &WorkerId,
+        id: u64,
+        limits: ExecLimits,
+        io: ExecIo,
+    ) -> Result<ExecOutput, PlatformError> {
+        let kept = self
+            .survivors
+            .lock()
+            .unwrap()
+            .get_mut(&w.0)
+            .is_some_and(|s| s.remove(&id));
+        assert!(kept, "reattach only what survived");
+        self.serve(w, id, limits, io.sink, io.signals).await
     }
     async fn foreground(&self, w: &WorkerId) -> Result<(), PlatformError> {
         self.foregrounded.lock().unwrap().push(w.0.clone());
@@ -2481,6 +2568,57 @@ async fn janitor_spares_warm_slots_files() {
     assert_eq!(r.removed("orphan"), 0, "one free, one promised");
     assert_eq!(count("workspaces/me"), 2);
     assert_eq!(count("overlays/me"), 2);
+}
+
+/// A runtime that keeps memory keeps processes: after a resume, one started before the suspend
+/// is still listed, its log continues, and it can be stopped.
+#[tokio::test]
+async fn a_background_process_survives_suspend_and_resume() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, p) = tool(&e, "a", "process_start", json!({"program": "serve"})).await;
+    assert_eq!(code, StatusCode::OK, "{p}");
+    let id = p["process_id"].as_str().unwrap().to_owned();
+    until("its output", || e.fake.started_serves() == 1).await;
+
+    agent(&e, "a", json!({"class": "default", "state": "Suspended"})).await;
+    wait_phase(&e, "a", "Suspended").await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    let (code, got) = tool(&e, "a", "process_get", json!({"process_id": id})).await;
+    assert_eq!(code, StatusCode::OK, "{got}");
+    assert_eq!(got["state"], "running", "{got}");
+    let (_, logs) = tool(
+        &e,
+        "a",
+        "process_logs",
+        json!({"process_id": id, "cursor": 0}),
+    )
+    .await;
+    assert!(
+        logs.to_string().contains("listening"),
+        "the log carries over: {logs}"
+    );
+
+    let (code, _) = tool(&e, "a", "process_kill", json!({"process_id": id})).await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, done) = tool(
+        &e,
+        "a",
+        "process_get",
+        json!({"process_id": id, "wait": true}),
+    )
+    .await;
+    assert_eq!(done["state"], "killed", "{done}");
+    let (_, list) = tool(&e, "a", "process_list", json!({})).await;
+    assert_eq!(
+        list["processes"].as_array().unwrap().len(),
+        1,
+        "one process, not two: {list}"
+    );
 }
 
 #[tokio::test]

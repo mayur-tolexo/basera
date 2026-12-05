@@ -562,8 +562,11 @@ The rules, so nothing is ever silently corrupted:
   a tool call.
 - An agent its owner suspended (`spec.state: Suspended`) refuses them with `409 agent_suspended`
   until it is set back to `Running`.
-- Suspending stops the agent's programs. Background processes end as `killed`, so a followed
-  log ends with `"state":"killed"`. An exec still running ends, and so does a terminal, which
+- On gVisor, which keeps memory, a background process lives on through a suspend and a named
+  snapshot: after the agent wakes it has the same `process_id`, its log continues from the same
+  cursor (the last 256 KiB are kept), and `process_kill` still reaches it. A fork from a snapshot
+  starts with those processes too. On Light, suspending stops the agent's programs and background
+  processes end as `killed`. Either way an exec still running ends, and so does a terminal, which
   can't be reattached afterwards.
 - Files stay, including a partly uploaded one, so an upload can be resumed after the agent
   wakes.

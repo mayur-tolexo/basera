@@ -207,6 +207,7 @@ async fn hup_and_quit_reach_the_program_as_themselves() {
             ExecIo {
                 sink: None,
                 signals: Some(rx),
+                started: None,
             },
         );
         let send = async {

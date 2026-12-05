@@ -2,7 +2,7 @@
 //! bounded log a client reads with a cursor.
 
 use basera_platform::{Chunk, Signal};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +10,8 @@ use tokio::sync::{mpsc, watch};
 
 /// Log bytes kept per process; older entries are dropped and reported as such.
 pub const LOG_CAP: usize = 4 << 20;
+/// Log bytes a checkpoint keeps per process, so a reader's cursor carries over.
+const SAVED_LOG: usize = 256 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -48,6 +50,25 @@ pub struct Proc {
     pub signals: mpsc::Sender<Signal>,
     /// Set by process_kill, so the exit is reported as killed.
     pub kill_requested: std::sync::atomic::AtomicBool,
+    /// The runtime's id for the running command (0 until it starts), to reattach after a
+    /// checkpoint.
+    pub cmd: AtomicU64,
+    /// Set while the agent is checkpointed: the command lives on, so its end isn't reported.
+    pub parking: std::sync::atomic::AtomicBool,
+}
+
+/// A running process as a checkpoint keeps it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Saved {
+    pub id: String,
+    pub name: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub started_at: i64,
+    pub cmd: u64,
+    /// The end of its log as (offset, stream, data), and the offset after it.
+    log: Vec<(u64, String, String)>,
+    next: u64,
 }
 
 impl Proc {
@@ -101,6 +122,37 @@ impl Proc {
         (entries, log.next, dropped)
     }
 
+    /// What a checkpoint keeps of this process: running, with a command to reattach to.
+    pub fn save(&self) -> Option<Saved> {
+        let cmd = self.cmd.load(Ordering::SeqCst);
+        if self.state().0 != State::Running || cmd == 0 {
+            return None;
+        }
+        let log = self.log.lock().ok()?;
+        let mut kept = 0;
+        let mut tail: Vec<(u64, String, String)> = log
+            .entries
+            .iter()
+            .rev()
+            .take_while(|(_, e)| {
+                kept += e.data.len();
+                kept <= SAVED_LOG
+            })
+            .map(|(o, e)| (*o, e.stream.to_owned(), e.data.clone()))
+            .collect();
+        tail.reverse();
+        Some(Saved {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            args: self.args.clone(),
+            cwd: self.cwd.clone(),
+            started_at: self.started_at,
+            cmd,
+            log: tail,
+            next: log.next,
+        })
+    }
+
     pub async fn wait(&self) -> (State, Option<i32>) {
         let mut rx = self.state.subscribe();
         loop {
@@ -130,20 +182,66 @@ impl Table {
         signals: mpsc::Sender<Signal>,
     ) -> std::sync::Arc<Proc> {
         let id = format!("proc-{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
-        let (state, _) = watch::channel((State::Running, None));
-        let p = std::sync::Arc::new(Proc {
-            id: id.clone(),
+        self.add(Proc {
+            id,
             name,
             args,
             cwd,
             started_at: chrono::Utc::now().timestamp_millis(),
-            state,
+            state: watch::channel((State::Running, None)).0,
             log: Mutex::default(),
             signals,
             kill_requested: Default::default(),
-        });
+            cmd: AtomicU64::new(0),
+            parking: Default::default(),
+        })
+    }
+
+    /// A process kept by a checkpoint, under its own id, its log continuing where it was.
+    pub fn restore(&self, saved: Saved, signals: mpsc::Sender<Signal>) -> std::sync::Arc<Proc> {
+        if let Some(n) = saved
+            .id
+            .strip_prefix("proc-")
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            self.next.fetch_max(n, Ordering::SeqCst);
+        }
+        let entries: VecDeque<(u64, Entry)> = saved
+            .log
+            .into_iter()
+            .map(|(o, stream, data)| {
+                let stream = if stream == "stderr" {
+                    "stderr"
+                } else {
+                    "stdout"
+                };
+                (o, Entry { stream, data })
+            })
+            .collect();
+        let bytes = entries.iter().map(|(_, e)| e.data.len()).sum();
+        self.add(Proc {
+            id: saved.id,
+            name: saved.name,
+            args: saved.args,
+            cwd: saved.cwd,
+            started_at: saved.started_at,
+            state: watch::channel((State::Running, None)).0,
+            log: Mutex::new(Log {
+                entries,
+                next: saved.next,
+                bytes,
+            }),
+            signals,
+            kill_requested: Default::default(),
+            cmd: AtomicU64::new(saved.cmd),
+            parking: Default::default(),
+        })
+    }
+
+    fn add(&self, p: Proc) -> std::sync::Arc<Proc> {
+        let p = std::sync::Arc::new(p);
         if let Ok(mut t) = self.procs.lock() {
-            t.insert(id, p.clone());
+            t.insert(p.id.clone(), p.clone());
         }
         p
     }
@@ -173,6 +271,35 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_process_comes_back_with_its_id_and_log() {
+        let (tx, _rx) = mpsc::channel(1);
+        let t = Table::default();
+        let p = t.insert(
+            "serve".into(),
+            vec!["-p".into()],
+            "/workspace".into(),
+            tx.clone(),
+        );
+        assert!(p.save().is_none(), "no command to reattach to yet");
+        p.cmd.store(7, Ordering::SeqCst);
+        p.push(Chunk::Stdout(b"listening\n".to_vec()));
+        let saved = p.save().unwrap();
+        let back = Table::default();
+        let q = back.restore(saved, tx.clone());
+        assert_eq!((q.id.as_str(), q.cmd.load(Ordering::SeqCst)), ("proc-1", 7));
+        let (e, next, _) = q.read(0);
+        assert_eq!(
+            (e[0].data.as_str(), next),
+            ("listening\n", 10),
+            "the cursor carries over"
+        );
+        let r = back.insert("sh".into(), vec![], "/".into(), tx);
+        assert_eq!(r.id, "proc-2", "new ids follow the restored ones");
+        q.finish(State::Exited, Some(0));
+        assert!(q.save().is_none(), "an ended process isn't kept");
+    }
 
     #[test]
     fn log_cursor_and_drop() {

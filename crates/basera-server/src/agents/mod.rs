@@ -775,6 +775,54 @@ fn effective_resources(class: Option<&Resources>, agent: Option<&Resources>) -> 
 /// image it already has (a root disk never shrinks, so lowering the default can't stop agents
 /// starting), and for a fresh image, room for the layer moved onto it (from before root disks,
 /// or a restored snapshot) with a quarter and 64 MiB to spare.
+/// Where a checkpoint keeps the agent's running processes, so a restore can follow them again.
+const PARKED_PROCS: &str = "procs.json";
+
+/// Before a checkpoint: running processes the runtime can reattach to are set aside, so their
+/// commands stopping with the sandbox isn't reported as their end.
+fn park_procs(live: &Live) -> Vec<procs::Saved> {
+    live.procs
+        .all()
+        .iter()
+        .filter_map(|p| {
+            let s = p.save()?;
+            p.parking.store(true, Ordering::SeqCst);
+            Some(s)
+        })
+        .collect()
+}
+
+/// The checkpoint failed: the processes are as they were, killed with the sandbox when
+/// `stopped`, or still running and followed as before.
+fn unpark_procs(live: &Live, parked: &[procs::Saved], stopped: bool) {
+    for s in parked {
+        if let Some(p) = live.procs.get(&s.id) {
+            p.parking.store(false, Ordering::SeqCst);
+            if stopped {
+                p.finish(procs::State::Killed, None);
+            }
+        }
+    }
+}
+
+fn write_parked(dir: &std::path::Path, parked: &[procs::Saved]) -> std::io::Result<()> {
+    if parked.is_empty() {
+        return Ok(());
+    }
+    std::fs::write(dir.join(PARKED_PROCS), serde_json::to_vec(parked)?)
+}
+
+fn read_parked(dir: &std::path::Path) -> Vec<procs::Saved> {
+    std::fs::read(dir.join(PARKED_PROCS))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn driver_err(e: std::io::Error) -> basera_platform::PlatformError {
+    basera_platform::PlatformError::Driver(e.to_string())
+}
+
 fn root_disk_size(want: u64, image_len: Option<u64>, carried: u64) -> u64 {
     match image_len {
         Some(have) => want.max(have),
@@ -1448,12 +1496,15 @@ impl AgentManager {
                     restoring.elapsed(),
                 );
             }
+            let kept = read_parked(&dir);
             let _ = std::fs::remove_dir_all(&dir);
             let why = match restored {
                 Ok(Ok(w)) => {
-                    return self
+                    let live = self
                         .finish_planned(tenant, &name, &uid, runtime, w, plan, caps.freeze, &spec)
-                        .await;
+                        .await?;
+                    self.reattach_procs(&live, kept);
+                    return Ok(live);
                 }
                 Ok(Err(e)) => e.to_string(),
                 Err(_) => "the restore timed out".to_owned(),
@@ -2192,15 +2243,27 @@ impl AgentManager {
             Some(reason.into()),
         )
         .await;
-        for p in live.procs.all() {
-            p.finish(procs::State::Killed, None);
-        }
         // Runtimes that can checkpoint keep the agent's processes and memory on disk.
+        let memory = live.runtime.capabilities().checkpoint == basera_core::Checkpoint::Memory;
+        let parked = if memory {
+            park_procs(&live)
+        } else {
+            Vec::new()
+        };
+        for p in live.procs.all() {
+            if p.state().0 == procs::State::Running && !parked.iter().any(|s| s.id == p.id) {
+                p.finish(procs::State::Killed, None);
+            }
+        }
         let mut snapshot = None;
-        if live.runtime.capabilities().checkpoint == basera_core::Checkpoint::Memory {
+        if memory {
             let dir = self.checkpoint_dir(&live.tenant, &live.uid);
             let checkpointing = Instant::now();
             let saved = live.runtime.checkpoint(&live.worker, &dir).await;
+            let saved = saved.and_then(|()| write_parked(&dir, &parked).map_err(driver_err));
+            if saved.is_err() {
+                unpark_procs(&live, &parked, true);
+            }
             crate::metrics::get()
                 .checkpoint_duration
                 .get_or_create(&crate::metrics::RuntimeLabel {
@@ -2719,6 +2782,39 @@ impl AgentManager {
         }
         self.forget_snapshot(tenant, uid);
         self.forget_named(tenant, uid).await;
+    }
+
+    /// Follows again the processes a checkpoint kept that are still running in the restored
+    /// sandbox; one that ended before the checkpoint is gone with it.
+    pub(super) fn reattach_procs(&self, live: &Arc<Live>, kept: Vec<procs::Saved>) {
+        let Some(me) = self.me.upgrade() else { return };
+        let alive: std::collections::HashSet<u64> =
+            live.runtime.surviving(&live.worker).into_iter().collect();
+        for saved in kept.into_iter().filter(|s| alive.contains(&s.cmd)) {
+            let (sig_tx, sig_rx) = tokio::sync::mpsc::channel(4);
+            let p = live.procs.restore(saved, sig_tx);
+            let (chunk_tx, mut chunk_rx) =
+                tokio::sync::mpsc::channel::<basera_platform::Chunk>(256);
+            let logger = p.clone();
+            tokio::spawn(async move {
+                while let Some(c) = chunk_rx.recv().await {
+                    logger.push(c);
+                }
+            });
+            let (l, id) = (live.clone(), p.cmd.load(Ordering::SeqCst));
+            tools::follow_process(&me, live, &p, CONTROLLER, async move {
+                let limits = basera_platform::ExecLimits {
+                    timeout: tools::MAX_LIFETIME,
+                    ..Default::default()
+                };
+                let io = basera_platform::ExecIo {
+                    sink: Some(chunk_tx),
+                    signals: Some(sig_rx),
+                    started: None,
+                };
+                l.runtime.reattach(&l.worker, id, limits, io).await
+            });
+        }
     }
 
     /// Removes `uid`'s overlay, workspace and the disk images under them.

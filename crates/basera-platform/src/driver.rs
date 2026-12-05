@@ -167,6 +167,8 @@ pub struct PtyHandle {
 pub struct ExecIo {
     pub sink: Option<tokio::sync::mpsc::Sender<Chunk>>,
     pub signals: Option<tokio::sync::mpsc::Receiver<Signal>>,
+    /// Told the command's id once it runs, for [`Isolator::reattach`] after a checkpoint.
+    pub started: Option<tokio::sync::oneshot::Sender<u64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -564,6 +566,26 @@ pub trait Isolator: Send + Sync {
             what: "freeze",
             platform: "this runtime",
             hint: "agents are suspended instead",
+        })
+    }
+    /// Commands still running in a sandbox restored from a checkpoint, by the ids `exec`
+    /// reported through [`ExecIo::started`]. Empty where a runtime keeps no processes.
+    fn surviving(&self, _worker: &WorkerId) -> Vec<u64> {
+        Vec::new()
+    }
+    /// Picks up a command [`Self::surviving`] lists: what it writes goes to `io.sink`, `io.signals`
+    /// reach it, and this returns when it ends, as `exec` would have.
+    async fn reattach(
+        &self,
+        _worker: &WorkerId,
+        _id: u64,
+        _limits: ExecLimits,
+        _io: ExecIo,
+    ) -> Result<ExecOutput, PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "reattach",
+            platform: "this runtime",
+            hint: "processes end when the agent is suspended",
         })
     }
     /// Gives a sandbox created with `background` normal CPU priority.
