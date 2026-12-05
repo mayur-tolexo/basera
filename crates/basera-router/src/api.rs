@@ -60,6 +60,18 @@ pub fn api(r: Router) -> axum::Router {
             post(agent_call),
         )
         .route(
+            &format!("{AGENTS}/{{name}}/interpreters"),
+            get(agent_call).post(agent_call),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/interpreters/{{context}}"),
+            axum::routing::delete(agent_call),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/interpreters/{{context}}/restart"),
+            post(agent_call),
+        )
+        .route(
             &format!("{AGENTS}/{{name}}/processes/logs"),
             post(agent_call),
         )
