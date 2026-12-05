@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Implemented: results, streaming, `timeout_ms` and `envs`, fd-level output. Next: context management, concurrency, the context cap and a generation that survives restarts |
+| Status | Implemented |
 | Builds on | RFC-0001 (core model), ADR-026 and ADR-027 (interpreters across freeze and checkpoint) |
 
 ## Summary

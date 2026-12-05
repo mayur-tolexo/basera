@@ -26,6 +26,7 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | M9 Snapshots and fork | Done: named snapshots (files, and memory on gVisor) in the snapshot store with `spec.snapshots.keep`, rollback in place, fork from a snapshot onto any chunk with room, in a single daemon and in cluster mode (ADR-049). Next: fork at a journal position (replay), journal blobs and their retention | In progress |
 | Agents that install | Done: `root: true` on gVisor, a persistent overlay root carried by snapshots, moves and forks (ADR-051); `policy.net` presets (`pypi`, `npm`, `internet`, your own); the daemon's own files hidden from every sandbox (ADR-050); env values sealed in snapshots; `basera exec -it`; `status.image` | Done |
 | Burst starts | Group commit for store writes (ADR-052); warm pools of started sandboxes per class (RFC-0005) that refill once a burst pauses; placement that counts each chunk's free slots, so a burst spreads across chunks | Done |
+| Accelerators | [RFC-0007](rfcs/0007-accelerators.md): devices by class (`nvidia.com/gpu`) through per-vendor drivers and CDI, NVIDIA on gVisor first; driver and runsc compatibility checked before a device is offered; checkpoints stamped with driver and model, deprecated when nothing can restore them, and upgraded to files-only | Proposed |
 | M10 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |
 
 Tier 0 (Wasm) was dropped (ADR-020): it runs only Python and Wasm modules, and Basera's point is
