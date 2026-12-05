@@ -315,6 +315,10 @@ pub struct SandboxSpec {
     /// writes go to `image.overlay` as plain files (`upper/`), kept across stops.
     #[serde(default)]
     pub root: bool,
+    /// Runs at the lowest CPU priority until [`Isolator::foreground`]: a warm slot booting
+    /// doesn't take CPU from running agents.
+    #[serde(default)]
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +565,10 @@ pub trait Isolator: Send + Sync {
             platform: "this runtime",
             hint: "agents are suspended instead",
         })
+    }
+    /// Gives a sandbox created with `background` normal CPU priority.
+    async fn foreground(&self, _worker: &WorkerId) -> Result<(), PlatformError> {
+        Ok(())
     }
     /// Applies new limits to a running sandbox where the runtime can, and says which took
     /// effect; the rest wait for the next start.

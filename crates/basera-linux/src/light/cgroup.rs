@@ -161,6 +161,14 @@ impl Cgroups {
         Ok(done)
     }
 
+    /// The lowest CPU weight for `dir`, or back to the default.
+    pub fn set_background(&self, dir: &Path, background: bool) -> io::Result<()> {
+        if !self.controllers.iter().any(|c| c == "cpu") {
+            return Ok(());
+        }
+        std::fs::write(dir.join("cpu.weight"), if background { "1" } else { "100" })
+    }
+
     pub fn remove(&self, dir: &Path) {
         let _ = std::fs::write(dir.join("cgroup.kill"), "1");
         for _ in 0..50 {
@@ -220,6 +228,37 @@ pub async fn set_frozen(dir: &Path, frozen: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_background_leaf_gets_the_lowest_cpu_weight_until_raised() {
+        let t = tempfile::tempdir().unwrap();
+        let c = Cgroups {
+            mount: t.path().to_path_buf(),
+            root: t.path().to_path_buf(),
+            controllers: vec!["cpu".into()],
+        };
+        let leaf = c.create("agent-x", &ResourceLimits::default()).unwrap();
+        c.set_background(&leaf, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("cpu.weight")).unwrap(),
+            "1"
+        );
+        c.set_background(&leaf, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("cpu.weight")).unwrap(),
+            "100"
+        );
+        let none = Cgroups {
+            controllers: vec![],
+            ..c
+        };
+        none.set_background(&leaf, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("cpu.weight")).unwrap(),
+            "100",
+            "no cpu controller: untouched"
+        );
+    }
 
     #[test]
     fn busy_is_retried_until_it_clears() {

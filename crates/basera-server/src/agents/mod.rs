@@ -1796,6 +1796,7 @@ impl AgentManager {
                 overlay,
             }),
             root,
+            background: false,
         };
         Ok(warm::Planned {
             layers,

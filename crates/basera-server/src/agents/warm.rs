@@ -284,6 +284,10 @@ impl AgentManager {
             .or(class.suspend_after.as_deref())
             .and_then(super::parse_duration)
             .unwrap_or(self.cfg.default_suspend_after);
+        if let Err(e) = slot.runtime.foreground(&slot.worker).await {
+            tracing::warn!(agent = %name, error = %e, "warm slot kept its background CPU priority");
+        }
+        slot.plan.sandbox.background = false;
         self.warm.hold(uid, false);
         crate::metrics::get().warm_claims.inc();
         Some(
@@ -437,9 +441,10 @@ impl AgentManager {
         let booted = async {
             let spec: AgentSpec = serde_json::from_value(serde_json::json!({"class": class_name}))
                 .map_err(ApiErr::internal)?;
-            let plan = self
+            let mut plan = self
                 .plan_sandbox(tenant, &name, &uid, &spec, class, &rc, &caps, false)
                 .await?;
+            plan.sandbox.background = true;
             let worker = tokio::time::timeout(
                 START_TIMEOUT,
                 runtime.create(&plan.agent_ref, &plan.workspace, &plan.sandbox),
