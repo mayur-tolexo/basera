@@ -40,6 +40,57 @@ fn run(cmd: &mut Command) -> Result<(), DiskError> {
     }
 }
 
+const LOOP_CONTROL: &str = "/dev/loop-control";
+const LOOP_MAJOR: u32 = 7;
+/// `LOOP_CTL_GET_FREE` from linux/loop.h.
+const LOOP_CTL_GET_FREE: libc::c_ulong = 0x4C82;
+/// Nodes made past the next free loop device, so disks set up at the same time don't race for
+/// one node.
+const SPARE_LOOP_NODES: u32 = 8;
+
+/// Makes device nodes in `dir` for the next free loop device and a few after it, and returns
+/// the first one's number. A container's `/dev` is a copy taken when it started: once the
+/// host's existing loop devices are in use, the kernel makes new ones the copy has no node for,
+/// and `mount -o loop` fails.
+fn loop_nodes(control: &Path, dir: &Path) -> Result<u32, DiskError> {
+    use std::os::unix::io::AsRawFd as _;
+    let ctl = std::fs::File::open(control)
+        .map_err(|e| DiskError::Failed(format!("{}: {e}", control.display())))?;
+    // SAFETY: LOOP_CTL_GET_FREE takes no argument and returns a device number or -1.
+    let free = unsafe { libc::ioctl(ctl.as_raw_fd(), LOOP_CTL_GET_FREE as _) };
+    if free < 0 {
+        return Err(DiskError::Failed(format!(
+            "no free loop device: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let first = free as u32;
+    for n in first..first + SPARE_LOOP_NODES {
+        let node = dir.join(format!("loop{n}"));
+        if node.exists() {
+            continue;
+        }
+        let c = std::ffi::CString::new(node.as_os_str().as_encoded_bytes())
+            .map_err(|e| DiskError::Failed(e.to_string()))?;
+        // SAFETY: c is a valid path; this makes a block device node for loop device n.
+        let made = unsafe {
+            libc::mknod(
+                c.as_ptr(),
+                libc::S_IFBLK | 0o660,
+                libc::makedev(LOOP_MAJOR, n),
+            )
+        };
+        if made != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+            return Err(DiskError::Failed(format!(
+                "{}: {}",
+                node.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(first)
+}
+
 /// The loop device mounted on `dir`, if any.
 fn mounted_from(dir: &Path) -> Option<String> {
     let want = std::fs::canonicalize(dir).ok()?;
@@ -130,20 +181,43 @@ pub fn ensure(workspace: &Path, image: &Path, bytes: u64) -> Result<(), DiskErro
             .map_err(|e| DiskError::Failed(format!("{}: {e}", image.display())))?;
         f.set_len(bytes)
             .map_err(|e| DiskError::Failed(format!("{}: {e}", image.display())))?;
+        // Lazy init and no discard: the image is sparse, so its blocks already read as zero, and
+        // writing out the journal and inode tables would only cost time and space.
         run(Command::new("mkfs.ext4")
             .args(["-q", "-F", "-m", "0", "-E"])
-            .arg(format!("root_owner={}:{}", meta.uid(), meta.gid()))
+            .arg(format!(
+                "root_owner={}:{},lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+                meta.uid(),
+                meta.gid()
+            ))
             .arg(image))?;
     }
-    // What the workspace holds already moves into the new filesystem first.
-    let staging = image.with_extension("mnt");
-    std::fs::create_dir_all(&staging).map_err(|e| DiskError::Failed(e.to_string()))?;
+    if Path::new(LOOP_CONTROL).exists() {
+        loop_nodes(Path::new(LOOP_CONTROL), Path::new("/dev"))?;
+    }
     let mount = |dir: &Path| {
         run(Command::new("mount")
             .args(["-o", "loop,nosuid,nodev"])
             .arg(image)
             .arg(dir))
     };
+    let empty = std::fs::read_dir(workspace)
+        .map_err(|e| DiskError::Failed(e.to_string()))?
+        .next()
+        .is_none();
+    if fresh && empty {
+        // A new agent: nothing to carry over, so mount it in place.
+        mount(workspace)?;
+        let _ = std::fs::remove_dir(workspace.join("lost+found"));
+        return std::fs::set_permissions(
+            workspace,
+            std::fs::Permissions::from_mode(meta.mode() & 0o7777),
+        )
+        .map_err(|e| DiskError::Failed(e.to_string()));
+    }
+    // What the workspace holds already moves into the new filesystem first.
+    let staging = image.with_extension("mnt");
+    std::fs::create_dir_all(&staging).map_err(|e| DiskError::Failed(e.to_string()))?;
     mount(&staging)?;
     let moved = (|| -> Result<(), DiskError> {
         let _ = std::fs::remove_dir(staging.join("lost+found"));
@@ -207,6 +281,50 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let e = ensure(&ws, &tmp.path().join("d.ext4"), 64 << 20).unwrap_err();
         assert!(matches!(e, DiskError::Unsupported(_)), "{e}");
+    }
+
+    /// Device nodes for the next free loop devices appear in `dir`, as a container whose `/dev`
+    /// was copied at start needs once the host's existing ones are taken.
+    #[test]
+    fn nodes_for_free_loop_devices_are_made() {
+        if !root_with_tools() || !Path::new(LOOP_CONTROL).exists() {
+            eprintln!("skipped: needs root and /dev/loop-control");
+            return;
+        }
+        use std::os::unix::fs::FileTypeExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let first = loop_nodes(Path::new(LOOP_CONTROL), dir.path()).unwrap();
+        for n in first..first + SPARE_LOOP_NODES {
+            let m = std::fs::metadata(dir.path().join(format!("loop{n}"))).unwrap();
+            assert!(m.file_type().is_block_device(), "loop{n}");
+            assert_eq!(
+                (libc::major(m.rdev()), libc::minor(m.rdev())),
+                (LOOP_MAJOR, n)
+            );
+        }
+        // Again: the nodes are there, nothing fails.
+        assert_eq!(
+            loop_nodes(Path::new(LOOP_CONTROL), dir.path()).unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn a_new_empty_workspace_gets_its_disk() {
+        if !root_with_tools() {
+            eprintln!("skipped: needs root with e2fsprogs and util-linux");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let img = tmp.path().join("d.ext4");
+        ensure(&ws, &img, 32 << 20).unwrap();
+        assert!(mounted_from(&ws).is_some());
+        assert!(!ws.join("lost+found").exists());
+        std::fs::write(ws.join("f"), "x").unwrap();
+        remove(&ws, &img);
     }
 
     #[test]
