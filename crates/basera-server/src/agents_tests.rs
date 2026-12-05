@@ -681,6 +681,58 @@ async fn first_tool_call_starts_the_agent_and_is_journalled() {
     );
 }
 
+/// Waits up to a second for agent `name` to reach `want`.
+async fn reach(e: &Env, name: &str, want: &str) {
+    for _ in 0..100 {
+        if phase(e, name).await == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(phase(e, name).await, want);
+}
+
+#[tokio::test]
+async fn an_agent_its_owner_resumes_starts_without_waiting_for_a_call() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    agent(&e, "a", json!({"class": "default", "state": "Suspended"})).await;
+    reach(&e, "a", "Suspended").await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    assert_eq!(
+        e.fake.created.lock().unwrap().len(),
+        2,
+        "started again with no call"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_suspended_for_idleness_waits_for_a_call_after_a_spec_change() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let (_, obj) = call(&e, "GET", &format!("{A}/a"), None).await;
+    e.mgr
+        .suspend(obj["metadata"]["uid"].as_str().unwrap(), "idle")
+        .await;
+    reach(&e, "a", "Suspended").await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "state": "Running", "env": [{"name": "X", "value": "1"}]}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        phase(&e, "a").await,
+        "Suspended",
+        "a spec change doesn't wake it"
+    );
+}
+
 #[tokio::test]
 async fn an_agent_created_running_starts_without_waiting_for_a_call() {
     let e = env().await;

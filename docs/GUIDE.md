@@ -698,7 +698,7 @@ A typical sandbox SDK maps onto Basera like this:
 | make a directory | `exec` with `mkdir -p`, or write a file inside it |
 | run code in a persistent interpreter | the `interpreter_run` tool with a `context_id` |
 | a terminal | `GET attach`; pass the terminal frames through |
-| create, pause, resume, delete a sandbox | `PUT` the Agent, set `spec.state`, `DELETE` it. An agent created with `state: Running` starts at once; without it, its first call starts it |
+| create, pause, resume, delete a sandbox | `PUT` the Agent, set `spec.state`, `DELETE` it. An agent created with `state: Running` starts at once, and one you suspended restores at once when you set it back to `Running`; otherwise its first call starts it |
 | watch a directory for changes | poll `fs_list`, or run a watcher with `process_start` and follow its logs |
 
 **Authentication is two separate steps.** Users sign in to the adapter however the platform
