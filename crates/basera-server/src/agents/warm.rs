@@ -62,6 +62,9 @@ pub(super) struct Pools {
     booted: tokio::sync::Notify,
     /// When a slot was last promised: refills wait for a burst to pause.
     last_promise: Mutex<Option<tokio::time::Instant>>,
+    /// Every slot's uid from its boot until it is claimed or stopped: its files are in use
+    /// though no agent has the uid yet.
+    held: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Pools {
@@ -86,6 +89,21 @@ impl Pools {
     pub fn calm_in(&self, quiet: Duration) -> Option<Duration> {
         let last = (*self.last_promise.lock().ok()?)?;
         quiet.checked_sub(last.elapsed()).filter(|d| !d.is_zero())
+    }
+
+    /// Whether `uid` is a slot's, booting, free or promised.
+    pub fn holds(&self, uid: &str) -> bool {
+        self.held.lock().is_ok_and(|h| h.contains(uid))
+    }
+
+    fn hold(&self, uid: &str, held: bool) {
+        if let Ok(mut h) = self.held.lock() {
+            if held {
+                h.insert(uid.to_owned());
+            } else {
+                h.remove(uid);
+            }
+        }
     }
 
     /// Gives back a promised slot whose agent was not created after all.
@@ -187,6 +205,18 @@ impl Pools {
     }
 }
 
+/// Whether a class with `placement` can have agents on a chunk with `labels`; outside a cluster
+/// (`None`) placement doesn't apply.
+fn placed_here(
+    placement: Option<&basera_api::kinds::Placement>,
+    labels: Option<&std::collections::BTreeMap<String, String>>,
+) -> bool {
+    match (placement, labels) {
+        (Some(p), Some(l)) => p.selector.iter().all(|(k, v)| l.get(k) == Some(v)),
+        _ => true,
+    }
+}
+
 /// How many slots refill at once: the configured cap, or with 0 one per CPU (at most 16), so a
 /// pool a burst emptied comes back fast without starving the node.
 fn refill_room(configured: usize, cpus: Option<usize>) -> usize {
@@ -254,6 +284,7 @@ impl AgentManager {
             .or(class.suspend_after.as_deref())
             .and_then(super::parse_duration)
             .unwrap_or(self.cfg.default_suspend_after);
+        self.warm.hold(uid, false);
         crate::metrics::get().warm_claims.inc();
         Some(
             self.finish_planned(
@@ -273,7 +304,8 @@ impl AgentManager {
     /// Stops a slot and frees what it held.
     pub(super) async fn discard_slot(&self, slot: Slot) {
         let _ = slot.runtime.stop(&slot.worker).await;
-        let _ = std::fs::remove_dir_all(&slot.plan.workspace);
+        self.remove_files(&slot.tenant, &slot.uid).await;
+        self.warm.hold(&slot.uid, false);
         drop(slot.plan.reservation);
         if let Ok(mut r) = self.reserved.lock() {
             r.remove(&slot.uid);
@@ -320,7 +352,7 @@ impl AgentManager {
                 continue;
             };
             let size = spec.warm_pool.unwrap_or(0) as usize;
-            if size == 0 || spec.root.unwrap_or(false) {
+            if size == 0 || !placed_here(spec.placement.as_ref(), self.cfg.labels.as_ref()) {
                 continue;
             }
             let tenant = c.metadata.tenant.clone().unwrap_or_default();
@@ -384,7 +416,7 @@ impl AgentManager {
     }
 
     /// Boots one slot of `class` in `tenant`, planned as an agent of that class with no
-    /// settings of its own.
+    /// settings of its own. Its uid is held from the start, so the janitor leaves its files.
     async fn boot_slot(
         &self,
         tenant: &str,
@@ -401,18 +433,31 @@ impl AgentManager {
         }
         let uid = uuid::Uuid::now_v7().to_string();
         let name = format!("warm-{}", &uid[uid.len() - 12..]);
-        let spec: AgentSpec = serde_json::from_value(serde_json::json!({"class": class_name}))
+        self.warm.hold(&uid, true);
+        let booted = async {
+            let spec: AgentSpec = serde_json::from_value(serde_json::json!({"class": class_name}))
+                .map_err(ApiErr::internal)?;
+            let plan = self
+                .plan_sandbox(tenant, &name, &uid, &spec, class, &rc, &caps, false)
+                .await?;
+            let worker = tokio::time::timeout(
+                START_TIMEOUT,
+                runtime.create(&plan.agent_ref, &plan.workspace, &plan.sandbox),
+            )
+            .await
+            .map_err(|_| ApiErr::internal("the warm sandbox did not start in time"))?
             .map_err(ApiErr::internal)?;
-        let plan = self
-            .plan_sandbox(tenant, &name, &uid, &spec, class, &rc, &caps, false)
-            .await?;
-        let worker = tokio::time::timeout(
-            START_TIMEOUT,
-            runtime.create(&plan.agent_ref, &plan.workspace, &plan.sandbox),
-        )
-        .await
-        .map_err(|_| ApiErr::internal("the warm sandbox did not start in time"))?
-        .map_err(ApiErr::internal)?;
+            Ok((worker, plan))
+        }
+        .await;
+        let (worker, plan) = match booted {
+            Ok(b) => b,
+            Err(e) => {
+                self.remove_files(tenant, &uid).await;
+                self.warm.hold(&uid, false);
+                return Err(e);
+            }
+        };
         Ok(Slot {
             tenant: tenant.to_owned(),
             class: class_name.to_owned(),
@@ -427,7 +472,19 @@ impl AgentManager {
 
 #[cfg(test)]
 mod tests {
-    use super::refill_room;
+    use super::{placed_here, refill_room};
+
+    #[test]
+    fn a_pool_is_kept_only_where_its_class_may_be_placed() {
+        let p: basera_api::kinds::Placement =
+            serde_json::from_value(serde_json::json!({"selector": {"accel": "gpu"}})).unwrap();
+        let gpu = [("accel".to_owned(), "gpu".to_owned())].into();
+        let none = Default::default();
+        assert!(placed_here(Some(&p), Some(&gpu)));
+        assert!(!placed_here(Some(&p), Some(&none)));
+        assert!(placed_here(Some(&p), None), "a single daemon");
+        assert!(placed_here(None, Some(&none)), "no placement");
+    }
 
     #[test]
     fn refills_boot_one_slot_per_cpu_unless_capped() {

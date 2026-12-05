@@ -517,6 +517,7 @@ async fn env_build(
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
             root_disk: 0,
+            labels: Some(Default::default()),
         },
     );
     mgr.run_background();
@@ -1736,6 +1737,7 @@ async fn restart_marks_running_agents_suspended() {
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
             root_disk: 0,
+            labels: Some(Default::default()),
         },
     );
     fresh.recover().await;
@@ -1847,6 +1849,7 @@ async fn restart_marks_frozen_agents_suspended() {
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
             root_disk: 0,
+            labels: Some(Default::default()),
         },
     );
     fresh.recover().await;
@@ -2441,6 +2444,37 @@ async fn janitor_removes_orphans_but_never_a_live_agents_files() {
     assert!(root.join("workspaces/me").join(&uid).join("keep").exists());
     let (_, out) = tool(&e, "a", "fs_read", json!({"path": "keep"})).await;
     assert_eq!(out["content"], "x");
+}
+
+/// A slot is no agent yet, but its files are in use: booting, free or promised.
+#[tokio::test]
+async fn janitor_spares_warm_slots_files() {
+    let e = image_env().await;
+    e.fake
+        .hold_warm
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    class_spec(
+        &e,
+        "img",
+        json!({"runtimeClass": "fake", "warmPool": 2, "image": ROOT_IMAGE}),
+    )
+    .await;
+    until("booting", || warm_slots(&e).len() == 2).await;
+    let root = e.state.path();
+    let count = |d: &str| std::fs::read_dir(root.join(d)).map_or(0, |r| r.count());
+    assert_eq!(
+        e.mgr.janitor_pass(&janitor()).await.removed("orphan"),
+        0,
+        "booting"
+    );
+    e.fake
+        .hold_warm
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    agent(&e, "c", json!({"class": "img"})).await;
+    let r = e.mgr.janitor_pass(&janitor()).await;
+    assert_eq!(r.removed("orphan"), 0, "one free, one promised");
+    assert_eq!(count("workspaces/me"), 2);
+    assert_eq!(count("overlays/me"), 2);
 }
 
 #[tokio::test]
@@ -5673,6 +5707,89 @@ async fn a_slot_whose_sandbox_died_is_not_handed_out() {
         e.fake.created.lock().unwrap().contains(&"d".to_string()),
         "the agent booted its own sandbox instead of a dead slot"
     );
+}
+
+async fn image_env() -> Env {
+    let e = env_with(
+        Fake {
+            can_image: true,
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+    )
+    .await;
+    cache_image(&e.state.path().join("images"), ROOT_IMAGE, "sha256:root");
+    e
+}
+
+async fn class_spec(e: &Env, name: &str, spec: Value) {
+    let (code, body) = put(e, &format!("/apis/basera.dev/v1alpha1/agentclasses/{name}"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": name}, "spec": spec})).await;
+    assert!(code.is_success(), "{body}");
+}
+
+/// A platform that creates every agent with the full spec its class already says.
+#[tokio::test]
+async fn a_root_class_keeps_a_pool_that_agents_repeating_it_claim() {
+    let e = image_env().await;
+    let shape = json!({"image": ROOT_IMAGE, "root": true, "policy": {"net": []}, "resources": {"memory": "512Mi"}});
+    let mut spec = shape.clone();
+    spec["runtimeClass"] = json!("fake");
+    spec["warmPool"] = json!(1);
+    class_spec(&e, "box", spec).await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+
+    let mut a = shape;
+    a["class"] = json!("box");
+    a["state"] = json!("Running");
+    a["idleTimeout"] = json!("off");
+    agent(&e, "a", a).await;
+    wait_phase(&e, "a", "Running").await;
+    let uid = uid_of(&e, "a").await;
+    assert!(
+        !e.fake.created.lock().unwrap().contains(&"a".to_string()),
+        "the agent took the slot"
+    );
+    assert!(e.fake.deaths.lock().unwrap().contains_key(&uid));
+}
+
+#[tokio::test]
+async fn a_pool_placed_off_this_node_boots_no_slot() {
+    let e = env().await;
+    class_spec(
+        &e,
+        "gpu",
+        json!({"runtimeClass": "fake", "warmPool": 1, "placement": {"selector": {"accel": "gpu"}}}),
+    )
+    .await;
+    warm_class(&e, "here", 1).await;
+    until("the placeable pool's slot", || warm_slots(&e).len() == 1).await;
+    tokio::time::sleep(TEST_WARM_QUIET * 4).await;
+    assert_eq!(
+        warm_slots(&e).len(),
+        1,
+        "none for the class placed elsewhere"
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_slot_leaves_nothing_on_disk() {
+    let e = image_env().await;
+    class_spec(
+        &e,
+        "img",
+        json!({"runtimeClass": "fake", "warmPool": 1, "image": ROOT_IMAGE}),
+    )
+    .await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    let overlays = e.state.path().join("overlays/me");
+    assert_eq!(std::fs::read_dir(&overlays).unwrap().count(), 1);
+    warm_class(&e, "img", 0).await;
+    until("stopped", || e.fake.stopped.lock().unwrap().len() == 1).await;
+    until("its overlay gone", || {
+        std::fs::read_dir(&overlays).unwrap().count() == 0
+    })
+    .await;
 }
 
 #[tokio::test]

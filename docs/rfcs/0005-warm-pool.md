@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Implemented: per-daemon pools, router placement on free slots. Not yet: pools for classes with `root`; slots for an agent of another tenant than its class's |
+| Status | Implemented: per-daemon pools, router placement on free slots, pools for root classes and disks, agents that repeat their class's values. Not yet: slots for an agent of another tenant than its class's |
 | Builds on | RFC-0003 (gVisor tier), RFC-0004 (cluster mode) |
 
 ## Summary
@@ -58,9 +58,9 @@ what the boot did:
 | Class image, runtime class | yes | must equal the slot's |
 | `root` | yes (root filesystem layout) | only if the class sets it the same way |
 | `policy` (egress, layers) | egress is per agent, rebound on claim; seccomp/Landlock layers are boot-time | if the agent adds no layer beyond the class's |
-| `resources` | applied by live resize | yes, resized on claim |
+| `resources` (CPU, memory) | boot-time memory on gVisor | if each field set is the class's |
 | `env` | per call | yes |
-| `disk` (quota) | boot-time on gVisor | no |
+| `disk`, `rootDisk` (quota) | boot-time on gVisor | if the class sets the same size |
 
 Anything else falls back to a normal start. The fallback is today's path, so a claim that cannot
 happen costs nothing extra.
