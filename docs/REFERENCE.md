@@ -172,6 +172,7 @@ pool = "default"
 cpu_overcommit = "1"          # CPU may exceed cpu by this factor; memory never does
 default_cpu = "250m"          # what an agent without resources counts as
 default_memory = "256Mi"
+reserved_memory = "512Mi"     # kept back from capacity_dir's memory for the daemon and the kernel
 
 [snapshots]                   # a single daemon's durable and named snapshots (ADR-044, ADR-049); a chunk uses its router's
 kind = ""                     # "" (none), "local" or "s3"

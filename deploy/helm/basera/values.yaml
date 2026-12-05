@@ -55,6 +55,8 @@ cluster:
   # What an agent without resources counts as.
   defaultCpu: 250m
   defaultMemory: 256Mi
+  # Kept back from each chunk's memory limit for the daemon and the kernel.
+  reservedMemory: 512Mi
   cpuOvercommit: "1"
   # Where suspended agents' snapshots go, so they can wake on another chunk and survive a lost
   # one. Only routers hold its credentials; chunks get URLs presigned for one snapshot. Empty:

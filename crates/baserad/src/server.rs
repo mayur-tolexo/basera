@@ -536,7 +536,12 @@ fn capacity(
                 std::fs::read_to_string(&p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
             v.trim().parse().map_err(|_| bad(f, v.trim()))
         };
-        (read("cpu_millicores")?, read("memory_bytes")?)
+        let reserved = parse_memory(&c.reserved_memory)
+            .ok_or_else(|| bad("reserved_memory", &c.reserved_memory))?;
+        (
+            read("cpu_millicores")?,
+            read("memory_bytes")?.saturating_sub(reserved),
+        )
     } else {
         let (Some(cpu), Some(mem)) = (&c.cpu, &c.memory) else {
             return Ok(None);
@@ -1016,8 +1021,18 @@ mod tests {
         let cap = capacity(&c).unwrap().unwrap();
         assert_eq!(
             (cap.cpu_millis, cap.memory_bytes),
-            (3500, 16 << 30),
-            "files win"
+            (3500, (16 << 30) - (512 << 20)),
+            "files win, less what the daemon and kernel keep"
+        );
+        let mine = crate::config::ClusterSection {
+            memory: Some("4Gi".into()),
+            cpu: Some("1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            capacity(&mine).unwrap().unwrap().memory_bytes,
+            4 << 30,
+            "an operator's own figure is what agents get"
         );
         std::fs::write(d.path().join("cpu_millicores"), "lots").unwrap();
         assert!(capacity(&c).is_err());

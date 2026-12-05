@@ -7,7 +7,7 @@ mod cpu;
 mod spec;
 mod stamp;
 
-use crate::light::{Cgroups, base_env, oom_killed, resolve_cwd};
+use crate::light::{Cgroups, base_env, resolve_cwd};
 use async_trait::async_trait;
 use base64::Engine;
 use basera_core::{Checkpoint, Isolation, Tier};
@@ -1023,7 +1023,7 @@ impl Isolator for GvisorRuntime {
 
     fn exit_reason(&self, worker: &WorkerId) -> &'static str {
         match &self.cgroups {
-            Some(c) if oom_killed(&c.dir(&format!("agent-{}", worker.0))) => "OOMKilled",
+            Some(c) if c.oom_killed(&c.dir(&format!("agent-{}", worker.0))) => "OOMKilled",
             _ => "exited",
         }
     }
