@@ -92,6 +92,11 @@ basera exec build -- python --version
   `images.credentialsSecretName`.
 - **The allowlist comes first.** A registry missing from `[images] registries` is refused even with
   a valid login.
+- **Any public registry.** `"*"` in `[images] registries` admits every other registry too, as
+  long as it is reachable only at public addresses. Basera checks every connection of such a
+  pull, redirects included, and refuses loopback, private, link-local (cloud metadata) and other
+  internal addresses, and plain HTTP. Registries you list are trusted as they are, so an internal
+  registry is still allowed by naming it.
 - **Cached images stay private.** Once pulled, an image is cached on the host. Another caller is
   served from that cache only after their own credentials fetch the same image.
 
@@ -206,7 +211,7 @@ to the right chunk.
 |---|---|---|
 | 422 | `validation_failed` | A bad env name or duplicate, a new variable without a value, a missing `RegistryCredential` or one for a different registry, or (at start) a disk smaller than the current one |
 | 422 | `disk_unsupported` | The agent asks for a disk and this daemon can't mount one |
-| 403 | `registry_not_allowed` | The image's registry isn't in `[images] registries` |
+| 403 | `registry_not_allowed` | The image's registry isn't in `[images] registries`, or `*` admitted it but it resolves to an internal address |
 | 502 | `image_pull_failed` | The registry refused the pull (often a wrong login) or the image doesn't exist |
 | 507 | `insufficient_capacity` | Cluster: the chunk has no room for the new size and there is no snapshot store to move with, or no chunk has room |
 | 202 | `resize_pending` | Cluster: the agent was suspended with its new size, but its snapshot wasn't stored within 60 s; it wakes on a chunk with room at its next call |

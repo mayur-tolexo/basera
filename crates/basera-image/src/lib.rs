@@ -8,6 +8,8 @@
 //! downloads stop at the size the manifest declared, and the unpacked size and entry count are
 //! bounded.
 
+mod guard;
+
 use futures::future::try_join_all;
 use oci_client::client::{ClientConfig, current_platform_resolver};
 use oci_client::manifest::OciDescriptor;
@@ -37,6 +39,10 @@ pub enum ImageError {
     TooLarge(String, u64, u64),
     #[error("image {0} is private: credentials for its registry are needed")]
     Unauthorized(String),
+    #[error(
+        "registry {0} is not allowed: it is not listed, and `*` admits only registries at public addresses"
+    )]
+    NotPublic(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -135,10 +141,28 @@ fn registry_key(host: &str) -> String {
     }
 }
 
+/// A registry as written in a reference, split into host and port (443 when none is given).
+fn split_host_port(registry: &str) -> (&str, u16) {
+    if let Some(rest) = registry.strip_prefix('[') {
+        // [v6]:port or [v6]
+        let (h, tail) = rest.split_once(']').unwrap_or((rest, ""));
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(443);
+        return (h, port);
+    }
+    match registry.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, p.parse().unwrap_or(443)),
+        _ => (registry, 443),
+    }
+}
+
 /// Limits and policy for pulls.
 #[derive(Debug, Clone)]
 pub struct ImagePolicy {
     /// Registries images may come from, as written in references (`docker.io`, `ghcr.io`).
+    /// `*` also admits any other registry, reached only at public addresses.
     pub registries: Vec<String>,
     /// Bound on the compressed and the unpacked size.
     pub max_bytes: u64,
@@ -180,6 +204,19 @@ pub struct ImageStore {
     preserve_owners: bool,
     /// One unpack per digest at a time, whatever the reference that named it.
     unpacking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// For registries admitted only by `*`: the proxy that keeps them to public addresses, and
+    /// the anonymous client that uses it.
+    guard: tokio::sync::OnceCell<String>,
+    public_client: tokio::sync::OnceCell<Client>,
+}
+
+/// How a registry is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Listed by the operator: directly.
+    Listed,
+    /// Admitted by `*`: through the guard.
+    Public,
 }
 
 impl std::fmt::Debug for ImageStore {
@@ -265,9 +302,17 @@ const PLAIN: &[&str] = &[
 ];
 
 fn new_client() -> Client {
+    client_via(None)
+}
+
+/// A client whose every connection goes through `proxy`, if one is given.
+fn client_via(proxy: Option<&str>) -> Client {
     Client::new(ClientConfig {
         // The daemon's own OS and architecture: the image runs on this host.
         platform_resolver: Some(Box::new(current_platform_resolver)),
+        https_proxy: proxy.map(str::to_owned),
+        // The guard refuses plain HTTP, so a redirect to http:// can't go around it.
+        http_proxy: proxy.map(str::to_owned),
         ..Default::default()
     })
 }
@@ -293,6 +338,54 @@ impl ImageStore {
             policy,
             preserve_owners,
             unpacking: Mutex::default(),
+            guard: tokio::sync::OnceCell::new(),
+            public_client: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// How `registry` may be reached, if at all: listed, or admitted by `*`. Its addresses are
+    /// checked when a pull needs the network, so a cached image still starts offline.
+    fn route(&self, registry: &str) -> Result<Route, ImageError> {
+        if self.policy.registries.iter().any(|a| a == registry) {
+            return Ok(Route::Listed);
+        }
+        if !self.policy.registries.iter().any(|a| a == "*") {
+            return Err(ImageError::Registry(
+                registry.into(),
+                self.policy.registries.join(", "),
+            ));
+        }
+        Ok(Route::Public)
+    }
+
+    /// A client for `registry` by `route`: the shared anonymous one, or (`own`) a new one, whose
+    /// token cache no other caller shares. One admitted by `*` must resolve only to public
+    /// addresses, and its connections go through the guard, which checks each one again.
+    async fn client(&self, registry: &str, route: Route, own: bool) -> Result<Client, ImageError> {
+        match (route, own) {
+            (Route::Listed, false) => Ok(self.client.clone()),
+            (Route::Listed, true) => Ok(new_client()),
+            (Route::Public, own) => {
+                let (host, port) = split_host_port(registry);
+                match guard::resolves_public(host, port).await {
+                    Ok(true) => {}
+                    Ok(false) => return Err(ImageError::NotPublic(registry.into())),
+                    Err(e) => return Err(ImageError::Pull(registry.into(), e.to_string())),
+                }
+                let url = self
+                    .guard
+                    .get_or_try_init(|| async { guard::Guard::start().await.map(|g| g.url) })
+                    .await
+                    .map_err(ImageError::Io)?;
+                if own {
+                    return Ok(client_via(Some(url)));
+                }
+                Ok(self
+                    .public_client
+                    .get_or_init(|| async { client_via(Some(url)) })
+                    .await
+                    .clone())
+            }
         }
     }
 
@@ -319,12 +412,7 @@ impl ImageStore {
         let r: Reference = reference.parse().map_err(|e: oci_client::ParseError| {
             ImageError::Reference(reference.into(), e.to_string())
         })?;
-        if !self.policy.registries.iter().any(|a| a == r.registry()) {
-            return Err(ImageError::Registry(
-                r.registry().into(),
-                self.policy.registries.join(", "),
-            ));
-        }
+        let route = self.route(r.registry())?;
         let credential = credential.or_else(|| self.policy.credentials.get(r.registry()));
         tokio::time::timeout(self.policy.timeout, async {
             if let Some(img) = self.cached(reference) {
@@ -335,7 +423,9 @@ impl ImageStore {
                 let Some(c) = credential else {
                     return Err(ImageError::Unauthorized(reference.into()));
                 };
-                let digest = new_client()
+                let digest = self
+                    .client(r.registry(), route, true)
+                    .await?
                     .fetch_manifest_digest(&r, &c.auth())
                     .await
                     .map_err(|e| ImageError::Pull(reference.into(), e.to_string()))?;
@@ -343,7 +433,7 @@ impl ImageStore {
                     return Ok(img);
                 }
             }
-            self.pull(reference, &r, credential).await
+            self.pull(reference, &r, credential, route).await
         })
         .await
         .map_err(|_| {
@@ -452,12 +542,16 @@ impl ImageStore {
         reference: &str,
         r: &Reference,
         credential: Option<&Credential>,
+        route: Route,
     ) -> Result<Image, ImageError> {
         // A client caches the registry's tokens: credentialed pulls get one of their own, so
         // no other caller ever rides on their access.
         let (client, auth) = match credential {
-            Some(c) => (new_client(), c.auth()),
-            None => (self.client.clone(), RegistryAuth::Anonymous),
+            Some(c) => (self.client(r.registry(), route, true).await?, c.auth()),
+            None => (
+                self.client(r.registry(), route, false).await?,
+                RegistryAuth::Anonymous,
+            ),
         };
         let (manifest, digest, config) = client
             .pull_manifest_and_config(r, &auth)
@@ -1186,6 +1280,68 @@ mod tests {
         std::fs::write(&l2, layer(&[E::Dir("a"), E::Dir("b")])).unwrap();
         let mut c = Count::default();
         assert!(unpack_layer(&l2, PLAIN[0], &root, &mut c, &few).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_wildcard_admits_only_registries_at_public_addresses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = ImagePolicy {
+            registries: vec!["*".into(), "localhost:5000".into()],
+            ..Default::default()
+        };
+        let s = ImageStore::new(tmp.path().to_path_buf(), policy, false);
+        for internal in [
+            "169.254.169.254/latest:x",
+            "10.0.0.5:5000/app:1",
+            "localhost/app:1",
+        ] {
+            let e = s.ensure(internal, None).await.unwrap_err();
+            assert!(matches!(e, ImageError::NotPublic(..)), "{internal}: {e}");
+        }
+        assert_eq!(
+            s.route("localhost:5000").unwrap(),
+            Route::Listed,
+            "listed is trusted"
+        );
+        assert!(s.client("1.1.1.1", Route::Public, true).await.is_ok());
+        assert!(matches!(
+            s.client("[fd00::1]:5000", Route::Public, true).await,
+            Err(ImageError::NotPublic(..))
+        ));
+        // A cached image starts without asking DNS: the check runs only for a pull.
+        cached_image(&s, "unresolvable.invalid/app:1", "sha256:dd", 10, 0);
+        assert!(s.ensure("unresolvable.invalid/app:1", None).await.is_ok());
+    }
+
+    /// A real pull through the guard: the manifest from docker.io, the blobs from wherever it
+    /// redirects. Skips without network; Linux only, as the image is.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_wildcard_pull_works_through_the_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = ImagePolicy {
+            registries: vec!["*".into()],
+            ..Default::default()
+        };
+        let s = ImageStore::new(tmp.path().to_path_buf(), policy, false);
+        match s.ensure("docker.io/library/hello-world:latest", None).await {
+            Ok(img) => assert!(img.rootfs.join("hello").exists(), "{img:?}"),
+            Err(ImageError::Pull(_, e)) if e.contains("dns") || e.contains("resolve") => {
+                eprintln!("SKIP: no network: {e}")
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[test]
+    fn registries_split_into_host_and_port() {
+        assert_eq!(split_host_port("ghcr.io"), ("ghcr.io", 443));
+        assert_eq!(
+            split_host_port("r.example.com:5000"),
+            ("r.example.com", 5000)
+        );
+        assert_eq!(split_host_port("[::1]:5000"), ("::1", 5000));
+        assert_eq!(split_host_port("[fd00::1]"), ("fd00::1", 443));
     }
 
     #[tokio::test]
