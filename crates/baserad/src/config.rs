@@ -628,6 +628,14 @@ pub struct AgentsSection {
     /// as many at once as the node has CPUs.
     #[serde(default = "default_warm_concurrency")]
     pub warm_concurrency: usize,
+    /// The most a root agent may write outside its workspace (an agent's
+    /// `spec.resources.rootDisk` overrides it): its upper layer lives on an image of this size.
+    #[serde(default = "default_root_disk")]
+    pub root_disk: String,
+}
+
+fn default_root_disk() -> String {
+    "10Gi".into()
 }
 
 fn default_root_image() -> String {
@@ -655,6 +663,7 @@ impl Default for AgentsSection {
             journal_interval: default_journal_interval(),
             root_image: default_root_image(),
             warm_concurrency: default_warm_concurrency(),
+            root_disk: default_root_disk(),
         }
     }
 }

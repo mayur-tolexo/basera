@@ -188,6 +188,10 @@ pub struct Resources {
     /// The workspace's size, e.g. `10Gi`: writes past it fail with "no space left on device".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk: Option<String>,
+    /// What a root agent may write outside its workspace (packages it installs), e.g. `10Gi`;
+    /// the daemon's `[agents] root_disk` when unset. Root agents only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_disk: Option<String>,
 }
 
 /// What a running agent has now, which can trail its spec until the next start.

@@ -513,6 +513,7 @@ async fn env_build(
             presets: Default::default(),
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
+            root_disk: 0,
         },
     );
     mgr.run_background();
@@ -1730,6 +1731,7 @@ async fn restart_marks_running_agents_suspended() {
             presets: Default::default(),
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
+            root_disk: 0,
         },
     );
     fresh.recover().await;
@@ -1839,6 +1841,7 @@ async fn restart_marks_frozen_agents_suspended() {
             presets: Default::default(),
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
+            root_disk: 0,
         },
     );
     fresh.recover().await;
@@ -5327,6 +5330,32 @@ async fn root_needs_a_runtime_that_runs_images() {
     let (code, out) = tool(&e, "a", "exec", json!({"program": "true"})).await;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
     assert!(out["message"].as_str().unwrap().contains("gvisor"), "{out}");
+}
+
+#[tokio::test]
+async fn a_root_disk_this_host_cannot_mount_refuses_the_agent() {
+    if crate::agents::disk_supported_here() {
+        return;
+    }
+    let e = env_with(
+        Fake {
+            can_image: true,
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+    )
+    .await;
+    cache_image(&e.state.path().join("images"), ROOT_IMAGE, "sha256:root");
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "root": true, "resources": {"rootDisk": "1Gi"}}),
+    )
+    .await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "true"})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert_eq!(out["code"], "disk_unsupported", "{out}");
 }
 
 #[tokio::test]
