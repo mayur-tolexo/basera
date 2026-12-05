@@ -71,6 +71,8 @@ pub struct AgentsConfig {
     pub preview_domain: Option<String>,
     /// Seals env values in snapshot records; without it records keep only their names.
     pub snapshot_secret: Option<sealed::SnapshotSecret>,
+    /// Encrypts snapshots and opens encrypted ones (RFC-0008); `None` writes them in the clear.
+    pub snapshot_keys: Option<basera_snapshot::Keyring>,
     /// The root filesystem of root agents that name no image.
     pub root_image: Option<String>,
     /// The operator's own `policy.net` presets.
@@ -2493,7 +2495,14 @@ impl AgentManager {
     /// Replaces a not-running agent's workspace and checkpoint with the snapshot at `url` (a
     /// presigned download, or a path on this chunk's router), leaving it Suspended so the next
     /// start resumes from them.
-    pub async fn restore(&self, tenant: &str, name: &str, url: &str) -> Result<(), ApiErr> {
+    /// A fork's snapshot is its source's: `forked_from_uid` names the agent it was encrypted for.
+    pub async fn restore(
+        &self,
+        tenant: &str,
+        name: &str,
+        url: &str,
+        forked_from_uid: Option<&str>,
+    ) -> Result<(), ApiErr> {
         let url = match &self.cfg.router {
             Some(base) => basera_snapshot::presigned::resolve(base, url),
             None if url.starts_with('/') => {
@@ -2518,6 +2527,10 @@ impl AgentManager {
         .await?
         .ok_or_else(|| ApiErr::not_found(format!("agent {name} not found")))?;
         let uid = obj.metadata.uid.clone().unwrap_or_default();
+        let bound_to = match forked_from_uid {
+            Some(src) => housekeeping::sealed_for(tenant, src),
+            None => self.snapshot_binding(tenant, &obj),
+        };
         if self
             .live
             .lock()
@@ -2534,7 +2547,9 @@ impl AgentManager {
         std::fs::create_dir_all(&imports).map_err(ApiErr::internal)?;
         let tar = imports.join(format!("{uid}.tar"));
         let unpacked = imports.join(&uid);
-        let result = self.import(tenant, &uid, &url, &tar, &unpacked).await;
+        let result = self
+            .import(tenant, &uid, &url, &tar, &unpacked, &bound_to)
+            .await;
         // Nothing of a failed import stays behind.
         let _ = std::fs::remove_file(&tar);
         let _ = std::fs::remove_dir_all(&unpacked);
@@ -2559,6 +2574,7 @@ impl AgentManager {
         url: &str,
         tar: &std::path::Path,
         unpacked: &std::path::Path,
+        bound_to: &str,
     ) -> Result<(), ApiErr> {
         let _ = std::fs::remove_dir_all(unpacked);
         basera_snapshot::presigned::get_file(&basera_snapshot::presigned::client(), url, tar)
@@ -2570,21 +2586,29 @@ impl AgentManager {
                     e.to_string(),
                 )
             })?;
-        self.install(tenant, uid, tar, unpacked).await
+        self.install(tenant, uid, tar, unpacked, bound_to).await
     }
 
-    /// Unpacks a snapshot tar and moves its workspace and checkpoint into place.
+    /// Unpacks a snapshot tar, opened as agent `bound_to`, and moves its workspace and
+    /// checkpoint into place.
     async fn install(
         &self,
         tenant: &str,
         uid: &str,
         tar: &std::path::Path,
         unpacked: &std::path::Path,
+        bound_to: &str,
     ) -> Result<(), ApiErr> {
         let _ = std::fs::remove_dir_all(unpacked);
         let (tar2, out) = (tar.to_path_buf(), unpacked.to_path_buf());
+        let (keys, bound_to) = (self.cfg.snapshot_keys.clone(), bound_to.to_owned());
         blocking(move || {
-            basera_snapshot::unpack(&tar2, &out).map_err(|e| {
+            basera_snapshot::unpack_sealed(
+                &tar2,
+                &out,
+                keys.as_ref().map(|k| (k, bound_to.as_str())),
+            )
+            .map_err(|e| {
                 ApiErr::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "bad_snapshot",

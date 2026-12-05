@@ -148,7 +148,7 @@ async fn suspend_uploads_through_the_router_and_records() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     router(store.clone(), &dir.path().join("snaps"), l).await;
-    let up = Uploader::new(client(&base), dir.path().join("exports"));
+    let up = Uploader::new(client(&base), dir.path().join("exports"), None);
     // A root agent's installs go with it.
     let layer = dir.path().join("upper");
     std::fs::create_dir_all(layer.join("usr/local/bin")).unwrap();
@@ -177,6 +177,49 @@ async fn suspend_uploads_through_the_router_and_records() {
 }
 
 #[tokio::test]
+async fn a_keyed_chunk_uploads_its_snapshot_encrypted_for_the_cluster_agent() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = placed(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("notes.txt"), "secret").unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router(store.clone(), &dir.path().join("snaps"), l).await;
+    let keys = basera_snapshot::Keyring {
+        current: Some(basera_snapshot::Key::from_file_contents(&[9; 32]).unwrap()),
+        ..Default::default()
+    };
+    let up = Uploader::new(
+        client(&base),
+        dir.path().join("exports"),
+        Some(keys.clone()),
+    );
+    up.suspended(suspended(&ws, &row, &row.uid));
+    let r = wait_for_ref(&store).await.expect("recorded");
+    let tar = dir.path().join("got.tar");
+    LocalStore::new(dir.path().join("snaps"))
+        .get(&SnapshotRef(r), &tar)
+        .await
+        .unwrap();
+    let raw = std::fs::read(&tar).unwrap();
+    assert_eq!(&raw[..4], b"BSN1");
+    assert!(!raw.windows(6).any(|w| w == b"secret"), "no plaintext");
+    let out = dir.path().join("out");
+    assert!(
+        basera_snapshot::unpack_sealed(&tar, &out, Some((&keys, "acme/local-uid"))).is_err(),
+        "bound to the cluster uid, not the chunk's own"
+    );
+    basera_snapshot::unpack_sealed(&tar, &out, Some((&keys, "acme/cluster-uid-1"))).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(out.join("workspace/notes.txt")).unwrap(),
+        "secret"
+    );
+}
+
+#[tokio::test]
 async fn suspend_succeeds_while_the_router_is_down() {
     let _lock = DB.lock().await;
     let Some(store) = store().await else { return };
@@ -191,6 +234,7 @@ async fn suspend_succeeds_while_the_router_is_down() {
     let up = Uploader::new(
         client(&format!("http://{addr}")),
         dir.path().join("exports"),
+        None,
     )
     .with_backoff(Duration::from_millis(50));
     let t = Instant::now();
@@ -216,7 +260,7 @@ async fn a_snapshot_of_another_uid_is_never_recorded() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     router(store.clone(), &dir.path().join("snaps"), l).await;
-    let up = Uploader::new(client(&base), dir.path().join("exports"));
+    let up = Uploader::new(client(&base), dir.path().join("exports"), None);
     up.suspended(suspended(&ws, &row, "an-older-agent-of-the-same-name"));
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
@@ -247,7 +291,7 @@ async fn without_a_snapshot_store_nothing_waits() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     router_with(store.clone(), None, l).await;
-    let up = Uploader::new(client(&base), dir.path().join("exports"));
+    let up = Uploader::new(client(&base), dir.path().join("exports"), None);
     up.suspended(suspended(&ws, &row, &row.uid));
     // The upload gives up at once, and the agent never waits for a snapshot.
     baserad::snapshots::drain(Duration::from_secs(5)).await;
@@ -268,7 +312,7 @@ async fn drain_waits_for_uploads() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
     router(store.clone(), &dir.path().join("snaps"), l).await;
-    let up = Uploader::new(client(&base), dir.path().join("exports"));
+    let up = Uploader::new(client(&base), dir.path().join("exports"), None);
     up.suspended(suspended(&ws, &row, &row.uid));
     baserad::snapshots::drain(Duration::from_secs(10)).await;
     // Done when drain returns, without polling.

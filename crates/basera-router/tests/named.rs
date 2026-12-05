@@ -119,6 +119,11 @@ async fn snapshot_rollback_and_fork_move_through_presigned_urls() {
         restores,
         vec![("acme".into(), "b".into(), named[0].snapshot_ref.clone())]
     );
+    assert_eq!(
+        *h.chunk(&at).fake.restore_sources.lock().unwrap(),
+        vec![None],
+        "a plain snapshot's fork sends what a chunk older than encryption accepts"
+    );
     let url = h.chunk(&at).fake.restore_urls.lock().unwrap()[0].clone();
     let got = h.http.get(format!("{}{url}", h.base)).send().await.unwrap();
     assert_eq!(
@@ -147,6 +152,32 @@ async fn snapshot_rollback_and_fork_move_through_presigned_urls() {
     assert!(
         h.store.agent("acme", "c").await.unwrap().is_none(),
         "nothing placed"
+    );
+}
+
+#[tokio::test]
+async fn a_fork_of_a_sealed_snapshot_opens_it_as_its_source() {
+    let Some(h) = common::harness(&[("c1", 2), ("c2", 2)]).await else {
+        return;
+    };
+    for c in &h.chunks {
+        c.fake.seal.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    assert_eq!(h.put("acme", "a", running("2Gi")).await.status(), 201);
+    let resp = post(&h, "a/snapshots", json!({"name": "s1"})).await;
+    assert_eq!(resp.status(), 201);
+    let a = h.store.agent("acme", "a").await.unwrap().unwrap();
+    let named = h.store.named_snapshots("acme", &a.uid).await.unwrap();
+    assert!(named[0].sealed, "recorded as the chunk reported it");
+    let fork = json!({"spec": {"state": "Running", "resources": {"memory": "2Gi"},
+                               "from": {"agent": "a", "snapshot": "s1"}}});
+    let resp = h.put("acme", "b", fork).await;
+    assert_eq!(resp.status(), 201, "{:?}", resp.text().await);
+    let at = h.where_is("acme", "b").await;
+    assert_eq!(
+        *h.chunk(&at).fake.restore_sources.lock().unwrap(),
+        vec![Some(json!(a.uid))],
+        "the new chunk opens the snapshot as the agent it was encrypted for"
     );
 }
 

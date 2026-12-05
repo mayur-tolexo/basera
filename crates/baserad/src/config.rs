@@ -503,9 +503,16 @@ pub struct SnapshotsSection {
     /// A file with `access_key = ...` and `secret_key = ...` lines.
     #[serde(default)]
     pub s3_credentials_file: Option<PathBuf>,
-    /// A 32-byte key (raw or base64) that encrypts agents' env values in snapshot records.
+    /// A 32-byte key (raw or base64) that encrypts snapshots and the env values in their
+    /// records.
     #[serde(default)]
     pub secret_key_file: Option<PathBuf>,
+    /// Keys that only decrypt: snapshots written before `secret_key_file` was rotated.
+    #[serde(default)]
+    pub previous_key_files: Vec<PathBuf>,
+    /// Refuse to restore a snapshot that isn't encrypted.
+    #[serde(default)]
+    pub require_encryption: bool,
 }
 
 fn default_s3_region() -> String {
@@ -726,6 +733,7 @@ impl Config {
         out.extend(self.cluster.secret_file.clone());
         out.extend(self.snapshots.s3_credentials_file.clone());
         out.extend(self.snapshots.secret_key_file.clone());
+        out.extend(self.snapshots.previous_key_files.iter().cloned());
         out.extend(self.images.credentials_file.clone());
         for s in &self.audit.sinks {
             match s {
@@ -828,6 +836,7 @@ mod tests {
                 [snapshots]
                 s3_credentials_file = "/srv/s3"
                 secret_key_file = "/srv/snapshot.key"
+                previous_key_files = ["/srv/snapshot.old"]
                 [images]
                 credentials_file = "/srv/registries.json"
                 [[audit.sinks]]
@@ -849,6 +858,7 @@ mod tests {
                 "/srv/pool",
                 "/srv/s3",
                 "/srv/snapshot.key",
+                "/srv/snapshot.old",
                 "/srv/registries.json",
                 "/srv/audit",
                 "/var/log/basera/audit.jsonl",
@@ -889,6 +899,24 @@ mod tests {
                 ["docker.io/library/node:22", "ghcr.io/acme/tools:1"]
             );
             assert!(Config::default().images.prefetch.is_empty());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn snapshot_keys_from_the_charts_env() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env(
+                "BASERA_SNAPSHOTS__PREVIOUS_KEY_FILES",
+                r#"["/etc/basera/snapshot-key/previous-1"]"#,
+            );
+            jail.set_env("BASERA_SNAPSHOTS__REQUIRE_ENCRYPTION", "true");
+            let c = Config::load(None).map_err(|e| e.to_string())?;
+            assert_eq!(
+                c.snapshots.previous_key_files,
+                [PathBuf::from("/etc/basera/snapshot-key/previous-1")]
+            );
+            assert!(c.snapshots.require_encryption);
             Ok(())
         });
     }

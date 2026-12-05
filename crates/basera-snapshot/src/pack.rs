@@ -1,8 +1,9 @@
 use crate::SnapshotError;
+use crate::seal::{Keyring, SealWriter};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// The part holding an overlay upper layer: owners are kept, and the layer's deletions and
@@ -15,14 +16,32 @@ const OPAQUE: &str = ".wh..wh..opq";
 /// tenant-controlled and may change while this runs, so every level is opened relative to its
 /// parent without following symlinks; links are stored as links. Returns the tar's size.
 pub fn pack(parts: &[(&str, &Path)], out: &Path) -> Result<u64, SnapshotError> {
+    pack_sealed(parts, out, None)
+}
+
+/// [`pack`], encrypted for agent `bound_to` (`<tenant>/<uid>`) when the keyring has a current
+/// key: the tar is sealed as it is written, so no plaintext copy reaches the disk.
+pub fn pack_sealed(
+    parts: &[(&str, &Path)],
+    out: &Path,
+    seal: Option<(&Keyring, &str)>,
+) -> Result<u64, SnapshotError> {
     let f = File::create(out)?;
-    let mut b = tar::Builder::new(f);
+    let f = match seal.and_then(|(k, b)| Some((k.current.as_ref()?, b))) {
+        Some((key, bound_to)) => build(SealWriter::new(f, key, bound_to)?, parts)?.finish()?,
+        None => build(f, parts)?,
+    };
+    f.sync_all()?;
+    Ok(std::fs::metadata(out)?.len())
+}
+
+fn build<W: Write>(w: W, parts: &[(&str, &Path)]) -> Result<W, SnapshotError> {
+    let mut b = tar::Builder::new(w);
     for (name, dir) in parts {
         let Some(d) = open_part(dir)? else { continue };
         append_dir(&mut b, &d, Path::new(name), *name == LAYER)?;
     }
-    b.into_inner()?.sync_all()?;
-    Ok(std::fs::metadata(out)?.len())
+    Ok(b.into_inner()?)
 }
 
 /// Opens `dir` through its parent, refusing a symlink; `None` when it doesn't exist.
@@ -89,7 +108,7 @@ fn owned(h: tar::Header, _: &cap_std::fs::Metadata, _: bool) -> tar::Header {
     h
 }
 
-fn empty_marker(b: &mut tar::Builder<File>, path: &Path) -> Result<(), SnapshotError> {
+fn empty_marker<W: Write>(b: &mut tar::Builder<W>, path: &Path) -> Result<(), SnapshotError> {
     b.append_data(
         &mut header(tar::EntryType::Regular, 0o644, 0),
         path,
@@ -98,8 +117,8 @@ fn empty_marker(b: &mut tar::Builder<File>, path: &Path) -> Result<(), SnapshotE
     Ok(())
 }
 
-fn append_dir(
-    b: &mut tar::Builder<File>,
+fn append_dir<W: Write>(
+    b: &mut tar::Builder<W>,
     d: &Dir,
     at: &Path,
     layer: bool,
@@ -250,7 +269,45 @@ fn no_links_on_the_way(target: &Path, rel: &Path) -> Result<(), SnapshotError> {
 /// Unpacks a tar written by `pack` into `target`. Only directories, regular files and symlinks
 /// are accepted; nothing is written outside `target` or through a symlink.
 pub fn unpack(tar_path: &Path, target: &Path) -> Result<(), SnapshotError> {
-    let mut a = tar::Archive::new(File::open(tar_path)?);
+    unpack_sealed(tar_path, target, None)
+}
+
+/// [`unpack`] of a snapshot that may be encrypted, opened as agent `bound_to`. An encrypted one
+/// is decrypted and checked whole into `<tar>.plain` first, so a damaged snapshot fails before
+/// `target` is touched; that costs one more plaintext copy on disk while it unpacks.
+pub fn unpack_sealed(
+    tar_path: &Path,
+    target: &Path,
+    open: Option<(&Keyring, &str)>,
+) -> Result<(), SnapshotError> {
+    let (keys, bound_to) = open.unzip();
+    let opened = crate::seal::open(File::open(tar_path)?, keys, bound_to.unwrap_or_default())?;
+    if !opened.is_sealed() {
+        return unpack_from(opened, target);
+    }
+    // The decrypted copy has no name: removed as soon as it is made, so a crash can't leave it
+    // behind and no one else can open it.
+    let mut path = tar_path.as_os_str().to_owned();
+    path.push(".plain");
+    let path = PathBuf::from(path);
+    let _ = std::fs::remove_file(&path);
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&path)?;
+    let _ = std::fs::remove_file(&path);
+    let mut opened = opened;
+    std::io::copy(&mut opened, &mut f)?;
+    std::io::Seek::rewind(&mut f)?;
+    let unpacked = unpack_from(f, target);
+    // Where an open file can't be removed (Windows), it goes once closed.
+    let _ = std::fs::remove_file(&path);
+    unpacked
+}
+
+fn unpack_from(r: impl Read, target: &Path) -> Result<(), SnapshotError> {
+    let mut a = tar::Archive::new(r);
     for entry in a.entries()? {
         let mut e = entry?;
         let raw = e.path()?.into_owned();
@@ -450,8 +507,21 @@ fn make_symlink(_: &Path, _: &Path) -> std::io::Result<()> {
 /// The contents of `path` inside the tar, or `None` when it has no such file; refuses a file over
 /// `max` bytes, so a crafted snapshot can't make the reader buffer it all.
 pub fn read_file(tar_path: &Path, path: &str, max: u64) -> Result<Option<Vec<u8>>, SnapshotError> {
+    read_file_sealed(tar_path, path, max, None)
+}
+
+/// [`read_file`] of a snapshot that may be encrypted, opened as agent `bound_to`; it decrypts
+/// only as far as the file, so the record at the front costs one segment.
+pub fn read_file_sealed(
+    tar_path: &Path,
+    path: &str,
+    max: u64,
+    open: Option<(&Keyring, &str)>,
+) -> Result<Option<Vec<u8>>, SnapshotError> {
     let want = Path::new(path);
-    let mut a = tar::Archive::new(File::open(tar_path)?);
+    let (keys, bound_to) = open.unzip();
+    let opened = crate::seal::open(File::open(tar_path)?, keys, bound_to.unwrap_or_default())?;
+    let mut a = tar::Archive::new(opened);
     for entry in a.entries()? {
         let mut e = entry?;
         if !e.header().entry_type().is_file() || e.path()?.as_ref() != want {

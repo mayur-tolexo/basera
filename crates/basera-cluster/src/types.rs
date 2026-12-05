@@ -402,6 +402,8 @@ pub struct NamedSnapshotRow {
     pub snapshot_ref: String,
     pub size: i64,
     pub memory: bool,
+    /// Encrypted for `agent_uid`: a fork opens it as that agent.
+    pub sealed: bool,
     pub created_at: DateTime<Utc>,
 }
 

@@ -48,12 +48,20 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         ),
     };
     let snapshots = snapshot_store(&config.snapshots, &config.cluster)?;
-    let snapshot_secret = snapshot_secret(&config.snapshots)?;
+    let snapshot_secret = snapshot_secret(&config.snapshots, &config.cluster)?;
+    let snapshot_keys = snapshot_keys(&config.snapshots)?;
+    if config.cluster.router.is_some() && snapshot_keys.is_none() {
+        tracing::warn!("snapshots are stored unencrypted: set [snapshots] secret_key_file");
+    }
     let janitor = janitor(&config.janitor)?;
     let router = router_client(&config.cluster)?;
-    let uploader = router
-        .clone()
-        .map(|r| crate::snapshots::Uploader::new(r, config.daemon.state_dir.join("exports")));
+    let uploader = router.clone().map(|r| {
+        crate::snapshots::Uploader::new(
+            r,
+            config.daemon.state_dir.join("exports"),
+            snapshot_keys.clone(),
+        )
+    });
     if router.is_some() {
         // A half-done restore from before a restart is never resumed.
         let _ = std::fs::remove_dir_all(config.daemon.state_dir.join("imports"));
@@ -85,6 +93,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             snapshots,
             preview_domain: config.preview.domain.clone(),
             snapshot_secret,
+            snapshot_keys,
             root_image: Some(config.agents.root_image.clone()).filter(|r| !r.is_empty()),
             presets: config.policy.presets()?,
             warm_concurrency: config.agents.warm_concurrency,
@@ -296,18 +305,50 @@ fn snapshot_store(
 /// The key sealing env values in snapshot records, from `[snapshots] secret_key_file`.
 fn snapshot_secret(
     s: &crate::config::SnapshotsSection,
+    cluster: &crate::config::ClusterSection,
 ) -> anyhow::Result<Option<basera_server::agents::sealed::SnapshotSecret>> {
     let Some(file) = &s.secret_key_file else {
         return Ok(None);
     };
-    if s.kind.is_empty() {
-        anyhow::bail!("snapshots.secret_key_file needs snapshots.kind");
+    // A chunk keeps its snapshots through its router, with no store of its own.
+    if s.kind.is_empty() && cluster.router.is_none() {
+        anyhow::bail!("snapshots.secret_key_file needs snapshots.kind or cluster.router");
     }
     let raw = std::fs::read(file)
         .map_err(|e| anyhow::anyhow!("snapshots.secret_key_file {}: {e}", file.display()))?;
     basera_server::agents::sealed::SnapshotSecret::from_file_contents(&raw)
         .map(Some)
         .map_err(|e| anyhow::anyhow!("snapshots.secret_key_file {}: {e}", file.display()))
+}
+
+/// The keys snapshots are encrypted and opened with, from `[snapshots]`; `None` without
+/// `secret_key_file`.
+fn snapshot_keys(
+    s: &crate::config::SnapshotsSection,
+) -> anyhow::Result<Option<basera_snapshot::Keyring>> {
+    let read = |what: &str, file: &std::path::Path| {
+        let raw = std::fs::read(file)
+            .map_err(|e| anyhow::anyhow!("snapshots.{what} {}: {e}", file.display()))?;
+        basera_snapshot::Key::from_file_contents(&raw)
+            .map_err(|e| anyhow::anyhow!("snapshots.{what} {}: {e}", file.display()))
+    };
+    let Some(file) = &s.secret_key_file else {
+        if !s.previous_key_files.is_empty() || s.require_encryption {
+            anyhow::bail!(
+                "snapshots.previous_key_files and require_encryption need snapshots.secret_key_file"
+            );
+        }
+        return Ok(None);
+    };
+    Ok(Some(basera_snapshot::Keyring {
+        current: Some(read("secret_key_file", file)?),
+        previous: s
+            .previous_key_files
+            .iter()
+            .map(|f| read("previous_key_files", f))
+            .collect::<anyhow::Result<_>>()?,
+        require_encryption: s.require_encryption,
+    }))
 }
 
 /// The janitor's interval and limits, from `[janitor]`; `None` when it is off.
@@ -832,7 +873,8 @@ mod tests {
 
     #[test]
     fn snapshot_secret_settings_are_checked() {
-        use crate::config::SnapshotsSection;
+        use crate::config::{ClusterSection, SnapshotsSection};
+        let snapshot_secret = |s: &SnapshotsSection| snapshot_secret(s, &ClusterSection::default());
         assert!(
             snapshot_secret(&SnapshotsSection::default())
                 .unwrap()
@@ -853,6 +895,14 @@ mod tests {
             ..keyed.clone()
         };
         assert!(snapshot_secret(&no_store).is_err());
+        let chunk = ClusterSection {
+            router: Some("http://router:7878".into()),
+            ..Default::default()
+        };
+        assert!(
+            super::snapshot_secret(&no_store, &chunk).unwrap().is_some(),
+            "a chunk's snapshots go through its router"
+        );
         std::fs::write(&key, "short").unwrap();
         assert!(snapshot_secret(&keyed).is_err());
         let missing = SnapshotsSection {
@@ -860,6 +910,43 @@ mod tests {
             ..keyed
         };
         assert!(snapshot_secret(&missing).is_err());
+    }
+
+    #[test]
+    fn snapshot_keys_hold_the_current_and_previous_keys() {
+        use crate::config::SnapshotsSection;
+        let d = tempfile::tempdir().unwrap();
+        let (now, old) = (d.path().join("now"), d.path().join("old"));
+        std::fs::write(&now, [1u8; 32]).unwrap();
+        std::fs::write(&old, "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\n").unwrap();
+        assert!(
+            snapshot_keys(&SnapshotsSection::default())
+                .unwrap()
+                .is_none()
+        );
+        let s = SnapshotsSection {
+            secret_key_file: Some(now.clone()),
+            previous_key_files: vec![old.clone()],
+            require_encryption: true,
+            ..Default::default()
+        };
+        let k = snapshot_keys(&s).unwrap().unwrap();
+        let id = |raw: &[u8]| basera_snapshot::Key::from_file_contents(raw).unwrap().id();
+        assert_eq!(k.current.unwrap().id(), id(&[1; 32]));
+        assert_eq!(k.previous.len(), 1);
+        assert_eq!(k.previous[0].id(), id(&[2; 32]));
+        assert!(k.require_encryption);
+        let bad = SnapshotsSection {
+            previous_key_files: vec![d.path().join("nope")],
+            ..s.clone()
+        };
+        let err = snapshot_keys(&bad).unwrap_err().to_string();
+        assert!(err.contains("previous_key_files"), "{err}");
+        let keyless = SnapshotsSection {
+            secret_key_file: None,
+            ..s
+        };
+        assert!(snapshot_keys(&keyless).is_err(), "nothing to require with");
     }
 
     #[test]

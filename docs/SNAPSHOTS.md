@@ -199,6 +199,9 @@ The `memory` field (`KEPT` in `basera snapshots ls`) says which you got.
     snapshots: {keep: 5}
   ```
 
+- With `[snapshots] secret_key_file` (on a chunk, Helm `cluster.snapshots.keySecretName`) they are
+  encrypted, and a fork opens its source's snapshot as the source
+  ([GUIDE.md](GUIDE.md#encrypted-snapshots)).
 - Deleting an agent removes its snapshots from `basera snapshots ls` at once. On a single daemon
   their files are removed by the janitor when `[janitor] prune_snapshots = true`; in a cluster
   they are deleted with the agent.
@@ -228,7 +231,7 @@ upload (or download) exactly one snapshot, so chunks never hold store credential
 | 409 | `fenced` | (Cluster) the agent moved or was replaced while it was being saved; retry |
 | 409 | `agent_suspended` | (Cluster) the agent is suspended by its owner and has no chunk |
 | 422 | `invalid_name` | The snapshot name isn't 1 to 63 lowercase letters, digits and `-` |
-| 422 | `bad_snapshot` | The stored snapshot can't be unpacked; nothing was changed |
+| 422 | `bad_snapshot` | The stored snapshot can't be unpacked, or is encrypted with a key this daemon lacks, for another agent, or damaged; nothing was changed |
 | 501 | `snapshots_unavailable` | No snapshot store is configured |
 | 507 | `insufficient_storage` | The disk or the store is out of room |
 | 502 | `snapshot_store_unavailable` | The store failed or refused |

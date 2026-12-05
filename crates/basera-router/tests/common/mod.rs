@@ -231,6 +231,8 @@ pub struct Fake {
     pub restores: Mutex<Vec<(String, String, String)>>,
     /// The download URL of each restore.
     pub restore_urls: Mutex<Vec<String>>,
+    /// The `forked_from_uid` of each restore, `None` where the body had no such field.
+    pub restore_sources: Mutex<Vec<Option<serde_json::Value>>>,
     /// The uid label of the last PUT per agent.
     pub uids: Mutex<HashMap<(String, String), String>>,
     /// Refuse every restore, like a chunk whose download fails.
@@ -248,6 +250,8 @@ pub struct Fake {
     pub rollbacks: Mutex<Vec<Rollback>>,
     /// Answer snapshot requests with 507, like a chunk out of disk.
     pub refuse_snapshot: AtomicBool,
+    /// Report named snapshots as encrypted, like a chunk with a snapshot key.
+    pub seal: AtomicBool,
     /// (name, spec.state) of every agent PUT, in order.
     pub puts: Mutex<Vec<(String, String)>>,
 }
@@ -674,6 +678,10 @@ async fn restore(
     let url = v["url"].as_str().unwrap_or_default().to_owned();
     f.restores.lock().unwrap().push((tenant, name, snap));
     f.restore_urls.lock().unwrap().push(url);
+    f.restore_sources
+        .lock()
+        .unwrap()
+        .push(v.get("forked_from_uid").cloned());
     StatusCode::OK.into_response()
 }
 
@@ -727,7 +735,9 @@ async fn take_snapshot(
         return StatusCode::BAD_GATEWAY.into_response();
     }
     f.snapshots.lock().unwrap().push((tenant, name, snap));
-    axum::Json(serde_json::json!({"size": bytes.len(), "memory": false})).into_response()
+    let sealed = f.seal.load(Ordering::SeqCst);
+    axum::Json(serde_json::json!({"size": bytes.len(), "memory": false, "sealed": sealed}))
+        .into_response()
 }
 
 async fn roll_back(
@@ -1012,11 +1022,13 @@ impl ClusterStore for ToggleStore {
         s: &str,
         size: i64,
         memory: bool,
+        sealed: bool,
         claim: &str,
     ) -> Result<Option<NamedSnapshotRow>, StoreError> {
         fwd!(
             self,
-            self.inner.finish_named(t, n, u, s, size, memory, claim)
+            self.inner
+                .finish_named(t, n, u, s, size, memory, sealed, claim)
         )
     }
     async fn release_named(

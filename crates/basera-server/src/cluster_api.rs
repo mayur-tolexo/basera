@@ -18,6 +18,9 @@ pub struct RestoreRequest {
     /// `AGENT/SNAPSHOT` when this restore starts a fork, for its journal.
     #[serde(default)]
     forked_from: Option<String>,
+    /// The fork source's uid in the cluster: its snapshot is encrypted for that agent.
+    #[serde(default)]
+    forked_from_uid: Option<String>,
 }
 
 /// `POST /cluster/v1/agents/{name}/restore`: give a not-running agent a snapshot's workspace
@@ -48,7 +51,8 @@ pub async fn restore(
         )
     })?;
     tracing::info!(agent = %name, snapshot = %req.snapshot, "restoring");
-    mgr.restore(&tenant, &name, &req.url).await?;
+    mgr.restore(&tenant, &name, &req.url, req.forked_from_uid.as_deref())
+        .await?;
     if let Some(from) = &req.forked_from {
         mgr.note_fork(&tenant, &name, from, &p.name).await;
     }
@@ -100,8 +104,7 @@ pub async fn snapshot(
 ) -> Result<Json<Value>, ApiErr> {
     let (tenant, mgr) = routed(&s, &p)?;
     crate::agents::check_snapshot_name(&req.snapshot)?;
-    let (size, memory) = mgr.snapshot_to(&tenant, &name, &req.url).await?;
-    Ok(Json(json!({"size": size, "memory": memory})))
+    Ok(Json(mgr.snapshot_to(&tenant, &name, &req.url).await?))
 }
 
 /// `POST /cluster/v1/agents/{name}/rollback`: roll the agent back to the snapshot at `url`.

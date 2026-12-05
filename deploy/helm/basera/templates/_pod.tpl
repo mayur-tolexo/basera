@@ -29,6 +29,17 @@ containers:
       - {name: BASERA_CLUSTER__ROUTER, value: {{ include "basera.routerUrl" . | quote }}}
       - {name: BASERA_CLUSTER__POOL, value: {{ include "basera.poolName" . | quote }}}
       - {name: BASERA_CLUSTER__SECRET_FILE, value: /etc/basera/pool/secret}
+      {{- with .Values.cluster.snapshots }}
+      {{- if .keySecretName }}
+      - {name: BASERA_SNAPSHOTS__SECRET_KEY_FILE, value: /etc/basera/snapshot-key/key}
+      {{- with .previousKeys }}
+      {{- $files := list }}
+      {{- range . }}{{ $files = append $files (printf "/etc/basera/snapshot-key/%s" .) }}{{ end }}
+      - {name: BASERA_SNAPSHOTS__PREVIOUS_KEY_FILES, value: {{ toJson $files | quote }}}
+      {{- end }}
+      - {name: BASERA_SNAPSHOTS__REQUIRE_ENCRYPTION, value: {{ .requireEncryption | quote }}}
+      {{- end }}
+      {{- end }}
       {{- if and (eq .Values.mode "pool") .Values.pool.tenant }}
       - {name: BASERA_CLUSTER__TENANT, value: {{ .Values.pool.tenant | quote }}}
       {{- end }}
@@ -133,6 +144,9 @@ containers:
       {{- if $chunk }}
       - {name: capacity, mountPath: /run/basera/capacity, readOnly: true}
       - {name: pool, mountPath: /etc/basera/pool, readOnly: true}
+      {{- if .Values.cluster.snapshots.keySecretName }}
+      - {name: snapshot-key, mountPath: /etc/basera/snapshot-key, readOnly: true}
+      {{- end }}
       {{- end }}
       {{- if and .Values.api.enabled (not $chunk) }}
       - {name: admin-token, mountPath: /etc/basera/admin, readOnly: true}
@@ -177,6 +191,10 @@ volumes:
           resourceFieldRef: {containerName: basera, resource: limits.memory, divisor: "1"}
   - name: pool
     secret: {secretName: {{ include "basera.poolSecret" . }}, defaultMode: 0440}
+  {{- with .Values.cluster.snapshots.keySecretName }}
+  - name: snapshot-key
+    secret: {secretName: {{ . }}, defaultMode: 0440}
+  {{- end }}
   {{- else if not .Values.persistence.enabled }}
   - name: data
     emptyDir: {}
