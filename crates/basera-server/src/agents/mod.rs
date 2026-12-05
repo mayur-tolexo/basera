@@ -1743,9 +1743,37 @@ impl AgentManager {
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
         b.create(&workspace).map_err(ApiErr::internal)?;
         let applied = effective_resources(class.resources.as_ref(), spec.resources.as_ref());
-        if let Some(bytes) = disk_bytes(&applied)? {
-            ensure_disk(workspace.clone(), self.disk_image(tenant, uid), bytes).await?;
+        // The workspace's disk and a root agent's root disk are independent: set up at once.
+        let ws_disk = disk_bytes(&applied)?
+            .map(|bytes| (workspace.clone(), self.disk_image(tenant, uid), bytes));
+        let overlay = self.overlay_dir(tenant, uid);
+        let mut root_disk = None;
+        if image.is_some() {
+            std::fs::create_dir_all(&overlay).map_err(ApiErr::internal)?;
+            // A root agent's writes outside its workspace are files on this node: on an image
+            // of their own, so they can't fill the node's disk.
+            let want = root_disk_bytes(&applied, self.cfg.root_disk)?;
+            if root && want > 0 {
+                let img = self.root_image(tenant, uid);
+                let image_len = std::fs::metadata(&img).ok().map(|m| m.len());
+                let carried = match image_len {
+                    Some(_) => 0,
+                    None => housekeeping::size_of(&overlay),
+                };
+                root_disk = Some((
+                    overlay.clone(),
+                    img,
+                    root_disk_size(want, image_len, carried),
+                ));
+            }
         }
+        let setup = |d: Option<(PathBuf, PathBuf, u64)>| async move {
+            match d {
+                Some((dir, img, bytes)) => ensure_disk(dir, img, bytes).await,
+                None => Ok(()),
+            }
+        };
+        tokio::try_join!(setup(ws_disk), setup(root_disk))?;
 
         let agent_ref = AgentRef {
             tenant: TenantId::new(tenant).map_err(ApiErr::internal)?,
@@ -1758,30 +1786,10 @@ impl AgentManager {
             min_landlock_abi: min_abi,
             egress_socket: gateway.as_ref().map(|g| g.socket.clone()),
             ports_socket: Some(self.cfg.state_dir.join("ports").join(format!("{uid}.sock"))),
-            image: match &image {
-                Some(i) => {
-                    let overlay = self.overlay_dir(tenant, uid);
-                    std::fs::create_dir_all(&overlay).map_err(ApiErr::internal)?;
-                    // A root agent's writes outside its workspace are files on this node: on an
-                    // image of their own, so they can't fill the node's disk.
-                    let want = root_disk_bytes(&applied, self.cfg.root_disk)?;
-                    if root && want > 0 {
-                        let img = self.root_image(tenant, uid);
-                        let image_len = std::fs::metadata(&img).ok().map(|m| m.len());
-                        let carried = match image_len {
-                            Some(_) => 0,
-                            None => housekeeping::size_of(&overlay),
-                        };
-                        let bytes = root_disk_size(want, image_len, carried);
-                        ensure_disk(overlay.clone(), img, bytes).await?;
-                    }
-                    Some(basera_platform::SandboxImage {
-                        rootfs: i.rootfs.clone(),
-                        overlay,
-                    })
-                }
-                None => None,
-            },
+            image: image.as_ref().map(|i| basera_platform::SandboxImage {
+                rootfs: i.rootfs.clone(),
+                overlay,
+            }),
             root,
         };
         Ok(warm::Planned {
