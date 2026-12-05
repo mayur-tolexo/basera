@@ -2,7 +2,7 @@
 # Upgrades a running install from the previous release to this checkout and checks that agents
 # keep what they had: a running agent its files, and a suspended gVisor agent its files and
 # memory (its checkpoint restores under the new release, or with the runsc the new image keeps
-# beside it). Checkpoints from before MEMORY_FROM (0.3.19) named a Secret's timestamped file in
+# beside it). Checkpoints from before MEMORY_FROM (0.4.0) named a Secret's timestamped file in
 # their mounts, so they come back from their files once; the test checks that instead. Then a
 # pod restart on this checkout must keep memory.
 #
@@ -20,7 +20,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 REPO=${REPO:-ghcr.io/mayur-tolexo}
 IMAGE=basera:upgrade-gvisor
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
-MEMORY_FROM=${MEMORY_FROM:-0.3.19}
+MEMORY_FROM=${MEMORY_FROM:-0.4.0}
 older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }
 
 step() { printf '== %s\n' "$*"; }
