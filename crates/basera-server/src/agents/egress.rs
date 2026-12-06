@@ -283,19 +283,41 @@ async fn reply(conn: &mut UnixStream, status: &str, msg: &str) -> std::io::Resul
     conn.write_all(resp.as_bytes()).await
 }
 
+/// Why a host can't be reached: its name didn't resolve (the upstream's fault), or it points
+/// inward (refused).
+#[cfg(unix)]
+enum Unresolved {
+    Lookup(String),
+    Internal(String),
+}
+
+/// `host` as an absolute name when it has dots and isn't an address, so the resolver skips
+/// the pod's search domains: names inside the cluster are refused anyway.
+#[cfg(unix)]
+fn absolute(host: &str) -> std::borrow::Cow<'_, str> {
+    if host.contains('.') && !host.ends_with('.') && host.parse::<std::net::IpAddr>().is_err() {
+        format!("{host}.").into()
+    } else {
+        host.into()
+    }
+}
+
 #[cfg(unix)]
 /// Resolves and checks every address; returns them all, IPv4 first, to try in order.
-async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, Unresolved> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((absolute(host).as_ref(), port))
         .await
-        .map_err(|e| format!("cannot resolve {host}: {e}"))?
+        .map_err(|e| Unresolved::Lookup(format!("cannot resolve {host}: {e}")))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("{host} has no addresses"));
+        return Err(Unresolved::Lookup(format!("{host} has no addresses")));
     }
     // Refuse if any address is internal: a name that also points inward is not trustworthy.
     if let Some(bad) = addrs.iter().find(|a| internal(a.ip())) {
-        return Err(format!("{host} resolves to internal address {}", bad.ip()));
+        return Err(Unresolved::Internal(format!(
+            "{host} resolves to internal address {}",
+            bad.ip()
+        )));
     }
     // Many hosts (and Docker networks) have no IPv6 route, where a v6 connect can hang until
     // the timeout; trying v4 first keeps the common case fast.
@@ -385,9 +407,13 @@ async fn handle(
     }
     let addrs = match resolve(&host, port).await {
         Ok(a) => a,
-        Err(why) => {
+        Err(e) => {
+            let (status, why) = match e {
+                Unresolved::Lookup(why) => ("502 Bad Gateway", why),
+                Unresolved::Internal(why) => ("403 Forbidden", why),
+            };
             let _ = decisions.send(decide(false, why.clone())).await;
-            return reply(&mut conn, "403 Forbidden", &format!("basera egress: {why}")).await;
+            return reply(&mut conn, status, &format!("basera egress: {why}")).await;
         }
     };
     let mut upstream = match connect_any(&addrs).await {
@@ -576,6 +602,33 @@ mod tests {
         )
         .await;
         assert!(line.starts_with("HTTP/1.1 403"), "{line}");
+    }
+
+    /// Under Kubernetes' ndots:5 a name like registry.npmjs.org is first tried under every
+    /// search domain; looked up as absolute it is one query (25-44 ms down to 3 ms measured).
+    #[cfg(unix)]
+    #[test]
+    fn dotted_names_are_looked_up_as_absolute() {
+        assert_eq!(absolute("registry.npmjs.org"), "registry.npmjs.org.");
+        for same in ["pypi.org.", "localhost", "1.2.3.4", "::1", "fd00::1"] {
+            assert_eq!(absolute(same), same);
+        }
+    }
+
+    /// A name that doesn't resolve (a slow or failing resolver too) is the upstream failing,
+    /// not the policy: 502, as a connect failure is, so a client doesn't report a denial.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_allowed_host_that_does_not_resolve_is_a_bad_gateway() {
+        let (g, mut rx, _d) = gateway(Arc::new(|_: &str, _| true)).await;
+        let line = ask(
+            &g.socket,
+            "CONNECT no-such-host.invalid:443 HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert!(line.starts_with("HTTP/1.1 502"), "{line}");
+        let d = rx.recv().await.unwrap();
+        assert!(!d.allowed && d.reason.contains("cannot resolve"), "{d:?}");
     }
 
     #[cfg(unix)]
