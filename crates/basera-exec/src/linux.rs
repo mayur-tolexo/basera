@@ -579,7 +579,20 @@ fn splice(tcp: std::net::TcpStream, unix: std::os::unix::net::UnixStream) {
 /// How long a [`start_ingress`] child tries to reach the agent's port.
 const INGRESS_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Reaches 127.0.0.1:`port` inside the sandbox for the daemon: a forked child connects, dials
+/// A server inside listening on `port` at 127.0.0.1, or at ::1 only: Node and the dev servers
+/// built on it bind `localhost` there.
+fn dial_local(port: u16) -> std::io::Result<std::net::TcpStream> {
+    let v4 = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    match std::net::TcpStream::connect_timeout(&v4, INGRESS_CONNECT) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+            std::net::TcpStream::connect_timeout(&v6, INGRESS_CONNECT).map_err(|_| e)
+        }
+    }
+}
+
+/// Reaches 127.0.0.1:`port` (or ::1) inside the sandbox for the daemon: a forked child connects, dials
 /// the ports socket, says which request it answers ([`wire::IngressHello`]) and relays bytes.
 /// Forking keeps pid 1 single-threaded; the child dies with it.
 pub(crate) fn start_ingress(id: u64, port: u16, socket: &Path) {
@@ -599,8 +612,7 @@ pub(crate) fn start_ingress(id: u64, port: u16, socket: &Path) {
         }
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
     }
-    let target = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let tcp = std::net::TcpStream::connect_timeout(&target, INGRESS_CONNECT);
+    let tcp = dial_local(port);
     if let Ok(t) = &tcp {
         let _ = t.set_nodelay(true);
     }
@@ -1088,3 +1100,27 @@ fn enforce(rs: landlock::RulesetCreated) -> Result<()> {
 
 mod sandbox;
 mod seccomp;
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::dial_local;
+
+    /// `node -e "http.createServer().listen(3000, 'localhost')"` listens on ::1 only.
+    #[test]
+    fn a_server_on_ipv6_loopback_only_is_reached() {
+        let Ok(l) = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) else {
+            return eprintln!("SKIP: no IPv6 loopback here");
+        };
+        let port = l.local_addr().unwrap().port();
+        assert!(
+            dial_local(port).is_ok(),
+            "::1 is tried when 127.0.0.1 refuses"
+        );
+        let v4 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        assert!(dial_local(v4.local_addr().unwrap().port()).is_ok());
+        drop(l);
+        let err = dial_local(port).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+    }
+}
