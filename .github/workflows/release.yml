@@ -117,7 +117,7 @@ jobs:
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm push out/basera-*.tgz "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-chart
           path: out/*.tgz
