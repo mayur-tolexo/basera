@@ -128,6 +128,48 @@ async fn ranged_file_transfers_keep_their_headers() {
     assert_eq!(v, json!({"content_range": "bytes 4-9/10", "chunk": "c1"}));
 }
 
+#[tokio::test]
+async fn an_oversized_call_is_refused_and_a_big_upload_is_not() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    running(&h).await;
+    let big = vec![b' '; 2 << 20];
+    let call = h
+        .http
+        .post(format!("{}{A}/a/tools/exec", h.base))
+        .bearer_auth(&h.tokens["acme"])
+        .header("content-type", "application/json")
+        .body(big.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(call.status(), 413);
+    let v: serde_json::Value = call.json().await.unwrap();
+    assert_eq!(v["code"], "too_large", "{v}");
+    // Decided by the route, not by the agent's name.
+    h.put("acme", "ports", json!({"spec": {"state": "Running"}}))
+        .await;
+    let call = h
+        .http
+        .post(format!("{}{A}/ports/tools/exec", h.base))
+        .bearer_auth(&h.tokens["acme"])
+        .body(big.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(call.status(), 413, "an agent named ports");
+    let put = h
+        .http
+        .put(format!("{}{A}/a/files/raw?path=f", h.base))
+        .bearer_auth(&h.tokens["acme"])
+        .body(big)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 200, "raw files stream past the cap");
+}
+
 async fn ws(
     url: &str,
     headers: &[(&str, &str)],

@@ -438,9 +438,8 @@ async fn delete_agent(
 
 async fn tool(
     State(f): State<Arc<Fake>>,
-    Path((name, tool)): Path<(String, String)>,
+    Path((name, _)): Path<(String, String)>,
     h: HeaderMap,
-    body: Bytes,
 ) -> Response {
     f.requests.fetch_add(1, Ordering::SeqCst);
     let tenant = match who_at(&f, &h) {
@@ -449,9 +448,6 @@ async fn tool(
     };
     if !f.agents.lock().unwrap().contains_key(&(tenant, name)) {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
-    }
-    if tool == "fs_write" {
-        return axum::Json(serde_json::json!({"bytes": body.len()})).into_response();
     }
     let principal = h
         .get("x-basera-principal")
@@ -525,12 +521,14 @@ fn async_stream_lines(
     })
 }
 
-/// A ten-byte file: HEAD gives its size, GET honours `Range`, PUT echoes its `Content-Range`.
+/// A ten-byte file: HEAD gives its size, GET honours `Range`, PUT echoes its `Content-Range`
+/// and counts what arrived.
 async fn stream_raw(
     State(f): State<Arc<Fake>>,
     Path(name): Path<String>,
     method: axum::http::Method,
     h: HeaderMap,
+    body: Bytes,
 ) -> Response {
     let tenant = match who_at(&f, &h) {
         Ok(t) => t,
@@ -545,6 +543,9 @@ async fn stream_raw(
             .header("content-length", data.len())
             .body(axum::body::Body::empty())
             .unwrap(),
+        "PUT" if !body.is_empty() && h.get("content-range").is_none() => {
+            axum::Json(serde_json::json!({"bytes": body.len(), "chunk": f.id})).into_response()
+        }
         "PUT" => axum::Json(serde_json::json!({
             "content_range": h.get("content-range").and_then(|v| v.to_str().ok()),
             "chunk": f.id,
@@ -1356,15 +1357,10 @@ impl Harness {
             .await
             .unwrap()
     }
-    pub async fn raw_call(
-        &self,
-        tenant: &str,
-        name: &str,
-        tool: &str,
-        body: Vec<u8>,
-    ) -> reqwest::Response {
+    /// A raw file upload: the one call whose body streams past a chunk's buffering cap.
+    pub async fn upload(&self, tenant: &str, name: &str, body: Vec<u8>) -> reqwest::Response {
         self.http
-            .post(format!("{}/tools/{tool}", self.url(name)))
+            .put(format!("{}/files/raw?path=f", self.url(name)))
             .bearer_auth(&self.tokens[tenant])
             .body(body)
             .send()

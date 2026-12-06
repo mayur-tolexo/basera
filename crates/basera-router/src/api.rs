@@ -33,6 +33,16 @@ pub(crate) fn store_error(e: StoreError) -> Response {
     }
 }
 
+/// Whether a chunk streams this agent call's body rather than buffering it: raw files, ports.
+fn streams(path: &str) -> bool {
+    let call = path
+        .strip_prefix(AGENTS)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.split_once('/'))
+        .map_or("", |(_, call)| call);
+    call == "files/raw" || call.starts_with("ports/")
+}
+
 fn chunk_unavailable(endpoint: &str, e: impl std::fmt::Display) -> Response {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1121,13 +1131,22 @@ pub(crate) async fn agent_call(
         .map(|x| x.as_str())
         .unwrap_or("/")
         .to_owned();
-    // Bodies stream on the first attempt; a 421 retry needs them again, so keep small ones.
-    let small = parts
+    let length = parts
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok())
-        .is_some_and(|n| n <= 1 << 20);
+        .and_then(|v| v.parse::<usize>().ok());
+    // A chunk caps every body but raw files' and ports' at what it buffers, and answers more
+    // by closing mid-upload, which would read as the chunk being down.
+    if !streams(parts.uri.path()) && length.is_some_and(|n| n > MAX_OBJECT) {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            format!("request bodies are capped at {} MiB", MAX_OBJECT >> 20),
+        );
+    }
+    // Bodies stream on the first attempt; a 421 retry needs them again, so keep small ones.
+    let small = length.is_some_and(|n| n <= 1 << 20);
     let (first, again) = if small {
         match axum::body::to_bytes(body, 1 << 20).await {
             Ok(b) => (reqwest::Body::from(b.clone()), Some(b)),

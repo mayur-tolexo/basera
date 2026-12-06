@@ -171,9 +171,7 @@ async fn large_bodies_stream_through() {
     };
     h.put("acme", "a", json!({"spec": {"state": "Running"}}))
         .await;
-    let r = h
-        .raw_call("acme", "a", "fs_write", vec![b'x'; 10 << 20])
-        .await;
+    let r = h.upload("acme", "a", vec![b'x'; 10 << 20]).await;
     assert_eq!(r.status(), 200);
     assert_eq!(
         r.json::<serde_json::Value>().await.unwrap()["bytes"],
@@ -203,14 +201,10 @@ async fn a_large_call_after_a_move_is_retryable() {
             epoch: 1,
         },
     );
-    let r = h
-        .raw_call("acme", "a", "fs_write", vec![b'x'; 2 << 20])
-        .await;
+    let r = h.upload("acme", "a", vec![b'x'; 2 << 20]).await;
     assert_eq!(r.status(), 503);
     assert!(r.headers().contains_key("retry-after"));
-    let r = h
-        .raw_call("acme", "a", "fs_write", vec![b'x'; 2 << 20])
-        .await;
+    let r = h.upload("acme", "a", vec![b'x'; 2 << 20]).await;
     assert_eq!(r.status(), 200, "the retry goes to the new chunk");
 }
 

@@ -832,8 +832,12 @@ async fn lists_and_journals_are_paginated() {
 async fn oversized_bodies_are_refused() {
     let (app, _) = app();
     let big = agent("r", json!({"class": "x".repeat(MAX_BODY + 1)}));
-    let (code, _) = call(&app, "PUT", &format!("{AGENTS}/r"), Some(big)).await;
+    let (code, body) = call(&app, "PUT", &format!("{AGENTS}/r"), Some(big)).await;
     assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        body["code"], "too_large",
+        "answered in the API's JSON: {body}"
+    );
 }
 
 #[tokio::test]
