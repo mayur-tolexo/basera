@@ -66,6 +66,14 @@ pub(crate) fn platform_err(e: PlatformError) -> ApiErr {
 /// because it ran out of memory.
 fn sandbox_err(live: &Live, e: PlatformError) -> ApiErr {
     if matches!(e, PlatformError::Driver(_))
+        && live.deleting.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return ApiErr::not_found(format!(
+            "agent {} was deleted while this call ran",
+            live.name
+        ));
+    }
+    if matches!(e, PlatformError::Driver(_))
         && live.suspending.load(std::sync::atomic::Ordering::SeqCst)
     {
         return ApiErr::new(

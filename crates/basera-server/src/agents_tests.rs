@@ -2657,6 +2657,23 @@ async fn a_call_cut_by_a_suspend_answers_agent_suspended() {
     );
 }
 
+/// A call a delete cuts short answers as a call on a deleted agent does.
+#[tokio::test]
+async fn a_call_cut_by_a_delete_answers_not_found() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let ((code, out), _) =
+        tokio::join!(tool(&e, "a", "exec", json!({"program": "serve"})), async {
+            until("serving", || e.fake.started_serves() == 1).await;
+            call(&e, "DELETE", &format!("{A}/a"), None).await
+        });
+    assert_eq!(
+        (code, out["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("not_found")),
+        "{out}"
+    );
+}
+
 #[tokio::test]
 async fn a_background_process_survives_suspend_and_resume() {
     let fake = Fake {

@@ -237,6 +237,8 @@ pub struct Live {
     inflight: AtomicUsize,
     /// Set once the agent is being suspended, so a call its stop cuts short says why.
     pub suspending: std::sync::atomic::AtomicBool,
+    /// Set once the agent is being deleted, for the same reason.
+    pub deleting: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -2003,6 +2005,7 @@ impl AgentManager {
             sandbox_id: next_sandbox_id(),
             inflight: AtomicUsize::new(0),
             suspending: Default::default(),
+            deleting: Default::default(),
         });
         self.live
             .lock()
@@ -2765,6 +2768,7 @@ impl AgentManager {
         };
         let live = self.forget(uid);
         if let Some(live) = &live {
+            live.deleting.store(true, Ordering::SeqCst);
             self.retire(live).await;
         }
         if let Some(live) = live
