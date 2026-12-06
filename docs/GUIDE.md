@@ -597,7 +597,7 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 400 | `invalid_request` | The body is not JSON, or a header is malformed |
 | 403 | `outside_workspace`, `policy_denied` | The path leaves `/workspace`, or the agent's policy forbids it |
 | 404 | `not_found` | No such agent, process or file |
-| 409 | `agent_suspended`, `agent_failed` | The agent is suspended by its owner, or its sandbox died and won't restart |
+| 409 | `agent_suspended`, `agent_failed` | The agent is suspended by its owner (or was suspended while the call ran), or its sandbox died and won't restart |
 | 409 | `offset_mismatch` | An upload piece starts past what has arrived |
 | 409 | `conflict` | An interpreter context of that name exists |
 | 413 | `too_large` | A request body over 1 MiB, or a raw file upload over 4 GiB |

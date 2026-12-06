@@ -65,6 +65,15 @@ pub(crate) fn platform_err(e: PlatformError) -> ApiErr {
 /// [`platform_err`] for a call to `live`'s sandbox, naming the cause when the sandbox stopped
 /// because it ran out of memory.
 fn sandbox_err(live: &Live, e: PlatformError) -> ApiErr {
+    if matches!(e, PlatformError::Driver(_))
+        && live.suspending.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return ApiErr::new(
+            StatusCode::CONFLICT,
+            "agent_suspended",
+            format!("agent {} was suspended while this call ran", live.name),
+        );
+    }
     let oom = matches!(e, PlatformError::Driver(_))
         && live.runtime.exit_reason(&live.worker) == "OOMKilled";
     let mut err = platform_err(e);

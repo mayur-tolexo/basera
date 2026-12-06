@@ -425,6 +425,10 @@ impl Isolator for Fake {
     }
     async fn stop(&self, w: &WorkerId) -> Result<(), PlatformError> {
         self.stopped.lock().unwrap().push(w.0.clone());
+        // As with the real runtimes, commands still running end with the sandbox.
+        if let Some(tx) = self.deaths.lock().unwrap().get(&w.0) {
+            tx.send_replace(true);
+        }
         Ok(())
     }
     async fn stats(&self, _: &WorkerId) -> Result<SandboxStats, PlatformError> {
@@ -2636,6 +2640,23 @@ async fn janitor_spares_warm_slots_files() {
 
 /// A runtime that keeps memory keeps processes: after a resume, one started before the suspend
 /// is still listed, its log continues, and it can be stopped.
+/// A call its owner's suspend cuts short says so, as a call on a suspended agent does.
+#[tokio::test]
+async fn a_call_cut_by_a_suspend_answers_agent_suspended() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let ((code, out), ()) =
+        tokio::join!(tool(&e, "a", "exec", json!({"program": "serve"})), async {
+            until("serving", || e.fake.started_serves() == 1).await;
+            agent(&e, "a", json!({"class": "default", "state": "Suspended"})).await;
+        });
+    assert_eq!(
+        (code, out["code"].as_str()),
+        (StatusCode::CONFLICT, Some("agent_suspended")),
+        "{out}"
+    );
+}
+
 #[tokio::test]
 async fn a_background_process_survives_suspend_and_resume() {
     let fake = Fake {
