@@ -21,10 +21,16 @@ pub enum FsError {
     Io(std::io::Error),
 }
 
+/// What cap-std says when a path (a symlink, say) would resolve outside the directory.
+const ESCAPE: &str = "a path led outside of the filesystem";
+
 impl From<std::io::Error> for FsError {
     fn from(e: std::io::Error) -> Self {
         match e.kind() {
             std::io::ErrorKind::NotFound => FsError::NotFound(e.to_string()),
+            std::io::ErrorKind::PermissionDenied if e.to_string() == ESCAPE => {
+                FsError::Outside("the path leads out of /workspace".into())
+            }
             _ => FsError::Io(e),
         }
     }
@@ -386,12 +392,18 @@ mod tests {
             std::os::unix::fs::symlink(outside.path().join("secret"), ws.path().join("escape"))
                 .unwrap();
             assert!(
-                read(&dir, Path::new("escape"), 0, None, false).is_err(),
+                matches!(
+                    read(&dir, Path::new("escape"), 0, None, false),
+                    Err(FsError::Outside(_))
+                ),
                 "absolute symlink out of the workspace"
             );
             std::os::unix::fs::symlink("../../../../../../etc/passwd", ws.path().join("climb"))
                 .unwrap();
-            assert!(read(&dir, Path::new("climb"), 0, None, false).is_err());
+            assert!(matches!(
+                read(&dir, Path::new("climb"), 0, None, false),
+                Err(FsError::Outside(_))
+            ));
             assert_eq!(entry(&dir, Path::new("escape")).unwrap().kind, "symlink");
         }
 
