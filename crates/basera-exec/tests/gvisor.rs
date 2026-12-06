@@ -1086,6 +1086,14 @@ async fn root_agents_keep_what_they_install_across_stops_restores_and_moves() {
         !image.rootfs.join("usr/local/bin/tool").exists(),
         "the shared image is untouched"
     );
+    // Other users can walk / and run the image's programs: postgres, apt's _apt, su.
+    let out = sh(
+        &rt,
+        &w,
+        "stat -c %a /; setpriv --reuid=65534 --regid=65534 --clear-groups /bin/sh -c 'echo user-ok'",
+    )
+    .await;
+    assert_eq!(out.stdout, "755\nuser-ok\n", "{out:?}");
     // /tmp is on the root disk too, so a build unpacking there doesn't fill memory.
     let out = sh(
         &rt,

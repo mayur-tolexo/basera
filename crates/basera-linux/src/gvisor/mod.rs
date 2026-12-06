@@ -259,6 +259,14 @@ mod layer {
         if r != 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // The root takes the upper layer's mode, private when Basera made it: give it the
+        // image's, so users other than root can walk / (postgres, apt's _apt, su).
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(lower)?.permissions());
+        std::fs::set_permissions(
+            at,
+            std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777),
+        )?;
         // The agent's /tmp lives here, whatever the image ships.
         let tmp = at.join("tmp");
         std::fs::create_dir_all(&tmp)?;
