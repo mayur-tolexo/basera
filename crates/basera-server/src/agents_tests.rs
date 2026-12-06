@@ -1489,6 +1489,29 @@ async fn stdin_past_the_cap_is_refused() {
     }
 }
 
+/// A sandbox takes a command, its arguments and environment in one bounded message: more is
+/// refused up front, not failed inside.
+#[tokio::test]
+async fn a_command_past_the_cap_is_refused() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let half = "x".repeat(basera_platform::MAX_COMMAND / 2 + 1);
+    for t in ["exec", "process_start"] {
+        let (code, out) = tool(
+            &e,
+            "a",
+            t,
+            json!({"program": "echo", "args": [half], "env": [format!("A={half}")]}),
+        )
+        .await;
+        assert_eq!(
+            (code, out["code"].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("validation_failed")),
+            "{t}: {out}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn exec_failures_are_classified() {
     let e = env().await;

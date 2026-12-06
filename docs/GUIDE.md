@@ -614,7 +614,7 @@ Request body:
 |---|---|---|
 | `program` | string, required | The program to run, found on `PATH` |
 | `args` | array of strings | Its arguments |
-| `env` | array of `"KEY=VALUE"` | Added to the agent's environment |
+| `env` | array of `"KEY=VALUE"` | Added to the agent's environment. With `program` and `args`, at most 192 KiB; pass more as `stdin` or a file |
 | `cwd` | string | Working directory, relative to `/workspace` |
 | `timeout_ms` | integer | Kill it after this long; default 300000 (5 minutes) |
 | `detach` | boolean | Keep running if the client disconnects; default false |

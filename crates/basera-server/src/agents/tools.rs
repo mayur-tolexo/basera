@@ -166,9 +166,20 @@ fn exec_spec(
     }
     let mut all_env = class_env.to_vec();
     all_env.extend(env.unwrap_or_default());
+    let args = args.unwrap_or_default();
+    let size = program.len() + args.iter().chain(&all_env).map(String::len).sum::<usize>();
+    if size > basera_platform::MAX_COMMAND {
+        return Err(ApiErr::invalid(
+            format!(
+                "program, args and env are {size} bytes; at most {} are taken (pass more as stdin or a file)",
+                basera_platform::MAX_COMMAND
+            ),
+            vec![],
+        ));
+    }
     Ok(ExecSpec {
         program,
-        args: args.unwrap_or_default(),
+        args,
         env: all_env,
         cwd: cwd.map(Into::into),
         stdin,
