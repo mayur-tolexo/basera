@@ -235,6 +235,8 @@ pub struct Live {
     /// Unique per sandbox started on this node, so usage samples know which one they read.
     sandbox_id: u64,
     inflight: AtomicUsize,
+    /// Set once the agent is being suspended, so a call its stop cuts short says why.
+    pub suspending: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -2000,6 +2002,7 @@ impl AgentManager {
             last_activity_ms: std::sync::atomic::AtomicI64::new(usage::now_ms()),
             sandbox_id: next_sandbox_id(),
             inflight: AtomicUsize::new(0),
+            suspending: Default::default(),
         });
         self.live
             .lock()
@@ -2234,6 +2237,7 @@ impl AgentManager {
         let _parked = current.park.lock().await;
         let live = self.forget(uid);
         let Some(live) = live else { return };
+        live.suspending.store(true, Ordering::SeqCst);
         self.retire(&live).await;
         self.set_phase(
             &live.tenant,
