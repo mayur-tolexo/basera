@@ -55,8 +55,6 @@ pub async fn send(
     headers: &HeaderMap,
     body: reqwest::Body,
 ) -> Result<Response, reqwest::Error> {
-    // A HEAD answer has no body to measure: its Content-Length is the answer (a file's size).
-    let head = method == Method::HEAD;
     let mut req = r
         .http()
         .request(method, format!("http://{}{path_and_query}", to.endpoint));
@@ -66,6 +64,13 @@ pub async fn send(
             req = req.header(k, v);
         }
     }
+    // A streamed body is the client's own, so its length still holds and goes along: a server
+    // behind a port may read by it and nothing else. A buffered one gets its length from reqwest.
+    if body.as_bytes().is_none()
+        && let Some(n) = headers.get(axum::http::header::CONTENT_LENGTH)
+    {
+        req = req.header(axum::http::header::CONTENT_LENGTH, n);
+    }
     req = req
         .header(cluster::SECRET, r.secret_for(to.pool))
         .header(cluster::TENANT, &p.tenant)
@@ -74,9 +79,10 @@ pub async fn send(
         req = req.header(cluster::ADMIN, "true");
     }
     let resp = req.body(body).send().await?;
+    // The answer streams through unchanged, so its length holds too (for HEAD, a file's size).
     let mut out = Response::builder().status(resp.status());
     for (k, v) in resp.headers() {
-        if !HOP.contains(&k.as_str()) || (head && k == axum::http::header::CONTENT_LENGTH) {
+        if !HOP.contains(&k.as_str()) || k == axum::http::header::CONTENT_LENGTH {
             out = out.header(k, v);
         }
     }

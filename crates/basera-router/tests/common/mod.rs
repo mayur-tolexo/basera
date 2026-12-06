@@ -630,16 +630,24 @@ async fn port_proxy(
         });
     }
     let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let (uri, method) = (req.uri().to_string(), req.method().to_string());
+    // Read it all before answering, as a server does: an early answer cuts an upload short.
+    let received = axum::body::to_bytes(req.into_body(), usize::MAX)
+        .await
+        .map_or(0, |b| b.len());
     axum::Json(serde_json::json!({
         "chunk": id,
         "tenant": tenant,
         "principal": header(basera_core::cluster::NAME),
         "port": params["port"],
-        "uri": req.uri().to_string(),
-        "method": req.method().as_str(),
+        "uri": uri,
+        "method": method,
+        "received": received,
         "forwarded_host": header("x-forwarded-host"),
         "forwarded_authorization": header("x-forwarded-authorization"),
         "authorization": header("authorization"),
+        "content_length": header("content-length"),
+        "chunked": header("transfer-encoding").is_some(),
     }))
     .into_response()
 }
