@@ -31,15 +31,15 @@ tokio.workspace = true
 tokio-util = { version = "0.7", features = ["io"] }
 tracing.workspace = true
 uuid.workspace = true
-getrandom = "0.3"
+getrandom = "0.4"
 base64 = "0.23"
-jsonwebtoken = "9"
-toml = "0.8"
+jsonwebtoken = "12"
+toml = "1.2"
 
 [dev-dependencies]
 async-trait.workspace = true
 axum = { workspace = true, features = ["ws"] }
-tokio-tungstenite = "0.28"
+tokio-tungstenite = "0.29"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 basera-cluster = { workspace = true, features = ["test-util"] }
 sha2 = "0.11"

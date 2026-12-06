@@ -44,7 +44,7 @@ tempfile.workspace = true
 async-trait.workspace = true
 http-body-util.workspace = true
 tower = { version = "0.5", features = ["util"] }
-tokio-tungstenite = "0.28"
+tokio-tungstenite = "0.29"
 
 [lints]
 workspace = true
