@@ -175,6 +175,25 @@ async fn a_slug_host_reaches_the_agents_chunk_with_the_callers_auth() {
         .unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.json::<Value>().await.unwrap()["method"], "POST");
+    // A body too big to buffer streams with its length: servers that read by it get it all.
+    let r = h
+        .http
+        .post(format!("{}{A}/web/ports/8000/proxy/up", h.base))
+        .bearer_auth(&h.tokens["acme"])
+        .body(vec![b'y'; 2 << 20])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(
+        r.headers().contains_key("content-length"),
+        "an answer keeps its length: {:?}",
+        r.headers()
+    );
+    let v = r.json::<Value>().await.unwrap();
+    assert_eq!(v["content_length"], "2097152", "{v}");
+    assert_eq!(v["received"], 2 << 20, "{v}");
+    assert_eq!(v["chunked"], false, "{v}");
 }
 
 #[tokio::test]
