@@ -70,6 +70,10 @@ pub struct ExecSpec {
 /// call's JSON (escapes included) still fits. Larger input goes to a file with `files/raw`.
 pub const MAX_STDIN: usize = 512 << 10;
 
+/// The most bytes of program, arguments and environment a command takes: the sandbox reads
+/// them in one message, which JSON escapes may double.
+pub const MAX_COMMAND: usize = basera_policy::wire::MAX_MESSAGE;
+
 /// Picks bash where the image has one, else sh, inside the sandbox: no need to know the image.
 const DEFAULT_SHELL: &str = r#"for b in /bin/bash /usr/bin/bash; do [ -x "$b" ] && exec "$b" "$@"; done; exec /bin/sh "$@""#;
 
