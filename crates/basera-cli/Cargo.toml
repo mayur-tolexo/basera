@@ -23,7 +23,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util"] }
-tokio-tungstenite = { version = "0.28", default-features = false }
+tokio-tungstenite = { version = "0.29", default-features = false }
 futures-util.workspace = true
 yaml_serde.workspace = true
 
