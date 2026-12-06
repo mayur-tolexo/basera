@@ -1090,10 +1090,10 @@ async fn root_agents_keep_what_they_install_across_stops_restores_and_moves() {
     let out = sh(
         &rt,
         &w,
-        "stat -c %a /; setpriv --reuid=65534 --regid=65534 --clear-groups /bin/sh -c 'echo user-ok'",
+        "stat -c %a /; setpriv --reuid=65534 --regid=65534 --clear-groups /bin/sh -c 'echo user-ok'; su -s /bin/sh agent -c 'id -un'",
     )
     .await;
-    assert_eq!(out.stdout, "755\nuser-ok\n", "{out:?}");
+    assert_eq!(out.stdout, "755\nuser-ok\nagent\n", "{out:?}");
     // /tmp is on the root disk too, so a build unpacking there doesn't fill memory.
     let out = sh(
         &rt,

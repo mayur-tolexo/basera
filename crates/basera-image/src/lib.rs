@@ -994,8 +994,9 @@ fn real_etc(rootfs: &Path) -> Option<PathBuf> {
 }
 
 /// Adds the agent user (`SANDBOX_UID`, home `/workspace`) to `/etc/passwd` and its group to
-/// `/etc/group` where the image names no such id, so `whoami` and getpwuid(3) work. A file
-/// that is a link is left alone; a missing one is made with root and the agent.
+/// `/etc/group` where the image names no such id, so `whoami` and getpwuid(3) work, and a
+/// locked `/etc/shadow` line for it, so PAM (`su agent`) finds the account. A file that is a
+/// link is left alone; a missing passwd or group is made with root and the agent.
 fn add_agent_user(rootfs: &Path) {
     let Some(etc) = real_etc(rootfs) else { return };
     let id = basera_policy::wire::SANDBOX_UID;
@@ -1024,20 +1025,38 @@ fn add_agent_user(rootfs: &Path) {
                 continue;
             }
         };
-        let taken = existing
+        let owner = existing
             .lines()
-            .any(|l| l.split(':').nth(2) == Some(id.to_string().as_str()));
-        if taken {
-            continue;
+            .find(|l| l.split(':').nth(2) == Some(id.to_string().as_str()))
+            .and_then(|l| l.split(':').next());
+        match owner {
+            None => append_line(&path, &existing, &line),
+            Some("agent") => {}
+            Some(_) => continue,
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&path) {
-            let sep = if existing.is_empty() || existing.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
-            let _ = std::io::Write::write_all(&mut f, format!("{sep}{line}").as_bytes());
+        if file == "passwd" {
+            let shadow = etc.join("shadow");
+            if let Ok(m) = std::fs::symlink_metadata(&shadow)
+                && m.is_file()
+            {
+                let existing = std::fs::read_to_string(&shadow).unwrap_or_default();
+                if !existing.lines().any(|l| l.starts_with("agent:")) {
+                    append_line(&shadow, &existing, "agent:!:::::::\n");
+                }
+            }
         }
+    }
+}
+
+/// Appends `line` to a file that holds `existing`, ending its last line first.
+fn append_line(path: &Path, existing: &str, line: &str) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+        let sep = if existing.is_empty() || existing.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let _ = std::io::Write::write_all(&mut f, format!("{sep}{line}").as_bytes());
     }
 }
 
@@ -1121,6 +1140,7 @@ mod tests {
         std::fs::create_dir_all(root.join("etc")).unwrap();
         std::fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/bash\n").unwrap();
         std::fs::write(root.join("etc/group"), "root:x:0:").unwrap();
+        std::fs::write(root.join("etc/shadow"), "root:*:20000:0:99999:7:::\n").unwrap();
         add_agent_user(root);
         add_agent_user(root);
         let passwd = std::fs::read_to_string(root.join("etc/passwd")).unwrap();
@@ -1133,6 +1153,29 @@ mod tests {
             group, "root:x:0:\nagent:x:1000:\n",
             "a missing last newline is added first"
         );
+        // `x` sends PAM to the shadow file; without a line there `su agent` fails as root.
+        let shadow = std::fs::read_to_string(root.join("etc/shadow")).unwrap();
+        assert_eq!(shadow, "root:*:20000:0:99999:7:::\nagent:!:::::::\n");
+    }
+
+    #[test]
+    fn an_image_completed_before_shadow_lines_gets_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let passwd =
+            "root:x:0:0:root:/root:/bin/bash\nagent:x:1000:1000:agent:/workspace:/bin/sh\n";
+        std::fs::write(root.join("etc/passwd"), passwd).unwrap();
+        std::fs::write(root.join("etc/shadow"), "root:*:20000:0:99999:7:::\n").unwrap();
+        add_agent_user(root);
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/passwd")).unwrap(),
+            passwd
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/shadow")).unwrap(),
+            "root:*:20000:0:99999:7:::\nagent:!:::::::\n"
+        );
     }
 
     #[test]
@@ -1143,7 +1186,12 @@ mod tests {
         let passwd = "node:x:1000:1000::/home/node:/bin/sh\n";
         std::fs::write(root.join("etc/passwd"), passwd).unwrap();
         std::fs::write(root.join("etc/group"), "node:x:1000:\n").unwrap();
+        std::fs::write(root.join("etc/shadow"), "node:!:20000::::::\n").unwrap();
         add_agent_user(root);
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/shadow")).unwrap(),
+            "node:!:20000::::::\n"
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("etc/passwd")).unwrap(),
             passwd
