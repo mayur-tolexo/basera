@@ -235,6 +235,7 @@ fn api(
         )
         .layer(axum::middleware::from_fn(on_behalf))
         .layer(axum::middleware::from_fn(count_requests))
+        .layer(axum::middleware::from_fn(json_too_large))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
     Ok((router, state))
 }
@@ -294,6 +295,33 @@ async fn on_behalf(
 
 /// Request counts and latency, labelled by the matched route template so agent names never
 /// become label values.
+/// Axum refuses an oversized body in plain text; answer in the API's JSON. A port's own
+/// answers pass through untouched.
+async fn json_too_large(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let proxied = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|p| p.as_str().contains("/ports/{port}/proxy"));
+    let resp = next.run(req).await;
+    let plain = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .is_some_and(|v| v.as_bytes().starts_with(b"text/plain"));
+    if proxied || resp.status() != axum::http::StatusCode::PAYLOAD_TOO_LARGE || !plain {
+        return resp;
+    }
+    ApiErr::new(
+        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+        "too_large",
+        format!("request bodies are capped at {} MiB", MAX_BODY >> 20),
+    )
+    .into_response()
+}
+
 async fn count_requests(
     req: axum::extract::Request,
     next: axum::middleware::Next,

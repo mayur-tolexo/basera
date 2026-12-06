@@ -600,7 +600,7 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 409 | `agent_suspended`, `agent_failed` | The agent is suspended by its owner, or its sandbox died and won't restart |
 | 409 | `offset_mismatch` | An upload piece starts past what has arrived |
 | 409 | `conflict` | An interpreter context of that name exists |
-| 413 | `too_large` | A request body over 4 GiB |
+| 413 | `too_large` | A request body over 1 MiB, or a raw file upload over 4 GiB |
 | 416 | `range_not_satisfiable` | A download range starts past the end of the file |
 | 429 | `too_many_contexts` | The agent has 16 interpreter contexts |
 | 422 | `validation_failed` | An unknown or mistyped field, or a path that is not a regular file |
