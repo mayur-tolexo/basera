@@ -3,7 +3,7 @@
 Basera is a language-agnostic agent OS: any program in any language runs in an agent's sandbox,
 and any agent framework can drive it over HTTP or MCP. The design is in
 [RFC-0001](rfcs/0001-core-model.md); decisions and their reasons are in
-[DECISIONS.md](DECISIONS.md).
+[DECISIONS.md](DECISIONS.md). The latest release is 0.4.4.
 
 | Milestone | Delivers | Status |
 |---|---|---|
@@ -13,7 +13,7 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | M3 Safe internet | Egress gateway inside each agent's network namespace; per-tenant and per-agent host allowlists; every connection journalled; HTTP(S) proxy environment set for agents | Done |
 | M4 Install anywhere | Release binaries for Linux x86_64 and aarch64, an install script, a container image for macOS and Windows hosts, a systemd unit, and an AppArmor profile | Done |
 | M5 Performance and freezing | Zygote exec, group-commit journal, `basera bench`; idle agents frozen in place (memory kept) | Done |
-| M6 gVisor tier | `gvisor` runtime: tenant boundary, policy as mounts, zygote in the sandbox, suspend by checkpoint and resume by restore (memory kept) | Done |
+| M6 gVisor tier | `gvisor` runtime: tenant boundary, policy as mounts, zygote in the sandbox, suspend by checkpoint and resume by restore (memory kept); checkpoints that survive runsc upgrades and pod restarts and move between nodes with a shared CPU baseline (ADR-053) | Done |
 | M7 Multi-tenant | Done: bearer tokens, a TCP API with TLS, per-tenant quotas, encrypted snapshots and checkpoints ([RFC-0008](rfcs/0008-encrypted-snapshots.md), ADR-055). Next: Cedar authorization for tenants and tool calls (cedar-for-agents, RFC-0002); agentgateway integration (MCP over HTTP, egress chaining with agent identity, trusted endpoints) | In progress |
 | M8a Kubernetes, one node | Helm chart: a StatefulSet with a volume, Light or gVisor, an admin token Secret, API and metrics Services, ServiceMonitor | Done |
 | M7b Runtime hardening | Configurable journal durability; per-sandbox cgroups on gVisor; OCI images (BYOI) with a confined unpacker and offline cache; sandbox-death detection, `restartPolicy`, checkpoint on clean stop; release artifacts for both image variants and the Helm chart | Done |
@@ -23,9 +23,10 @@ and any agent framework can drive it over HTTP or MCP. The design is in
 | Interpreters | Persistent interpreters beyond Python: a `language` field on `interpreter_run` (node, bash built in) and interpreters of your own as an extension, `basera repl --lang` | Planned |
 | Agent spec | Per-agent `env` (kept out of the journal and of tenants' reads), private registries (`RegistryCredential`, `imagePullSecret`, platform credentials), workspace `disk` sizes, and live resize, moving a cluster agent when its chunk lacks room (ADR-046) | Done |
 | M8c Exec, attach and file transfer | Streamed exec and followed process logs, `attach` terminals over WebSocket with reattach, `files/raw` with `Range`, `Content-Range` and `HEAD` for resumable transfers; on the API and through routers. Platform protocols are adapters outside Basera, with runnable examples and a user guide (ADR-045, GUIDE.md). `stdin` for exec and background processes (at most 512 KiB, then end of input). Preview ports: an agent's servers by slug or path, the sandbox network kept closed (ADR-048). | Done |
-| M9 Snapshots and fork | Done: named snapshots (files, and memory on gVisor) in the snapshot store with `spec.snapshots.keep`, rollback in place, fork from a snapshot onto any chunk with room, in a single daemon and in cluster mode (ADR-049). Next: fork at a journal position (replay), journal blobs and their retention | In progress |
+| M9 Snapshots and fork | Done: named snapshots (files, and memory on gVisor) in the snapshot store with `spec.snapshots.keep`, rollback in place, fork from a snapshot onto any chunk with room, in a single daemon and in cluster mode (ADR-049); background processes carried across suspend, snapshot and fork on gVisor; a fork starts at once. Next: fork at a journal position (replay), journal blobs and their retention | In progress |
 | Agents that install | Done: `root: true` on gVisor, a persistent overlay root carried by snapshots, moves and forks (ADR-051); `policy.net` presets (`pypi`, `npm`, `internet`, your own); the daemon's own files hidden from every sandbox (ADR-050); env values sealed in snapshots; `basera exec -it`; `status.image` | Done |
-| Burst starts | Group commit for store writes (ADR-052); warm pools of started sandboxes per class (RFC-0005) that refill once a burst pauses; placement that counts each chunk's free slots, so a burst spreads across chunks | Done |
+| Burst starts | Group commit for store writes (ADR-052); warm pools of started sandboxes per class (RFC-0005) that refill once a burst pauses; placement that counts each chunk's free slots, so a burst spreads across chunks; pools for root classes and disks, and for agents that repeat their class's values; slots boot at the lowest CPU priority until claimed | Done |
+| Real workloads | `scripts/workloads.py` runs real workloads against a running Basera. Fixed from it: a sandbox out of memory no longer takes its chunk down and the call says so; builds fit in a sandbox's memory (a root agent's `/tmp` on disk, gVisor sees the limit); `localhost` in image sandboxes; a named agent user that `su` works for; errors that say what happened (`too_large`, `agent_suspended`, `outside_workspace`) | Done |
 | Accelerators | [RFC-0007](rfcs/0007-accelerators.md): devices by class (`nvidia.com/gpu`) through per-vendor drivers and CDI, NVIDIA on gVisor first; driver and runsc compatibility checked before a device is offered; checkpoints stamped with driver and model, deprecated when nothing can restore them, and upgraded to files-only | Proposed |
 | M10 Replay | Replay a journal onto a fresh agent and report where results diverge | Planned |
 

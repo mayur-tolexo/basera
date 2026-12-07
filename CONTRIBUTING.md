@@ -26,15 +26,37 @@ Run these before opening a pull request. CI runs the same ones:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
 scripts/linux-test.sh   # if you are not on Linux
-scripts/e2e.sh target/debug   # a real daemon: languages, isolation, egress, MCP, journal
+cargo build -p basera-cli -p basera-exec
+scripts/e2e.sh target/debug   # a real daemon: languages, isolation, egress, MCP, journal, snapshots
 ```
+
+Some tests need a service and skip without it. CI sets them all:
+
+| Tests | Set | For example |
+|---|---|---|
+| Postgres cluster store, leases and the router (`basera-cluster`, `basera-router`) | `BASERA_TEST_PG` | `docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=basera -e POSTGRES_DB=basera postgres:17`, then `BASERA_TEST_PG=postgres://postgres:basera@127.0.0.1:5432/basera` |
+| The S3 snapshot store | `BASERA_TEST_S3`, `BASERA_TEST_S3_KEY`, `BASERA_TEST_S3_SECRET` | Any S3-compatible server at `http://127.0.0.1:9000` with a bucket named `basera-test` |
+| Real gVisor sandboxes (`basera-exec --test gvisor`) | root and `runsc` on `PATH`; `BASERA_TEST_GVISOR_CGROUPS=1` where the daemon's cgroup is delegated | `sudo` the built test binary with `--test-threads 1`, as the `gvisor` job in [ci.yml](.github/workflows/ci.yml) does; `E2E_GVISOR=1 scripts/e2e.sh`, as root with the environment that job sets, runs the end-to-end checks on gVisor |
+
+Router tests share one database and reset it, so point `BASERA_TEST_PG` at a database you can
+throw away.
 
 If you change the Helm chart, the Dockerfile or anything the daemon reads at start, also run
 `scripts/k8s-smoke.sh` (and `RUNTIME=gvisor scripts/k8s-smoke.sh`). It needs docker, kind, helm
-and kubectl, and CI runs it for both runtimes.
+and kubectl, and CI runs it for both runtimes. CI also runs `scripts/cluster-e2e.sh` (Postgres, a
+router and real chunks in Docker Compose) and `scripts/k8s-upgrade.sh` (the previous release
+upgraded to this checkout, agents keeping their files and memory).
+
+To try a change on real work, `scripts/workloads.py` runs everyday agent workloads (a build, an
+install, running out of memory, filling a disk, suspending mid-work) against a running Basera and
+prints one JSON line per workload:
+
+```sh
+BASERA_URL=http://127.0.0.1:7878 BASERA_TOKEN=... python3 scripts/workloads.py [names...]
+```
 
 ## Pull requests
 

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed |
+| Status | Proposed, not built (0.4.4) |
 | Builds on | RFC-0001 (drivers), RFC-0003 (gVisor tier), RFC-0004 (cluster mode), ADR-053 (checkpoints across runsc upgrades) |
 
 ## Summary

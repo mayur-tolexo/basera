@@ -76,7 +76,7 @@ pub struct AgentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
     /// Ports the agent listens on that callers may reach from outside, as
-    /// `<slug>.<preview domain>` or through the gateway's `/v1/ports/{port}/`.
+    /// `<slug>.<preview domain>` or through the agent's `ports/{port}/proxy/`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<PortSpec>,
     /// Environment for this agent's commands, after the class's. Values are never journalled

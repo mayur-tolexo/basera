@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed; not built. F6 is superseded by ADR-029 (tokens, `[api] listen`, `admin_token_file`) |
+| Status | Proposed, not built (0.4.4). F6 is superseded by ADR-029 (tokens, `[api] listen`, `admin_token_file`) |
 | Builds on | RFC-0001 (core model), ADR-023 (egress gateway) |
 | Milestone | M7 |
 

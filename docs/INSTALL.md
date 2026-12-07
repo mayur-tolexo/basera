@@ -99,7 +99,6 @@ runsc = "/usr/local/bin/runsc"
 cgroups = true              # each sandbox gets its own cgroup: resources are enforced
 # platform = "kvm"          # where /dev/kvm is available; systrap otherwise
 # ignore_cgroups = true     # only where runsc can't manage cgroups at all
-# trace = true              # journal programs run, exits and connects, as gVisor sees them
 ```
 
 Without `cgroups = true`, agents' `resources` are not enforced on the gVisor tier: Basera logs a
@@ -364,14 +363,22 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `tenant` | `default` | The tenant that owns the installation |
 | `agents.idleTimeout`, `agents.suspendAfter` | `1m`, `1h` | When idle agents freeze, then suspend |
 | `agents.journalSync`, `agents.journalInterval` | `always`, `5ms` | `interval`: calls don't wait for journal fsyncs; a crash loses at most the interval |
+| `agents.warmConcurrency` | `0` | Warm sandboxes booted at once while refilling warm pools; `0` is one per CPU |
 | `gvisor.cgroups` | `true` | Per-sandbox CPU, memory and pid limits under the pod's cgroup |
+| `gvisor.cpuFeatures` | | The CPU feature baseline for nodes whose CPUs differ (see [Upgrade and uninstall](#upgrade-and-uninstall)) |
 | `persistence.size`, `persistence.storageClassName` | `10Gi`, cluster default | The volume for agents and journals |
 | `api.tlsSecretName`, `api.adminTokenSecretName` | | Bring your own TLS certificate or admin token |
-| `resources`, `nodeSelector`, `tolerations`, `affinity` | | Usual pod placement and sizing (daemons and chunks) |
+| `gateway.enabled`, `gateway.port` | `false`, `44772` | A listener for a trusted gateway ([EXTENDING](EXTENDING.md#behind-a-gateway)) |
+| `resources` | | The single daemon's pod; chunks use `chunk.resources` |
+| `nodeSelector`, `tolerations`, `affinity` | | Where daemons and chunks run |
 | `images.registries` | Basera's list | The registries agents may pull from; naming any replaces the default list, and `"*"` adds any public registry |
 | `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait |
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
 | `chunk.stateDir` | | A node directory for chunks' workspaces and image cache, instead of an `emptyDir` |
+| `chunk.resources` | 4 CPU, 16 GiB | Requests equal limits; a chunk offers its limits to agents |
+| `cluster.defaultCpu`, `cluster.defaultMemory` | `250m`, `256Mi` | What an agent without `resources` counts as on its chunk |
+| `cluster.reservedMemory` | `512Mi` | Kept back from each chunk's memory limit for the daemon and the kernel |
+| `cluster.cpuOvercommit` | `"1"` | CPU handed out may exceed a chunk's CPU by this factor; memory never does |
 | `cluster.router.lostAfter` | `10` | Seconds after a chunk's lease ends before it is declared lost |
 | `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers, the bundled Postgres and the pool-secret job |
 | `cluster.router.resources` | 100m request, 2 CPU limit | Keep a CPU limit: without one, the router's runtime starts a worker per node CPU and idle workers spin under load. Scale with `cluster.router.replicas` |
@@ -389,6 +396,33 @@ Kubernetes' defaults block all three, exactly as Docker's do (see the container 
 plane (stateless **routers** and Postgres), and `mode=pool`, one **pool** of **chunks** (Basera
 daemons of a fixed size) in its own namespace. Clients use the same Service and API as with one
 daemon.
+
+```mermaid
+flowchart LR
+    C["clients<br/>API · CLI · MCP"]:::star --> SVC["Service :7878"]:::cp
+    SVC --> R["routers<br/>Deployment · stateless"]:::cp
+    R <-->|"placements · tokens<br/>events · audit"| PG[("Postgres")]:::store
+    R -->|"place · forward calls"| CH["chunks<br/>Deployment or DaemonSet<br/>pool namespace"]:::dp
+    CH -->|"lease every 2 s<br/>pool secret"| R
+    R -->|"presign · record"| S3[("snapshot store<br/>S3 or local")]:::store
+    CH -->|"presigned upload<br/>and download"| S3
+    R -->|"CloudEvents"| WH["your webhooks<br/>events · audit · scale"]:::star
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+| Object | Mode | What it is |
+|---|---|---|
+| `<release>-router` Deployment | `cluster` | `cluster.router.replicas` routers (2); they hold the Postgres DSN, the router key and the store's credentials |
+| `<release>-postgres` StatefulSet | `cluster`, with `postgres.bundled` | One Postgres for trying it out; production names its own with `postgres.external.dsnSecretName` |
+| `<release>-chunk` Deployment or DaemonSet | `pool`, and `cluster`'s quickstart pool | `chunk.replicas` chunks, or one per admitted node with `chunk.daemonSet`; each holds only its pool's secret |
+| `<release>-chunk` NetworkPolicy | wherever chunks run | Only routers reach the chunks' API (from `pool.routerNamespace` on a pool install) |
+| `<release>-metrics` Service | `cluster` | The routers' capacity metrics, apart from the API Service |
+
+`<release>` is the release name, with `-basera` appended unless it already contains `basera`.
 
 ```sh
 # Trying it out: the control plane, a bundled Postgres and a quickstart shared pool, in one go.
@@ -567,8 +601,26 @@ call. A memory checkpoint restores only under the `runsc` that wrote it, so each
 (`GVISOR_PREVIOUS`, under `/usr/local/lib/basera/runsc/`): suspended agents restore with it, with
 their memory, and stay on it until they next start without a checkpoint. A checkpoint whose
 `runsc` is no longer kept (an agent suspended across two such releases) resumes from its files
-without its processes, journalled as `restore_failed`. Hosts installed with the
-script keep older `runsc` binaries through `[gvisor] runsc_previous`.
+without its processes, journalled as `restore_failed`. On a host installed with the script, the
+installer replaces `/usr/local/bin/runsc`; to keep restoring older checkpoints with their memory,
+keep the old binary and list it in `[gvisor] runsc_previous` (`BASERA_GVISOR__RUNSC_PREVIOUS` in
+the unit).
+
+```mermaid
+flowchart LR
+    U["helm upgrade<br/>or install.sh and a restart"]:::cp --> S["clean stop<br/>every agent suspended"]:::cp
+    S --> K[("files, and on gVisor a checkpoint<br/>stamped with its runsc")]:::store
+    K --> N["new release starts"]:::cp
+    N --> C["the agent's next call"]:::star
+    C --> Q{"its runsc kept and<br/>CPU features present"}:::cp
+    Q -->|"yes"| M["resumes with<br/>processes and memory"]:::dp
+    Q -->|"no"| F["starts fresh over its files<br/>restore_failed"]:::dp
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
 
 A checkpoint also records the CPU features its sandbox used, and restores only on a host that has
 them all. Where nodes' CPUs differ (x86_64), give every node the same baseline: run
@@ -576,11 +628,17 @@ them all. Where nodes' CPUs differ (x86_64), give every node the same baseline: 
 `gvisor.cpuFeatures` (chart) or `[gvisor] cpu_features`. A node that lacks one logs a warning at
 start. Agents started before the change keep their host's features until they next start fresh.
 
-On Kubernetes, checkpoints written by 0.3.18 or earlier don't restore after the pod restarts (an
-upgrade, an eviction): those agents come back from their files, once. Later releases keep memory
-across pod restarts, and CI checks an upgrade from the previous release (`scripts/k8s-upgrade.sh`).
-Root agents suspended by 0.4.0 or earlier also come back from their files once after upgrading,
-since their `/tmp` moved from memory to their root disk.
+One-time losses of memory, each agent coming back from its files once:
+
+| Upgrading from | Agents | Why |
+|---|---|---|
+| 0.3.18 or earlier, on Kubernetes | Every gVisor agent with a checkpoint | Those checkpoints don't restore after the pod restarts (an upgrade, an eviction) |
+| 0.4.0 or earlier | Root agents suspended by it | Their `/tmp` moved from memory to their root disk |
+
+Later releases keep memory across pod restarts. CI runs `scripts/k8s-upgrade.sh`, which upgrades
+a kind install from the previous release (or `FROM=<version>`) and checks that suspended gVisor
+agents (on the host's directories, on an image, and root) keep their files and memory, or come
+back from their files where the table says so.
 
 Uninstalling removes Basera; the last command of each block also deletes the agents.
 

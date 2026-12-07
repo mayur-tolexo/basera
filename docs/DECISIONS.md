@@ -1,7 +1,3 @@
-  port gets the caller's other `Authorization` (through routers as `X-Forwarded-Authorization`).
-- **Platform edges.** The gateway listener stays tool calls only. An edge that logs its users in
-  itself calls the API path with a Basera token for the tenant, or follows the route feed and
-  sends slug hosts straight to chunks, checking users itself for ports that aren't public.
 # Decisions
 
 Short ADRs. Each records what was decided, why, and what would reopen it. Assumptions taken
@@ -394,6 +390,7 @@ variable.
   enforced. With the setting on and no delegation, agents asking for limits are refused.
 - **Over the limit the whole sandbox is OOM-killed,** as a pod would be. The agent then reports
   `sandbox exited: OOMKilled` (ADR-035).
+  *Since then (ADR-057):* the limit is `memory.high` and Basera, not the kernel, does the kill.
 - **Verified** on a cluster node: the leaf of a 1 CPU / 2 GiB agent reads `100000 100000`, `2147483648` and
   `4096`, with the sandbox's processes inside. In tests, a 128 MiB agent can allocate 32 MiB and
   is killed allocating 400 MiB.
@@ -429,7 +426,8 @@ variable.
 - **Detection.** Both runtimes signal when a sandbox's pid 1 goes away (its control channel
   closes). The manager drops the dead sandbox under the agent's start gate (a new sandbox reuses
   the worker id, so a racing start waits). It records `sandbox_exited` with the reason (`OOMKilled`
-  from the cgroup's `memory.events`, else `exited`) and marks the agent `Failed`. A sandbox that
+  from the cgroup's `memory.events`, else `exited`; since ADR-057 also when Basera's memory watch
+  killed it) and marks the agent `Failed`. A sandbox that
   went away because Basera suspended or deleted it is no longer live, and is ignored.
 - **`restartPolicy`** on AgentClass: `OnDemand` (default) starts it on the next call; `Always`
   restarts it through the background loop after 1 s doubling to 5 min, reset after ten minutes up,
@@ -814,9 +812,10 @@ opening the sandbox's network.
   elsewhere. A request to a suspended agent wakes it.
 - **Auth.** A slug needs a token of the agent's tenant unless the port is `public`. Basera tokens
   (`Bearer bsr_...`) and `X-Basera-*` headers never reach the agent, public port or not; a public
-  port gets the caller's other `Authorization` (through routers as `X-Forwarded-Authorization`). A platform edge that does its
-  own authentication calls the gateway listener with the trusted agent header (or a slug host
-  there), which checks no credentials and serves only its tenant.
+  port gets the caller's other `Authorization` (through routers as `X-Forwarded-Authorization`).
+- **Platform edges.** The gateway listener stays tool calls only. An edge that logs its users in
+  itself calls the API path with a Basera token for the tenant, or follows the route feed and
+  sends slug hosts straight to chunks, checking users itself for ports that aren't public.
 - **Route feed.** Each route lists the agent's ports with the chunk path to send them to; a
   change of ports on a running agent is a `ports` lifecycle event, so the feed upserts it.
 - **Journal.** `port_exposed` and `port_revoked` always; `port_opened` and `port_closed` per
@@ -1104,3 +1103,123 @@ one can be swapped for another.
 Not chosen: binding to the store key as RFC-0008 proposed (a fork and a move read the snapshot
 under another agent's path), and streaming decryption straight into the unpacker, which would
 leave a partly restored agent when a later segment fails.
+
+## ADR-056 Warm pools as built (2026-12-05)
+RFC-0005 has the problem: under a burst, boots queue for the node's CPUs. A class with
+`warmPool: N` keeps N sandboxes booted on each daemon or chunk.
+
+- **The slot's uid becomes the agent's.** A slot is planned and booted as an agent of the class
+  with no settings of its own, under a uid chosen for it. A new eligible agent is created with
+  that uid, so its workspace, sockets and runtime state need no rename; its first start takes
+  the slot if the tenant's policy layers are unchanged and the sandbox is alive (read from its
+  exit watch, so a claim runs no runtime command), and boots otherwise.
+- **Eligible** means each of `policy`, `image`, `root` and every `resources` field the agent sets
+  equals its class's, and no `imagePullSecret`: a platform can send the full shape. Root
+  classes and disks are ready in the slot. Only tenant-boundary runtimes keep pools; a chunk
+  keeps none for a class whose `placement` it doesn't match.
+- **Refill without slowing claims.** Slots refill `[agents] warm_concurrency` at a time (0: one
+  per CPU, at most 16), once claims pause for 250 ms (at most 1 s into a burst), and boot at
+  `cpu.weight` 1 until claimed (`SandboxSpec.background`, `Isolator::foreground`), so they use
+  only CPU the new agents leave idle.
+- **Accounting.** Slots count against the node's capacity; an agent that can't claim one and
+  finds no room stops a free slot. The janitor spares a slot's files from boot to claim, since
+  no agent has the uid yet. In a cluster, chunks report free slots per `tenant/class` in lease
+  renewals and routers try chunks with one first (a hint: a chunk that ran out boots).
+
+Not chosen (RFC-0005): restoring each agent from a snapshot of a booted sandbox, which queues
+the same way and adds storage; empty sandboxes given their image on claim, since gVisor can't
+change its root after start; bigger chunks, which cost capacity at rest.
+
+## ADR-057 Basera kills over memory, never the kernel (2026-12-05)
+Under systemd, the unit holding the sandboxes (the daemon's service, or a pod's container scope
+under the systemd cgroup driver) is ended whole, as its `OOMPolicy` says, when the kernel
+OOM-kills anything in it. A sandbox reaching its `memory.max` was such a kill: one agent out of
+memory restarted its chunk, or the daemon, and every agent on it.
+
+- **Two marks.** An agent's leaf gets `memory.high` at its limit and `memory.max` a quarter (at
+  least 64 MiB) above, as a backstop the kernel should never reach; swap is off.
+- **A watch thread** (`basera-memory`, every 100 ms) kills the largest process of a leaf that
+  stays over `memory.high` for 5 checks in a row, or gets halfway to `memory.max`: a gVisor
+  agent's Sentry, or a Light agent's program, as the kernel would. Reclaim brings a leaf that
+  only held cache back under `high`, so a streak, not a single sample. The exit still reads
+  `OOMKilled`, and a call it cut short says so.
+- **gVisor boots at the limit.** The Sentry sizes the memory it shows the workload from
+  `memory.max` at boot; with the backstop there, runtimes sized themselves for memory they
+  couldn't have. A sandbox now boots with `memory.max` held at the limit, raised once it is up.
+- **Room for the node.** A chunk sized from `capacity_dir` keeps `[cluster] reserved_memory`
+  (default 512Mi) of its pod's limit back from agents, for the daemon and the kernel.
+
+Not chosen: `memory.max` at the limit with `OOMPolicy=continue`, which Basera can set on its own
+service but not on a pod's scope, which the container runtime owns.
+
+## ADR-058 Background processes survive a suspend on gVisor (2026-12-05)
+gVisor's checkpoint keeps processes, but Basera ended its record of them at a suspend: after a
+resume a dev server still ran, while `process_get`, `process_logs` and `process_kill` answered
+404, so it could no longer be stopped through the API.
+
+- **Command ids.** A runtime reports each exec's id once it runs (`ExecIo::started`), keeps the
+  ids still running in its checkpoint, lists them after a restore (`Isolator::surviving`) and
+  follows one again (`Isolator::reattach`). gVisor implements them; the defaults keep none.
+- **Parked, not ended.** Before a checkpoint, running processes are set aside and saved in
+  `procs.json` beside it with the last 256 KiB of their log, so they travel with snapshots,
+  moves and forks. A restore brings them back under the same `process_id` and follows them; one
+  that ended meanwhile is gone with the checkpoint. A failed checkpoint ends them as before.
+
+Not chosen: restarting background processes after a resume, which loses their state and runs
+side effects twice.
+
+## ADR-059 Images and root agents behave like a machine (2026-12-06)
+Real workloads in image and root agents (dev servers, builds, databases, `su`) failed on what
+a container runtime normally supplies.
+
+- **`/etc/hosts`.** Images leave it to the runtime, so `localhost` didn't resolve. The image
+  store adds one naming `localhost` (IPv4 and IPv6) to an image without it.
+- **The agent user.** Agents run as uid 1000, which images rarely list: `whoami` failed and
+  `getpass.getuser()` raised. The store adds `agent` (uid and gid 1000, home `/workspace`) to
+  `/etc/passwd` and `/etc/group` where the image names no such id, and a locked line in
+  `/etc/shadow` where it has one, so PAM (`su agent`) finds the account. Both apply at unpack
+  and to images already cached; a linked file or an existing entry is left alone.
+- **A root agent's `/`** took the mode of the upper layer Basera made private (0700), so no user
+  but root could walk it; it now gets the image's mode at mount.
+- **A root agent's `/tmp`** is a directory on its root disk (mode 1777) instead of a tmpfs, so a
+  build unpacking there spends disk, bounded by `rootDisk`, not memory. Other agents keep a
+  tmpfs, since their root is read-only.
+
+Not chosen: requiring images to carry these files, which most public images don't.
+
+## ADR-060 Network edges say what happened (2026-12-06)
+- **Egress statuses.** The gateway answered a failed lookup with the 403 of a policy denial, so
+  a slow resolver looked like a refused host. A lookup that fails is now 502, as a failed
+  connect is (504 on a timeout); outside the allowlist or resolving inward stays 403.
+- **Absolute names.** Dotted names are looked up with a trailing dot, so the resolver skips the
+  host's search domains: under Kubernetes' `ndots:5` each lookup first tried every one.
+  Internal names are refused anyway.
+- **Ports on `::1`.** Node binds `localhost` to ::1 only, so dev servers answered `port_closed`.
+  The relay inside the sandbox dials 127.0.0.1, then ::1, on both runtimes.
+- **`Content-Length` through routers.** A streamed request body lost its length and reached the
+  agent chunked, which servers that read by length saw as empty; streamed answers lost theirs
+  too. Both now keep it.
+
+Not chosen: keeping 403 with another message for lookup failures, since tools such as npm
+report the status and call it a policy refusal.
+
+## ADR-061 Request limits and cut-short calls (2026-12-06)
+Limits and races surfaced as the wrong error, which callers can't act on.
+
+- **Bodies.** A body over 1 MiB was refused in plain text, and through a router arrived as
+  `503 chunk_unavailable`, since the chunk closed mid-upload. Daemons now answer `413 too_large`
+  in the API's JSON, and routers refuse a known oversized length themselves for every call but
+  `files/raw` and ports, which stream.
+- **Exec input.** `stdin` is capped at 512 KiB (half the body, so escaped JSON fits) and the
+  program, arguments and environment at 192 KiB together: the sandbox's pid 1 reads them in one
+  framed message, capped at twice that in JSON. More is refused up front (`422`) instead of
+  failing in the sandbox; larger input goes in a file.
+- **Calls cut short.** A call whose sandbox stops under it because the agent is being suspended
+  answers `409 agent_suspended`, and one cut short by a delete `404 not_found`, as a call made a
+  moment later would, instead of `500 sandbox_error` (the agent's live entry carries
+  `suspending` and `deleting` flags).
+- **Symlinks out of the workspace** are `403 outside_workspace`, like `..` and absolute paths,
+  instead of cap-std's `400 io_error`.
+
+Not chosen: raising the 1 MiB cap, which every daemon buffers per request; large input already
+has `files/raw`.

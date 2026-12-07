@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Implemented (ADR-055) |
+| Status | Implemented in 0.4.0 (ADR-055). Since then: the Helm values are `cluster.snapshots.keySecretName`, `previousKeys` and `requireEncryption`, the key is mounted on chunks only, and every pool a tenant can reach should share one key, since a fork may land in any of them (F6 and the Keys table) |
 | Builds on | ADR-038 (snapshots in object storage), ADR-039 (pools), ADR-044 (snapshots, sealed env), ADR-049 (named snapshots) |
 
 ## Summary

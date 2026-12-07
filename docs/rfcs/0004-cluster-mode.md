@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Implemented (ADR-037 to ADR-042). Not built yet: timed checkpoints, `createOnCall`, `basera cluster import`, router/chunk protocol versions, pool-secret rotation, gRPC adapters |
+| Status | Implemented in 0.1.0 and 0.2.0 (ADR-037 to ADR-043). Since then: chunks also hold the snapshot encryption key (RFC-0008), and named snapshots, rollback and fork use the same one-snapshot presigned URLs (ADR-049). Not built yet: timed checkpoints, `createOnCall`, `basera cluster import`, router/chunk protocol versions, pool-secret rotation, gRPC adapters |
 | Builds on | RFC-0001 (core model), RFC-0003 (gVisor tier), ADR-035 (restarts), ADR-036 (gateway listener) |
 | Milestone | M8b |
 

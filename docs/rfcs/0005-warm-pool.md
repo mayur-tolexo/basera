@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Implemented: per-daemon pools, router placement on free slots, pools for root classes and disks, agents that repeat their class's values. Not yet: slots for an agent of another tenant than its class's |
+| Status | Implemented: per-daemon pools in 0.3.3, router placement on free slots in 0.3.4, pools for root classes and disks and agents that repeat their class's values in 0.4.1; slots boot at the lowest CPU priority until claimed. Not yet: slots for an agent of another tenant than its class's |
 | Builds on | RFC-0003 (gVisor tier), RFC-0004 (cluster mode) |
 
 ## Summary

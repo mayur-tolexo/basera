@@ -3,7 +3,7 @@
 Task-by-task walkthroughs. Every field and option is listed exactly in
 [REFERENCE.md](REFERENCE.md); the reasons behind them are in [DECISIONS.md](DECISIONS.md).
 
-## Configure an agent: environment, private images, disk size and resizing
+## Configure an agent: environment, images, disk, resizing, memory and warm pools
 
 An agent's spec is the YAML that describes it. You write it to a file and send it with
 `basera apply -f FILE`; running `apply` again with a changed file updates the agent. The examples
@@ -99,6 +99,11 @@ basera exec build -- python --version
   registry is still allowed by naming it.
 - **Cached images stay private.** Once pulled, an image is cached on the host. Another caller is
   served from that cache only after their own credentials fetch the same image.
+- **What Basera adds to an image.** Images leave some files to the runtime, as Docker does.
+  Where an image has none, Basera writes an `/etc/hosts`, so `localhost` resolves. Agents without
+  root run as uid 1000; where the image names no user with that id, Basera adds `agent` (home
+  `/workspace`) to `/etc/passwd` and `/etc/group`, with a locked `/etc/shadow` line, so `whoami`
+  works and root can `su agent`. A file that is a symbolic link is left alone.
 
 ### Disk size
 
@@ -153,6 +158,60 @@ Applied:       cpu=2 memory=1Gi (memory at the next start)
   over the API.
 - **No room on the host.** The host sets aside the new size before applying it. If it doesn't
   have room, the agent keeps its old size and the new one shows as waiting for the next start.
+
+### Memory, and running out of it
+
+`resources.memory` is a hard limit (on Light, with `cgroups = true`), enforced by Basera rather
+than the kernel:
+
+| | |
+|---|---|
+| The sandbox cgroup's `memory.high` | The limit |
+| Its `memory.max`, a backstop | The limit plus a quarter, at least 64 MiB |
+| When Basera kills the sandbox's largest process | Over `memory.high` for half a second, or halfway to `memory.max` |
+
+- **Why Basera kills first.** Under systemd, a kernel OOM kill stops the whole unit it happens in
+  (`OOMPolicy`): the daemon's service, or a chunk's container, with every agent in it. Basera
+  checks every 100 ms, so it acts well before the kernel would.
+- **What a caller sees.** On Light the largest process is usually the program, which ends with
+  exit code 137 while the agent lives on. Under gVisor it is the sandbox: the call answers
+  `500 sandbox_error` with a message ending `out of memory (OOMKilled)`, the agent's status says
+  `sandbox exited: OOMKilled`, and its next call starts it again on the same files. Agents beside
+  it keep running.
+- **Under gVisor** programs see the limit as the machine's memory (`free`, `/proc/meminfo`), so
+  runtimes that size themselves from it fit.
+- **`/tmp`** is in memory, and counts toward the limit, except in a root agent, where it is on the
+  agent's root disk ([below](#let-agents-install-packages)). Put large scratch files in
+  `/workspace`.
+- **In a cluster** a chunk counts its pod's memory less `[cluster] reserved_memory` (512Mi; Helm
+  `cluster.reservedMemory`), kept for the daemon and the kernel, so agents at their limits can't
+  fill the pod.
+
+### Start agents from a warm pool
+
+A class with `warmPool` keeps that many sandboxes booted on each daemon (each chunk, in a
+cluster). Creating an agent of the class claims one instead of booting:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: builder}
+spec:
+  runtimeClass: gvisor
+  root: true
+  warmPool: 4
+  resources: {memory: 2Gi, rootDisk: 20Gi}
+```
+
+- **Who gets a slot.** An agent whose `policy`, `image`, `root` and each `resources` field are
+  unset or equal to its class's own. One that differs, or names an `imagePullSecret`, boots its
+  own sandbox, and one created asleep (a fork or a restore) comes back from its snapshot. Root
+  classes and disks are ready in the slot.
+- **Slots don't compete.** An unclaimed slot runs at the lowest CPU priority (cgroup
+  `cpu.weight` 1) and is raised to normal when an agent claims it, so refills don't slow the
+  agents just created.
+- Slots refill `[agents] warm_concurrency` at a time (default one per CPU), once claims pause.
+  [EXTENDING.md](EXTENDING.md#extension-points) (`warmPool`) has the rest.
 
 ### Env values in snapshots
 
@@ -283,24 +342,51 @@ basera fork dev dev-2 --snapshot with-jq
   [policy.presets]
   artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # "*:8443" is any host on 8443
   ```
-- **What persists.** Everything the agent writes outside `/workspace` and `/tmp` lives in its own
-  layer next to the shared image, as plain files on the node. Snapshots carry it with the
-  workspace, so its size counts toward the snapshot.
+- **What persists.** Everything the agent writes outside `/workspace`, `/tmp` included, lives in
+  its own layer next to the shared image, as plain files on the node. A build that unpacks into
+  `/tmp` spends disk, not memory. Snapshots carry the layer with the workspace, so its size counts
+  toward the snapshot. The root directory keeps the image's mode, so other users (`postgres`,
+  `_apt`, `agent`) can run programs too.
 - **How much.** That layer is on a filesystem of its own, `spec.resources.rootDisk` in size, or
   the daemon's `[agents] root_disk` (10Gi) when the agent doesn't say: past it, writes fail with
   "no space left on device", so an agent can't fill the node's disk. It is mounted `nosuid` and
   `nodev` on the node. A larger size takes effect at the next start; it never shrinks, and a layer
   from before, or a restored one bigger than the size, gets room for itself. `root_disk = "0"`
   lifts the limit for agents that don't set one.
-- **Without root** (the default), agents run as an unprivileged user; their own installs go in
-  `/workspace` (`pip install --user`, a virtualenv, `npm install`).
+- **Without root** (the default), agents run as an unprivileged user (on gVisor uid 1000, named
+  `agent` unless the image has its own; see [Private images](#private-images)). Their own
+  installs go in `/workspace` (`pip install --user`, a virtualenv, `npm install`).
 
 | Error | Meaning |
 |---|---|
-| 422 `invalid` | `root` on a runtime that can't run images (Light) |
+| 422 `validation_failed` | `root` on a runtime that can't run images (Light) |
 | 503 `no_root_image` | A root agent without an image on a daemon with an empty `root_image` |
 | 422 `disk_unsupported` | A root disk on a daemon that can't mount one (it needs root with `CAP_SYS_ADMIN` and e2fsprogs) |
-| 403 `policy_denied` / connection refused | The registry's hosts aren't granted: add a preset |
+| 403 from the proxy | The registry's hosts aren't granted (add a preset), or the name resolves to an internal address |
+| 502 or 504 from the proxy | The host is granted but its name didn't resolve, or it couldn't be reached: retry, or check DNS |
+
+Every program reaches the network through the agent's egress gateway, an HTTP proxy that Basera
+sets in the agent's `HTTP(S)_PROXY`. It decides each connection in this order, and journals each
+decision as `net_allowed` or `net_denied`:
+
+```mermaid
+flowchart LR
+    P["pip · apt · npm · curl<br/>in the agent"]:::dp -->|"CONNECT host:443<br/>or http:// URL"| A{"host and port<br/>granted"}:::cp
+    A -->|"no"| D1["403"]:::store
+    A -->|"yes"| R{"name resolves"}:::cp
+    R -->|"no"| D2["502"]:::store
+    R -->|"to an internal address<br/>loopback · private · metadata"| D1
+    R -->|"to a public address"| C{"connects within 10 s"}:::cp
+    C -->|"refused · timed out"| D3["502 · 504"]:::store
+    C -->|"yes"| UP(("the host<br/>at the checked address")):::star
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+A 403 is policy and won't change on retry; a 502 or 504 is the network and may.
 
 ## Working with a running agent
 
@@ -562,6 +648,8 @@ The rules, so nothing is ever silently corrupted:
   a tool call.
 - An agent its owner suspended (`spec.state: Suspended`) refuses them with `409 agent_suspended`
   until it is set back to `Running`.
+- A call cut short because its agent was suspended answers `409 agent_suspended`; one cut short
+  because the agent was deleted answers `404 not_found`.
 - On gVisor, which keeps memory, a background process lives on through a suspend and a named
   snapshot: after the agent wakes it has the same `process_id`, its log continues from the same
   cursor (the last 256 KiB are kept), and `process_kill` still reaches it. A fork from a snapshot
@@ -571,12 +659,36 @@ The rules, so nothing is ever silently corrupted:
 - Files stay, including a partly uploaded one, so an upload can be resumed after the agent
   wakes.
 
+On gVisor:
+
+```mermaid
+flowchart LR
+    RU["Running<br/>execs · terminals<br/>background processes"]:::dp -->|"idle, or<br/>spec.state Suspended"| CK["checkpoint<br/>memory and processes"]:::cp
+    CK -.->|"end"| X["execs · terminals"]:::store
+    CK --> ST[("files · checkpoint<br/>each process with<br/>its last 256 KiB of log")]:::store
+    ST -->|"next call, or<br/>spec.state Running"| RS["restore"]:::cp
+    ST -->|"fork of a snapshot<br/>set Running: starts at once"| FK["the fork"]:::cp
+    RS --> RA["re-attach processes<br/>same process_id and cursor"]:::star
+    FK --> RA
+    RA --> RU
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+The phases an agent goes through, and when, are in
+[ARCHITECTURE.md](ARCHITECTURE.md#5-agent-lifecycle).
+
 ### Through a cluster router
 
 In cluster mode the same paths work at a router's address, with a token. The router finds the
 chunk (the pod) that holds the agent, wakes the agent if it is asleep, and passes the request on.
-Streams pass through as they are written, `Range` and `Content-Range` pass through unchanged, and
-a terminal's WebSocket is connected straight through to the chunk.
+Streams pass through as they are written, `Range` and `Content-Range` pass through unchanged,
+bodies keep their `Content-Length` both ways, and a terminal's WebSocket is connected straight
+through to the chunk. A body over 1 MiB on any call but `files/raw` and a port is refused by the
+router with `413 too_large` before it is sent on.
 
 If an agent has just moved to another chunk, a terminal can fail once while the router updates
 its route: the router can't replay a WebSocket upgrade the way it retries other calls.
@@ -595,15 +707,17 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | Status | `code` | When |
 |---|---|---|
 | 400 | `invalid_request` | The body is not JSON, or a header is malformed |
+| 400 | `io_error` | The file operation failed in the workspace; the message says why |
 | 403 | `outside_workspace`, `policy_denied` | The path (or a symlink on it) leads out of `/workspace`, or the agent's policy forbids it |
-| 404 | `not_found` | No such agent, process or file |
+| 404 | `not_found` | No such agent, process or file, or the agent was deleted while the call ran |
 | 409 | `agent_suspended`, `agent_failed` | The agent is suspended by its owner (or was suspended while the call ran), or its sandbox died and won't restart |
 | 409 | `offset_mismatch` | An upload piece starts past what has arrived |
 | 409 | `conflict` | An interpreter context of that name exists |
-| 413 | `too_large` | A request body over 1 MiB, or a raw file upload over 4 GiB |
+| 413 | `too_large` | A request body over 1 MiB (`files/raw` and ports stream instead), or a raw file upload over 4 GiB |
 | 416 | `range_not_satisfiable` | A download range starts past the end of the file |
+| 422 | `validation_failed` | An unknown or mistyped field, a path that is not a regular file, `stdin` over 512 KiB, or program, args and env over 192 KiB |
 | 429 | `too_many_contexts` | The agent has 16 interpreter contexts |
-| 422 | `validation_failed` | An unknown or mistyped field, or a path that is not a regular file |
+| 500 | `sandbox_error` | The sandbox stopped under the call; the message ends `out of memory (OOMKilled)` when memory was why |
 | 501 | `unsupported` | The agent's runtime has no terminals |
 
 #### `POST exec`
@@ -614,8 +728,9 @@ Request body:
 |---|---|---|
 | `program` | string, required | The program to run, found on `PATH` |
 | `args` | array of strings | Its arguments |
-| `env` | array of `"KEY=VALUE"` | Added to the agent's environment. With `program` and `args`, at most 192 KiB; pass more as `stdin` or a file |
+| `env` | array of `"KEY=VALUE"` | Added to the agent's environment. With that environment, `program` and `args`, at most 192 KiB; pass more as `stdin` or a file |
 | `cwd` | string | Working directory, relative to `/workspace` |
+| `stdin` | string | Fed to the program's input, which is then closed; at most 512 KiB |
 | `timeout_ms` | integer | Kill it after this long; default 300000 (5 minutes) |
 | `detach` | boolean | Keep running if the client disconnects; default false |
 
@@ -625,7 +740,7 @@ Answer: `200`, `Content-Type: application/x-ndjson`, one event per line:
 |---|---|
 | `{"stdout": BASE64}`, `{"stderr": BASE64}` | Output, in the order it was written |
 | `{"exit": CODE}` | The last line: the program ended with CODE |
-| `{"error": {"code", "message"}}` | The last line: it could not run to the end. `exec_failed` (not found or not executable), `deadline_exceeded` (`timeout_ms` passed), `policy_denied`, `unsupported` (no exec on this runtime) |
+| `{"error": {"code", "message"}}` | The last line: it could not run to the end. `exec_failed` (not found or not executable), `deadline_exceeded` (`timeout_ms` passed), `policy_denied`, `validation_failed` (`stdin` or the command over its limit), `agent_suspended` or `not_found` (the agent was suspended or deleted while it ran), `sandbox_error` (the sandbox stopped, out of memory for one), `unsupported` (no exec on this runtime) |
 
 #### `GET attach`
 
@@ -690,6 +805,9 @@ process does.
 
 | Limit | Value |
 |---|---|
+| A request body, except `files/raw` and ports | 1 MiB |
+| `stdin` of an exec or `process_start` | 512 KiB |
+| Program, args and env of one command, the agent's own environment included | 192 KiB |
 | Default exec timeout | 300000 ms |
 | Output kept per background process | 4 MiB |
 | Terminal output replayed on reattach | 256 KiB |
@@ -708,8 +826,11 @@ journal.
 flowchart LR
     SDK["your SDK / CLI / web terminal"]:::cp -->|your protocol, your auth| AD["adapter"]:::star
     AD -->|"Basera token<br/>tools · exec · attach · files/raw · logs"| B["Basera API<br/>(daemon or router)"]:::cp
+
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
     classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
 A typical sandbox SDK maps onto Basera like this:
@@ -725,7 +846,7 @@ A typical sandbox SDK maps onto Basera like this:
 | make a directory | `exec` with `mkdir -p`, or write a file inside it |
 | run code in a persistent interpreter | the `interpreter_run` tool with a `context_id` |
 | a terminal | `GET attach`; pass the terminal frames through |
-| create, pause, resume, delete a sandbox | `PUT` the Agent, set `spec.state`, `DELETE` it. An agent created with `state: Running` starts at once, and one you suspended restores at once when you set it back to `Running`; otherwise its first call starts it |
+| create, pause, resume, delete a sandbox | `PUT` the Agent, set `spec.state`, `DELETE` it. An agent created with `state: Running` starts at once, and one you suspended, or a fork, restores at once when you set it to `Running`; otherwise its first call starts it |
 | watch a directory for changes | poll `fs_list`, or run a watcher with `process_start` and follow its logs |
 
 **Authentication is two separate steps.** Users sign in to the adapter however the platform
@@ -784,7 +905,8 @@ A=http://basera/apis/basera.dev/v1alpha1/agents
 
 ### Share a port
 
-Start a server in the agent. It only has to listen on `127.0.0.1` inside the agent:
+Start a server in the agent. It only has to listen on `127.0.0.1` inside the agent, or on `::1`
+alone, as Node and dev servers bound to `localhost` often do:
 
 ```sh
 basera start demo -- python3 -m http.server 8000 --bind 127.0.0.1
@@ -926,6 +1048,7 @@ Limits:
 - A slug is 1 to 63 lowercase letters, digits and inner hyphens, and only one label: a host like
   `a.b.preview.example.com` is not a slug.
 - HTTP/1.1 and WebSocket only; other protocols over TCP are not passed through.
+- Bodies stream both ways, of any size, and keep their `Content-Length`, through a router too.
 - Each request opens its own connection to the server. Measured on a whole request to
   `python3 -m http.server`: 0.8 ms on Light, 3.9 ms on gVisor (median).
 
@@ -935,7 +1058,7 @@ Limits:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `port` | integer, 1 to 65535 | The port inside the agent, on `127.0.0.1` |
+| `port` | integer, 1 to 65535 | The port inside the agent, on `127.0.0.1` (or `::1` when that refuses) |
 | `slug` | string, optional | The host name label. Filled in on write when left out |
 | `public` | boolean, default `false` | Reachable without a token |
 
