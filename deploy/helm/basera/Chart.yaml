@@ -2,8 +2,8 @@ apiVersion: v2
 name: basera
 description: Basera, an agent OS that runs AI agents in isolated, suspendable sandboxes
 type: application
-version: 0.4.5
-appVersion: "0.4.5"
+version: 0.4.6
+appVersion: "0.4.6"
 home: https://github.com/mayur-tolexo/basera
 sources: ["https://github.com/mayur-tolexo/basera"]
 keywords: [agents, sandbox, mcp, gvisor, landlock]
