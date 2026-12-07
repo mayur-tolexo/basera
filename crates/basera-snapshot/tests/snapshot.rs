@@ -393,3 +393,29 @@ fn reads_one_file_out_of_a_snapshot() {
         "over the cap"
     );
 }
+
+/// A store that takes the connection and never answers fails the call instead of hanging it.
+#[tokio::test]
+async fn a_stalled_s3_store_fails_instead_of_hanging() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = listener.accept().await {
+            held.push(s);
+        }
+    });
+    let store = S3Store::new(S3Config {
+        endpoint: format!("http://{addr}"),
+        region: "us-east-1".into(),
+        bucket: "b".into(),
+        prefix: String::new(),
+        access_key: "k".into(),
+        secret_key: "s".into(),
+        path_style: true,
+    })
+    .unwrap()
+    .with_read_timeout(std::time::Duration::from_millis(300));
+    let got = tokio::time::timeout(std::time::Duration::from_secs(10), store.list("x")).await;
+    assert!(matches!(got, Ok(Err(_))), "{got:?}");
+}

@@ -185,8 +185,14 @@ pub(crate) async fn take(
         )
         .await
         .map_err(store_error)?;
-    for gone in stale {
-        let _ = store.delete(&SnapshotRef(gone)).await;
+    // Leftovers of abandoned attempts: best effort, never in the way of this snapshot.
+    if !stale.is_empty() {
+        let store = store.clone();
+        tokio::spawn(async move {
+            for gone in stale {
+                let _ = store.delete(&SnapshotRef(gone)).await;
+            }
+        });
     }
     let token = match claim {
         NamedClaim::Reserved(token) => token,
