@@ -333,7 +333,8 @@ basera fork dev dev-2 --snapshot with-jq
   `npm`, `yarn`, `debian`, `ubuntu`, `alpine`, `crates`, `go`, `github`, and `internet` (any host
   on ports 80 and 443). A preset is like listing its hosts yourself, so a tenant policy still
   narrows it. Private, loopback and link-local addresses (cloud metadata) stay unreachable
-  whatever the policy says.
+  whatever the policy says. A changed `net` (the agent's, its class's or the tenant's policy)
+  applies to a running agent's next connection; changed file rules wait for its next start.
 
   Your own registry or mirror is a rule like any other, `{port: 443, host: artifactory.example.com}`
   (`host` may be `*.example.com`; leave it out for any host on that port), or a preset of your own
