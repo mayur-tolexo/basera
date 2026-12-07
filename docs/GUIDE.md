@@ -770,7 +770,7 @@ Frames:
 | server → client | text `{"error": {"code", "message"}}` | It could not start (`not_found` for a missing program); the server then closes |
 | client → server | binary | Keystrokes, as bytes |
 | client → server | text `{"type": "resize", "cols": C, "rows": R}` | The window changed size |
-| client → server | text `{"type": "signal", "name": "INT"\|"TERM"\|"KILL"\|"HUP"\|"QUIT"}` | Send a signal to the program's process group |
+| client → server | text `{"type": "signal", "name": "INT"\|"TERM"\|"KILL"\|"HUP"\|"QUIT"}` | `INT` and `QUIT` are typed as Ctrl-C and Ctrl-\\, so they reach the command in the foreground; `TERM`, `KILL` and `HUP` go to the program's process group |
 | client → server | text `{"type": "input", "data": TEXT}` | Keystrokes as text, for clients that can't send binary frames |
 
 After the client disconnects, the session waits 5 minutes for a reattach (30 with

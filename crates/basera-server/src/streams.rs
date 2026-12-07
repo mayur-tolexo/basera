@@ -938,13 +938,16 @@ async fn control(session: &Session, text: &str) {
                 rows: rows.clamp(1, 1000) as u16,
             })
         }
-        Some("signal") => PtyInput::Signal(match v["name"].as_str() {
-            Some("TERM") => Signal::Term,
-            Some("KILL") => Signal::Kill,
-            Some("HUP") => Signal::Hup,
-            Some("QUIT") => Signal::Quit,
-            _ => Signal::Int,
-        }),
+        // INT and QUIT are typed as the terminal's keys: the terminal then signals whatever
+        // runs in the foreground, as Ctrl-C does. Signalling the program (a shell, which
+        // ignores them) would stop nothing. The rest end the program and its group.
+        Some("signal") => match v["name"].as_str() {
+            Some("TERM") => PtyInput::Signal(Signal::Term),
+            Some("KILL") => PtyInput::Signal(Signal::Kill),
+            Some("HUP") => PtyInput::Signal(Signal::Hup),
+            Some("QUIT") => PtyInput::Data(vec![0x1c]),
+            _ => PtyInput::Data(vec![0x03]),
+        },
         // Text input for clients that can't send binary frames.
         Some("input") => match v["data"].as_str() {
             Some(d) => PtyInput::Data(d.as_bytes().to_vec()),
