@@ -3,7 +3,7 @@
 Basera is a language-agnostic agent OS: any program in any language runs in an agent's sandbox,
 and any agent framework can drive it over HTTP or MCP. The design is in
 [RFC-0001](rfcs/0001-core-model.md); decisions and their reasons are in
-[DECISIONS.md](DECISIONS.md). The latest release is 0.4.4.
+[DECISIONS.md](DECISIONS.md). The latest release is 0.4.5.
 
 | Milestone | Delivers | Status |
 |---|---|---|
