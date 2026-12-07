@@ -2183,6 +2183,8 @@ async fn suspend_reports_the_snapshot_to_the_sink() {
     tool(&e, "a", "exec", json!({"program": "echo"})).await;
     put(&e, &format!("{A}/a"), body("Suspended")).await;
     wait_phase(&e, "a", "Suspended").await;
+    // The phase is written first; the sink hears of it just after.
+    until("the sink's report", || !sink.0.lock().unwrap().is_empty()).await;
     let got = sink.0.lock().unwrap().clone();
     assert_eq!(got.len(), 1);
     assert_eq!(
