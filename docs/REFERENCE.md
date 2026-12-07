@@ -13,7 +13,7 @@ router.
 
 | Command | Does |
 |---|---|
-| `basera up [--tenant T]` | Start a per-user daemon in the foreground (state in ~/.basera) |
+| `basera up [--tenant T] [--allow-without-cgroup]` | Start a per-user daemon in the foreground (state in ~/.basera); `--allow-without-cgroup` runs Light agents without limits where no cgroup is delegated |
 | `basera doctor [--json]` | Report kernel, Landlock, seccomp, cgroups, namespaces, runsc and KVM support |
 
 **Run code in an agent** (the agent is created from the `default` class on first use)
@@ -22,7 +22,7 @@ router.
 |---|---|
 | `basera exec AGENT [-e K=V] [-w DIR] [--timeout S] -- CMD...` | Run any command, stream its output, exit with its code |
 | `basera exec -it AGENT [-e K=V] [-w DIR] -- CMD...` | Run CMD in a terminal with your keyboard, as `basera shell` does; `-t` alone sends no input; `-i` needs `-t` |
-| `basera run AGENT FILE [--with PROG] [-e K=V] [-- ARGS...]` | Copy a local script into /workspace and run it, choosing the interpreter by extension (`.py` `.js` `.ts` `.sh` `.pl` `.rb` `.php` `.go` `.lua` `.c` `.cpp`) |
+| `basera run AGENT FILE [--with PROG] [-e K=V] [--timeout S] [-- ARGS...]` | Copy a local script into /workspace and run it, choosing the interpreter by extension (`.py` `.js` `.ts` `.sh` `.pl` `.rb` `.php` `.go` `.lua` `.c` `.cpp`) |
 | `basera python AGENT [-c CODE \| FILE] [--context NAME]` | Run Python in the agent's persistent interpreter: variables and imports survive between calls |
 | `basera shell AGENT [-w DIR] [-- CMD...]` | An interactive terminal: a shell, or CMD; ^C reaches the remote program and the size follows your window |
 | `basera start AGENT -- CMD...` | Start a background process; prints its id |
@@ -47,7 +47,7 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 | `basera suspend AGENT [--no-wait]` | Stop its processes, keep its files (and memory on gVisor); calls are refused until resumed |
 | `basera resume AGENT` | Set it running and wait until it answers; prints how long that took |
 | `basera rm AGENT...` | Delete agents and their workspaces |
-| `basera events NAME [--resource KIND] [--since N] [-f]` | An object's journal: every tool call, file write, process and denial |
+| `basera events NAME [--resource KIND] [--since N] [--uid UID] [-f]` | An object's journal: every tool call, file write, process and denial; `--uid` reads a deleted object's |
 | `basera ports AGENT [ls \| expose PORT [--slug S] [--public] \| rm PORT]` | Share a server the agent runs: list, add or remove entries of `spec.ports`; `expose` prints `https://<slug>.<preview domain>` ([guide](GUIDE.md#share-a-port-from-an-agent)) |
 | `basera snapshot AGENT NAME` | Save the agent as a named snapshot: its files, and its memory on gVisor ([guide](SNAPSHOTS.md)) |
 | `basera snapshots ls AGENT [-o json\|yaml]`, `snapshots rm AGENT NAME...` | List (name, size, what it keeps, age) or delete an agent's named snapshots |
@@ -68,12 +68,41 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 
 | Command | Does |
 |---|---|
-| `basera mcp [--agent NAME]` | Serve an agent's tools over MCP on stdio |
+| `basera mcp [--agent NAME]` | Serve an agent's tools over MCP on stdio (agent `agent` when omitted) |
 | `basera token create NAME --tenant T [--admin] [--ttl 30d] [--label K=V]...` | Issue an API token (`list`, `revoke ID`); labels go into its callers' audit events |
 | `basera metrics [FILTER]` | The daemon's Prometheus metrics |
-| `basera bench [--runtime light\|gvisor] [--density N] [--json]` | Measure this host: cold start, calls, resume, snapshots, rollback, fork, throughput and density |
-| `basera router --store-dsn-file F --cluster-secret-file F [--pool ...] [--capacity-wait S] [--preview-domain D]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)); `--capacity-wait` (20 s, 0 off) is how long a placement with no room waits for a growing pool; `--preview-domain` serves shared ports at `<slug>.D` |
+| `basera bench [--runtime light\|gvisor] [--samples N] [--density N] [--concurrency N] [--seconds S] [--json]` | Measure this host: cold start, calls, resume, snapshots, rollback, fork, throughput and density |
+| `basera router --store-dsn-file F --cluster-secret-file F [--pool ...] [--capacity-wait S] [--preview-domain D]` | Run a cluster router (see [INSTALL.md](INSTALL.md#kubernetes)); every flag is under [Router flags](#router-flags) |
 | `basera pool-secret POOL --cluster-secret-file F` | Print a pool's secret for its chunks |
+
+### Router flags
+
+`basera router` takes flags, each also an environment variable (`BASERA_ROUTER_<FLAG>`, except
+where noted); the Helm chart's `mode=cluster` sets them from `cluster.*` values.
+
+| Flag | Default | Does |
+|---|---|---|
+| `--store-dsn-file F` | required | The cluster store's Postgres DSN |
+| `--cluster-secret-file F` | required | The router key; every pool's secret is derived from it |
+| `--listen ADDR` | `0.0.0.0:7878` | The Basera API |
+| `--pool SPEC` | | A pool created at start: `shared:<id>[:<tier>,...]` or `dedicated:<id>:<tenant>`; repeatable (`BASERA_ROUTER_POOLS`, space-separated) |
+| `--pool-scale SPEC` | | `<pool>=kubernetes:<ns>/<deployment>,min=N,max=N,headroom=N` or `<pool>=webhook:<url>,...`; repeatable (`BASERA_ROUTER_POOL_SCALES`) |
+| `--scale-webhook-secret-file F` | | Signs scale requests |
+| `--capacity-wait S` | `20` | How long a placement with no room waits for a scaled pool below its max; `0` answers 507 at once |
+| `--lost-after S` | `10` | Seconds after a chunk's lease ends before it is declared lost (no variable) |
+| `--snapshots-kind KIND` | | `local` (with `--snapshots-dir`) or `s3` (with `--s3-endpoint`, `--s3-bucket`, `--s3-region` `us-east-1`, `--s3-prefix`, `--s3-credentials-file`, `--s3-path-style`) |
+| `--event-webhook NAME=URL` | | Lifecycle events; the name keeps the delivery cursor; repeatable (`BASERA_ROUTER_EVENT_WEBHOOKS`) |
+| `--event-webhook-secret-file F` | | Signs event and audit deliveries |
+| `--audit` | off | Keep every agent's audit trail in Postgres, at `/cluster/v1/audit` |
+| `--event-webhook-audit` | off | Also send the audit trail to the event webhooks; turns on `--audit` |
+| `--cluster-name NAME` | `basera` | Names the cluster in events' `source` |
+| `--plugins F` | | The plugins file: `[placement]`, `[[auth.oidc]]`, `[[auth.webhook]]`, `[[admission.webhook]]` ([EXTENDING](EXTENDING.md#8-cluster-plugins-and-webhooks)) |
+| `--metrics-listen ADDR` | | Per-pool capacity metrics ([OBSERVABILITY](OBSERVABILITY.md#cluster-routers)) |
+| `--gateway-listen ADDR`, `--gateway-tenant T`, `--gateway-agent-header H` | off, `gateway`, `x-sandbox-id` | The gateway tool protocol, as a daemon's `[gateway]` |
+| `--preview-domain D` | | Shared ports at `<slug>.D` (`BASERA_PREVIEW_DOMAIN`) |
+| `--admin-token-file F`, `--admin-tenant T` | none, `admin` | A token registered as a platform admin at start (no variable for the tenant) |
+| `--default-cpu`, `--default-memory` | `250m`, `256Mi` | What an agent without resources is placed as (no variables) |
+| `--refresh S` | `2` | Seconds between reads of the chunk list (no variable) |
 
 ## Configuration
 
@@ -116,10 +145,11 @@ sample_interval = "10s"       # how often running agents' usage is read; at most
 [agents]
 idle_timeout = "1m"           # freeze agents (processes and memory kept) after this long idle
 suspend_after = "1h"          # then release their memory after this long frozen
-journal_sync = "always"       # or "interval": calls don't wait for the disk (see below)
+journal_sync = "always"       # "interval": calls don't wait for the disk (see below); "off": tool calls aren't journalled
 journal_interval = "5ms"      # with interval: how much journal a crash can lose
 warm_concurrency = 0          # warm sandboxes booted at once refilling warm pools; 0: one per CPU
 root_image = "ghcr.io/mayur-tolexo/basera:<release>"   # root agents without an image; "" refuses them
+root_disk = "10Gi"            # what a root agent may write outside its workspace; spec.resources.rootDisk overrides; "0": no limit
 
 [policy.presets]              # your own policy.net presets, beside the built-in ones
 # artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # host:port; "*:443" is any host
@@ -133,7 +163,6 @@ cgroups = false               # true: each sandbox gets its own cgroup, so resou
 #                             # unset: each /usr/local/lib/basera/runsc/<release>/runsc (the image's)
 # cpu_features = "fpu,sse4_2,avx2"   # x86_64: features sandboxes may use, the same on every node,
 #                             # so checkpoints restore on any of them; unset: the host's own
-trace = false                 # gVisor reports programs run, exits and connects to the journal
 
 [audit]                       # the audit trail; the journal always keeps it, GET /audit reads it
 # name = "node-1"             # source: basera://<name>/<tenant>/<agent>; the host name when unset

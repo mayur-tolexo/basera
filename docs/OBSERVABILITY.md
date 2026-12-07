@@ -1,13 +1,31 @@
 # Observability
 
-Basera reports what it does in three ways:
+Basera reports what it does in three ways, besides its own logs:
 
 | Signal | Where | Use it for |
 |---|---|---|
 | **Metrics** | `GET /metrics` (Prometheus/OpenMetrics) on the socket, and over TCP with `[metrics] listen` | Dashboards and alerts: throughput, latency, errors, agents by phase, sandbox start times |
 | **Traces** | OpenTelemetry over OTLP/HTTP, with `[tracing] otlp_endpoint` or `OTEL_EXPORTER_OTLP_ENDPOINT` | Following one slow or failing call through the daemon |
-| **Journal** | `basera events AGENT`, `GET .../events` | The audit record of everything one agent did, per call |
+| **Journal** | `basera events AGENT`, `GET .../events`; as an audit trail, `GET /audit` and `[audit] sinks` | The record of everything one agent did, per call |
 | Logs | stderr, text or JSON (`[daemon] log_format`) | The daemon itself |
+
+```mermaid
+flowchart LR
+    D["baserad<br/>or a chunk"]:::cp -->|"GET /metrics<br/>socket or metrics listen"| P["Prometheus<br/>Grafana · alerts"]:::star
+    D -->|"OTLP/HTTP"| T["trace collector"]:::star
+    D -->|"stderr"| L["your log pipeline"]:::star
+    D --> J[("journal<br/>per agent")]:::store
+    J -->|"GET /audit<br/>audit sinks"| A["SIEM · webhook · file"]:::star
+    J -->|"chunks ship it"| R["routers"]:::cp
+    R --> PG[("Postgres<br/>cluster audit")]:::store
+    PG -->|"GET /cluster/v1/audit<br/>event webhooks"| A
+    R -->|"capacity gauges<br/>metrics listen"| P
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
 
 ![The Basera dashboard in Grafana](assets/grafana-dashboard.png)
 
@@ -36,8 +54,10 @@ family below, which is capped; otherwise they're in traces and the journal.
 | `tool_call_duration_seconds` | histogram | `tool` | Tool latency as the caller sees it, journal writes included |
 | `sandbox_start_duration_seconds` | histogram | `runtime`, `kind` | Time to `create`, `restore` (gVisor) or `thaw` a sandbox |
 | `sandbox_start_failures_total` | counter | `runtime` | Sandboxes that failed to start |
-| `restore_fallbacks_total` | counter | `runtime` | Checkpoints that would not restore: the agent started fresh over its files (journalled as `restore_failed`) |
+| `restore_fallbacks_total` | counter | `runtime` | Checkpoints that would not restore (another `runsc`, missing CPU features): the agent started fresh over its files, journalled as `restore_failed` |
 | `checkpoint_duration_seconds` | histogram | `runtime` | Time to checkpoint on suspend (gVisor) |
+| `warm_slots` | gauge | | Booted warm sandboxes waiting for an agent (AgentClass `warmPool`) |
+| `warm_claims_total` | counter | | Agents that started on a warm slot instead of booting |
 | `agents` | gauge | `phase` | Agents by phase, counted at scrape time |
 | `live_agents` | gauge | `runtime` | Agents with a sandbox (running or frozen) |
 | `agent_transitions_total` | counter | `to`, `reason` | Phase changes; `reason` is `idle`, `owner`, `frozen_too_long`, `restart`, `thaw`, `thaw_failed`, `shutdown`, `oom_killed`, `crashed`, `error` or empty |
@@ -46,11 +66,18 @@ family below, which is capped; otherwise they're in traces and the journal.
 | `journal_batch_size` | histogram | | Writes per group commit; above 1 means calls are sharing fsyncs |
 | `journal_commit_duration_seconds` | histogram | | One group commit, fsync included |
 | `http_requests_total` | counter | `method`, `route`, `status` | API requests; `route` is the route template |
-| `http_request_duration_seconds` | histogram | `runtime` (the route) | API latency by route |
+| `http_request_duration_seconds` | histogram | `runtime` | API latency by route; the label is named `runtime` but holds the route template |
 | `process_resident_memory_bytes` | gauge | | Daemon RSS |
 | `snapshot_uploads_total` | counter | `outcome` | A single daemon's snapshot uploads after a suspend: `saved`, `failed`, or `skipped` (a newer suspend, a deleted agent, or one that started while being packed) |
 | `janitor_removed_total` | counter | `kind` | What the janitor removed: `orphan`, `checkpoint`, `image` or `snapshot` |
 | `janitor_reclaimed_bytes_total` | counter | `kind` | Bytes those removals freed (not counted for store snapshots) |
+
+**Memory kills.** An agent that stays over its memory limit loses its largest process to Basera
+(a gVisor agent its whole sandbox). There is no metric of its own; it shows as:
+- the daemon log line `out of memory: killed its largest process`, with the cgroup;
+- `sandbox_exited` in the journal with `reason: OOMKilled`, when the sandbox itself died, and
+  `agent_transitions_total{to="Failed", reason="oom_killed"}`;
+- a call's error message ending in `out of memory (OOMKilled)`.
 
 ### Per-agent activity and usage
 
@@ -152,7 +179,13 @@ groups:
       - alert: BaseraSnapshotsFailing
         expr: sum(rate(basera_snapshot_uploads_total{outcome="failed"}[15m])) > 0
         for: 15m
+      - alert: BaseraRestoresLosingMemory
+        expr: sum(increase(basera_restore_fallbacks_total[1h])) > 0
 ```
+
+`BaseraRestoresLosingMemory` fires once after an upgrade that drops a `runsc` (see
+[INSTALL](INSTALL.md#upgrade-and-uninstall)); at any other time it usually means nodes' CPU
+features differ.
 
 A high rate of `policy_denials_total` isn't an error, but a sudden change is worth a look: an agent
 probing its boundaries, or a policy change that went too far.
@@ -168,6 +201,8 @@ OpenTelemetry collector, Jaeger, Tempo or Honeycomb.
 | `tool_call` | `tenant`, `name` (agent), `principal`, `tool`, `outcome` |
 | `agent_start` | `agent`, `tenant` |
 | `agent_suspend` | `uid`, `reason` |
+| `agent_snapshot` | `tenant`, `name`, `snapshot` |
+| `agent_rollback` | `tenant`, `name`, `snapshot`, `principal` |
 
 Tracing costs nothing when unset: no exporter is created.
 
@@ -181,6 +216,21 @@ basera events my-agent              # tool calls, results, denials, egress decis
                                     # and sandbox_exited with its reason (OOMKilled, exited)
 basera events my-agent -f           # follow live
 ```
+
+Entries worth watching beyond tool calls:
+
+| Type | Written when |
+|---|---|
+| `sandbox_exited` | The sandbox died: `reason` (`OOMKilled` or `exited`) and the class's `restartPolicy` |
+| `restore_failed` | A checkpoint would not restore; the agent started fresh over its files (`reason`, `kept: files`) |
+| `snapshot_saved`, `snapshot_failed` | A single daemon's copy after a suspend was written (`ref`, `bytes`) or not (`error`) |
+| `snapshot_restored`, `snapshot_missing` | The agent's files were gone from the node and came back from the store, or the store had none and it started empty |
+| `restored_from_snapshot` | `basera snapshots restore` recreated the agent from its snapshot's record |
+| `snapshot_created`, `snapshot_deleted`, `rolled_back`, `forked` | Named snapshots ([SNAPSHOTS.md](SNAPSHOTS.md)) |
+| `policy_denied`, `net_allowed`, `net_denied` | A denial Basera observed, with its layer; an egress decision |
+| `process_start`, `process_exit`, `pty_open` | Background processes and terminals |
+| `port_opened`, `port_closed` | A connection to a shared port, and how long it lasted (`ms`) |
+| `trace_exec`, `trace_exit`, `trace_dropped` | Process trace, below; past 200 entries a second, one `trace_dropped` counts those left out |
 
 ### The audit trail
 

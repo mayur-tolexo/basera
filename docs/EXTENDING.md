@@ -152,6 +152,19 @@ The contract every client relies on:
 - **A non-zero exit is a result, not an error.** `exec` returns `200` with `exit_code`. Errors are
   reserved for calls Basera itself could not complete.
 
+Limits, and the errors that are easy to mistake for failures of the sandbox (the full list is in
+the guide's [protocol reference](GUIDE.md#protocol-reference)):
+
+| Case | Answer |
+|---|---|
+| A request body over 1 MiB | `413 too_large`, as JSON. Raw file uploads (`files/raw`, up to 4 GiB a request) and shared-port proxying stream instead. |
+| `exec` `stdin` over 512 KiB | `422 validation_failed` |
+| `program`, `args` and `env` (the class's included) over 192 KiB together | `422 validation_failed`, before anything starts; pass more as `stdin` or a file |
+| A call cut short because the agent was suspended | `409 agent_suspended`, as for a call to an agent already suspended by its owner |
+| A call cut short because the agent was deleted | `404 not_found`, as for a call to a deleted agent |
+| A path, or a symlink on it, that leads out of `/workspace` | `403 outside_workspace` |
+| A sandbox killed for memory | The call's error message ends with `out of memory (OOMKilled)` |
+
 ### Behind a gateway
 
 A platform that already authenticates callers and routes them (an API gateway, a service mesh)
@@ -164,20 +177,46 @@ tenant = "gateway"            # one tenant: the platform owns tenancy
 agent_header = "x-sandbox-id" # set by the gateway, never by the caller
 
 [agents]
-journal_sync = "off"          # the platform keeps its own audit trail
+journal_sync = "off"          # tool calls aren't journalled (phase changes still are)
 idle_timeout = "off"          # the platform pauses and resumes agents itself
 suspend_after = "off"
 ```
 
+```mermaid
+flowchart LR
+    CL["clients"]:::star --> GW["your gateway<br/>authenticates · routes"]:::star
+    GW -->|"POST /v1/tools/call<br/>x-sandbox-id: AGENT"| GL["gateway listener :44772<br/>checks no credentials"]:::cp
+    GW -->|"create · spec.state · delete<br/>bearer token"| API["Basera API :7878"]:::cp
+    GL --> SB["agent sandbox"]:::dp
+    API --> SB
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
 The listener speaks the sandbox-daemon tool protocol:
-- `POST /v1/tools/call` with `{"tool": "fs.read", "args": {...}}`, answered with
-  `{"result": ...}` or `{"reason_code", "message"}`;
-- `POST /v1/tools/list`;
-- `X-Protocol-Version` 1 to 3.
+
+| Route | Does |
+|---|---|
+| `POST /v1/tools/call` | `{"tool": "fs.read", "args": {...}}` (dotted names map to Basera's: `fs.read` is `fs_read`), answered with `{"result": ...}` or `{"reason_code", "message"}` |
+| `POST /v1/tools/list` | The catalogue, with dotted names and input schemas |
+| `GET /v1/stats` | The agent's activity and usage, without starting it |
+| `GET /healthz` | `ok` |
+
+- **Headers.** The agent is named in `agent_header` (`403 permission_denied` without it).
+  `X-Protocol-Version` may be 1 to 3 or absent; anything else is `412`.
+  `X-Basera-Principal` names the end user for the journal, else it records `gateway`.
+- **Reason codes.** Basera's statuses map onto the protocol's: 400 and 422 are `invalid_argument`
+  (400), 401 and 403 `permission_denied` (403), 404 `not_found`, 409 and 412
+  `failed_precondition` (412), 429 and 507 `resource_exhausted` (429), 502 and 503 `unavailable`
+  (503), 504 `deadline_exceeded`, anything else `internal` (500).
 
 The platform manages agents through the normal API with a token: create, set `spec.state` to
 pause or resume, and delete. The listener serves only the tool protocol; exec, attach and file
-transfer are on the resource API.
+transfer are on the resource API. In a cluster, routers serve the same listener (Helm:
+`gateway.enabled`; [INSTALL](INSTALL.md#kubernetes)).
 
 ### Exec, attach and file transfer
 
@@ -259,8 +298,8 @@ spec:
 | `policy.fs` | File rules, `{path, access: [read, write, execute]}`. Unset means "no restriction from this layer". |
 | `policy.net` | Egress grants, `{proto: tcp, port, host}` or `{preset: NAME}`: `pypi`, `npm`, `yarn`, `debian`, `ubuntu`, `alpine`, `crates`, `go`, `github`, `internet` (any host on 80 and 443), or one from `[policy.presets]`. `host` may be `*.example.com`. No grant anywhere means no egress. |
 | `env` | `KEY=VALUE` for every command |
-| `idleTimeout` | How long the agent stays running without calls (`30s`, `10m`, `1h`) |
-| `suspendAfter` | How long a frozen agent keeps its memory before it is suspended (default `1h`) |
+| `idleTimeout` | How long the agent stays running without activity before it freezes (`30s`, `10m`, `1h`, or `off`; default `[agents] idle_timeout`, `1m`). A call in progress, a running background process (`basera start`, `process_start`), an open terminal or a proxied connection keeps it awake; a followed log does not. |
+| `suspendAfter` | How long a frozen agent keeps its memory before it is suspended (default `1h`, or `off`). A runtime that can't freeze suspends at `idleTimeout`. |
 | `image` | An OCI image as the agents' root filesystem, pulled from a registry |
 | `root` | Commands run as root in the sandbox, on a root filesystem of the agent's own that keeps installs (gVisor; see the guide) |
 | `restartPolicy` | When a sandbox dies: `OnDemand` (default, on the next call), `Always` (at once, with backoff) or `Never` |
@@ -434,8 +473,8 @@ pub trait Isolator: Send + Sync {
     async fn create(&self, agent: &AgentRef, workspace: &Path, spec: &SandboxSpec) -> Result<WorkerId, PlatformError>;
     /// Run one program. Stream output to `io.sink` and honour `io.signals`, `limits.timeout` and `limits.max_output`.
     async fn exec(&self, worker: &WorkerId, spec: &ExecSpec, limits: ExecLimits, io: ExecIo) -> Result<ExecOutput, PlatformError>;
-    /// Run Python in a persistent interpreter keyed by `context`.
-    async fn interpreter_run(&self, worker: &WorkerId, context: &str, code: &str, timeout: Duration) -> Result<InterpreterOutput, PlatformError>;
+    /// Run a Python cell in the persistent context `req` names, streaming what it produces to `sink`.
+    async fn interpreter_run(&self, worker: &WorkerId, req: &InterpreterRequest, sink: Option<InterpreterSink>) -> Result<InterpreterOutput, PlatformError>;
     /// Tear the sandbox down. Nothing it started may survive.
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError>;
     async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError>;
@@ -489,7 +528,10 @@ To test it:
 
 Optional trait methods default to `Unsupported`, and a capability flag advertises each: `freeze`
 and `thaw` (`capabilities().freeze`), `checkpoint` and `restore`
-(`capabilities().checkpoint == Checkpoint::Memory`). A runtime whose
+(`capabilities().checkpoint == Checkpoint::Memory`), `pty` for terminals (`pty`), `connect_port`
+for shared ports (`ports`), and the interpreter context calls. `resize` applies new limits to a
+running sandbox and says which took effect (default: none, until the next start); `exited` and
+`exit_reason` (`OOMKilled` or `exited`) let the manager notice a sandbox that died. A runtime whose
 checkpoints keep processes reports each exec's id through `ExecIo::started`, lists the commands
 a restored sandbox still runs in `surviving`, and follows one again with `reattach`; background
 processes then survive a suspend (both default to none). A warm slot is created with
@@ -515,15 +557,31 @@ child, and the detail should tell the operator how to fix a `Disabled` result.
 In cluster mode the routers call out over HTTP at a few points, so identity, billing and
 orchestration stay in your systems. Hooks run on lifecycle changes, never on a tool call
 (authentication answers from a cache). Configure them in the router's `--plugins` file (Helm:
-`cluster.plugins`); [INSTALL.md](INSTALL.md#kubernetes) has the flags. Plugin protocols carry
-`apiVersion: basera.dev/v1`, and every authenticator and admission hook must set `url`,
-`timeout`, `fail_mode` (`open` or `closed`) and `cache_ttl`.
+`cluster.plugins`); [REFERENCE.md](REFERENCE.md#router-flags) has the router's flags. Plugin
+protocols carry `apiVersion: basera.dev/v1`, and every verify and admission webhook must set
+`url`, `timeout`, `fail_mode` (`open` or `closed`) and `cache_ttl`; none has a default.
+
+```mermaid
+flowchart LR
+    C["caller<br/>token or JWT"]:::star --> R["router"]:::cp
+    R -->|"TokenReview<br/>cached for cache_ttl"| AU["verify webhook<br/>or OIDC jwks_url"]:::star
+    R -->|"AdmissionReview<br/>create · start"| AD["admission webhook"]:::star
+    R -->|"place, then forward"| CH["chunk"]:::dp
+    R -->|"lifecycle events with each change<br/>audit shipped by chunks"| PG[("Postgres")]:::store
+    PG -->|"CloudEvents batches<br/>signed · in order"| EV["event and audit receivers"]:::star
+    R -->|"ScaleRequest<br/>from the controller"| SC["scale webhook"]:::star
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
 
 | Point | Request | Answer |
 |---|---|---|
-| Authenticator: OIDC/JWT (`[[auth.oidc]]`) | Verified locally against `jwks_url`, with `issuer`, `audience` and a tenant claim; `audit_claims` copies claims into audit events | — |
+| Authenticator: OIDC/JWT (`[[auth.oidc]]`) | Verified locally against `jwks_url`, with `issuer`, `audience` and `tenant_claim` (default `tenant`); `admin_claim`/`admin_value` mark platform admins; `audit_claims` copies claims into audit events | — |
 | Authenticator: verify webhook (`[[auth.webhook]]`) | `{kind: "TokenReview", request: {token}}` | `{response: {authenticated, tenant, name, platformAdmin, extra?}}`; `extra` (string to string) reaches audit events |
-| Admission (`[[admission.webhook]]`, `actions = ["create", "start"]`) | `{kind: "AdmissionReview", request: {action, tenant, name, class, need, spec}}` | `{response: {allowed, reason}}` |
+| Admission (`[[admission.webhook]]`, `actions = ["create", "start"]`; empty judges both) | `{kind: "AdmissionReview", request: {action, tenant, name, class, need, spec}}` | `{response: {allowed, reason}}` |
 | Placement (`[placement] strategy`) | — | `spread` (default) or `pack`; agents and classes narrow chunks with `placement.selector` |
 | Lifecycle events (`--event-webhook name=url`) | A JSON array of CloudEvents, `type: dev.basera.agent.<kind>`, `data: {id, at, tenant, name, uid, epoch, kind, phase, chunk, pool, reason}`, in order, at least once | Any 2xx. Drop duplicates by `id`. |
 | Audit trail (`--event-webhook-audit`; a daemon's `[[audit.sinks]] kind = "webhook"`) | A JSON array of CloudEvents, `id: <uid>:<seq>`, `data: {agent, uid, tenant, seq, principal: {id, kind, extra}, detail}`, in order, at least once | Any 2xx. Drop duplicates by `id`. |

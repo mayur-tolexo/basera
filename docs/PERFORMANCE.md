@@ -9,14 +9,19 @@ basera up &                 # or the systemd service
 basera bench                # add --json for machine-readable output
 ```
 
-It creates and deletes `bench-*` agents. Pass `--density N` to start more agents at once, and
-`--concurrency N` for more parallel callers. With a snapshot store configured (`[snapshots]`) it
-also measures named snapshots, rollback and fork.
+It creates and deletes `bench-*` agents. Pass `--density N` to start more agents at once,
+`--concurrency N` for more parallel callers, and `--runtime gvisor` for the gVisor tier. With a
+snapshot store configured (`[snapshots]`) it also measures named snapshots, rollback and fork.
+Its classes keep no warm pool, so `cold_start` is a boot, not a claim (ADR-056).
+
+Runtime-level numbers come from the Linux tests, which print `MEASURE` lines:
+`crates/basera-exec/tests/light.rs`, `light_cgroup.rs` and `gvisor.rs`, run with
+`scripts/linux-test.sh`.
 
 ## Results
 
-Release build, daemon as an unprivileged user, journal fsync on (`synchronous=FULL`), no cgroup
-limits.
+Release build, daemon as an unprivileged user, every journal entry durable before the call
+answers (`journal_sync = "always"`), no cgroup limits.
 
 | Host | |
 |---|---|
@@ -34,7 +39,7 @@ limits.
 | `interpreter_first` | First Python cell: starts `python3` | 19.96 | | 18.93 | |
 | `interpreter` | Python cell on a warm interpreter | 0.60 | 0.88 | 0.90 | 1.79 |
 | `resume` | Suspended agent: new sandbox, first command, workspace intact | 4.93 | 5.53 | 7.91 | 9.98 |
-| thaw (runtime) | Frozen agent back to running, processes and memory intact (`light.rs`, `light_cgroup.rs`) | | | 0.046 (cgroup), 0.15 (signals) | |
+| thaw (runtime) | Frozen agent back to running, processes and memory intact (`MEASURE` from `light_cgroup.rs`, `light.rs`) | | | 0.046 (cgroup), 0.15 (signals) | |
 | `snapshot` | Named snapshot of a running agent, until it answers again (needs `[snapshots]`) | | | 3.36 | 4.62 |
 | `rollback` | Roll a running agent back to a snapshot, first command | | | 7.53 | 16.05 |
 | `fork` | New agent from a snapshot, first command | | | 7.64 | 8.68 |
@@ -146,8 +151,9 @@ These are different things, so this is not a like-for-like race.
 | `exec` throughput, 16 callers | 975 calls/s | 3,000+ calls/s |
 | Memory per idle agent | about 21 MiB (Sentry and gofer) | about 250 KiB |
 
-At the runtime level, checkpoint and restore take 33 and 38 ms with 25 MB of interpreter state.
-Restoring 200 MiB of incompressible memory took 77 ms in the RFC's experiment.
+At the runtime level (`MEASURE` from `gvisor.rs`), checkpoint and restore take 33 and 38 ms with
+25 MB of interpreter state. Restoring 200 MiB of incompressible memory took 77 ms in
+[RFC-0003](rfcs/0003-gvisor-tier.md)'s experiment.
 
 Against Agent Substrate's published "restores in under a second", Basera's gVisor tier restores a
 suspended agent with its memory in about 36 ms. The two still differ in scope: one host here, a
@@ -156,7 +162,8 @@ Kubernetes cluster there.
 ## On Kubernetes
 
 The Helm chart on kind (Kubernetes 1.35, a single node on the same arm64 VM), with `basera bench`
-run inside the pod:
+run inside the pod. The install time is `scripts/k8s-smoke.sh`'s `MEASURE` line, which CI's
+`kubernetes` job prints for both runtimes:
 
 | | Light | gVisor |
 |---|---|---|
@@ -176,7 +183,8 @@ numbers above. The install time assumes the image is already on the node, so add
 ## On a 32-core x86 server
 
 `basera bench --runtime gvisor` in the Helm chart's pod on a 32-core x86 server (kernel 6.8, local
-NVMe), with per-sandbox cgroups (1 CPU, 2 GiB, 4096 pids) and `journal_sync = "interval"`:
+NVMe), with per-sandbox cgroups (1 CPU, 2 GiB, 4096 pids; bench's own class sets no
+`resources`, so give the `bench` class these to reproduce it) and `journal_sync = "interval"`:
 
 | Operation | p50 |
 |---|---|
@@ -189,10 +197,8 @@ NVMe), with per-sandbox cgroups (1 CPU, 2 GiB, 4096 pids) and `journal_sync = "i
 | 100 sandboxes started concurrently | 0.33 s |
 | Memory per idle sandbox | 17 MiB |
 
-Measured over HTTP from another machine in the same cluster: a new sandbox to its first command
-in 33–36 ms, pause to a durable checkpoint in 49–59 ms, resume to the first call in 50–51 ms.
-
-**From an OCI image.** First pull and unpack, then a cached start, measured from another machine:
+**From an OCI image.** Timed by hand, not by a script in the repo, so treat it as indicative: an
+agent's first command on an image never pulled (pull and unpack), then on the cached image:
 
 | Image (compressed) | First use | Cached |
 |---|---|---|
@@ -204,7 +210,7 @@ in 33–36 ms, pause to a durable checkpoint in 49–59 ms, resume to the first 
 A first pull is dominated by registry bandwidth. A cached image starts as fast as no image, and
 without contacting the registry.
 
-`journal_sync = "always"` adds two fsyncs per call; on this server's NVMe, 10 ms.
+`journal_sync = "always"` adds two fsyncs per call; on this server's NVMe, 10 ms (ADR-032).
 
 ## Cluster mode
 
@@ -243,10 +249,10 @@ idle wait.
 - **arm64 runs inside Docker Desktop's VM**, so they include virtualised I/O. The x86 runner is a
   shared cloud VM, and its numbers vary between runs by roughly 10 to 20%.
 - **`interpreter_first` is one sample per run.** It is dominated by `python3` start-up.
-- **Memory is PSS** of each agent's pid 1 and relay while idle. It excludes the agent's own
-  programs, which cost what they cost anywhere.
-- **Resource limits were off.** With a delegated cgroup, creating an agent also creates its cgroup
-  leaf, which adds a little to `cold_start`.
-- **Durability is not traded away.** Every `tool_call` is fsync'd before the tool runs, the
-  default `journal_sync = "always"` (ADR-032). The 32-core server section uses `interval`, which
+- **Memory is PSS** of each agent's pid 1 and relay (on gVisor, its Sentry and gofer) while idle.
+  It excludes the agent's own programs, which cost what they cost anywhere.
+- **Resource limits were off** except in the 32-core section. With a delegated cgroup, creating
+  an agent also creates its cgroup leaf, which adds a little to `cold_start`.
+- **Durability is not traded away.** Every `tool_call` is durable before the tool runs, the
+  default `journal_sync = "always"` (ADR-032); on Linux commits share fsyncs (ADR-052). The 32-core server section uses `interval`, which
   answers first and may lose up to one window on a crash.

@@ -75,7 +75,34 @@ hour it suspends and frees its memory; the next call starts it again on the same
   <br><sub>Meet <b>Bas</b>: busy, asleep when idle, awake again in 0.05 ms.</sub>
 </p>
 
-## How it works on Kubernetes
+## How it works
+
+```mermaid
+flowchart LR
+    C["basera CLI · MCP client<br/>your code over HTTP"]:::cp --> D["Basera daemon<br/>resource API · agent manager"]:::cp
+    D --> S1["agent demo<br/>Light sandbox<br/>/workspace"]:::dp
+    D --> S2["agent researcher<br/>gVisor sandbox<br/>/workspace"]:::dp
+    D --> J[("resources and journal<br/>SQLite")]:::store
+    D -.->|"suspend copies<br/>snapshots · forks"| SN[("snapshot store<br/>directory or S3")]:::store
+    S2 -->|"proxy, the only way out"| GW["egress gateway<br/>allowlist · no internal addresses"]:::cp
+    GW --> NET(("allowed hosts")):::star
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **An agent is a record**, not a process: its spec, policy, workspace and journal. A sandbox
+  exists only while the agent has work; the record outlives it.
+- **A tool call** is one HTTP request: authenticated, checked against the agent's policy, run in
+  its sandbox (started or woken first if needed) and journalled.
+- **Suspending** keeps the files and, on gVisor, the memory and background processes, which
+  come back with their ids on the next call. With a snapshot store, that copy outlives the host.
+
+[ARCHITECTURE.md](docs/ARCHITECTURE.md) has a diagram for every subsystem.
+
+## On Kubernetes
 
 <p align="center">
   <img src="docs/assets/how-it-works.svg" width="100%" alt="Calls flow from apps through stateless routers to pools of chunks; each chunk is one pod holding many agents that run, sleep and wake in milliseconds">
@@ -91,7 +118,8 @@ hour it suspends and frees its memory; the next call starts it again on the same
   agents are kept in object storage; if a chunk dies, its agents wake on another one at the next
   call, in under 100 ms.
 - **Warm headroom.** With pool scaling on (`scaling.enabled`), each pool keeps spare empty
-  chunks, so new agents land on a warm one, and empty chunks are given back.
+  chunks, so new agents land on a warm one, and empty chunks are given back. Inside a chunk, a
+  class's `warmPool` keeps sandboxes booted (root and disk agents too), so a create claims one.
 
 Try the whole thing:
 
@@ -152,12 +180,15 @@ clients.
 | **gVisor** | A user-space kernel (`runsc`); suspend keeps processes and memory | Untrusted code, many tenants |
 | microVM | Firecracker / Cloud Hypervisor | Planned |
 
-- **Files:** only `/workspace` is writable; the rest of the host doesn't exist inside. On gVisor,
-  `root: true` gives an agent a root filesystem of its own instead, so it can `apt-get install`
-  and keep what it installs across sleeps, moves, snapshots and forks
+- **Files:** only `/workspace` and a scratch `/tmp` are writable; the rest of the host doesn't
+  exist inside. On gVisor, `root: true` gives an agent a root filesystem of its own instead, so
+  it can `apt-get install` and keep what it installs across sleeps, moves, snapshots and forks
   ([guide](docs/GUIDE.md#let-agents-install-packages)).
 - **Network:** none until a policy allows a host (`{preset: pypi}`, `internet`, or your own); then
   only through an egress gateway that refuses internal addresses such as cloud metadata.
+- **Limits:** CPU, memory and disk per agent. An agent over its memory loses its largest process
+  to Basera, before the kernel's OOM killer could take down the daemon and its neighbours
+  ([guide](docs/GUIDE.md#memory-and-running-out-of-it)).
 - **Secrets:** nothing of the daemon's own (its config, tokens, keys) is ever visible inside a
   sandbox.
 - **Policy:** platform, tenant and agent layers, each able only to narrow the one before.
@@ -230,7 +261,7 @@ API: [RFC-0001](docs/rfcs/0001-core-model.md), [Architecture](docs/ARCHITECTURE.
 | Document | For |
 |---|---|
 | [Installing](docs/INSTALL.md) | The install script, container image, Kubernetes (single daemon and cluster), AppArmor, cgroups |
-| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing), [let agents install packages](docs/GUIDE.md#let-agents-install-packages), work with a running one (streamed commands, terminals, logs, resumable file transfer, the exact protocol, protocol adapters), where to start extending Basera, [share a port from an agent](docs/GUIDE.md#share-a-port-from-an-agent), [see what an agent is using](docs/GUIDE.md#see-what-an-agent-is-using), [send the audit trail to your system](docs/GUIDE.md#send-the-audit-trail-to-your-system), [add your own identity details to audit](docs/GUIDE.md#add-your-own-identity-details-to-audit) and [trace the commands an agent runs](docs/GUIDE.md#trace-the-commands-an-agent-runs) |
+| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing, memory, warm pools), [let agents install packages](docs/GUIDE.md#let-agents-install-packages), work with a running one (streamed commands, terminals, logs, resumable file transfer, the exact protocol, protocol adapters), where to start extending Basera, [share a port from an agent](docs/GUIDE.md#share-a-port-from-an-agent), [see what an agent is using](docs/GUIDE.md#see-what-an-agent-is-using), [send the audit trail to your system](docs/GUIDE.md#send-the-audit-trail-to-your-system), [add your own identity details to audit](docs/GUIDE.md#add-your-own-identity-details-to-audit) and [trace the commands an agent runs](docs/GUIDE.md#trace-the-commands-an-agent-runs) |
 | [Reference](docs/REFERENCE.md) | Every CLI command and configuration option |
 | [Snapshots, rollback and fork](docs/SNAPSHOTS.md) | Save an agent, roll it back, fork copies of it: a guide and the API |
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
@@ -249,7 +280,13 @@ cargo test --workspace
 scripts/e2e.sh target/debug      # a real daemon and CLI: languages, isolation, egress, MCP
 scripts/cluster-e2e.sh           # cluster mode in Docker Compose: pools, events, loss and restore
 scripts/k8s-smoke.sh             # the Helm chart on kind
+BASERA_URL=... BASERA_TOKEN=... python3 scripts/workloads.py   # real workloads on a running Basera
 ```
+
+`scripts/workloads.py` runs what agents do every day against a live daemon or router, each with
+an assertion: running out of memory, filling a disk, suspending mid-work, forking, egress, pip
+and npm installs by default, and a large Rust build (`rust`) or TypeScript typecheck (`dax`) when
+named. It prints one JSON line per workload and exits 1 on any failure.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
 

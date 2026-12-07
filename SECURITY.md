@@ -21,5 +21,9 @@ We will acknowledge the report within 3 working days and keep you updated until 
 
 - The **Light** tier shares the host kernel. It is access control for a single trusted owner, not a
   boundary between tenants, and Basera refuses to use it for more than one tenant.
+- Snapshots are encrypted only with `[snapshots] secret_key_file` set; without it, whoever can
+  read the snapshot store reads agents' files and, on gVisor, their memory. Workspaces and
+  checkpoints on a node's own disk are never encrypted by Basera (use disk encryption, see
+  [RFC-0008](docs/rfcs/0008-encrypted-snapshots.md)).
 - Phase 1 is early software and has not been audited. Don't rely on it for hostile multi-tenant
   workloads yet.

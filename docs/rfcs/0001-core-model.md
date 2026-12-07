@@ -1,6 +1,6 @@
 # RFC-0001: Basera core model
 
-Status: accepted for Phase 1 (2026-11-29); partly implemented. Where the code differs, the ADRs in
+Status: Partially implemented, from 0.1.0; accepted for Phase 1 (2026-11-29). Where the code differs, the ADRs in
 [DECISIONS.md](../DECISIONS.md) record what was built. API group `basera.dev/v1alpha1` (domain is a
 placeholder, see Q1).
 
@@ -16,6 +16,9 @@ placeholder, see Q1).
   are no `Authorizer` or `KeyProvider` traits, and `Authenticator` exists only as a router plugin
   (ADR-041).
 - **Journal:** no blob spill or retention; exec output is clipped to 4 KiB in the entry.
+- **Snapshots and fork:** named snapshots live under an agent (`POST …/agents/{name}/snapshots`,
+  `…/rollback`), and a fork is a create with `spec.from`, not `POST …/fork`; no `atSeq` yet
+  (ADR-049, [SNAPSHOTS.md](../SNAPSHOTS.md)).
 - **Milestones:** M-numbers below are this RFC's original plan; [PLAN.md](../PLAN.md) has the
   current ones.
 

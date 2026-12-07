@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Implemented (ADR-027) |
+| Status | Implemented in 0.1.0 (ADR-027). Since then: checkpoints are stamped with the runsc and spec that wrote them, restore after an upgrade under the previous runsc kept beside the new one, move between nodes that share a CPU feature baseline (ADR-053), and leave the node encrypted (RFC-0008); this answers open question 3 and the note on encrypting checkpoint images |
 | Builds on | RFC-0001 (drivers, phases), ADR-025 (zygote), ADR-026 (freeze) |
 | Milestone | M6 |
 

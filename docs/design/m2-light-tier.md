@@ -1,5 +1,7 @@
 # M2 design: the Light tier
 
+Status: Implemented in 0.1.0 (M2), and kept current with the code.
+
 The Light tier runs an agent's commands on the host kernel behind namespaces, seccomp, cgroups
 and three stacked Landlock rulesets. It is access control for one trusted owner, not a tenant
 boundary (RFC-0001 F10). This note fixed the mechanics M2 built; it is kept current with the code.

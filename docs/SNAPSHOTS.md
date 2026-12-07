@@ -11,6 +11,7 @@ several ideas side by side from the same starting point.
 - [Fork an agent](#fork-an-agent)
 - [A worked example](#a-worked-example)
 - [What a snapshot holds](#what-a-snapshot-holds)
+- [Suspend, checkpoint and restore](#suspend-checkpoint-and-restore)
 - [Storage and retention](#storage-and-retention)
 - [In a cluster](#in-a-cluster)
 - [Errors and limits](#errors-and-limits)
@@ -105,7 +106,23 @@ curl -s --unix-socket $S -X POST $A/demo/rollback -d '{"snapshot":"before-upgrad
 # {"rolledBack":"before-upgrade","memory":false,"phase":"Running"}
 ```
 
-The journal records it as `rolled_back` (`basera events demo`).
+The journal records it as `rolled_back` (`basera events demo`). A snapshot that can't be
+unpacked (`422 bad_snapshot`) leaves the agent's files as they were; a running agent has already
+been stopped by then, so it is left `Suspended` and starts over those files on its next call.
+
+```mermaid
+flowchart LR
+    API["API or CLI"]:::cp -- "POST .../snapshots" --> SRC["agent demo"]:::dp
+    SRC -- "files, and memory on gVisor" --> N[("named/tenant/uid/<br/>before-upgrade.tar")]:::store
+    API -- "POST .../rollback" --> RB["demo stopped,<br/>files and checkpoint replaced,<br/>started again"]:::dp
+    N --> RB
+    API -- "PUT with spec.from" --> FK["new agent demo-try<br/>own uid and journal,<br/>starts at once"]:::star
+    N --> FK
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
 
 ## Fork an agent
 
@@ -134,10 +151,12 @@ curl -s --unix-socket $S -X PUT $A/demo-try -d '{
 
 Without `snapshot`, Basera saves the source as it is now into a snapshot named
 `fork-<new agent>`, uses it, and deletes it once the fork has its copy, even if you hang up
-before the fork is created. It never counts toward `spec.snapshots.keep`. A new fork is `Suspended`
-with the snapshot in place, so its first call resumes it: on gVisor, from the saved memory, which
-takes about as long as waking a suspended agent plus the download. `from` is read only when the
-agent is created; changing it later does nothing.
+before the fork is created. It never counts toward `spec.snapshots.keep`. A new fork begins
+`Suspended` with the snapshot in place and then starts from it at once, as an agent its owner
+resumes does: on gVisor from the saved memory, which takes about as long as waking a suspended
+agent plus the download. A fork created with `state: Suspended` stays asleep until you set it
+`Running`, and then starts at once too. `from` is read only when the agent is created; changing
+it later does nothing.
 
 ## A worked example
 
@@ -173,8 +192,18 @@ on every CI run, and on gVisor checks that a fork keeps the source's Python vari
 |---|---|---|
 | Files under `/workspace` | yes | yes |
 | Memory, running processes, interpreter state (`basera python` variables) | no | yes |
+| What a `root: true` agent installed (its overlay root) | n/a | yes |
 | The agent's spec, class and tenant policy (for the record) | yes | yes |
 | Pause while saving a running agent | the time to copy its files (frozen) | checkpoint, copy, restore |
+
+A snapshot is one tar, encrypted when a key is configured, with these top-level parts:
+
+| Part | Holds |
+|---|---|
+| `basera/manifest.json` | The record: the agent, its class and the tenant's `default` Policy, env values left out (or sealed, see [Storage and retention](#storage-and-retention)) |
+| `workspace/` | The agent's files |
+| `checkpoint/` | gVisor only: the memory image and the files beside it (see [Suspend, checkpoint and restore](#suspend-checkpoint-and-restore)) |
+| `upper/` | A root agent's overlay layer, deletions stored as OCI whiteouts |
 
 On gVisor, runsc can't save memory without stopping the sandbox, so Basera saves it, copies the
 files and memory together while it is stopped (so they match), and restores it in place. runsc's
@@ -184,11 +213,60 @@ agent is saved as it lies: with its memory when it was suspended with one.
 
 The `memory` field (`KEPT` in `basera snapshots ls`) says which you got.
 
+## Suspend, checkpoint and restore
+
+Named snapshots sit beside the copy Basera keeps of every suspended agent, which is what lets an
+agent wake on another node or after its disk is lost. You don't call anything for it.
+
+```mermaid
+flowchart LR
+    S["Suspend<br/>idle, owner or scale-down"]:::cp --> C["gVisor: runsc checkpoint<br/>Light: sandbox stops"]:::dp
+    C --> D[("checkpoint dir<br/>memory image, procs.json,<br/>parked.json, runtime.json")]:::store
+    D --> P["pack in the background<br/>record, workspace,<br/>checkpoint, upper"]:::cp
+    P --> ST[("snapshot store<br/>tenants/tenant/uid/")]:::store
+    R["Next call, or<br/>state Running"]:::cp --> W{"files on<br/>this node?"}:::cp
+    W -- no --> F["fetch and unpack"]:::star
+    ST --> F
+    F --> X{"checkpoint, on a<br/>runtime that restores?"}:::cp
+    W -- yes --> X
+    X -- yes --> RS["runsc restore<br/>processes followed again"]:::dp
+    RS -- "fails or times out" --> FR["fresh sandbox over its files<br/>journal restore_failed"]:::star
+    X -- no --> FS["fresh sandbox over its files"]:::dp
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **Suspend.** On gVisor the sandbox is checkpointed into the agent's checkpoint directory; if
+  the checkpoint fails it is stopped instead, keeping only files. On Light it is stopped, and
+  background processes end (`killed`). The journal's `lifecycle` event says what was `kept`
+  (`memory` or `files`).
+- **Beside the memory image.** `procs.json` lists the background processes (`process_start`)
+  running at the checkpoint, with the end of their logs, so after a restore `process_get`,
+  `process_logs` and `process_kill` reach the same processes under the same ids. `parked.json`
+  holds the interpreter contexts and the ids of commands still running inside, so a daemon that
+  restarted can reattach them. `runtime.json` stamps the runsc version and OCI spec the
+  checkpoint was written under.
+- **Store.** With a snapshot store, the suspended agent is packed and uploaded in the background
+  (`snapshot_saved`, or `snapshot_failed` after retries). A newer suspend supersedes it, and an
+  agent that started again while it was packed is not uploaded (the copy could be torn).
+- **Restore.** A suspended agent whose files are gone from the node is fetched from the store
+  first (`snapshot_restored`); with none in the store it starts fresh (`snapshot_missing`), and
+  a store it can't read fails the call with `503 snapshot_unavailable` rather than start it
+  empty. A checkpoint is restored only by the runsc that wrote it (the current one, or one kept
+  in `runsc_previous` after an upgrade), and moves between nodes only when they share a CPU
+  feature baseline ([INSTALL.md](INSTALL.md#upgrade-and-uninstall)). A restore that fails or
+  times out starts a fresh sandbox over the same files: memory and processes are lost, the
+  journal records `restore_failed` with `kept: files`, and `basera_restore_fallbacks_total`
+  counts it.
+
 ## Storage and retention
 
 - Snapshots are stored under `named/<tenant>/<agent uid>/<snapshot>.tar` in the snapshot store,
-  apart from the copies Basera keeps of suspended agents, so a suspend never replaces one. A new
-  agent with the same name as a deleted one never sees the old one's snapshots.
+  apart from the copies Basera keeps of suspended agents (`tenants/<tenant>/<agent uid>/...`), so
+  a suspend never replaces one. A new agent with the same name as a deleted one never sees the old
+  one's snapshots.
 - They are kept until you delete them. To cap them, set `spec.snapshots.keep` on the agent: each
   new snapshot then deletes the oldest beyond that many. The snapshot a fork takes for itself
   doesn't count and never deletes one of yours.
@@ -199,9 +277,13 @@ The `memory` field (`KEPT` in `basera snapshots ls`) says which you got.
     snapshots: {keep: 5}
   ```
 
-- With `[snapshots] secret_key_file` (on a chunk, Helm `cluster.snapshots.keySecretName`) they are
-  encrypted, and a fork opens its source's snapshot as the source
-  ([GUIDE.md](GUIDE.md#encrypted-snapshots)).
+- With `[snapshots] secret_key_file` (on a chunk, Helm `cluster.snapshots.keySecretName`) named
+  snapshots and suspend copies are encrypted on the node before they reach the store: AES-256-GCM
+  under a fresh data key per snapshot, bound to the agent (`<tenant>/<uid>`, in a cluster its
+  cluster uid), so one can't be restored as another agent. A fork opens its source's snapshot as
+  the source. `previous_key_files` keeps old keys for reading after a rotation. Without a key they
+  are stored in the clear, and a chunk warns at start ([GUIDE.md](GUIDE.md#encrypted-snapshots),
+  [RFC-0008](rfcs/0008-encrypted-snapshots.md)).
 - Deleting an agent removes its snapshots from `basera snapshots ls` at once. On a single daemon
   their files are removed by the janitor when `[janitor] prune_snapshots = true`; in a cluster
   they are deleted with the agent.
@@ -217,8 +299,9 @@ upload (or download) exactly one snapshot, so chunks never hold store credential
   `409 agent_suspended` (resume it first).
 - Rolling back: the chunk downloads the snapshot and rolls the agent back.
 - Forking: the fork is placed like any new agent, on any chunk of the tenant's pool with room,
-  then given the snapshot. Like any new agent, it has no saved copy of its own until it first
-  suspends, so if its chunk is lost before then it becomes `Failed`; fork it again.
+  given the snapshot, and then set to the state you asked for, so it starts at once. Like any new
+  agent, it has no saved copy of its own until it first suspends, so if its chunk is lost before
+  then it becomes `Failed`; fork it again.
 
 ## Errors and limits
 
@@ -230,8 +313,10 @@ upload (or download) exactly one snapshot, so chunks never hold store credential
 | 409 | `snapshot_exists` | The agent already has a snapshot by that name |
 | 409 | `fenced` | (Cluster) the agent moved or was replaced while it was being saved; retry |
 | 409 | `agent_suspended` | (Cluster) the agent is suspended by its owner and has no chunk |
+| 409 | `agent_running` | The fork was started before its snapshot was in place; nothing is left behind, retry |
 | 422 | `invalid_name` | The snapshot name isn't 1 to 63 lowercase letters, digits and `-` |
-| 422 | `bad_snapshot` | The stored snapshot can't be unpacked, or is encrypted with a key this daemon lacks, for another agent, or damaged; nothing was changed |
+| 422 | `bad_snapshot` | The stored snapshot can't be unpacked, or is encrypted with a key this daemon lacks, for another agent, or damaged; the agent's files are unchanged |
+| 500 | `snapshot_failed` | The checkpoint of a running gVisor agent failed; nothing was saved |
 | 501 | `snapshots_unavailable` | No snapshot store is configured |
 | 507 | `insufficient_storage` | The disk or the store is out of room |
 | 502 | `snapshot_store_unavailable` | The store failed or refused |

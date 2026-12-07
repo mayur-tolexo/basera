@@ -22,13 +22,13 @@ flowchart LR
         MCP["MCP client<br/>Claude Code · Cursor · ..."]:::cp
         HTTP["your program<br/>HTTP over the socket"]:::cp
     end
-    subgraph daemon["baserad (one per host, unprivileged)"]
+    subgraph daemon["baserad (one per host)"]
         API["resource API<br/>/apis/..."]:::cp
-        MGR["agent manager"]:::cp
+        MGR["agent manager<br/>warm pools"]:::cp
         GW["egress gateway<br/>one per agent"]:::cp
         DB[("SQLite<br/>resources + journal")]:::store
     end
-    subgraph sandboxes["Light sandboxes"]
+    subgraph sandboxes["sandboxes: Light or gVisor"]
         A1["agent demo<br/>/workspace"]:::dp
         A2["agent researcher<br/>/workspace"]:::dp
     end
@@ -39,8 +39,8 @@ flowchart LR
     HTTP -->|"0600 Unix socket"| API
     API --> DB
     API --> MGR
-    MGR -->|"basera-exec"| A1
-    MGR -->|"basera-exec"| A2
+    MGR -->|"basera-exec or runsc"| A1
+    MGR -->|"basera-exec or runsc"| A2
     A2 -->|"relay 127.0.0.1:3128"| GW
     GW -->|"allowlisted hosts only"| NET
 
@@ -50,8 +50,8 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
-- **The daemon** runs as an ordinary user. It owns one SQLite file and one Unix socket that only
-  its own uid can open.
+- **The daemon** runs as an ordinary user, or as root where it runs gVisor sandboxes. It owns one
+  SQLite file and one Unix socket that only its own uid can open.
 - **Clients** talk HTTP over that socket. `basera mcp` is a stdio bridge for MCP clients. Nothing
   else needs to be installed.
 - **Agents** are records. A sandbox exists only while an agent has work, and the record, its
@@ -91,10 +91,10 @@ flowchart LR
 | `basera-store` | SQLite: the `resources` table, the append-only `events` journal, migrations, and a live event broadcast. |
 | `basera-policy` | Validates policy layers, intersects them, answers "is this allowed", and defines the request format `basera-exec` reads. |
 | `basera-platform` | The driver traits (`Isolator`, `Snapshotter`, `NetPolicy`, `FsPolicy`), capability types, the Python interpreter protocol, and `HostReport`. |
-| `basera-linux` | Host probes, the Light runtime (which drives `basera-exec`) and the gVisor runtime (which drives `runsc`). |
-| `basera-image` | Pulls OCI images from registries and unpacks them into root filesystems (ADR-034). |
+| `basera-linux` | Host probes, the Light runtime (which drives `basera-exec`), the gVisor runtime (which drives `runsc`), and per-agent cgroups with the memory watch (section 7d). |
+| `basera-image` | Pulls OCI images from registries, unpacks them into root filesystems (ADR-034), and adds what images leave to a runtime: `/etc/hosts` and the agent user (ADR-059). |
 | `basera-exec` | The policy helper. Small, synchronous, single-threaded. It applies namespaces, seccomp and Landlock, then `execve`s. |
-| `basera-server` | The generic resource API, the agent manager, the tool endpoints, file tools, background processes, the egress gateway, the gateway listener and the chunk side of cluster mode. |
+| `basera-server` | The generic resource API, the agent manager and its warm pools, the tool endpoints, file tools, background processes, the egress gateway, the gateway listener and the chunk side of cluster mode. |
 | `baserad` | The daemon: configuration, logging, bootstrap defaults, and the private socket. |
 | `basera-cli` | The `basera` binary, including `up` (a per-user daemon), `mcp`, `bench` and `router`. |
 | `basera-cluster`, `basera-router`, `basera-snapshot` | Cluster mode: the Postgres store, the router and its controller, and snapshot stores. See §15. |
@@ -175,14 +175,15 @@ flowchart LR
 | `POST .../agents/{name}/tools/{tool}` | Call a tool. `exec?stream=true` streams output |
 
 **Concurrency.** Definition writes hold a definitions lock exclusively and object writes hold it
-shared, so a kind can't be redefined or deleted mid-write. **Limits.** Bodies are capped at 1 MiB,
-and pages hold at most 1000 items.
+shared, so a kind can't be redefined or deleted mid-write. **Limits.** Bodies are capped at 1 MiB
+(`413 too_large`, in the API's JSON) except `files/raw` and port traffic, which stream; pages hold
+at most 1000 items.
 
 ## 5. Agent lifecycle
 
 ```mermaid
 flowchart LR
-    CR(["Created"]):::cp -->|"first tool call"| RU(["Running"]):::dp
+    CR(["Created"]):::cp -->|"created Running<br/>or first call"| RU(["Running"]):::dp
     RU -->|"idleTimeout<br/>freeze in place"| FZ(["Frozen<br/>memory kept"]):::star
     FZ -->|"next call<br/>thaw in µs"| RU
     FZ -->|"suspendAfter<br/>release memory"| SG(["Suspending"]):::cp
@@ -191,7 +192,7 @@ flowchart LR
     CR -->|"restored from<br/>a snapshot"| SD
     SD -->|"next call"| RS(["Resuming"]):::cp
     RS --> RU
-    RU -->|"sandbox failed"| FA(["Failed"]):::store
+    RU -->|"sandbox failed"| FA(["Failed"]):::cp
     RS -->|"sandbox failed"| FA
     FA -->|"next call"| RS
 
@@ -212,17 +213,105 @@ diagram for clarity.
 
 - **`spec.state`** is what the owner wants. **`status.phase`** is what is true, and only the
   manager writes it. The store refuses any edge not in `Phase::can_transition_to`.
+- **Start at create.** An agent created with `spec.state: Running`, or resumed by its owner,
+  starts at once, so its first call finds it booted (section 5b). One suspended for idleness
+  waits for a call.
 - **Parking has two stages (ADR-026).**
   - After `idleTimeout` (default 1m), with no call in flight and no background process running,
     the agent is frozen.
   - After `suspendAfter` frozen (default 1h), it's suspended.
   - Runtimes that can't freeze go straight to suspended.
 - **Owner suspend** (`spec.state: Suspended`) parks a running or frozen agent and refuses calls
-  with `409 agent_suspended` until it's set back to `Running`.
+  with `409 agent_suspended` until it's set back to `Running`. A call the suspend cuts short
+  answers the same.
 - **Delete** stops the sandbox and removes the workspace, so a recreated agent with the same name
-  starts empty. Its journal stays readable by uid.
-- **Daemon restart.** Running and frozen agents are marked `Suspended`. An agent caught in
-  `Resuming` is marked `Failed`.
+  starts empty. A call the delete cuts short answers `404 not_found`. The journal stays readable
+  by uid.
+- **Daemon restart.** A clean stop first suspends agents on runtimes that checkpoint, so they keep
+  their memory (ADR-035), and stops warm slots. At start, agents still marked Running or Frozen
+  are marked `Suspended`, and one caught in `Resuming` is marked `Failed`.
+
+## 5b. Starting: a warm slot, a restore or a boot
+
+```mermaid
+flowchart LR
+    PUT["create"]:::star --> EL{"class keeps a warm pool<br/>agent repeats its class<br/>slot free"}:::cp
+    EL -->|"yes"| PR["promise the slot<br/>agent gets its uid"]:::cp
+    EL -->|"no"| NU["new uid"]:::cp
+    PR --> ST["start<br/>at create or first call"]:::cp
+    NU --> ST
+    ST --> CL{"promised slot<br/>first start · same layers<br/>still alive"}:::cp
+    CL -->|"yes"| FG["claim it<br/>cpu.weight 1 to 100"]:::star
+    CL -->|"no"| CK{"checkpoint<br/>kept"}:::cp
+    CK -->|"yes"| RS["restore<br/>reattach processes"]:::dp
+    CK -->|"no"| BT["boot a sandbox<br/>over its files"]:::dp
+    RS -->|"fails"| RF[("journal restore_failed<br/>kept: files")]:::store
+    RF --> BT
+    FG --> RU(["Running"]):::dp
+    RS -->|"ok"| RU
+    BT --> RU
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+Every start runs under the agent's start gate, so concurrent calls wait for one start.
+
+- **Warm slots** (RFC-0005, ADR-056). A class with `warmPool: N` keeps N sandboxes booted on each
+  daemon or chunk, planned exactly as an agent of the class with no settings of its own, under a
+  uid chosen for the slot. A new agent that sets nothing different from its class (each of
+  `policy`, `image`, `root` and every `resources` field it sets equals the class's; no
+  `imagePullSecret`) is created with a free slot's uid, so its workspace, sockets and runtime
+  state are already its own. Its first start takes the slot if the tenant's policy is unchanged
+  and the sandbox is alive; otherwise the slot is stopped and the agent boots. Root classes and
+  disks are ready in the slot. Only tenant-boundary runtimes (gVisor) keep pools.
+- **Refill.** Slots boot `[agents] warm_concurrency` at a time (0: one per CPU, at most 16), once
+  claims pause for 250 ms (at most 1 s into a burst), at `cpu.weight` 1 until claimed
+  (`Isolator::foreground`), so refills use only CPU the agents leave idle. Slots count against
+  the node's capacity; an agent that can't claim one and finds no room stops a free slot first.
+  The janitor spares a slot's files from its boot until it is claimed or stopped.
+- **Restore** (gVisor). A suspended agent with a checkpoint is restored with its processes and
+  memory, under the `runsc` and spec version that wrote it (ADR-053); background processes the
+  checkpoint kept are followed again under their old ids (ADR-058). If the restore fails, the
+  agent boots over its files, journalled as `restore_failed` and counted in
+  `basera_restore_fallbacks_total`.
+- **Files gone.** A suspended agent whose workspace is missing fetches its snapshot from the store
+  first (ADR-044); one that exists but can't be read fails the start rather than run it empty.
+
+## 5c. Suspending: checkpoint and parked processes
+
+```mermaid
+flowchart LR
+    T["idle · frozen too long<br/>owner suspend · clean stop"]:::cp --> G["start gate and park lock<br/>out of the live table<br/>suspending flag set"]:::cp
+    G --> M{"runtime checkpoints<br/>memory"}:::cp
+    M -->|"gVisor"| P["park running processes<br/>with a 256 KiB log tail"]:::cp
+    P --> C["runsc checkpoint"]:::star
+    C --> D[("checkpoint dir<br/>image · runtime.json<br/>parked.json · procs.json")]:::store
+    C -->|"fails"| K["end processes<br/>stop the sandbox"]:::dp
+    M -->|"Light"| K
+    D --> SM(["Suspended<br/>kept: memory"]):::store
+    K --> SF(["Suspended<br/>kept: files"]):::store
+    SM -->|"with a snapshot store"| U[("snapshot<br/>workspace · checkpoint · upper layer")]:::store
+    SF -->|"with a snapshot store"| U
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **Out of the table first.** The agent leaves the running table before anything stops, so a
+  new call waits on the start gate and then resumes it from what the suspend kept.
+- **Parked processes** (ADR-058). The runtime reports each command's id when it starts
+  (`ExecIo::started`). Before a checkpoint, running background processes are set aside rather
+  than ended, and saved in `procs.json` with the end of their log. After a restore the runtime
+  lists the commands still running (`Isolator::surviving`) and the manager follows each again
+  (`Isolator::reattach`) under the same `process_id`, so `process_logs` cursors carry on.
+  Snapshots, moves and forks carry the file. On Light, a suspend ends them.
+- **Interpreters** are kept the same way (`parked.json`), so Python contexts survive.
+- **Uploads** (ADR-044, ADR-038) run after the suspend and never hold up a call.
 
 ## 6. A tool call
 
@@ -247,8 +336,8 @@ flowchart LR
 
 | Tools | Where they run | Notes |
 |---|---|---|
-| `exec` | In the sandbox | Waits for the program. A non-zero exit is a result, not an error. Default timeout 300 s, after which the whole process group is killed. Output capped at 1 MiB. |
-| `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process keeps its agent from being parked. |
+| `exec` | In the sandbox | Waits for the program. A non-zero exit is a result, not an error. Default timeout 300 s, after which the whole process group is killed. Output capped at 1 MiB. `stdin` up to 512 KiB, and program, arguments and environment up to 192 KiB together, since the sandbox's pid 1 reads them in one message; more is refused up front (`422`). |
+| `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process keeps its agent from being parked, and survives a suspend on gVisor (section 5c). |
 | `interpreter_run` | In the sandbox | A persistent `python3` per `context_id` running Basera's kernel (RFC-0006): results as MIME bundles, output from any process on fd 1 and 2, frames on the kernel's own stdout. Contexts run side by side, at most 16, each with its own directory; they can be listed, restarted and deleted. A timeout interrupts the cell and keeps the context; one that doesn't stop 5 s later is killed, which changes its `generation`. |
 | `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`, `fs_remove`, `fs_move` | In the daemon | Through a `cap-std` handle on the workspace, so `..`, absolute paths and symlinks can't leave it. Checked against the agent's effective policy first. |
 
@@ -260,9 +349,12 @@ Exec and logs go through the same journal and policy as the tools; `files/raw` u
 Light, the sandbox's devpts on gVisor). A platform's own SDK protocol is an adapter over these
 and the tools, outside Basera.
 
-Errors use one shape, `{code, message, details}`, and the codes are stable: `policy_denied`,
-`outside_workspace`, `exec_failed`, `deadline_exceeded`, `agent_suspended`,
-`single_tenant_runtime`, `runtime_unavailable` and `unsupported`.
+Errors use one shape, `{code, message, details}`, and the codes are stable, for example
+`policy_denied`, `outside_workspace` (also a symlink that leads out), `agent_suspended` (also a
+call a suspend cut short), `not_found` (also a call a delete cut short), `exec_failed`,
+`deadline_exceeded`, `too_large`, `single_tenant_runtime`, `runtime_unavailable` and
+`unsupported`. A call whose sandbox ran out of memory says `OOMKilled`.
+[GUIDE.md](GUIDE.md#protocol-reference) lists them with their statuses.
 
 ## 7. The Light sandbox
 
@@ -293,8 +385,9 @@ flowchart LR
 1. `unshare` the user, mount, net, pid, uts and ipc namespaces, and map the daemon's uid to 0
    inside.
 2. Build a new root on tmpfs: read-only binds of `/usr`, `/bin`, `/sbin`, `/lib*` and `/etc`, a few
-   devices, a fresh `/proc` and `/tmp`, the workspace at `/workspace`, and the gateway socket at
-   `/run/basera/egress.sock`. Then `pivot_root` and bring loopback up.
+   devices, a fresh `/proc` and `/tmp`, the workspace at `/workspace`, and the gateway and ports
+   sockets under `/run/basera/`. The daemon's own secret files are covered (ADR-050). Then
+   `pivot_root` and bring loopback up.
 3. Prepare the policy once: compile the seccomp programs and build one Landlock ruleset per policy
    layer. Paths resolve inside the agent's root, exactly as the program will see them.
 4. Stay as pid 1 (a zygote): serve commands, reap orphans, and when the daemon's end of the
@@ -321,12 +414,12 @@ process, and the policy work is already done. ADR-025 has the measurements.
 | Landlock, three rulesets | Reading, writing or executing outside the grants, and TCP connects or binds to ungranted ports |
 | seccomp denylist | mount, `unshare`/`setns`, ptrace, BPF, keyctl, kexec, modules, perf, userfaultfd and the new mount API |
 | Network namespace | Any network except loopback and the relay |
-| cgroup v2 leaf, if delegated | CPU, memory and pid exhaustion |
+| cgroup v2 leaf, if delegated | CPU, memory (section 7d) and pid exhaustion |
 | Process group kill | A timed-out command leaving children behind |
 
-Measured end to end through the API and journal, `exec` on a running agent takes 1.9 ms p50, and
-sustains about 3,000 calls/s with 32 callers. [PERFORMANCE.md](PERFORMANCE.md) has every number
-and how to reproduce it.
+Measured with `basera bench` through the API and journal, `exec` on a running agent takes 1.5 to
+1.9 ms p50 and sustains about 3,000 calls/s with 32 callers. [PERFORMANCE.md](PERFORMANCE.md) has
+every number and how to reproduce it.
 
 ## 7b. The gVisor sandbox
 
@@ -342,8 +435,8 @@ flowchart LR
     D <-->|"host Unix socket<br/>framed Spawn · Output · Exited"| Z
     Z -->|"fork + exec"| P
     R -->|"host Unix socket"| GW["egress gateway"]:::cp
-    D -->|"suspend"| CK[("checkpoint image<br/>processes + memory")]:::store
-    CK -->|"resume · restore"| G
+    D -->|"suspend"| CK[("checkpoint<br/>processes · memory<br/>procs.json · runtime.json")]:::store
+    CK -->|"resume · restore<br/>or boot over files"| G
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -361,15 +454,16 @@ as Light. The differences:
 | File policy | Three Landlock rulesets | The effective policy as mounts: ungranted paths absent, `ro` and `noexec` where not granted |
 | Commands | pid 1 forks them, stdio passed as descriptors | pid 1 forks them, stdio framed over a host socket |
 | Freeze | cgroup freezer, 0.05 ms | `runsc pause`, a few ms |
-| Suspend | Processes stop, files kept | Checkpoint: processes and memory kept on disk |
-| Resume | New sandbox, about 7 ms | Restore, about 36 ms, memory intact |
+| Suspend | Processes stop, files kept | Checkpoint: processes and memory kept on disk; background processes followed again after restore |
+| Resume | New sandbox, about 5 to 8 ms | Restore, about 36 ms, memory intact |
+| Warm pools | No | Yes (section 5b) |
 
-## 7c. Images, limits and sandbox death
+## 7c. Images, root agents and sandbox death
 
 ```mermaid
 flowchart LR
-    REG[("registry<br/>allowlisted")]:::star -->|"manifest · layers<br/>digest-checked · size-capped"| IMG["basera-image<br/>confined unpack"]:::cp
-    IMG -->|"images/digest/rootfs<br/>read-only, shared"| SB["gVisor sandbox<br/>uid 1000"]:::dp
+    REG[("registry<br/>allowlisted")]:::star -->|"manifest · layers<br/>digest-checked · size-capped"| IMG["basera-image<br/>confined unpack<br/>adds /etc/hosts · agent user"]:::cp
+    IMG -->|"images/digest/rootfs<br/>read-only, shared"| SB["gVisor sandbox<br/>uid 1000, or root"]:::dp
     OV[("overlay dir<br/>per agent · local disk")]:::store -->|"--overlay2=root:dir<br/>or, with root: true, an overlayfs<br/>whose upper layer is in snapshots"| SB
     CG["cgroup leaf<br/>cpu · memory · pids"]:::dp --- SB
     SB -->|"control channel closes"| W["death watcher"]:::cp
@@ -384,15 +478,56 @@ flowchart LR
 
 - **Images** (ADR-034) are pulled once per node for the host's platform, unpacked with every path
   resolved inside the image root, and cached by digest. A reference pulled before starts without
-  the registry. An image agent writes outside `/workspace` only to its own overlay. A root
-  agent's overlay is an overlayfs on the node (`--overlay2=none`), so its writes are plain files
-  that suspend snapshots, named snapshots, moves and forks carry (ADR-051).
+  the registry. An image that brings no `/etc/hosts` gets one naming `localhost`, and one that
+  lists no uid 1000 gets an `agent` user with home `/workspace` (passwd, group, and a locked
+  line in `/etc/shadow` where the image has one); a linked file is left alone (ADR-059). An
+  image agent writes outside `/workspace` only to its own overlay, and its `/tmp` is memory.
+- **Root agents** (ADR-051). The overlay is an overlayfs on the node (`--overlay2=none`) whose
+  upper layer sits on the agent's root disk, so its writes are plain files that suspend
+  snapshots, named snapshots, moves and forks carry. Its `/` keeps the image's mode, so users
+  other than root can walk it, and its `/tmp` is a directory on the root disk, not memory.
 - **Limits** (ADR-033): with `gvisor.cgroups`, each sandbox is placed in its own cgroup leaf, so
-  the kernel enforces CPU, memory and pids for the Sentry and everything under it.
+  CPU, memory and pids bound the Sentry and everything under it (section 7d).
 - **Death** (ADR-035): a sandbox whose pid 1 disappears is dropped and the agent marked `Failed`
   with the reason; `restartPolicy` decides whether it starts again on the next call, at once with
   backoff, or only after the agent is updated. A clean daemon stop checkpoints running gVisor
   agents first, so they resume with their memory.
+
+## 7d. Memory enforcement
+
+```mermaid
+flowchart LR
+    SP["spec.resources.memory<br/>the limit"]:::cp --> LF["cgroup leaf<br/>memory.high = limit<br/>memory.max = limit + max(64 MiB, 25%)<br/>no swap"]:::dp
+    LF --> W["basera-memory thread<br/>every 100 ms"]:::cp
+    W --> Q{"over memory.high<br/>5 checks in a row<br/>or halfway to memory.max"}:::cp
+    Q -->|"no"| W
+    Q -->|"yes"| KL["SIGKILL the largest process<br/>Sentry or the program"]:::star
+    KL --> EX["sandbox exits<br/>OOMKilled"]:::dp
+    EX --> J[("journal<br/>sandbox_exited")]:::store
+    LF -.->|"never reached"| KO["kernel OOM kill<br/>stops the whole unit"]:::star
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+Under systemd, the unit holding the sandboxes (the daemon's service, or a pod's container scope)
+is ended whole when the kernel OOM-kills anything in it: one agent out of memory would take down
+the daemon or chunk and every agent on it. So the kernel's limit is only a backstop (ADR-057):
+
+- **Two marks.** `memory.high` is the agent's limit; past it the kernel reclaims and throttles.
+  `memory.max` sits a quarter (at least 64 MiB) higher.
+- **Basera kills first.** One thread watches every leaf. A leaf that stays over `memory.high`
+  for half a second, or gets halfway to `memory.max`, loses its largest process, as the kernel
+  would choose. The sandbox's exit reads `OOMKilled`, and a call it cut short says so.
+- **gVisor boots at the limit.** The Sentry sizes the memory it shows the workload from
+  `memory.max` at boot, so a sandbox boots with `memory.max` held at the limit, raised to the
+  backstop once it is up.
+- **Room for the node.** A chunk sized from a `capacity_dir` (a pod's limits) keeps
+  `[cluster] reserved_memory` (512Mi) back from agents for the daemon and the kernel.
+- **Live resize** rewrites both marks on Light; gVisor takes new memory at its next start
+  (ADR-046).
 
 ## 8. Policy layers
 
@@ -431,10 +566,13 @@ flowchart LR
     P["program<br/>curl · pip · git · node"]:::dp -->|"HTTPS_PROXY"| RL["relay<br/>127.0.0.1:3128 in the netns"]:::dp
     RL -->|"/run/basera/egress.sock<br/>bind-mounted"| GW["gateway in baserad<br/>CONNECT or absolute URL"]:::cp
     GW --> A{"host and port<br/>in the allowlist"}:::cp
-    A -->|"no"| D403["403 · net_denied"]:::store
-    A -->|"yes"| RES{"resolves to a<br/>public address"}:::cp
-    RES -->|"no: loopback · private<br/>link-local · CGNAT · ULA"| D403
-    RES -->|"yes"| UP(("upstream<br/>the checked IP")):::star
+    A -->|"no"| D403["403"]:::cp
+    A -->|"yes"| RES{"resolve as an<br/>absolute name"}:::cp
+    RES -->|"any address internal<br/>loopback · private · link-local<br/>CGNAT · ULA"| D403
+    RES -->|"lookup fails"| D502["502<br/>504 on a timeout"]:::cp
+    RES -->|"all public"| CON{"connect to a<br/>checked address"}:::cp
+    CON -->|"refused · timed out"| D502
+    CON -->|"ok"| UP(("upstream")):::star
     GW -.-> J[("journal<br/>net_allowed · net_denied")]:::store
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
@@ -452,6 +590,12 @@ flowchart LR
     checked, so a second DNS answer can't swap in another one.
   - Plain HTTP carries one request per connection, so keep-alive can't reach a second host
     unchecked.
+- **Statuses tell policy from failure.** Outside the allowlist or pointing inward is `403`; a
+  name that doesn't resolve or a connect that fails is `502` (`504` on a timeout), so a flaky
+  resolver doesn't read as a policy denial. Every outcome is journalled.
+- **Absolute names.** A dotted name is looked up with a trailing dot, so the resolver skips the
+  host's search domains (Kubernetes' `ndots:5` would try each first); internal names are refused
+  anyway. Addresses are tried IPv4 first.
 - **Raw traffic stays in.** UDP, raw sockets and DNS have no way out of the namespace.
 
 ## 9b. Preview ports
@@ -459,10 +603,10 @@ flowchart LR
 ```mermaid
 flowchart LR
     C["caller<br/>Host: docs.preview.example.com"]:::cp --> R{"router or daemon<br/>slug → tenant, agent, port"}:::cp
-    R -->|"unknown · unexposed"| N404["404"]:::store
+    R -->|"unknown · unexposed"| N404["404"]:::cp
     R -->|"wake if suspended"| CH["chunk proxy<br/>.../ports/8000/proxy/..."]:::cp
     CH -->|"Connect{id, port}<br/>control socket"| P1["pid 1"]:::dp
-    P1 -->|"fork: connect 127.0.0.1:8000"| S(("agent's server")):::star
+    P1 -->|"fork: connect 127.0.0.1:8000<br/>then ::1"| S(("agent's server")):::star
     P1 -->|"dial back /run/basera/ports.sock<br/>{id}, then bytes"| CH
     CH -.-> J[("journal<br/>port_opened · port_closed")]:::store
 
@@ -474,15 +618,17 @@ flowchart LR
 
 - **The network stays closed.** Nothing listens outside the sandbox and the sandbox gets no
   route in. Each request asks pid 1 for one connection; its child connects to the port inside
+  (127.0.0.1, then ::1 when that refuses, where servers bound to `localhost` by Node listen)
   and hands the daemon the stream over the agent's ports socket (Light: bind-mounted next to the
   egress socket; gVisor: a host UDS in the run directory). The socket is recreated on every start
   and restore, so a moved or restored agent is reachable again at once (ADR-048).
 - **Slugs in the store.** `spec.ports` holds the ports; SQLite and Postgres index them by slug in
   the agent's own write, so a slug names one port per daemon or cluster.
 - **One path for every caller.** Slug hosts and the API's `.../ports/{port}/proxy/...` end in
-  one proxy: HTTP/1.1, bodies and WebSocket upgrades
-  streamed, Basera credentials and `X-Basera-*` headers removed, and the connection counted as
-  activity so the agent isn't parked under it.
+  one proxy: HTTP/1.1, bodies and WebSocket upgrades streamed (through a router too, keeping
+  `Content-Length` both ways, since some servers read by it), Basera credentials and
+  `X-Basera-*` headers removed, and the connection counted as activity so the agent isn't parked
+  under it.
 
 ## 10. Journal and store
 
@@ -514,7 +660,8 @@ flowchart LR
 | `process_start`, `process_exit` | Process tools | Process id, program, final state and exit code |
 | `interpreter_created`, `interpreter_restarted`, `interpreter_deleted` | Interpreter contexts API | Context id, and the directory for a new one |
 | `net_allowed`, `net_denied` | Egress gateway | Host, port, reason |
-| `lifecycle` | Manager | Phase and reason, for example `Suspended (idle)` |
+| `lifecycle` | Manager | Phase and reason, for example `Suspended (idle)`, and what a suspend kept (`memory` or `files`) |
+| `sandbox_exited`, `restore_failed` | Manager | Why a sandbox died (`OOMKilled`, `exited`), or why a restore fell back to the files |
 
 **Durability and throughput.**
 - WAL. On Linux, resource and token writes use group commit (ADR-052): commits run with
@@ -525,10 +672,9 @@ flowchart LR
   written join the next, so concurrent calls share a transaction and an fsync. Each caller still
   waits until its entry is durable, so a `tool_call` is on disk before the tool runs.
 - Reads use a pool of read-only connections, which WAL lets proceed while a write is committing.
-  A list and its journal head come from one read transaction, so watches stay exact. Migrations are
-embedded SQL tracked in `PRAGMA user_version`, and a database newer than the binary refuses to
-open. Measured: 6,808 durable events per second in a Linux VM, and 253 per second on macOS with
-`fullfsync`.
+  A list and its journal head come from one read transaction, so watches stay exact.
+- Migrations are embedded SQL tracked in `PRAGMA user_version`, and a database newer than the
+  binary refuses to open.
 
 ## 11. Daemon startup
 
@@ -537,9 +683,9 @@ flowchart LR
     CFG["config<br/>defaults · TOML · BASERA_ env"]:::cp --> DIR["state dir 0700<br/>umask 077"]:::cp
     DIR --> DB[("open SQLite<br/>run migrations")]:::store
     DB --> RT["build runtimes<br/>probe the host"]:::cp
-    RT --> BOOT["bootstrap<br/>RuntimeClass light + capabilities<br/>AgentClass default for the owner"]:::cp
+    RT --> BOOT["bootstrap<br/>a RuntimeClass per runtime + capabilities<br/>AgentClass default for the owner"]:::cp
     BOOT --> REC["recover<br/>Running to Suspended"]:::cp
-    REC --> BG["background<br/>idle reaper · delete watcher<br/>snapshot uploads · janitor"]:::cp
+    REC --> BG["background<br/>idle reaper · event watcher · warm refill<br/>memory watch · snapshot uploads · janitor"]:::cp
     BG --> SOCK["serve 0600 socket<br/>peer uid check"]:::star
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
@@ -554,8 +700,9 @@ flowchart LR
   `~/.basera/state`, socket at `~/.basera/run/basera.sock`, and your user name as the owner tenant.
 - **Background housekeeping** (ADR-044): with `[snapshots]`, each suspend is followed by an upload
   of the agent's workspace and checkpoint to the store, and a start whose files are gone fetches
-  them first. The janitor runs every `janitor.interval`, removing what belongs to no agent, stale
-  checkpoints and old images, re-reading the agents before every removal.
+  them first. The janitor runs every `janitor.interval`, removing what belongs to no agent (a warm
+  slot's files excepted), stale checkpoints and old images, re-reading the agents before every
+  removal.
 - **Named snapshots** (ADR-049) use the same store under `named/`. A snapshot holds the start gate
   of its agent, freezes a running Light agent (or checkpoints and restores a gVisor one in place)
   while it packs, then uploads; each snapshot's size and age are kept in `basera.db` as objects of
@@ -590,6 +737,7 @@ reports what happened (ADR-011).
 | Agent → host | The sandbox (section 7). The Light tier shares the host kernel, so it serves only `host.owner_tenant` (ADR-012). |
 | Agent → other agents | Separate namespaces, roots and workspaces. Each workspace is visible only in its own agent. |
 | Agent → network | The egress gateway (section 9) |
+| Agent → node memory | With a memory limit and a delegated cgroup, its leaf's `memory.high`, enforced by Basera before the kernel's backstop, so an agent out of memory doesn't stop the daemon (section 7d) |
 | Caller → tenant | Tenant comes from the principal, never from the request body. On the socket, whoever can open it is the host owner (ADR-013). Over TCP, the principal comes from a bearer token, stored only as a SHA-256 (ADR-029). |
 | gVisor agent → host files | Pid 1 has only `CAP_SETUID`/`CAP_SETGID`. Commands run as uid 1000, so root-only host files under read-only mounts stay unreadable (ADR-031). |
 
@@ -598,7 +746,7 @@ reports what happened (ADR-011).
 ```mermaid
 flowchart LR
     U["CLI · apps · MCP clients"]:::cp -->|"bearer token<br/>TLS optional"| SVC["Service<br/>api 7878 · metrics 9464"]:::cp
-    PROM["Prometheus"]:::store -->|"scrape /metrics"| SVC
+    PROM["Prometheus"]:::star -->|"scrape /metrics"| SVC
     subgraph pod["StatefulSet basera, one pod"]
         D["basera up<br/>baserad"]:::cp
         A["agents<br/>Light or gVisor"]:::dp
@@ -606,8 +754,8 @@ flowchart LR
     SVC --> D
     D -->|"start · exec · park"| A
     SEC[("Secret<br/>admin token")]:::store -->|"api.admin_token_file"| D
-    PVC[("PersistentVolume<br/>store · journal · workspaces · checkpoints")]:::star --- D
-    D -->|"OTLP"| OT["collector"]:::store
+    PVC[("PersistentVolume<br/>store · journal · workspaces · checkpoints")]:::store --- D
+    D -->|"OTLP"| OT["collector"]:::star
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
     classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
@@ -633,19 +781,19 @@ credentials; a chunk holds its pool's secret.
 
 ```mermaid
 flowchart LR
-    C["client<br/>SDK · MCP · CLI"]:::store
+    C["client<br/>SDK · MCP · CLI"]:::star
     R["basera router<br/>auth · place by pool · forward<br/>chunk-facing API · presigning"]:::cp
     A["pool org-a · dedicated<br/>chunks hold secret A"]:::dp
     S["pool shared<br/>chunks hold secret S"]:::dp
     P[("Postgres<br/>pools · chunks · agents · tokens")]:::store
-    O[("object storage<br/>tenants/… · named/…")]:::star
+    O[("object storage<br/>tenants/… · named/…")]:::store
 
     C -->|"Basera API"| R
     R -->|"org-a only<br/>presents secret A"| A
     R -->|"shared-tier tenants<br/>presents secret S"| S
     R -->|"1 txn per lifecycle op"| P
     P -->|"NOTIFY evicts cached routes"| R
-    A -->|"lease · snapshot records<br/>as its pool"| R
+    A -->|"lease with free warm slots<br/>snapshot records, as its pool"| R
     A -->|"presigned upload"| O
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
@@ -660,3 +808,39 @@ flowchart LR
 | `basera-snapshot` | `SnapshotStore` (local, S3-compatible) with presigned URLs; no-follow pack, safe unpack |
 | `basera-router` | Pools and their secrets, chunk view, route cache, placement by pool, forwarding, shared kinds, tokens, the chunk-facing API, waking agents on any chunk, the controller, lifecycle events and their delivery, the route feed, the gateway protocol, plugins (OIDC, verify and admission webhooks, `spread`/`pack` placement, `pack` by default for scaled pools), pool scaling (releasing sleeping agents, waiting briefly for room) and its capacity metrics |
 | `basera-server` | `ClusterTrust`: the router-named principal on chunks, a dedicated pool's tenant pin, 421 for agents a chunk doesn't hold, fencing; restoring from a presigned URL; taking a named snapshot to one and rolling back from one |
+
+### Placement and calls
+
+```mermaid
+flowchart LR
+    NEW["create"]:::star --> AD["authenticate<br/>quota · admission hooks"]:::cp
+    CALL["call"]:::star --> RC{"route cached"}:::cp
+    RC -->|"yes"| FW["forward<br/>no store access"]:::cp
+    FW -->|"421: read the<br/>route once more"| RC
+    RC -->|"asleep or chunk lost"| WK["wake: claim in one CAS<br/>epoch + 1"]:::cp
+    AD --> PL["place: tenant's pools · selector<br/>spread or pack<br/>creates: free warm slot first"]:::cp
+    WK --> PL
+    PL --> PG[("Postgres<br/>conditional reservation")]:::store
+    PG -->|"no room: next chunk<br/>or wait for a scaled pool"| PL
+    PG -->|"reserved"| CH["chunk admits<br/>claims a slot, boots or restores"]:::dp
+    FW --> CH
+    OS[("object storage")]:::store -->|"presigned GET<br/>of the snapshot"| CH
+
+    classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
+    classDef dp fill:#cdeee7,stroke:#12a594,color:#10302b
+    classDef star fill:#ffe6a7,stroke:#d99a1c,stroke-width:2px,color:#3a2c07
+    classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
+```
+
+- **Calls.** A call to a running agent is a token check, a cached route and one forwarded
+  request. A stale route is caught by the chunk (`421`), dropped and read again. A call to an
+  agent the cluster suspended, or whose chunk was lost, wakes it on a chunk with room from its
+  snapshot (ADR-038).
+- **Placement** (ADR-039, ADR-041, ADR-043). The tenant's pools filter first, always; then the
+  label selector; then `spread` (power of two choices) or `pack` (fullest that fits). A create
+  that can take a warm slot tries chunks reporting a free one first, keeping that order; the
+  counts come with lease renewals, so they are a hint, and a chunk that has run out boots
+  instead. A reservation in Postgres confirms room, and the chunk's own admission is the last
+  check.
+- **Bodies.** Routers refuse a known oversized body (`413 too_large`) before forwarding, except
+  `files/raw` and ports, which stream with their `Content-Length`.

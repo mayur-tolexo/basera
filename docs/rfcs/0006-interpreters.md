@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Implemented |
+| Status | Implemented in 0.3.15 |
 | Builds on | RFC-0001 (core model), ADR-026 and ADR-027 (interpreters across freeze and checkpoint) |
 
 ## Summary
