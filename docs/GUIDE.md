@@ -147,7 +147,8 @@ Applied:       cpu=2 memory=1Gi (memory at the next start)
   Light applies no limits and a resize shows as waiting.
 - **Memory** changes at once on Light (with cgroups on). Under gVisor the sandbox fixes how much memory it shows the
   program when it boots, so the new size waits for the next start (after a suspend and resume, or
-  a restart).
+  a restart). A suspended agent's memory comes back with it, so a size smaller than what it held
+  waits again, for a start without that memory (a restart, or a resume once it uses less).
 - `Applied` is what the agent has now; anything in brackets is waiting for the next start. The
   same is in `status.resources.applied` and `status.resources.pending` when you read the agent
   over the API.
