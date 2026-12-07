@@ -67,6 +67,18 @@ async fn ok(resp: reqwest::Response, what: &str) -> Result<reqwest::Response, Sn
     )))
 }
 
+/// A store that takes the connection and then stalls fails the call instead of hanging it.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn client(read: Duration) -> Result<reqwest::Client, SnapshotError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(read)
+        .tcp_keepalive(Duration::from_secs(15))
+        .build()
+        .map_err(remote)
+}
+
 impl S3Store {
     pub fn new(c: S3Config) -> Result<Self, SnapshotError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -77,11 +89,7 @@ impl S3Store {
             UrlStyle::VirtualHost
         };
         let bucket = Bucket::new(endpoint, style, c.bucket, c.region).map_err(remote)?;
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .tcp_keepalive(Duration::from_secs(15))
-            .build()
-            .map_err(remote)?;
+        let http = client(READ_TIMEOUT)?;
         Ok(Self {
             bucket,
             creds: Credentials::new(c.access_key, c.secret_key),
@@ -89,6 +97,14 @@ impl S3Store {
             http,
             page: 1000,
         })
+    }
+
+    /// How long a request may wait for the next bytes; tests use a short one.
+    pub fn with_read_timeout(mut self, d: Duration) -> Self {
+        if let Ok(http) = client(d) {
+            self.http = http;
+        }
+        self
     }
 
     /// Keys per list request (S3 caps it at 1000); small pages exercise paging in tests.
