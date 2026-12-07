@@ -823,6 +823,20 @@ fn read_parked(dir: &std::path::Path) -> Vec<procs::Saved> {
         .unwrap_or_default()
 }
 
+/// Beside a memory checkpoint: the memory it holds, and the limit and size it ran with.
+const PARKED_MEMORY: &str = "memory.json";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct ParkedMemory {
+    used: u64,
+    limit: Option<u64>,
+    size: Option<String>,
+}
+
+fn read_parked_memory(dir: &std::path::Path) -> Option<ParkedMemory> {
+    serde_json::from_slice(&std::fs::read(dir.join(PARKED_MEMORY)).ok()?).ok()
+}
+
 fn driver_err(e: std::io::Error) -> basera_platform::PlatformError {
     basera_platform::PlatformError::Driver(e.to_string())
 }
@@ -1473,7 +1487,7 @@ impl AgentManager {
             restored_checkpoint = ckpt.exists().then_some(ckpt);
         }
 
-        let plan = self
+        let mut plan = self
             .plan_sandbox(tenant, &name, &uid, &spec, &class, &rc, &caps, true)
             .await?;
         if matches!(from, Phase::Suspended | Phase::Failed) {
@@ -1487,6 +1501,9 @@ impl AgentManager {
         if let Some(dir) =
             snapshot.filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory)
         {
+            if let Some(m) = read_parked_memory(&dir) {
+                self.fit_checkpoint(&uid, &mut plan, m);
+            }
             let restoring = Instant::now();
             let restored = tokio::time::timeout(
                 START_TIMEOUT,
@@ -1871,6 +1888,28 @@ impl AgentManager {
             agent_ref,
             journal_name,
         })
+    }
+
+    /// A checkpoint holding more memory than the agent's new limit comes back with the limit
+    /// it ran with, so it isn't killed on restore; the new one waits for a fresh start.
+    fn fit_checkpoint(&self, uid: &str, plan: &mut warm::Planned, m: ParkedMemory) {
+        let Some(new) = plan.resources.memory_bytes else {
+            return;
+        };
+        if m.used <= new || m.limit.is_some_and(|old| old <= new) {
+            return;
+        }
+        let kept = ResourceLimits {
+            memory_bytes: m.limit,
+            ..plan.resources
+        };
+        let Ok(held) = self.reserve(uid, &kept) else {
+            return;
+        };
+        std::mem::replace(&mut plan.reservation, held).keep();
+        plan.resources = kept;
+        plan.sandbox.resources = kept;
+        plan.applied.memory = m.size;
     }
 
     /// Registers a sandbox started from `plan` as agent `name`, keeping its reservation.
@@ -2265,9 +2304,24 @@ impl AgentManager {
         let mut snapshot = None;
         if memory {
             let dir = self.checkpoint_dir(&live.tenant, &live.uid);
+            let footprint = ParkedMemory {
+                used: live
+                    .runtime
+                    .stats(&live.worker)
+                    .await
+                    .map_or(0, |s| s.memory_bytes),
+                limit: live.limits.lock().ok().and_then(|l| l.memory_bytes),
+                size: live.applied.lock().ok().and_then(|a| a.memory.clone()),
+            };
             let checkpointing = Instant::now();
             let saved = live.runtime.checkpoint(&live.worker, &dir).await;
             let saved = saved.and_then(|()| write_parked(&dir, &parked).map_err(driver_err));
+            let saved = saved.and_then(|()| {
+                serde_json::to_vec(&footprint)
+                    .map_err(std::io::Error::other)
+                    .and_then(|b| std::fs::write(dir.join(PARKED_MEMORY), b))
+                    .map_err(driver_err)
+            });
             if saved.is_err() {
                 unpark_procs(&live, &parked, true);
             }

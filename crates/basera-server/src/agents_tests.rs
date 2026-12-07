@@ -62,6 +62,10 @@ struct Fake {
     survivors: Mutex<HashMap<String, std::collections::BTreeSet<u64>>>,
     /// Interpreter contexts: id → (cwd, interpreters lost).
     contexts: Mutex<std::collections::BTreeMap<String, (std::path::PathBuf, u64)>>,
+    /// The memory a sandbox reports using; 4 KiB when unset.
+    memory_used: std::sync::atomic::AtomicU64,
+    /// The spec of every sandbox restored.
+    restored_specs: Mutex<Vec<SandboxSpec>>,
 }
 
 impl Fake {
@@ -432,9 +436,10 @@ impl Isolator for Fake {
         Ok(())
     }
     async fn stats(&self, _: &WorkerId) -> Result<SandboxStats, PlatformError> {
+        let used = self.memory_used.load(std::sync::atomic::Ordering::SeqCst);
         Ok(SandboxStats {
             cpu_usage_usec: 1_500_000,
-            memory_bytes: 4096,
+            memory_bytes: if used == 0 { 4096 } else { used },
             pids: 1,
         })
     }
@@ -469,9 +474,10 @@ impl Isolator for Fake {
         &self,
         agent: &AgentRef,
         workspace: &std::path::Path,
-        _: &SandboxSpec,
+        spec: &SandboxSpec,
         dir: &std::path::Path,
     ) -> Result<WorkerId, PlatformError> {
+        self.restored_specs.lock().unwrap().push(spec.clone());
         assert!(workspace.is_dir());
         assert!(dir.join("memory").exists(), "a checkpoint to restore");
         if self.fail_restore.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2640,6 +2646,51 @@ async fn janitor_spares_warm_slots_files() {
 
 /// A runtime that keeps memory keeps processes: after a resume, one started before the suspend
 /// is still listed, its log continues, and it can be stopped.
+/// A memory checkpoint comes back only in as much memory as it holds: a smaller limit set
+/// meanwhile waits for a fresh start rather than killing the restored agent.
+#[tokio::test]
+async fn a_shrink_below_what_a_checkpoint_holds_waits() {
+    for (used, restored_with, pending) in [
+        (400u64 << 20, 1u64 << 30, true),
+        (100 << 20, 256 << 20, false),
+    ] {
+        let fake = Fake {
+            can_checkpoint: true,
+            ..Default::default()
+        };
+        fake.memory_used
+            .store(used, std::sync::atomic::Ordering::SeqCst);
+        let e = env_with(fake, owner("me"), Duration::from_secs(600)).await;
+        let big = json!({"class": "default", "resources": {"memory": "1Gi"}});
+        agent(&e, "a", big).await;
+        tool(&e, "a", "exec", json!({"program": "echo"})).await;
+        let small = |state: &str| json!({"class": "default", "state": state, "resources": {"memory": "256Mi"}});
+        agent(&e, "a", small("Running")).await;
+        agent(&e, "a", small("Suspended")).await;
+        wait_phase(&e, "a", "Suspended").await;
+        agent(&e, "a", small("Running")).await;
+        wait_phase(&e, "a", "Running").await;
+        let spec = e
+            .fake
+            .restored_specs
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            spec.resources.memory_bytes,
+            Some(restored_with),
+            "using {used}"
+        );
+        let (_, got) = call(&e, "GET", &format!("{A}/a"), None).await;
+        let waiting = got["status"]["resources"]["pending"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|x| x == "memory"));
+        assert_eq!(waiting, pending, "using {used}: {}", got["status"]);
+    }
+}
+
 /// A call its owner's suspend cuts short says so, as a call on a suspended agent does.
 #[tokio::test]
 async fn a_call_cut_by_a_suspend_answers_agent_suspended() {
