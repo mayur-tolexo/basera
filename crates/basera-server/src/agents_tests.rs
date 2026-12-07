@@ -3834,6 +3834,16 @@ async fn a_terminal_session_echoes_resizes_and_reports_its_exit() {
     .await
     .unwrap();
     read_until(&mut ws, "[120x40]").await;
+    // INT and QUIT are typed as the terminal's keys, so they reach the foreground command
+    // (the program is usually a shell, which ignores them) as Ctrl-C and Ctrl-\ would.
+    for (name, key) in [("INT", "\u{3}"), ("QUIT", "\u{1c}")] {
+        ws.send(Message::Text(
+            json!({"type": "signal", "name": name}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        read_until(&mut ws, key).await;
+    }
     ws.send(Message::Binary(b"exit".to_vec().into()))
         .await
         .unwrap();
