@@ -28,6 +28,7 @@ pub(super) struct Planned {
     pub base_env: Vec<String>,
     pub gateway_env: Vec<String>,
     pub gateway: Option<egress::Gateway>,
+    pub grants: egress::Grants,
     pub workspace: PathBuf,
     pub applied: Resources,
     pub sandbox: SandboxSpec,

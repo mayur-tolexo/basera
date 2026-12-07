@@ -62,6 +62,8 @@ struct Fake {
     survivors: Mutex<HashMap<String, std::collections::BTreeSet<u64>>>,
     /// Interpreter contexts: id → (cwd, interpreters lost).
     contexts: Mutex<std::collections::BTreeMap<String, (std::path::PathBuf, u64)>>,
+    /// Reports egress, so agents get a gateway.
+    can_egress: bool,
     /// The memory a sandbox reports using; 4 KiB when unset.
     memory_used: std::sync::atomic::AtomicU64,
     /// The spec of every sandbox restored.
@@ -141,7 +143,7 @@ impl Isolator for Fake {
             exec: !self.no_exec,
             processes: !self.no_exec,
             interpreter: true,
-            egress: false,
+            egress: self.can_egress,
             freeze: self.can_freeze,
             images: self.can_image,
             pty: true,
@@ -2689,6 +2691,83 @@ async fn a_shrink_below_what_a_checkpoint_holds_waits() {
             .is_some_and(|p| p.iter().any(|x| x == "memory"));
         assert_eq!(waiting, pending, "using {used}: {}", got["status"]);
     }
+}
+
+/// What the agent's gateway answers a CONNECT to `host:443` with.
+#[cfg(unix)]
+async fn gateway_answer(e: &Env, name: &str, host: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let uid = uid_of(e, name).await;
+    let sock = crate::agents::egress::socket_path(e.state.path(), &uid);
+    let mut s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    s.write_all(format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 256];
+    let n = s.read(&mut buf).await.unwrap();
+    String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// A running agent's network policy changes at once: hosts added are reachable and hosts
+/// taken away are refused from the next connection, without a restart.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_network_policy_change_applies_to_a_running_agent() {
+    let fake = Fake {
+        can_egress: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_secs(600)).await;
+    // A Unix socket path is at most ~100 bytes; macOS temp dirs are longer.
+    if e.state.path().as_os_str().len() > 50 {
+        return eprintln!("SKIP: state dir too long for a socket path; set TMPDIR=/tmp");
+    }
+    let spec = |net: Value| json!({"class": "default", "policy": {"net": net}});
+    agent(&e, "a", spec(json!([]))).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    let refused = |a: &str| a.contains("403");
+    assert!(refused(&gateway_answer(&e, "a", "allowed.invalid").await));
+    agent(
+        &e,
+        "a",
+        spec(json!([{"host": "allowed.invalid", "port": 443}])),
+    )
+    .await;
+    let a = answer_becomes(&e, "502").await;
+    assert!(a.contains("502"), "allowed, then it doesn't resolve: {a}");
+    agent(&e, "a", spec(json!([]))).await;
+    let a = answer_becomes(&e, "403").await;
+    assert!(refused(&a), "taken away again: {a}");
+    // A tenant's policy narrows every one of its agents, running ones included.
+    agent(
+        &e,
+        "a",
+        spec(json!([{"host": "allowed.invalid", "port": 443}])),
+    )
+    .await;
+    assert!(answer_becomes(&e, "502").await.contains("502"));
+    put(&e, "/apis/basera.dev/v1alpha1/policies/default", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Policy", "metadata": {"name": "default"}, "spec": {"net": []}})).await;
+    let a = answer_becomes(&e, "403").await;
+    assert!(refused(&a), "the tenant took it away: {a}");
+}
+
+/// The gateway's answer once it shows `code`: a change reaches the running agent shortly after
+/// the write is acknowledged.
+#[cfg(unix)]
+async fn answer_becomes(e: &Env, code: &str) -> String {
+    let mut a = String::new();
+    for _ in 0..50 {
+        a = gateway_answer(e, "a", "allowed.invalid").await;
+        if a.contains(code) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    a
 }
 
 /// A call its owner's suspend cuts short says so, as a call on a suspended agent does.

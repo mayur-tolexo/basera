@@ -222,6 +222,8 @@ pub struct Live {
     sandbox_gen: std::sync::atomic::AtomicU64,
     /// Stops with the agent: dropping it closes the agent's only way out.
     _gateway: Option<egress::Gateway>,
+    /// What its gateway lets through; a spec change rewrites it.
+    grants: egress::Grants,
     idle: Duration,
     suspend_after: Duration,
     can_freeze: bool,
@@ -1758,11 +1760,9 @@ impl AgentManager {
         let mut base_env = image.as_ref().map(|i| i.env.clone()).unwrap_or_default();
         base_env.extend(class.env.iter().cloned());
         let mut env: Vec<String> = Vec::new();
+        let grants: egress::Grants = Arc::new(std::sync::RwLock::new(effective.net.clone()));
         let gateway = if caps.egress {
-            let net = effective.net.clone();
-            let policy: egress::Policy = Arc::new(move |host: &str, port: u16| {
-                basera_policy::egress_allowed(&net, host, port)
-            });
+            let policy = egress::policy_from(&grants);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<egress::Decision>(256);
             let gw = egress::start(egress::socket_path(&self.cfg.state_dir, uid), policy, tx)
                 .map_err(ApiErr::internal)?;
@@ -1882,6 +1882,7 @@ impl AgentManager {
             base_env,
             gateway_env: env,
             gateway,
+            grants,
             workspace,
             applied,
             sandbox,
@@ -1944,6 +1945,7 @@ impl AgentManager {
                 gateway: plan.gateway_env,
             },
             plan.gateway,
+            plan.grants,
             plan.sandbox,
             plan.idle,
             plan.suspend_after,
@@ -2008,6 +2010,7 @@ impl AgentManager {
         workspace: PathBuf,
         env: Env,
         gateway: Option<egress::Gateway>,
+        grants: egress::Grants,
         sandbox: SandboxSpec,
         idle: Duration,
         suspend_after: Duration,
@@ -2034,6 +2037,7 @@ impl AgentManager {
             sandbox,
             sandbox_gen: Default::default(),
             _gateway: gateway,
+            grants,
             idle,
             suspend_after,
             can_freeze,
@@ -2499,6 +2503,13 @@ impl AgentManager {
         let Ok((_, class, _)) = self.runtime_for(&live.tenant, &obj).await else {
             return;
         };
+        // The gateway enforces the network outside the sandbox, so a new policy applies to the
+        // next connection; file rules are enforced inside and wait for the next start.
+        if let Ok(layers) = self.layers_for(&live.tenant, &spec, &class).await
+            && let Ok(mut g) = live.grants.write()
+        {
+            *g = basera_policy::effective(&layers).net;
+        }
         let want = effective_resources(class.resources.as_ref(), spec.resources.as_ref());
         let have = live.applied.lock().map(|a| a.clone()).unwrap_or_default();
         if (want.cpu != have.cpu || want.memory != have.memory)
@@ -3038,6 +3049,23 @@ impl AgentManager {
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => return,
                 };
+                // A tenant's policy and a class feed the network grants of running agents.
+                if e.group == GROUP && (e.kind == "Policy" || e.kind == "AgentClass") {
+                    let uids: Vec<String> = me
+                        .live
+                        .lock()
+                        .map(|l| {
+                            l.values()
+                                .filter(|a| e.kind == "AgentClass" || a.tenant == e.tenant)
+                                .map(|a| a.uid.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for uid in uids {
+                        me.spec_changed(&uid).await;
+                    }
+                    continue;
+                }
                 if e.group != GROUP || e.kind != AGENT {
                     continue;
                 }

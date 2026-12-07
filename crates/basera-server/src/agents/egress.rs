@@ -39,6 +39,20 @@ pub struct Decision {
 
 pub type Policy = Arc<dyn Fn(&str, u16) -> bool + Send + Sync>;
 
+/// An agent's network grants, shared with its gateway so a policy change applies to the next
+/// connection without a restart.
+pub type Grants = Arc<std::sync::RwLock<Option<Vec<basera_policy::PortGrant>>>>;
+
+/// A [`Policy`] that reads `grants` on every connection.
+pub fn policy_from(grants: &Grants) -> Policy {
+    let grants = grants.clone();
+    Arc::new(move |host: &str, port: u16| {
+        grants
+            .read()
+            .is_ok_and(|net| basera_policy::egress_allowed(&net, host, port))
+    })
+}
+
 /// Bytes an agent sent (`tx`) and received (`rx`) through its gateway, counted as they flow.
 #[derive(Debug, Default)]
 pub struct Traffic {
