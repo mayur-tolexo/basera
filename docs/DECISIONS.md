@@ -1223,3 +1223,19 @@ Limits and races surfaced as the wrong error, which callers can't act on.
 
 Not chosen: raising the 1 MiB cap, which every daemon buffers per request; large input already
 has `files/raw`.
+
+## ADR-062 The workspace belongs to the user the agent runs as (2026-12-13)
+Root agents on the gVisor tier still got ADR-031's workspace, uid 1000's and mode 0700.
+
+- **Writes re-owned existing paths.** After an `fs_write`, a raw upload or a move, every path
+  component that wasn't the workspace owner's was handed to it, so editing a file a root agent
+  made gave the file and its directories to uid 1000, and git then refused the repository
+  ("dubious ownership"). Only what the call creates gets the workspace's owner now; an existing
+  file or directory keeps its owner and mode.
+- **A root agent's workspace** is root's, and every agent's is mode 0755: the sandbox is
+  single-tenant, and 0700 only shut out its own service users (`su postgres -c psql` failed to
+  enter `/workspace`). At each start only the directory itself is corrected, from uid 1000 or
+  from 0700; a root agent's files are never re-owned, and a mode the agent chose is kept.
+
+Not chosen: re-owning a root agent's existing files to root, which would change files the agent
+may have handed to its service users on purpose.
