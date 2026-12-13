@@ -230,8 +230,12 @@ pub fn make_parents(dir: &Dir, rel: &Path) -> Result<()> {
     for c in parent.components() {
         path.push(c);
         match dir.create_dir(&path) {
-            // A read-only open, not open_dir: its O_PATH descriptor can't be chowned.
+            // A read-only open, not open_dir: its O_PATH descriptor can't be chowned. Windows
+            // can't open a directory as a file, and has no owners to give.
+            #[cfg(unix)]
             Ok(()) => own(dir, &dir.open(&path)?)?,
+            #[cfg(not(unix))]
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
@@ -434,27 +438,22 @@ mod tests {
         assert!(remove(&dir, Path::new(""), true).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn overwriting_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
         let ws = tempfile::tempdir().unwrap();
         let dir = open(ws.path()).unwrap();
+        let p = ws.path().join("run.sh");
         write(&dir, Path::new("run.sh"), "#!/bin/sh\n", None, false).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let p = ws.path().join("run.sh");
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750)).unwrap();
-            write(&dir, Path::new("run.sh"), "#!/bin/sh\ntrue\n", None, false).unwrap();
-            write(&dir, Path::new("run.sh"), "#", Some(0), false).unwrap();
-            assert_eq!(
-                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-                0o750
-            );
-        }
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750)).unwrap();
+        write(&dir, Path::new("run.sh"), "#!/bin/sh\ntrue\n", None, false).unwrap();
+        write(&dir, Path::new("run.sh"), "#", Some(0), false).unwrap();
         assert_eq!(
-            std::fs::read_to_string(ws.path().join("run.sh")).unwrap(),
-            "#!/bin/sh\ntrue\n"
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o750
         );
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "#!/bin/sh\ntrue\n");
     }
 
     /// The bug this guards: an fs_write in a root agent handed the agent's own repository to
