@@ -134,7 +134,7 @@ async fn post_chunk(
         Method::POST,
         path,
         &json_headers(),
-        reqwest::Body::from(serde_json::to_vec(body).unwrap_or_default()),
+        serde_json::to_vec(body).unwrap_or_default(),
     )
     .await
     .map_err(|e| {

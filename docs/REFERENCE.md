@@ -106,6 +106,32 @@ where noted); the Helm chart's `mode=cluster` sets them from `cluster.*` values.
 | `--admin-token-file F`, `--admin-tenant T` | none, `admin` | A token registered as a platform admin at start (no variable for the tenant) |
 | `--default-cpu`, `--default-memory` | `250m`, `256Mi` | What an agent without resources is placed as (no variables) |
 | `--refresh S` | `2` | Seconds between reads of the chunk list (no variable) |
+| `--drain-delay S` | `5` | On SIGTERM, seconds the router keeps serving after `/readyz` starts failing; its answers carry `Connection: close` meanwhile |
+| `--drain-timeout S` | `35` | Then, seconds calls in flight get to finish; streams and WebSockets still open are closed. Keep it above `--chunk-retry`, so a call waiting out a chunk restart isn't cut |
+| `--chunk-retry S` | `30` | Seconds a call is tried again while its chunk refuses connections, or answers a 503 marked `x-basera-fenced` (back from a restart, not yet renewed), and the chunk's lease holds; only calls nothing of which was sent or read, and never a call to an agent's port once connected. `0` fails them at once |
+
+**Health.** A router answers `GET /healthz` with `ok` while the process serves (liveness) and
+`GET /readyz` with `ok` until it is stopping, then `503 stopping` (readiness). Neither needs a
+token.
+
+**An agent whose chunk doesn't answer.** `GET .../agents/AGENT`, and the list, answer from
+Postgres instead of `503 chunk_unavailable`, with the phase the cluster last recorded and a
+condition saying since when the chunk has been out of reach (it refused connections, answered
+that it isn't serving yet, or its lease ended). Live fields the chunk adds (`resources`, `image`,
+labels) are absent, and `metadata.resourceVersion` is `"0"`: writing the agent back as read is
+refused with `409 chunk_unreachable` rather than dropping them, so read it again once the chunk
+answers. A `Failed` agent, or one asleep in a class that doesn't wake on calls, also reads as its
+record (no condition) instead of `409`. Other calls to the agent still answer
+`503 chunk_unavailable` once `--chunk-retry` is spent.
+
+```json
+"status": {
+  "phase": "Running", "chunk": "basera-chunk-node-2", "reason": null,
+  "conditions": [{"type": "ChunkReachable", "status": "False", "reason": "ChunkUnavailable",
+                  "message": "chunk basera-chunk-node-2 is not answering; this status is the cluster's last record",
+                  "lastTransitionTime": "2026-12-13T08:23:45Z"}]
+}
+```
 
 ### When a chunk is lost
 

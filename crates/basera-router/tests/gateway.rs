@@ -178,6 +178,7 @@ async fn a_gateway_call_repairs_a_stale_route() {
             endpoint: old,
             phase: basera_cluster::Phase::Running,
             epoch: 1,
+            uid: String::new(),
         },
     );
     let g = gateway(&h).await;

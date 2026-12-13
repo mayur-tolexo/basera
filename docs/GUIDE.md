@@ -806,6 +806,11 @@ bodies keep their `Content-Length` both ways, and a terminal's WebSocket is conn
 through to the chunk. A body over 1 MiB on any call but `files/raw` and a port is refused by the
 router with `413 too_large` before it is sent on.
 
+While a chunk restarts (an upgrade, a rescheduled pod), its agents' calls wait for it, up to
+`cluster.router.chunkRetry` (30 s), instead of failing; only a call nothing of which reached the
+chunk is sent again. Reading the agent itself doesn't wait: it answers from the cluster's record,
+marked with a `ChunkReachable` condition ([REFERENCE](REFERENCE.md#router-flags)).
+
 If an agent has just moved to another chunk, a terminal can fail once while the router updates
 its route: the router can't replay a WebSocket upgrade the way it retries other calls.
 Reconnecting works. Terminal sessions live on the chunk, so reattaching through any router

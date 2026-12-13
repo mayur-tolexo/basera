@@ -289,7 +289,8 @@ pub async fn read(
     }
     let mut rx = r.journal_frontier().subscribe();
     let (tx, body_rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
-    tokio::spawn(async move {
+    let stop = r.stopping().clone();
+    let feed = async move {
         let mut after = q.after;
         loop {
             let frontier = *rx.borrow_and_update();
@@ -328,6 +329,13 @@ pub async fn read(
                     }
                 }
             }
+        }
+    };
+    // A stopping router ends the stream; the client resumes at its cursor on another.
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = feed => {}
+            _ = stop.cancelled() => {}
         }
     });
     let s = futures_util::stream::unfold(body_rx, |mut rx| async move {

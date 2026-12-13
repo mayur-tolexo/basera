@@ -675,6 +675,22 @@ fn applied_summary(status: &Value) -> Option<String> {
     Some(out)
 }
 
+/// The agent, to change and write back. One read while its chunk was unreachable lacks what only
+/// the chunk keeps, so it is not written back.
+async fn read_to_write(client: &Client, agent: &str) -> Result<Value> {
+    let (_, a) = client
+        .json(Method::GET, &format!("{AGENTS}/{agent}"), None)
+        .await?;
+    let unreachable = a["status"]["conditions"].as_array().is_some_and(|cs| {
+        cs.iter()
+            .any(|c| c["type"] == "ChunkReachable" && c["status"] == "False")
+    });
+    if unreachable {
+        bail!("agent {agent}'s chunk is unreachable right now; retry in a moment");
+    }
+    Ok(a)
+}
+
 /// Changes the agent's `spec.ports` and writes the agent back: ports have no API of their own.
 async fn edit_ports(
     client: &Client,
@@ -682,7 +698,7 @@ async fn edit_ports(
     f: impl FnOnce(&mut Vec<Value>) -> Result<()>,
 ) -> Result<()> {
     let path = format!("{AGENTS}/{agent}");
-    let (_, mut a) = client.json(Method::GET, &path, None).await?;
+    let mut a = read_to_write(client, agent).await?;
     let mut ports = a["spec"]["ports"].as_array().cloned().unwrap_or_default();
     f(&mut ports)?;
     a["spec"]["ports"] = json!(ports);
@@ -692,7 +708,7 @@ async fn edit_ports(
 
 async fn set_state(client: &Client, agent: &str, state: &str) -> Result<Value> {
     let path = format!("{AGENTS}/{agent}");
-    let (_, mut a) = client.json(Method::GET, &path, None).await?;
+    let mut a = read_to_write(client, agent).await?;
     a["spec"]["state"] = json!(state);
     let (_, a) = client.json(Method::PUT, &path, Some(&a)).await?;
     Ok(a)

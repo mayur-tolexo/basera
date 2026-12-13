@@ -87,7 +87,7 @@ impl Router {
                         axum::http::Method::GET,
                         &path,
                         &axum::http::HeaderMap::new(),
-                        reqwest::Body::from(""),
+                        "",
                     )
                     .await
                     {

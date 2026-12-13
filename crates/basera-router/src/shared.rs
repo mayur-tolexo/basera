@@ -37,7 +37,7 @@ async fn push(r: &Router, p: &Principal, method: Method, path: &str, body: &Byte
         .filter(|c| c.live(now) && r.pool_holds(&c.pool, &p.tenant))
         .collect();
     let sends = chunks.iter().map(|c| {
-        let body = reqwest::Body::from(body.clone());
+        let body = body.clone();
         let method = method.clone();
         async move {
             let ok = match forward::send(r, c.into(), p, method, path, &HeaderMap::new(), body)
@@ -140,7 +140,7 @@ pub async fn put_object(
         Method::PUT,
         &path,
         &HeaderMap::new(),
-        reqwest::Body::from(body.clone()),
+        body.clone(),
     )
     .await
     {

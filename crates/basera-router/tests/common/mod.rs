@@ -63,6 +63,8 @@ pub fn config() -> RouterConfig {
         cluster_name: "basera".into(),
         capacity_wait: Duration::ZERO,
         preview_domain: Some("preview.test".into()),
+        // Tests that stop a chunk expect the answer at once; retry tests turn it on.
+        chunk_retry: Duration::ZERO,
     }
 }
 
@@ -292,6 +294,67 @@ pub struct Fake {
     /// Devices it says are free, whatever the cluster thinks: below what it offers, another
     /// agent took them since the last renewal.
     pub free_devices: Mutex<Option<i64>>,
+    /// Answer this many agent reads and tool calls with 503 `lease_lost`, like a chunk back from
+    /// a restart whose first renewal hasn't returned.
+    pub fenced: AtomicUsize,
+    /// Requests that reached the agent's server behind a port.
+    pub port_hits: AtomicUsize,
+    /// Answer tool calls 409 `agent_suspended`: refused before running (true), or cut short by a
+    /// suspend once running (false).
+    pub suspended: Mutex<Option<bool>>,
+}
+
+/// A fenced chunk's refusal, while `f.fenced` lasts.
+fn fenced(f: &Fake) -> Option<Response> {
+    f.fenced
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .ok()
+        .map(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(basera_core::cluster::FENCED, "true")],
+                axum::Json(serde_json::json!({"code": "lease_lost", "message": "fenced"})),
+            )
+                .into_response()
+        })
+}
+
+/// As a chunk does: 421 when the router names another copy of the agent than the one here.
+async fn same_agent(
+    State(f): State<Arc<Fake>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if another_copy(&f, &req) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    next.run(req).await
+}
+
+fn another_copy(f: &Fake, req: &axum::extract::Request) -> bool {
+    let header = |k: &str| {
+        req.headers()
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let rest = req
+        .uri()
+        .path()
+        .strip_prefix("/apis/basera.dev/v1alpha1/agents/");
+    let (Some(rest), Some(tenant)) = (rest, header(basera_core::cluster::TENANT)) else {
+        return false;
+    };
+    let (name, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    if sub.is_empty() && req.method() != axum::http::Method::GET {
+        return false;
+    }
+    let key = (tenant, name.to_owned());
+    let differs = |have: Option<String>, want: Option<String>| matches!((have, want), (Some(h), Some(w)) if h != w);
+    let epoch = f.epochs.lock().unwrap().get(&key).cloned();
+    let uid = f.uids.lock().unwrap().get(&key).cloned();
+    differs(epoch, header(basera_core::cluster::AGENT_EPOCH))
+        || differs(uid, header(basera_core::cluster::AGENT_UID))
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +508,9 @@ async fn put_agent(
 }
 
 async fn get_agent(State(f): State<Arc<Fake>>, Path(name): Path<String>, h: HeaderMap) -> Response {
+    if let Some(r) = fenced(&f) {
+        return r;
+    }
     let tenant = match who_at(&f, &h) {
         Ok(t) => t,
         Err(r) => return r,
@@ -492,12 +558,29 @@ async fn tool(
     h: HeaderMap,
 ) -> Response {
     f.requests.fetch_add(1, Ordering::SeqCst);
+    if let Some(r) = fenced(&f) {
+        return r;
+    }
     let tenant = match who_at(&f, &h) {
         Ok(t) => t,
         Err(r) => return r,
     };
     if !f.agents.lock().unwrap().contains_key(&(tenant, name)) {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    if let Some(before) = *f.suspended.lock().unwrap() {
+        let mut resp = (
+            StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({"code": "agent_suspended"})),
+        )
+            .into_response();
+        if before {
+            resp.headers_mut().insert(
+                basera_core::cluster::NOT_RUN,
+                axum::http::HeaderValue::from_static("true"),
+            );
+        }
+        return resp;
     }
     let principal = h
         .get("x-basera-principal")
@@ -679,6 +762,24 @@ async fn port_proxy(
                 }
             }
         });
+    }
+    f.port_hits.fetch_add(1, Ordering::SeqCst);
+    // The agent's server answering 503 itself, in a body that looks like a chunk's refusal.
+    if req.uri().path().ends_with("/unavailable") {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({"code": "lease_lost"})),
+        )
+            .into_response();
+    }
+    if req.uri().path().ends_with("/endless") {
+        let s = futures_util::stream::repeat_with(|| {
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 64 << 10]))
+        });
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(axum::body::Body::from_stream(s))
+            .unwrap();
     }
     let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let (uri, method) = (req.uri().to_string(), req.method().to_string());
@@ -916,6 +1017,10 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
             get(|| async { axum::Json(serde_json::json!({"groups": []})) }),
         )
         .layer(axum::extract::DefaultBodyLimit::max(64 << 20))
+        .layer(axum::middleware::from_fn_with_state(
+            fake.clone(),
+            same_agent,
+        ))
         .with_state(fake.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = l.local_addr().unwrap().to_string();
@@ -1283,8 +1388,29 @@ impl ClusterStore for ToggleStore {
     async fn acquire_leadership(&self) -> Result<Option<Box<dyn Leadership>>, StoreError> {
         fwd!(self, self.inner.acquire_leadership())
     }
+    /// The feed ends when the store goes down, as a restarting Postgres drops LISTEN.
     async fn listen_agents(&self) -> Result<tokio::sync::mpsc::Receiver<String>, StoreError> {
-        fwd!(self, self.inner.listen_agents())
+        let mut inner = fwd!(self, self.inner.listen_agents())?;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let down = self.down.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    key = inner.recv() => {
+                        let Some(k) = key else { return };
+                        if tx.send(k).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                        if down.load(Ordering::SeqCst) {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(rx)
     }
 }
 

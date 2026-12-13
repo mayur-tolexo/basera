@@ -935,6 +935,83 @@ async fn held_here(
     }
 }
 
+/// (tenant, agent, uid, epoch) of a router's call that names which agent it means, except the
+/// router's own writes of the agent, which carry its new placement in the body.
+fn asked_for(
+    req: &axum::extract::Request,
+) -> Option<(String, String, Option<String>, Option<String>)> {
+    let named = |h: &str| {
+        req.headers()
+            .get(h)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let (uid, epoch) = (
+        named(basera_core::cluster::AGENT_UID),
+        named(basera_core::cluster::AGENT_EPOCH),
+    );
+    if uid.is_none() && epoch.is_none() {
+        return None;
+    }
+    let tenant = req
+        .extensions()
+        .get::<Principal>()
+        .filter(|p| p.cluster)?
+        .tenant
+        .clone()?;
+    // The cluster's own calls (snapshots, rollback) as well as the API's.
+    let path = req.uri().path();
+    let rest = path
+        .strip_prefix("/apis/basera.dev/v1alpha1/agents/")
+        .or_else(|| path.strip_prefix("/cluster/v1/agents/"))?;
+    let (name, sub) = rest.split_once('/').unwrap_or((rest, ""));
+    if sub.is_empty() && req.method() != "GET" {
+        return None;
+    }
+    Some((tenant.as_str().to_owned(), name.to_owned(), uid, epoch))
+}
+
+/// For a router's call naming the agent's cluster uid and epoch: 421 when the copy here is
+/// another one (it moved since, or was deleted and recreated), so the router re-resolves instead
+/// of reaching a stale copy. A router that names neither keeps the old behaviour.
+pub async fn same_agent(
+    State(s): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use basera_core::cluster::{EPOCH_LABEL, UID_LABEL};
+    let Some((tenant, name, uid, epoch)) = asked_for(&req) else {
+        return next.run(req).await;
+    };
+    let store = s.store.clone();
+    let found = blocking(move || {
+        Ok(store.get(Key {
+            tenant: &tenant,
+            group: basera_api::GROUP,
+            kind: crate::agents::AGENT,
+            name: &name,
+        })?)
+    })
+    .await;
+    let Ok(Some(obj)) = found else {
+        return next.run(req).await;
+    };
+    let l = &obj.metadata.labels;
+    let differs = |label: &str, want: &Option<String>| matches!((l.get(label), want), (Some(have), Some(want)) if have != want);
+    if differs(UID_LABEL, &uid) || differs(EPOCH_LABEL, &epoch) {
+        return ApiErr::new(
+            StatusCode::MISDIRECTED_REQUEST,
+            "agent_not_here",
+            format!(
+                "the agent {} here is not the one the cluster places",
+                obj.metadata.name
+            ),
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
 pub async fn events(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

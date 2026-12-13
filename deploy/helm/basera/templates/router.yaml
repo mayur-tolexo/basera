@@ -7,6 +7,10 @@ metadata:
     app.kubernetes.io/component: router
 spec:
   replicas: {{ .Values.cluster.router.replicas }}
+  # A new router is ready before an old one stops.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector:
     matchLabels: {{- include "basera.selector" . | nindent 6 }}
       app.kubernetes.io/component: router
@@ -19,8 +23,22 @@ spec:
         checksum/plugins: {{ .Values.cluster.plugins | sha256sum }}
     spec:
       serviceAccountName: {{ include "basera.fullname" . }}-router
+      # A stopping router serves through drainDelay, then gives calls in flight drainTimeout, and
+      # one may be waiting out a chunk restart for up to chunkRetry.
+      terminationGracePeriodSeconds: {{ add .Values.cluster.router.drainDelay (max .Values.cluster.router.drainTimeout .Values.cluster.router.chunkRetry) 5 }}
       {{- with include "basera.controlPlacement" . | trim }}
       {{- . | nindent 6 }}
+      {{- end }}
+      {{- if .Values.cluster.router.topologySpreadConstraints }}
+      topologySpreadConstraints: {{- toYaml .Values.cluster.router.topologySpreadConstraints | nindent 8 }}
+      {{- else if .Values.cluster.router.spreadAcrossNodes }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "basera.selector" . | nindent 14 }}
+              app.kubernetes.io/component: router
       {{- end }}
       containers:
         - name: router
@@ -40,6 +58,9 @@ spec:
             - --lost-after={{ .Values.cluster.router.lostAfter }}
             - --move-after={{ .Values.cluster.router.moveAfter | default 900 | int }}
             - --rescue-retention={{ .Values.cluster.router.rescueRetention | default 604800 | int }}
+            - --drain-delay={{ .Values.cluster.router.drainDelay }}
+            - --drain-timeout={{ .Values.cluster.router.drainTimeout }}
+            - --chunk-retry={{ .Values.cluster.router.chunkRetry }}
             {{- range .Values.cluster.pools }}
             - --pool={{ . }}
             {{- end }}
@@ -105,9 +126,11 @@ spec:
             {{- if .Values.metrics.enabled }}
             - {name: metrics, containerPort: {{ .Values.metrics.port }}}
             {{- end }}
+          # Fails as soon as the router is stopping, while it still serves.
           readinessProbe:
-            httpGet: {path: /healthz, port: api}
-            periodSeconds: 5
+            httpGet: {path: /readyz, port: api}
+            periodSeconds: 2
+            failureThreshold: 2
           livenessProbe:
             httpGet: {path: /healthz, port: api}
             periodSeconds: 20
@@ -155,6 +178,21 @@ spec:
         - name: snapshots
           persistentVolumeClaim: {claimName: {{ required "cluster.snapshots.local.claimName" .Values.cluster.snapshots.local.claimName }}}
         {{- end }}
+{{- if and .Values.cluster.router.podDisruptionBudget (gt (int .Values.cluster.router.replicas) 1) }}
+---
+# Node drains and other voluntary disruptions take one router at a time.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "basera.fullname" . }}-router
+  labels: {{- include "basera.labels" . | nindent 4 }}
+    app.kubernetes.io/component: router
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "basera.selector" . | nindent 6 }}
+      app.kubernetes.io/component: router
+{{- end }}
 {{- if .Values.cluster.plugins }}
 ---
 apiVersion: v1

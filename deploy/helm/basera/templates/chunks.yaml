@@ -44,8 +44,9 @@ spec:
         {{- end }}
         {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{- end }}
     spec:
-      # Time for running agents to checkpoint on shutdown.
-      terminationGracePeriodSeconds: 40
+      # Time for calls under way to finish (5 s), then for running agents to checkpoint and
+      # their snapshots to upload.
+      terminationGracePeriodSeconds: 45
       # Chunks call nothing of Kubernetes.
       automountServiceAccountToken: false
       {{- include "basera.podSpec" . | trim | nindent 6 }}

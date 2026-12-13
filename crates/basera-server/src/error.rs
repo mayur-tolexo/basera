@@ -5,7 +5,11 @@ use basera_api::ApiError;
 use basera_store::StoreError;
 
 #[derive(Debug)]
-pub struct ApiErr(pub StatusCode, pub ApiError);
+pub struct ApiErr(pub StatusCode, pub ApiError, NotRun);
+
+/// Whether the call was refused before anything of it ran.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NotRun(bool);
 
 impl ApiErr {
     pub fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
@@ -16,7 +20,15 @@ impl ApiErr {
                 message: message.into(),
                 details: vec![],
             },
+            NotRun::default(),
         )
+    }
+
+    /// Says so to a cluster router, which may then send the call where the agent is: a call that
+    /// failed after it started is never sent twice.
+    pub fn before_running(mut self) -> Self {
+        self.2 = NotRun(true);
+        self
     }
 
     pub fn with_details(mut self, details: Vec<String>) -> Self {
@@ -75,6 +87,13 @@ impl From<tokio::task::JoinError> for ApiErr {
 
 impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
-        (self.0, Json(self.1)).into_response()
+        let mut resp = (self.0, Json(self.1)).into_response();
+        if self.2.0 {
+            resp.headers_mut().insert(
+                basera_core::cluster::NOT_RUN,
+                axum::http::HeaderValue::from_static("true"),
+            );
+        }
+        resp
     }
 }

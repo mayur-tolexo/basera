@@ -2253,6 +2253,108 @@ async fn cluster_principal_gets_421_for_unknown_agent() {
 }
 
 #[tokio::test]
+async fn cluster_principal_gets_421_for_another_copy_of_the_agent() {
+    let e = env().await;
+    put(
+        &e,
+        &format!("{A}/a"),
+        json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent",
+        "metadata": {"name": "a", "labels": {"basera.dev/epoch": "3", "basera.dev/uid": "u-1"}},
+        "spec": {"class": "default"}}),
+    )
+    .await;
+    let secret = "k".repeat(40);
+    let app = crate::routes_remote(
+        e.store.clone(),
+        Some(e.mgr.clone()),
+        Some(crate::cluster_auth::ClusterTrust::new(secret.clone()).unwrap()),
+    )
+    .unwrap();
+    let call = |method: &str, path: &str, named: &[(&str, &str)]| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(format!("{A}/a{path}"))
+            .header("x-basera-cluster-secret", &secret)
+            .header("x-basera-tenant", "me")
+            .header("content-type", "application/json");
+        for (k, v) in named {
+            b = b.header(*k, *v);
+        }
+        let body = if method == "GET" {
+            ""
+        } else {
+            r#"{"program":"true"}"#
+        };
+        let app = app.clone();
+        let req = b.body(Body::from(body)).unwrap();
+        async move { tower::ServiceExt::oneshot(app, req).await.unwrap().status() }
+    };
+    let (uid, epoch) = ("x-basera-agent-uid", "x-basera-agent-epoch");
+    let misdirected = StatusCode::MISDIRECTED_REQUEST;
+    assert_ne!(
+        call("POST", "/tools/exec", &[(uid, "u-1"), (epoch, "3")]).await,
+        misdirected
+    );
+    assert_eq!(
+        call("POST", "/tools/exec", &[(uid, "u-1"), (epoch, "2")]).await,
+        misdirected,
+        "an older placement"
+    );
+    assert_eq!(
+        call("POST", "/tools/exec", &[(uid, "u-2"), (epoch, "3")]).await,
+        misdirected,
+        "recreated under the name"
+    );
+    assert_eq!(call("GET", "", &[(uid, "u-2")]).await, misdirected);
+    assert_ne!(
+        call("POST", "/tools/exec", &[]).await,
+        misdirected,
+        "a router naming neither"
+    );
+    // The cluster's own calls on the agent: a rollback must not land on a stale copy.
+    let rollback = |named: &[(&str, &str)]| {
+        let mut b = Request::builder()
+            .method("POST")
+            .uri("/cluster/v1/agents/a/rollback")
+            .header("x-basera-cluster-secret", &secret)
+            .header("x-basera-tenant", "me")
+            .header("content-type", "application/json");
+        for (k, v) in named {
+            b = b.header(*k, *v);
+        }
+        let app = app.clone();
+        let req = b.body(Body::from("{}")).unwrap();
+        async move { tower::ServiceExt::oneshot(app, req).await.unwrap().status() }
+    };
+    assert_eq!(rollback(&[(uid, "u-1"), (epoch, "2")]).await, misdirected);
+    assert_ne!(rollback(&[(uid, "u-1"), (epoch, "3")]).await, misdirected);
+}
+
+#[tokio::test]
+async fn a_call_to_an_agent_its_owner_suspended_is_marked_not_run() {
+    let e = env().await;
+    agent(&e, "s", json!({"class": "default", "state": "Suspended"})).await;
+    let secret = "k".repeat(40);
+    let app = crate::routes_remote(
+        e.store.clone(),
+        Some(e.mgr.clone()),
+        Some(crate::cluster_auth::ClusterTrust::new(secret.clone()).unwrap()),
+    )
+    .unwrap();
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("{A}/s/tools/exec"))
+        .header("x-basera-cluster-secret", &secret)
+        .header("x-basera-tenant", "me")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"program":"true"}"#))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(resp.headers()["x-basera-not-run"], "true");
+}
+
+#[tokio::test]
 async fn a_fenced_chunk_refuses_routed_calls() {
     let e = env().await;
     let secret = "k".repeat(40);

@@ -245,6 +245,7 @@ async fn a_misdirected_attach_forgets_its_stale_route() {
             endpoint: h.chunk(&from).endpoint.clone(),
             phase: basera_cluster::Phase::Running,
             epoch: 1,
+            uid: String::new(),
         },
     );
     let url = format!("{}{A}/a/attach", h.base.replacen("http://", "ws://", 1));

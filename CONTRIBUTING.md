@@ -47,8 +47,9 @@ throw away.
 If you change the Helm chart, the Dockerfile or anything the daemon reads at start, also run
 `scripts/k8s-smoke.sh` (and `RUNTIME=gvisor scripts/k8s-smoke.sh`). It needs docker, kind, helm
 and kubectl, and CI runs it for both runtimes. CI also runs `scripts/cluster-e2e.sh` (Postgres, a
-router and real chunks in Docker Compose) and `scripts/k8s-upgrade.sh` (the previous release
-upgraded to this checkout, agents keeping their files and memory).
+router and real chunks in Docker Compose), `scripts/k8s-upgrade.sh` (the previous release
+upgraded to this checkout, agents keeping their files and memory) and `scripts/k8s-ha.sh` (cluster
+mode on three kind nodes: a router pod and a chunk pod deleted under load, with no call failing).
 
 To try a change on real work, `scripts/workloads.py` runs everyday agent workloads (a build, an
 install, running out of memory, filling a disk, suspending mid-work) against a running Basera and

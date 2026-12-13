@@ -1358,3 +1358,49 @@ deleted its copies of both, the newest state included.
 
 Not chosen: verdicts in every lease response (a store read per copy every 2 s), and
 deduplicated backup uploads, which need a content-addressed snapshot format.
+
+## ADR-066 Restarts don't fail calls (2026-12-13)
+On a two-chunk cluster under load, deleting one of two router pods failed a few calls with
+connection refused (the router closed its listener before it left the Service), and deleting a
+chunk pod failed its agents' calls with `503 chunk_unavailable` for about 5 s although the chunk
+came back with its lease and agents. Reading such an agent failed for as long as its chunk was
+away.
+
+- **Routers drain.** SIGTERM fails `/readyz` (`/healthz` stays liveness), serves for
+  `--drain-delay` with `Connection: close` on every answer (kept-alive clients move before the
+  idle connections are closed), then stops accepting and gives calls in flight
+  `--drain-timeout` (above `--chunk-retry`, so a call waiting out a chunk restart isn't cut when
+  both roll). Endless watches end cleanly; streams and WebSockets still open at the
+  timeout are closed by the router. In process, not a `sleep` preStop hook, which needs a shell
+  in the image.
+- **Calls wait out a chunk restart.** A connection refused before any of the request is sent
+  (connect failed, or a streamed body was never read), or a chunk's 503 marked `x-basera-fenced`
+  (back from a restart, first renewal not yet returned, refused in middleware before any handler;
+  only for bodies kept whole, never for calls to an agent's ports), is tried again with backoff while the chunk's lease holds, up to
+  `--chunk-retry` (30 s: a gVisor chunk checkpoints its agents before it goes), rereading the
+  chunk's address each time. Anything that may have reached a handler is never sent twice: an
+  exec runs once or fails. Placement doesn't wait: it can pick another chunk.
+- **Chunks stop taking calls first.** On SIGTERM a chunk closes its API and gateway listeners
+  and lets calls under way finish (5 s) before suspending its agents, so no call starts on an
+  agent being suspended; routers retry the refused connections.
+- **Reads answer from the store.** `GET` of an agent whose chunk refuses or has no lease answers
+  from Postgres with a `ChunkReachable=False` condition (Kubernetes style), instead of 503, and
+  without waiting for the retry window. The record lacks labels, which only the chunk keeps, so
+  its `resourceVersion` is `"0"` and a router refuses it written back (`409
+  chunk_unreachable`): read, change and write clients (`basera suspend`) would otherwise drop
+  them.
+- **A Postgres restart keeps routes.** Routers cleared their cached routes when the change feed
+  dropped, which is when Postgres restarts, so calls to running agents failed with
+  `store_unavailable` until it was back. They now clear them once the feed is back, or as soon
+  as the store answers while the feed still doesn't.
+- **Calls name the agent they mean.** A route kept a little longer must never reach a stale copy
+  (a lost chunk back from a partition, a deleted and recreated agent). Routers send the agent's
+  cluster uid and epoch (`x-basera-agent-uid`, `x-basera-agent-epoch`) with every call,
+  snapshot and rollback included, and a chunk whose copy is labelled otherwise answers 421, so
+  the router re-resolves (waking the agent if its chunk let it go). A router also re-resolves on
+  a refusal marked `x-basera-not-run` (an agent its owner suspended), never on a call cut short
+  once running. Chunks drop `x-basera-*` headers from what an agent's server answers, so it
+  can't speak for them.
+
+Not chosen: retrying any idempotent-looking call after a send failure (an exec is not
+idempotent, and a request cut mid-body can't be resent), and a preStop `sleep`.

@@ -199,11 +199,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
         tracing::info!(addr = %addr, tenant = %config.gateway.tenant, "serving gateway tool calls");
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(nodelay(listener), router).await {
-                tracing::warn!(error = %e, "gateway listener stopped");
-            }
-        });
+        serve_network(listener, router, "gateway");
     }
     let recovering = agents.clone();
     tokio::spawn(async move { recovering.recover().await });
@@ -714,6 +710,11 @@ pub async fn serve_unix(
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     tracing::info!(socket = %socket.display(), "listening");
     let app = app.layer(axum::middleware::from_fn(same_user_only));
+    let (taken, network) = tokio::sync::oneshot::channel();
+    let shutdown = async move {
+        shutdown.await;
+        let _ = taken.send(stop_network());
+    };
     let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<PeerCred>(),
@@ -721,6 +722,10 @@ pub async fn serve_unix(
     .with_graceful_shutdown(shutdown)
     .await;
     let _ = std::fs::remove_file(socket);
+    // Calls already under way on the network API finish before their agents are checkpointed.
+    if let Ok(handles) = network.await {
+        calls_done(handles, CALLS_GRACE).await;
+    }
     // Running gVisor agents are checkpointed so they come back with their memory, and an
     // interval journal is flushed.
     basera_server::agents::shutdown_all(std::time::Duration::from_secs(20)).await;
@@ -786,38 +791,104 @@ fn spawn_remote_api(
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
     tracing::info!(addr = %addr, tls = tls.is_some(), "serving the API over TCP (bearer tokens required)");
-    match tls {
-        None => {
+    let Some(acceptor) = tls else {
+        serve_network(listener, router, "api");
+        return Ok(());
+    };
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let done = tokio::spawn(async move {
+        let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+        loop {
+            let tcp = tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((tcp, _)) => tcp,
+                    Err(_) => continue,
+                },
+                _ = &mut stopped => break,
+            };
+            let _ = tcp.set_nodelay(true);
+            let (acceptor, router, watcher) =
+                (acceptor.clone(), router.clone(), graceful.watcher());
             tokio::spawn(async move {
-                if let Err(e) = axum::serve(nodelay(listener), router).await {
-                    tracing::warn!(error = %e, "api listener stopped");
-                }
+                let Ok(stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let svc = hyper_util::service::TowerToHyperService::new(router);
+                let conn = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                .into_owned();
+                let _ = watcher.watch(conn).await;
             });
         }
-        Some(acceptor) => {
-            tokio::spawn(async move {
-                loop {
-                    let Ok((tcp, _)) = listener.accept().await else {
-                        continue;
-                    };
-                    let _ = tcp.set_nodelay(true);
-                    let (acceptor, router) = (acceptor.clone(), router.clone());
-                    tokio::spawn(async move {
-                        let Ok(stream) = acceptor.accept(tcp).await else {
-                            return;
-                        };
-                        let svc = hyper_util::service::TowerToHyperService::new(router);
-                        let _ = hyper_util::server::conn::auto::Builder::new(
-                            hyper_util::rt::TokioExecutor::new(),
-                        )
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                        .await;
-                    });
-                }
-            });
-        }
+        graceful.shutdown().await;
+    });
+    if let Ok(mut n) = NETWORK.lock() {
+        n.push(Listening { stop, done });
     }
     Ok(())
+}
+
+/// A network listener that stops taking calls when the daemon stops.
+struct Listening {
+    stop: tokio::sync::oneshot::Sender<()>,
+    /// Ends once the calls it was serving have.
+    done: tokio::task::JoinHandle<()>,
+}
+
+/// The daemon's API and gateway listeners. They stop before agents are checkpointed, so no call
+/// starts on an agent being suspended; a cluster router tries a refused connection again.
+static NETWORK: std::sync::Mutex<Vec<Listening>> = std::sync::Mutex::new(Vec::new());
+
+/// How long calls already under way on the network listeners get when the daemon stops.
+pub const CALLS_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn serve_network(listener: tokio::net::TcpListener, router: Router, what: &'static str) {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let done = tokio::spawn(async move {
+        let stopped = async move {
+            let _ = stopped.await;
+        };
+        if let Err(e) = axum::serve(nodelay(listener), router)
+            .with_graceful_shutdown(stopped)
+            .await
+        {
+            tracing::warn!(error = %e, listener = what, "listener stopped");
+        }
+    });
+    if let Ok(mut n) = NETWORK.lock() {
+        n.push(Listening { stop, done });
+    }
+}
+
+/// Stops every network listener taking new connections; the handles end once their calls have.
+pub fn stop_network() -> Vec<tokio::task::JoinHandle<()>> {
+    let all = NETWORK
+        .lock()
+        .map(|mut n| std::mem::take(&mut *n))
+        .unwrap_or_default();
+    all.into_iter()
+        .map(|l| {
+            let _ = l.stop.send(());
+            l.done
+        })
+        .collect()
+}
+
+/// Waits up to `grace` for the calls of listeners [`stop_network`] stopped.
+pub async fn calls_done(handles: Vec<tokio::task::JoinHandle<()>>, grace: std::time::Duration) {
+    if handles.is_empty() {
+        return;
+    }
+    let all = async {
+        for h in handles {
+            let _ = h.await;
+        }
+    };
+    if tokio::time::timeout(grace, all).await.is_err() {
+        tracing::warn!("calls still open on the network API are cut");
+    }
 }
 
 fn tls_acceptor(
@@ -857,6 +928,41 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn stopping_refuses_new_network_calls_and_finishes_those_under_way() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let app = Router::new().route(
+            "/slow",
+            axum::routing::get(|| async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                "done"
+            }),
+        );
+        serve_network(l, app, "test");
+        let slow = tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let handles = stop_network();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "new connections are refused"
+        );
+        calls_done(handles, std::time::Duration::from_secs(5)).await;
+        assert!(
+            slow.await.unwrap().ends_with("done"),
+            "the call under way finished"
+        );
     }
 
     #[tokio::test]
