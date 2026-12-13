@@ -53,6 +53,7 @@ pub const PROBE_NAMES: &[&str] = &[
     "network-namespaces",
     "runsc",
     "runsc-checkpoint",
+    "sandbox-root",
     "kvm",
     "ebpf",
 ];

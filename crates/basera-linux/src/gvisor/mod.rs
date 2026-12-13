@@ -8,6 +8,7 @@ mod files;
 pub mod nvidia;
 mod spec;
 mod stamp;
+pub use stamp::pin;
 
 pub use nvidia::{Nvidia, NvidiaConfig};
 
@@ -58,6 +59,9 @@ pub struct GvisorConfig {
     pub cpu_features: Option<String>,
     /// The devices sandboxes may be given (RFC-0007); `None` refuses every agent that asks.
     pub accelerators: Option<Arc<Inventory>>,
+    /// The oldest pid 1 (`basera-exec` release) a checkpoint may restore with; older ones, and
+    /// checkpoints that don't say, come back from their files. `None` restores every one.
+    pub min_exec_version: Option<String>,
 }
 
 struct Kernel {
@@ -85,6 +89,10 @@ struct Worker {
     /// The runsc that started it: every later command, and its checkpoint, use the same one.
     runsc: PathBuf,
     stamp: Option<stamp::Stamp>,
+    /// Its pid 1 binary, kept in the bundle directory and stamped on each checkpoint.
+    exec: stamp::Exec,
+    /// What its programs run from (`root_of`), stamped on each checkpoint.
+    root: Option<String>,
 }
 
 /// Interpreters of a checkpointed agent: their processes live on in the checkpoint, so their
@@ -186,6 +194,69 @@ impl Parked {
 
 /// Kept with the checkpoint, so a daemon that restarted can reattach the interpreters too.
 const PARKED_FILE: &str = "parked.json";
+
+/// pid 1's binary. gVisor reads a restored process's code from its file again, so pid 1 must
+/// find the binary it started from: the bundle directory, which no sandbox can reach, keeps it,
+/// each checkpoint keeps a copy, and the run directory gets a fresh one at every start.
+const EXEC_FILE: &str = "basera-exec";
+
+/// Largest pid 1 binary a checkpoint may bring; ours is about 1 MiB.
+const EXEC_MAX: u64 = 64 << 20;
+
+/// Copies a pid 1 binary to `dst`, mode 0755. A source can be tenant data (a checkpoint from a
+/// snapshot, or a run directory a root agent wrote): no link is followed at either end, only a
+/// regular file up to `EXEC_MAX` is taken, and the copy is a new file.
+fn copy_exec(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let from = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(src)?;
+    let m = from.metadata()?;
+    if !m.is_file() || m.len() > EXEC_MAX {
+        return Err(std::io::Error::other(format!(
+            "{} is not a pid 1 binary",
+            src.display()
+        )));
+    }
+    match std::fs::remove_file(dst) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dst)?;
+    let n = std::io::copy(&mut from.take(EXEC_MAX + 1), &mut to)?;
+    if n > EXEC_MAX {
+        let _ = std::fs::remove_file(dst);
+        return Err(std::io::Error::other(format!(
+            "{} is larger than a pid 1 binary may be",
+            src.display()
+        )));
+    }
+    to.set_permissions(std::fs::Permissions::from_mode(0o755))
+}
+
+/// What a sandbox's programs run from beside its own layer and workspace: a Basera image's pin
+/// (for an agent without an image, the daemon's own files), or else the image's digest.
+fn root_of(spec: &SandboxSpec) -> Option<String> {
+    match &spec.image {
+        None => stamp::pin(Path::new("/")),
+        Some(i) => stamp::pin(&i.rootfs).or_else(|| {
+            let digest = i.rootfs.parent()?.file_name()?.to_string_lossy();
+            Some(format!("image {digest}"))
+        }),
+    }
+}
+
+fn sha256_of(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(std::fs::read(path)?);
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
 
 pub struct GvisorRuntime {
     cfg: GvisorConfig,
@@ -540,6 +611,57 @@ impl GvisorRuntime {
             .ok_or_else(|| PlatformError::NotFound(id.0.clone()))
     }
 
+    /// Keeps the pid 1 binary a sandbox starts with in its bundle directory: the daemon's for a
+    /// fresh start; for a restore, the checkpoint's, or for a checkpoint from before they kept
+    /// one, the binary its run directory still holds, which started it.
+    fn stage_exec(
+        &self,
+        uid: &str,
+        checkpoint: Option<&Path>,
+    ) -> Result<stamp::Exec, PlatformError> {
+        let dir = self.cfg.state_dir.join("agents").join(uid);
+        std::fs::create_dir_all(&dir).map_err(driver)?;
+        let kept = dir.join(EXEC_FILE);
+        let Some(ck) = checkpoint else {
+            copy_exec(&self.cfg.exec_path, &kept).map_err(driver)?;
+            return Ok(stamp::Exec {
+                // basera-exec ships with the daemon (image, packages): the same release.
+                version: Some(env!("CARGO_PKG_VERSION").into()),
+                sha256: sha256_of(&kept).map_err(driver)?,
+            });
+        };
+        let written = stamp::Stamp::read(ck).and_then(|s| s.exec);
+        if let Some(min) = self
+            .cfg
+            .min_exec_version
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            && let Some(why) = stamp::too_old(written.as_ref(), min)
+        {
+            return Err(driver(why));
+        }
+        let (own, old) = (ck.join(EXEC_FILE), dir.join("run").join(EXEC_FILE));
+        let src = match &written {
+            Some(_) => own,
+            // Unstamped (runsc couldn't say its version), yet kept.
+            None if std::fs::symlink_metadata(&own).is_ok() => own,
+            None if std::fs::symlink_metadata(&old).is_ok() => old,
+            None => self.cfg.exec_path.clone(),
+        };
+        copy_exec(&src, &kept).map_err(driver)?;
+        let sha256 = sha256_of(&kept).map_err(driver)?;
+        match written {
+            Some(w) if w.sha256 != sha256 => Err(driver(
+                "the checkpoint's pid 1 binary doesn't match its stamp",
+            )),
+            Some(w) => Ok(w),
+            None => Ok(stamp::Exec {
+                version: None,
+                sha256,
+            }),
+        }
+    }
+
     /// Writes the bundle and run directory, and listens for the zygote. Identical for a fresh
     /// start and a restore, as runsc requires.
     fn prepare(
@@ -566,8 +688,14 @@ impl GvisorRuntime {
                 r
             }
         };
+        // The sandbox writes here, and a root agent can leave links behind: everything below is
+        // written into a new, empty directory.
+        match std::fs::remove_dir_all(&run) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(driver(e)),
+            _ => {}
+        }
         std::fs::create_dir_all(&run).map_err(driver)?;
-        std::fs::copy(&self.cfg.exec_path, run.join("basera-exec")).map_err(driver)?;
+        copy_exec(&dir.join(EXEC_FILE), &run.join(EXEC_FILE)).map_err(driver)?;
         own_workspace(workspace, spec.root).map_err(driver)?;
         let cgroups_path = match &self.cgroups {
             Some(c) => {
@@ -663,6 +791,7 @@ impl GvisorRuntime {
             )));
         }
         std::fs::create_dir_all(self.root()).map_err(driver)?;
+        let exec = self.stage_exec(&agent.uid, image)?;
         let (dir, run, listener, device_args) = self.prepare(agent, workspace, spec)?;
         // In the run directory, which the sandbox sees at /run/basera.
         let ingress = crate::ingress::Ingress::bind(&run.join("ports.sock")).map_err(driver)?;
@@ -759,6 +888,8 @@ impl GvisorRuntime {
             survivors: Default::default(),
             runsc: bin.to_path_buf(),
             stamp,
+            exec,
+            root: root_of(spec),
         });
         Ok((w, next_id))
     }
@@ -1338,8 +1469,15 @@ impl Isolator for GvisorRuntime {
         if let Ok(json) = serde_json::to_vec(&parked) {
             std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
         }
+        let bundle = self.cfg.state_dir.join("agents").join(&worker.0);
+        copy_exec(&bundle.join(EXEC_FILE), &dir.join(EXEC_FILE)).map_err(driver)?;
         if let Some(s) = &w.stamp
-            && let Err(e) = s.write(dir)
+            && let Err(e) = (stamp::Stamp {
+                exec: Some(w.exec.clone()),
+                root: w.root.clone(),
+                ..s.clone()
+            })
+            .write(dir)
         {
             tracing::warn!(error = %e, "could not stamp the checkpoint; a restore will try it as is");
         }
@@ -1372,6 +1510,12 @@ impl Isolator for GvisorRuntime {
             &self.previous,
         )
         .map_err(driver)?;
+        if let Some(why) = stamp::root_moved(
+            written.as_ref().and_then(|w| w.root.as_deref()),
+            root_of(spec).as_deref(),
+        ) {
+            return Err(driver(why));
+        }
         let (bin, with) = (bin.to_path_buf(), with.cloned());
         // After a daemon restart only the checkpoint knows its interpreters.
         if let Ok(mut p) = self.parked.lock()
@@ -1559,5 +1703,201 @@ mod tests {
             own_workspace(t.path(), root).unwrap();
             assert_eq!(got(&t), want, "{name}");
         }
+    }
+
+    #[test]
+    fn copying_pid_1_follows_no_link_and_takes_only_a_binary() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let t = tempfile::tempdir().unwrap();
+        let p = |n: &str| t.path().join(n);
+        std::fs::write(p("bin"), "pid1").unwrap();
+        std::fs::set_permissions(p("bin"), std::fs::Permissions::from_mode(0o4755)).unwrap();
+        std::fs::write(p("victim"), "host file").unwrap();
+
+        symlink(p("victim"), p("planted")).unwrap();
+        copy_exec(&p("bin"), &p("planted")).unwrap();
+        assert_eq!(std::fs::read_to_string(p("victim")).unwrap(), "host file");
+        let m = std::fs::symlink_metadata(p("planted")).unwrap();
+        assert!(m.is_file(), "the link was replaced, not followed");
+        assert_eq!(m.mode() & 0o7777, 0o755, "no setuid");
+
+        symlink(p("victim"), p("link")).unwrap();
+        assert!(copy_exec(&p("link"), &p("out")).is_err(), "a linked source");
+        assert!(!p("out").exists());
+        std::fs::File::create(p("huge"))
+            .unwrap()
+            .set_len(EXEC_MAX + 1)
+            .unwrap();
+        assert!(copy_exec(&p("huge"), &p("out")).is_err(), "over the cap");
+        assert!(copy_exec(t.path(), &p("out")).is_err(), "a directory");
+    }
+
+    #[test]
+    fn pid_1_is_the_binary_a_checkpoint_started_with() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let daemon = t.path().join("daemon-exec");
+        std::fs::write(&daemon, "new").unwrap();
+        let rt = |min: Option<&str>| {
+            GvisorRuntime::new(GvisorConfig {
+                runsc: t.path().join("no-runsc"),
+                exec_path: daemon.clone(),
+                state_dir: t.path().join("state"),
+                platform: None,
+                ignore_cgroups: true,
+                cgroups: false,
+                hidden: vec![],
+                runsc_previous: vec![],
+                cpu_features: None,
+                accelerators: None,
+                min_exec_version: min.map(str::to_owned),
+            })
+        };
+        let bundle = t.path().join("state/agents/u");
+        let (kept, run) = (bundle.join(EXEC_FILE), bundle.join("run"));
+        let ck = t.path().join("ck");
+        std::fs::create_dir_all(&ck).unwrap();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+
+        let fresh = rt(None).stage_exec("u", None).unwrap();
+        assert_eq!(read(&kept), "new", "a fresh start");
+        assert_eq!(fresh.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(fresh.sha256, sha256_of(&daemon).unwrap());
+
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join(EXEC_FILE), "old").unwrap();
+        let old = rt(None).stage_exec("u", Some(&ck)).unwrap();
+        assert_eq!(
+            (read(&kept).as_str(), old.version),
+            ("old", None),
+            "a checkpoint from before they kept one"
+        );
+        assert!(
+            rt(Some("0.4.0")).stage_exec("u", Some(&ck)).is_err(),
+            "below a minimum"
+        );
+        assert!(
+            rt(Some("")).stage_exec("u", Some(&ck)).is_ok(),
+            "an empty minimum is none"
+        );
+        std::fs::remove_file(run.join(EXEC_FILE)).unwrap();
+        symlink(&daemon, run.join(EXEC_FILE)).unwrap();
+        assert!(
+            rt(None).stage_exec("u", Some(&ck)).is_err(),
+            "a link a root agent planted"
+        );
+
+        std::fs::write(ck.join(EXEC_FILE), "kept").unwrap();
+        let unstamped = rt(None).stage_exec("u", Some(&ck)).unwrap();
+        assert_eq!(
+            (read(&kept).as_str(), unstamped.version),
+            ("kept", None),
+            "kept without a stamp: still the checkpoint's own"
+        );
+        let mut s = stamp::Stamp {
+            runsc: "r".into(),
+            oci: "1".into(),
+            root: None,
+            exec: Some(stamp::Exec {
+                version: Some("0.4.8".into()),
+                sha256: sha256_of(&ck.join(EXEC_FILE)).unwrap(),
+            }),
+        };
+        s.write(&ck).unwrap();
+        assert_eq!(
+            rt(Some("0.4.8")).stage_exec("u", Some(&ck)).unwrap(),
+            s.exec.clone().unwrap()
+        );
+        assert_eq!(read(&kept), "kept", "the checkpoint's own");
+        assert!(
+            rt(Some("0.4.9")).stage_exec("u", Some(&ck)).is_err(),
+            "below a minimum"
+        );
+        if let Some(e) = s.exec.as_mut() {
+            e.sha256 = "0".repeat(64);
+        }
+        s.write(&ck).unwrap();
+        assert!(
+            rt(None).stage_exec("u", Some(&ck)).is_err(),
+            "not the binary stamped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_never_restores_over_files_it_didnt_run_from() {
+        let t = tempfile::tempdir().unwrap();
+        let rt = GvisorRuntime::new(GvisorConfig {
+            runsc: t.path().join("no-runsc"),
+            exec_path: t.path().join("no-exec"),
+            state_dir: t.path().join("state"),
+            platform: None,
+            ignore_cgroups: true,
+            cgroups: false,
+            hidden: vec![],
+            runsc_previous: vec![],
+            cpu_features: None,
+            accelerators: None,
+            min_exec_version: None,
+        });
+        let mut spec = SandboxSpec {
+            layers: Default::default(),
+            resources: Default::default(),
+            min_landlock_abi: 0,
+            egress_socket: None,
+            ports_socket: None,
+            image: None,
+            root: false,
+            background: false,
+            accelerators: Default::default(),
+        };
+        let image = t.path().join("images/sha256-ab/rootfs");
+        std::fs::create_dir_all(image.join("usr/share/basera")).unwrap();
+        spec.image = Some(basera_platform::SandboxImage {
+            rootfs: image.clone(),
+            overlay: t.path().join("overlay"),
+        });
+        assert_eq!(root_of(&spec).as_deref(), Some("image sha256-ab"));
+        std::fs::write(image.join("usr/share/basera/root-id"), "debian@x 20261207").unwrap();
+        assert_eq!(
+            root_of(&spec).as_deref(),
+            Some("debian@x 20261207"),
+            "a Basera image"
+        );
+
+        // An agent without an image on a host whose pin changed (here: has none).
+        spec.image = None;
+        let ck = t.path().join("ck");
+        std::fs::create_dir_all(&ck).unwrap();
+        stamp::Stamp {
+            runsc: "r".into(),
+            oci: "1".into(),
+            root: Some("debian@old 20261101".into()),
+            exec: None,
+        }
+        .write(&ck)
+        .unwrap();
+        let a = AgentRef {
+            tenant: basera_core::TenantId::new("t").unwrap(),
+            name: basera_core::AgentName::new("a").unwrap(),
+            uid: "u".into(),
+        };
+        let err = rt.restore(&a, t.path(), &spec, &ck).await.unwrap_err();
+        assert!(err.to_string().contains("debian@old 20261101"), "{err}");
+
+        // An image agent's programs come from its own image: the host's pin is not its concern.
+        spec.image = Some(basera_platform::SandboxImage {
+            rootfs: t.path().join("images/sha256-cd/rootfs"),
+            overlay: t.path().join("overlay"),
+        });
+        stamp::Stamp {
+            runsc: "r".into(),
+            oci: "1".into(),
+            root: Some("image sha256-cd".into()),
+            exec: None,
+        }
+        .write(&ck)
+        .unwrap();
+        let err = rt.restore(&a, t.path(), &spec, &ck).await.unwrap_err();
+        assert!(!err.to_string().contains("ran from"), "{err}");
     }
 }

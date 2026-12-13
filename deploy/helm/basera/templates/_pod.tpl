@@ -121,6 +121,9 @@ containers:
       {{- with .Values.gvisor.cpuFeatures }}
       - {name: BASERA_GVISOR__CPU_FEATURES, value: {{ . | quote }}}
       {{- end }}
+      {{- with .Values.gvisor.minExecVersion }}
+      - {name: BASERA_GVISOR__MIN_EXEC_VERSION, value: {{ . | quote }}}
+      {{- end }}
       {{- end }}
       {{- if $accel.enabled }}
       - {name: BASERA_ACCELERATORS__ENABLED, value: "true"}

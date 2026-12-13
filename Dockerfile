@@ -9,6 +9,12 @@
 # Binaries come from a source build by default; the release workflow passes BIN_STAGE=prebuilt
 # to package the static binaries it already built and tested.
 ARG BIN_STAGE=build
+# What agents without an image run from is the final stage's /usr, and gVisor reads a restored
+# process's code from those files again: a rebuild must not change them, so the base image and
+# its packages are pinned, as runsc is. A new pin is a release note: checkpoints stamped with
+# the old /usr/share/basera/root-id come back from their files.
+ARG DEBIAN_DIGEST=sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG DEBIAN_SNAPSHOT=20261207T000000Z
 
 FROM rust:1.100-trixie AS build
 WORKDIR /src
@@ -46,14 +52,22 @@ RUN mkdir -p /out /previous && if [ "$GVISOR" = true ]; then \
       fi; \
     fi
 
-FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends \
+FROM debian:trixie-slim@${DEBIAN_DIGEST}
+ARG DEBIAN_DIGEST
+ARG DEBIAN_SNAPSHOT
+# Plain HTTP: the slim image has no CA certificates yet, and apt checks the archive's signatures.
+RUN u=http://snapshot.debian.org/archive && rm -f /etc/apt/sources.list.d/debian.sources \
+ && { echo "deb $u/debian/$DEBIAN_SNAPSHOT trixie main"; \
+      echo "deb $u/debian/$DEBIAN_SNAPSHOT trixie-updates main"; \
+      echo "deb $u/debian-security/$DEBIAN_SNAPSHOT trixie-security main"; } >/etc/apt/sources.list \
+ && apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq less procps tini \
       e2fsprogs mount \
       python3 python3-pip python3-venv \
       nodejs npm \
       gcc g++ make libc6-dev \
  && rm -rf /var/lib/apt/lists/* \
+ && mkdir -p /usr/share/basera && echo "debian:trixie-slim@$DEBIAN_DIGEST $DEBIAN_SNAPSHOT" >/usr/share/basera/root-id \
  && useradd --create-home --uid 1000 basera
 COPY --from=bins /out/ /usr/local/bin/
 COPY --from=gvisor /out/ /usr/local/bin/

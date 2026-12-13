@@ -394,6 +394,7 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `agents.warmConcurrency` | `0` | Warm sandboxes booted at once while refilling warm pools; `0` is one per CPU |
 | `gvisor.cgroups` | `true` | Per-sandbox CPU, memory and pid limits under the pod's cgroup |
 | `gvisor.cpuFeatures` | | The CPU feature baseline for nodes whose CPUs differ (see [Upgrade and uninstall](#upgrade-and-uninstall)) |
+| `gvisor.minExecVersion` | | The oldest release whose pid 1 a checkpoint may restore with (see [Upgrade and uninstall](#upgrade-and-uninstall)) |
 | `persistence.size`, `persistence.storageClassName` | `10Gi`, cluster default | The volume for agents and journals |
 | `api.tlsSecretName`, `api.adminTokenSecretName` | | Bring your own TLS certificate or admin token |
 | `gateway.enabled`, `gateway.port` | `false`, `44772` | A listener for a trusted gateway ([EXTENDING](EXTENDING.md#behind-a-gateway)) |
@@ -717,9 +718,21 @@ stop suspends running agents first (on gVisor with their memory), so they resume
 call. A memory checkpoint restores only under the `runsc` that wrote it, so each release pins one
 (`GVISOR_RELEASE`), stamps checkpoints with it, and a release that changes it keeps the one before
 (`GVISOR_PREVIOUS`, under `/usr/local/lib/basera/runsc/`): suspended agents restore with it, with
-their memory, and stay on it until they next start without a checkpoint. A checkpoint whose
-`runsc` is no longer kept (an agent suspended across two such releases) resumes from its files
-without its processes, journalled as `restore_failed`. On a host installed with the script, the
+their memory, and stay on it until they next start without a checkpoint. Each checkpoint also
+keeps the sandbox's pid 1 binary and stamps its release and SHA-256, so a new `basera-exec`
+never stands in for it, and a suspended agent keeps its pid 1 until it next starts fresh. To
+retire older ones (after a fix to pid 1, say), set `[gvisor] min_exec_version`
+(`gvisor.minExecVersion` in the chart): checkpoints from an older release, or that don't say,
+come back from their files, journalled as `restore_failed` with the reason. The image also
+pins its Debian base and packages, which agents without an image run their programs from
+(`basera doctor` shows the pin as `sandbox-root`). Each checkpoint records the pin, or for an
+agent on another image that image's digest, and restores only over the same files: after a
+release that moves the pin (it says so), or a tag that moved, those agents come back from their
+files, journalled as `restore_failed` with the reason. On a host installed with the script
+nothing pins the host's files, so a package upgrade there can cost suspended agents without an
+image their processes.
+A checkpoint whose `runsc` is no longer kept (an agent suspended across two such releases) resumes from its
+files without its processes, journalled as `restore_failed`. On a host installed with the script, the
 installer replaces `/usr/local/bin/runsc`; to keep restoring older checkpoints with their memory,
 keep the old binary and list it in `[gvisor] runsc_previous` (`BASERA_GVISOR__RUNSC_PREVIOUS` in
 the unit).

@@ -54,6 +54,7 @@ fn config(state: &std::path::Path, runsc: PathBuf, runsc_previous: Vec<PathBuf>)
         runsc_previous,
         cpu_features: None,
         accelerators: None,
+        min_exec_version: None,
     }
 }
 
@@ -812,6 +813,65 @@ async fn after_an_upgrade_a_checkpoint_restores_with_the_runsc_that_wrote_it() {
     assert!(err.to_string().contains("release-old"), "{err}");
 }
 
+/// A restored pid 1 runs the code it started with, which gVisor reads from its file again: an
+/// upgrade's basera-exec must not replace it, or pid 1 crashes and the sandbox never connects.
+#[tokio::test]
+async fn after_an_upgrade_a_checkpoint_restores_with_its_own_pid_1_binary() {
+    use std::os::unix::fs::PermissionsExt;
+    let state = tempfile::tempdir().unwrap();
+    let Some(before) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("newexec");
+    let sp = spec(None);
+    let d = Duration::from_secs(20);
+    let w = before.create(&a, ws.path(), &sp).await.unwrap();
+    cell(&before, &w, "default", "secret = 'kept'", d)
+        .await
+        .unwrap();
+    let img = state.path().join("img");
+    before.checkpoint(&w, &img).await.unwrap();
+    assert!(
+        img.join("basera-exec").is_file(),
+        "kept with the checkpoint"
+    );
+    drop(before);
+
+    // Stands in for an upgraded build: other code at the same offsets.
+    let upgraded = state.path().join("basera-exec-upgraded");
+    let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_basera-exec")).unwrap();
+    bytes[4096..].fill(0);
+    std::fs::write(&upgraded, bytes).unwrap();
+    std::fs::set_permissions(&upgraded, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = config(state.path(), "runsc".into(), vec![]);
+    cfg.exec_path = upgraded;
+    let after = start(cfg).unwrap();
+    let w2 = after.restore(&a, ws.path(), &sp, &img).await.unwrap();
+    let out = cell(&after, &w2, "default", "print(secret)", d)
+        .await
+        .unwrap();
+    assert_eq!(out.stdout, "kept\n", "with its memory");
+
+    // A checkpoint from before they kept the binary: the one in the run directory started it.
+    let img2 = state.path().join("img2");
+    after.checkpoint(&w2, &img2).await.unwrap();
+    std::fs::remove_file(img2.join("basera-exec")).unwrap();
+    let mut stamp: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(img2.join("runtime.json")).unwrap()).unwrap();
+    stamp.as_object_mut().unwrap().remove("exec");
+    std::fs::write(img2.join("runtime.json"), stamp.to_string()).unwrap();
+    let w3 = after.restore(&a, ws.path(), &sp, &img2).await.unwrap();
+    let out = cell(&after, &w3, "default", "print(secret)", d)
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout, "kept\n",
+        "an older checkpoint keeps its memory too"
+    );
+    after.stop(&w3).await.unwrap();
+}
+
 #[tokio::test]
 async fn resource_limits_hold_for_the_whole_sandbox() {
     if std::env::var_os("BASERA_TEST_GVISOR_CGROUPS").is_none() {
@@ -1014,6 +1074,7 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
         runsc_previous: vec![],
         cpu_features: None,
         accelerators: None,
+        min_exec_version: None,
     });
     if let Some(why) = rt.capabilities().unavailable {
         let _ = std::fs::remove_dir_all(&d);
@@ -1040,6 +1101,76 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
         !out.stdout.contains("secret") && !out.stdout.contains("token"),
         "{out:?}"
     );
+}
+
+#[tokio::test]
+async fn links_a_root_agent_plants_in_its_run_directory_reach_no_host_file() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let store = basera_image::ImageStore::new(
+        state.path().join("images"),
+        basera_image::ImagePolicy::default(),
+        true,
+    );
+    let image = match store
+        .ensure("docker.io/library/debian:bookworm-slim", None)
+        .await
+    {
+        Ok(i) => i,
+        Err(e) => return eprintln!("SKIP: cannot pull debian: {e}"),
+    };
+    let victim = state.path().join("host-secret");
+    std::fs::write(&victim, "host secret").unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let overlay = state.path().join("overlay-p");
+    std::fs::create_dir_all(&overlay).unwrap();
+    let mut s = spec(None);
+    s.root = true;
+    s.image = Some(basera_platform::SandboxImage {
+        rootfs: image.rootfs.clone(),
+        overlay,
+    });
+    let a = agent("planter");
+    // Inside, /run/basera is the host's run directory: a link made there names a host path.
+    let plant = format!(
+        "for f in basera-exec empty init.json; do ln -sf {} /run/basera/$f; done && echo planted",
+        victim.display()
+    );
+    let w = rt.create(&a, ws.path(), &s).await.unwrap();
+    sh(
+        &rt,
+        &w,
+        "sleep 1000 >/dev/null 2>&1 & echo $! > /var/tmp/pid",
+    )
+    .await;
+    assert!(sh(&rt, &w, &plant).await.stdout.contains("planted"));
+    let ck = state.path().join("ck");
+    rt.checkpoint(&w, &ck).await.unwrap();
+    let kept = std::fs::read(ck.join("basera-exec")).unwrap();
+    assert!(
+        kept.starts_with(b"\x7fELF"),
+        "the checkpoint keeps pid 1, not the linked file"
+    );
+
+    let w = rt.restore(&a, ws.path(), &s, &ck).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "host secret");
+    let out = sh(&rt, &w, "kill -0 \"$(cat /var/tmp/pid)\" && echo alive").await;
+    assert_eq!(
+        out.stdout, "alive\n",
+        "restored with its processes: {out:?}"
+    );
+
+    assert!(sh(&rt, &w, &plant).await.stdout.contains("planted"));
+    rt.stop(&w).await.unwrap();
+    let w = rt.create(&a, ws.path(), &s).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&victim).unwrap(),
+        "host secret",
+        "a fresh start writes over no link either"
+    );
+    rt.stop(&w).await.unwrap();
 }
 
 #[tokio::test]

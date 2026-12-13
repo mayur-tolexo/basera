@@ -374,6 +374,10 @@ pub struct GvisorSection {
     /// every node, so a checkpoint restores on any of them. Unset: the host's own.
     #[serde(default)]
     pub cpu_features: Option<String>,
+    /// The oldest basera-exec release a checkpoint may restore with as its pid 1: older ones,
+    /// and checkpoints that don't say, come back from their files. Unset: every one restores.
+    #[serde(default)]
+    pub min_exec_version: Option<String>,
 }
 
 /// Where the container image keeps the runsc releases it carries beside the current one.
@@ -406,6 +410,7 @@ impl Default for GvisorSection {
             cgroups: false,
             runsc_previous: None,
             cpu_features: None,
+            min_exec_version: None,
         }
     }
 }

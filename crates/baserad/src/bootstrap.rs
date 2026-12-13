@@ -192,6 +192,11 @@ pub fn runtimes(
         runsc_previous: config.gvisor.runsc_previous(),
         cpu_features: config.gvisor.cpu_features.clone(),
         accelerators: Some(accelerators.clone()),
+        min_exec_version: config
+            .gvisor
+            .min_exec_version
+            .clone()
+            .filter(|v| !v.is_empty()),
     });
     if let Some(why) = basera_platform::Isolator::capabilities(&gvisor).unavailable {
         tracing::info!(reason = %why, "the gVisor tier is unavailable on this host");

@@ -214,6 +214,8 @@ cgroups = false               # true: each sandbox gets its own cgroup, so resou
 #                             # unset: each /usr/local/lib/basera/runsc/<release>/runsc (the image's)
 # cpu_features = "fpu,sse4_2,avx2"   # x86_64: features sandboxes may use, the same on every node,
 #                             # so checkpoints restore on any of them; unset: the host's own
+# min_exec_version = "0.4.8"  # the oldest release whose pid 1 a checkpoint restores with; older
+#                             # ones, and those that don't say, come back from their files
 
 [audit]                       # the audit trail; the journal always keeps it, GET /audit reads it
 # name = "node-1"             # source: basera://<name>/<tenant>/<agent>; the host name when unset

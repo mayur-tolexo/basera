@@ -24,6 +24,7 @@ pub fn host_report() -> HostReport {
             network_namespaces(root),
             runsc(),
             runsc_checkpoint(),
+            sandbox_root(),
             kvm(),
             ebpf(),
         ],
@@ -392,6 +393,19 @@ fn runsc() -> Probe {
             format!("--version exited {}", o.status),
         ),
         Err(e) => Probe::new("runsc", ProbeStatus::Unknown, e.to_string()),
+    }
+}
+
+/// The pin of the files gVisor agents without an image run programs from: a restore reads
+/// them again, so a checkpoint restores only over the same ones.
+fn sandbox_root() -> Probe {
+    match crate::gvisor::pin(Path::new("/")) {
+        Some(pin) => Probe::new("sandbox-root", ProbeStatus::Ok, format!("pinned: {pin}")),
+        None => Probe::new(
+            "sandbox-root",
+            ProbeStatus::Missing,
+            "not pinned: a package upgrade on this host can make suspended gVisor agents without an image lose their processes",
+        ),
     }
 }
 
