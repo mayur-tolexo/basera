@@ -10,7 +10,10 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use basera_cluster::{ChunkCapacity, ChunkRegistration, SnapshotFence, StoreError};
+use basera_cluster::{
+    ChunkCapacity, ChunkRegistration, LocalCopy, NamedClaim, RESCUED_PREFIX, RescueClaim,
+    SnapshotFence, StoreError,
+};
 use basera_core::cluster;
 use basera_snapshot::{BlobMethod, SnapshotKey, SnapshotRef};
 use futures_util::StreamExt;
@@ -92,11 +95,17 @@ pub async fn lease(
         Ok(assigned) => {
             let items: Vec<Value> = assigned
                 .into_iter()
-                .map(
-                    |a| json!({"tenant": a.tenant, "name": a.name, "uid": a.uid, "epoch": a.epoch}),
-                )
+                .map(|a| {
+                    json!({"tenant": a.tenant, "name": a.name, "uid": a.uid, "epoch": a.epoch,
+                           "durable": a.durable})
+                })
                 .collect();
-            Json(json!({"assignments": items})).into_response()
+            // How long until a copy of its agents may run elsewhere: a chunk cut off that long
+            // stops its own (RFC-0009).
+            let c = r.config();
+            let give_up = ttl + c.lost_after + c.move_after;
+            Json(json!({"assignments": items, "giveUpAfterSeconds": give_up.as_secs()}))
+                .into_response()
         }
         Err(StoreError::Conflict(m)) => error(StatusCode::CONFLICT, "chunk_in_another_pool", m),
         Err(e) => store_error(e),
@@ -167,6 +176,16 @@ pub async fn record(
     Extension(ChunkPool(pool)): Extension<ChunkPool>,
     Json(f): Json<SnapshotFence>,
 ) -> Response {
+    record_as(&r, &pool, &f, true).await
+}
+
+/// `POST /cluster/v1/backups/upload`: a URL for a backup of a running agent. Unlike a
+/// snapshot's, it claims nothing: no move or drain ever waits for a backup.
+pub async fn upload_backup(
+    State(r): State<Router>,
+    Extension(ChunkPool(pool)): Extension<ChunkPool>,
+    Json(f): Json<SnapshotFence>,
+) -> Response {
     let Some(snapshots) = r.config().snapshots.clone() else {
         return no_store();
     };
@@ -174,8 +193,41 @@ pub async fn record(
         Ok(k) => k,
         Err(e) => return e,
     };
+    match r.store().agent(&f.tenant, &f.name).await {
+        Ok(Some(row)) if row.uid == f.uid && row.epoch == f.epoch && row.pool == pool => {}
+        Ok(_) => return fenced(),
+        Err(e) => return store_error(e),
+    }
+    match snapshots.presign_put(&k, URL_TTL) {
+        Ok(url) => Json(json!({"url": url, "ref": snapshots.ref_for(&k).0})).into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, "snapshot_store", e.to_string()),
+    }
+}
+
+/// `POST /cluster/v1/backups/record`: as `record`, for a backup of a running agent, which is
+/// its durable copy but not its latest state.
+pub async fn record_backup(
+    State(r): State<Router>,
+    Extension(ChunkPool(pool)): Extension<ChunkPool>,
+    Json(f): Json<SnapshotFence>,
+) -> Response {
+    record_as(&r, &pool, &f, false).await
+}
+
+async fn record_as(r: &Router, pool: &str, f: &SnapshotFence, current: bool) -> Response {
+    let Some(snapshots) = r.config().snapshots.clone() else {
+        return no_store();
+    };
+    let k = match key(f) {
+        Ok(k) => k,
+        Err(e) => return e,
+    };
     let uploaded = snapshots.ref_for(&k);
-    match r.store().record_snapshot(&f, &pool, &uploaded.0).await {
+    match r
+        .store()
+        .record_snapshot(f, pool, &uploaded.0, current)
+        .await
+    {
         Ok(rec) => {
             // Only what the fence proved unused: a miss says nothing about whose key this is.
             let unused = match (rec.recorded, rec.superseded, rec.outdated) {
@@ -192,6 +244,221 @@ pub async fn record(
             }
             Json(json!({"recorded": rec.recorded})).into_response()
         }
+        Err(e) => store_error(e),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct PlacementsBody {
+    chunk: String,
+    agents: Vec<LocalCopy>,
+    /// `agents` is every unassigned copy the chunk holds: one missing from it is gone.
+    #[serde(default)]
+    complete: bool,
+}
+
+/// `POST /cluster/v1/placements`: what a chunk does with copies the cluster no longer assigns
+/// to it (RFC-0009). Another pool's agent is never the asker's to drop. An agent moved off the
+/// chunk and not woken since goes back to it, in the background; the chunk hears `keep`.
+pub async fn placements(
+    State(r): State<Router>,
+    Extension(ChunkPool(pool)): Extension<ChunkPool>,
+    Json(b): Json<PlacementsBody>,
+) -> Response {
+    let mut verdicts = Vec::with_capacity(b.agents.len());
+    for copy in &b.agents {
+        let row = match r.store().agent(&copy.tenant, &copy.name).await {
+            Ok(row) => row,
+            Err(e) => return store_error(e),
+        };
+        let v = match &row {
+            Some(row) if row.uid == copy.uid && row.pool != pool => basera_cluster::Verdict::Keep,
+            _ => basera_cluster::verdict(row.as_ref(), &b.chunk, copy),
+        };
+        if v == basera_cluster::Verdict::Adopt
+            && let Some(row) = row
+        {
+            let (r, chunk) = (r.clone(), b.chunk.clone());
+            tokio::spawn(async move { crate::wake::adopt(&r, row, &chunk).await });
+        }
+        verdicts.push(match v {
+            basera_cluster::Verdict::Adopt => basera_cluster::Verdict::Keep,
+            v => v,
+        });
+    }
+    // Only the chunk's own word that a copy is gone stops an agent waiting for it.
+    if b.complete {
+        let uids: Vec<String> = b.agents.iter().map(|c| c.uid.clone()).collect();
+        match r.store().copies_reported(&pool, &b.chunk, &uids).await {
+            Ok(0) => {}
+            Ok(n) => {
+                tracing::info!(chunk = %b.chunk, agents = n, "a chunk no longer holds the copies agents moved off it were waiting for")
+            }
+            Err(e) => return store_error(e),
+        }
+    }
+    Json(json!({ "verdicts": verdicts })).into_response()
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RescueBody {
+    chunk: String,
+    #[serde(flatten)]
+    copy: LocalCopy,
+}
+
+/// The agent, if chunk `chunk` of `pool` still holds the copy to rescue.
+async fn rescuable(
+    r: &Router,
+    pool: &str,
+    chunk: &str,
+    copy: &LocalCopy,
+) -> Result<basera_cluster::AgentRow, Response> {
+    match r.store().agent(&copy.tenant, &copy.name).await {
+        Ok(Some(row))
+            if row.pool == pool
+                && basera_cluster::verdict(Some(&row), chunk, copy)
+                    == basera_cluster::Verdict::Rescue =>
+        {
+            Ok(row)
+        }
+        Ok(_) => Err(fenced()),
+        Err(e) => Err(store_error(e)),
+    }
+}
+
+/// `POST /cluster/v1/snapshots/rescue`: claims a named snapshot `rescued-<time>` for a chunk's
+/// copy of an agent restored elsewhere from an older one, and a URL to upload it to.
+pub async fn rescue(
+    State(r): State<Router>,
+    Extension(ChunkPool(pool)): Extension<ChunkPool>,
+    Json(b): Json<RescueBody>,
+) -> Response {
+    let Some(snapshots) = r.config().snapshots.clone() else {
+        return no_store();
+    };
+    let row = match rescuable(&r, &pool, &b.chunk, &b.copy).await {
+        Ok(row) => row,
+        Err(resp) => return resp,
+    };
+    let snapshot = format!(
+        "{RESCUED_PREFIX}{}",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+    );
+    let key = SnapshotKey::named(&row.tenant, &row.uid, &snapshot);
+    let uploaded = snapshots.ref_for(&key);
+    let claimed = r
+        .store()
+        .claim_named(
+            &row.tenant,
+            &row.name,
+            &row.uid,
+            row.epoch,
+            &snapshot,
+            &uploaded.0,
+            crate::named::STALE_CLAIM,
+        )
+        .await;
+    let claim = match claimed {
+        Ok((NamedClaim::Reserved(token), _)) => token,
+        Ok((NamedClaim::NoAgent | NamedClaim::Moved, _)) => return fenced(),
+        Ok(_) => {
+            return error(
+                StatusCode::CONFLICT,
+                "snapshot_in_progress",
+                "another snapshot of this agent is under way; retry",
+            );
+        }
+        Err(e) => return store_error(e),
+    };
+    if let Err(e) = r
+        .store()
+        .mark_rescue(&row.tenant, &row.uid, &snapshot, &b.chunk)
+        .await
+    {
+        let _ = r
+            .store()
+            .release_named(&row.tenant, &row.uid, &snapshot, &claim)
+            .await;
+        return store_error(e);
+    }
+    match snapshots.presign_put(&key, URL_TTL) {
+        Ok(url) => Json(RescueClaim {
+            url,
+            snapshot,
+            claim,
+        })
+        .into_response(),
+        Err(e) => {
+            let _ = r
+                .store()
+                .release_named(&row.tenant, &row.uid, &snapshot, &claim)
+                .await;
+            error(StatusCode::BAD_GATEWAY, "snapshot_store", e.to_string())
+        }
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RescuedBody {
+    chunk: String,
+    #[serde(flatten)]
+    copy: LocalCopy,
+    snapshot: String,
+    claim: String,
+    size: i64,
+    memory: bool,
+    sealed: bool,
+}
+
+/// `POST /cluster/v1/snapshots/rescued`: records a rescue upload; the agent then no longer
+/// waits for that chunk's copy, which the chunk deletes.
+pub async fn rescued(
+    State(r): State<Router>,
+    Extension(ChunkPool(pool)): Extension<ChunkPool>,
+    Json(b): Json<RescuedBody>,
+) -> Response {
+    let Some(snapshots) = r.config().snapshots.clone() else {
+        return no_store();
+    };
+    let row = match rescuable(&r, &pool, &b.chunk, &b.copy).await {
+        Ok(row) => row,
+        Err(resp) => return resp,
+    };
+    let done = r
+        .store()
+        .finish_named(
+            &row.tenant,
+            &row.name,
+            &row.uid,
+            &b.snapshot,
+            b.size,
+            b.memory,
+            b.sealed,
+            &b.claim,
+        )
+        .await;
+    match done {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if let Ok(Some(gone)) = r
+                .store()
+                .release_named(&row.tenant, &row.uid, &b.snapshot, &b.claim)
+                .await
+            {
+                let _ = snapshots.delete(&SnapshotRef(gone)).await;
+            }
+            return Json(json!({"recorded": false})).into_response();
+        }
+        Err(e) => return store_error(e),
+    }
+    tracing::info!(agent = %row.name, tenant = %row.tenant, chunk = %b.chunk, snapshot = %b.snapshot, "rescued a lost chunk's copy");
+    match r
+        .store()
+        .settle_rescue(&row.tenant, &row.name, &row.uid, &b.chunk)
+        .await
+    {
+        Ok(_) => Json(json!({"recorded": true})).into_response(),
         Err(e) => store_error(e),
     }
 }

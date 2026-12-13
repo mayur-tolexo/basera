@@ -31,6 +31,7 @@ opentelemetry_sdk = { version = "0.33", features = ["trace"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
 tracing-opentelemetry = "0.34"
 async-trait.workspace = true
+futures-util.workspace = true
 axum.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"] }
@@ -55,6 +56,7 @@ basera-linux.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+futures-util.workspace = true
 axum.workspace = true
 basera-cluster = { workspace = true, features = ["test-util"] }
 basera-router.workspace = true

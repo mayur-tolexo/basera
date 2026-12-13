@@ -1,7 +1,10 @@
 //! A chunk's client for its router's chunk-facing API: leases and snapshot records, as its
 //! pool. It is all a chunk holds of the cluster: no database or object-storage credentials.
 
-use crate::{Assignment, ChunkRegistration, Renew, SnapshotFence, StoreError};
+use crate::{
+    Assignment, ChunkRegistration, LocalCopy, Renew, RescueClaim, SnapshotFence, StoreError,
+    Verdict,
+};
 use basera_core::cluster;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -12,6 +15,8 @@ pub struct RouterClient {
     pool: String,
     secret: String,
     http: reqwest::Client,
+    /// From the last lease answer: when this chunk's agents may be woken elsewhere.
+    give_up: std::sync::Arc<std::sync::Mutex<Option<Duration>>>,
 }
 
 impl std::fmt::Debug for RouterClient {
@@ -45,6 +50,7 @@ impl RouterClient {
             pool: pool.to_owned(),
             secret: secret.trim().to_owned(),
             http,
+            give_up: Default::default(),
         })
     }
 
@@ -106,6 +112,87 @@ impl RouterClient {
         Ok(v["recorded"].as_bool().unwrap_or(false))
     }
 
+    /// A URL for backup `f` of a running agent, claiming nothing; `None` when the cluster no
+    /// longer gives this agent, at this uid and epoch, to this pool.
+    pub async fn backup_url(&self, f: &SnapshotFence) -> Result<Option<UploadUrl>, StoreError> {
+        match self.post("/cluster/v1/backups/upload", json!(f)).await {
+            Ok(v) => Ok(Some(UploadUrl {
+                url: v["url"].as_str().unwrap_or_default().to_owned(),
+                snapshot: v["ref"].as_str().unwrap_or_default().to_owned(),
+            })),
+            Err(StoreError::Conflict(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Records uploaded backup `f` of a running agent: its durable copy, not its latest state.
+    /// False when it no longer counts. A router older than backups refuses it (`Other`).
+    pub async fn record_backup(&self, f: &SnapshotFence) -> Result<bool, StoreError> {
+        let v = self.post("/cluster/v1/backups/record", json!(f)).await?;
+        Ok(v["recorded"].as_bool().unwrap_or(false))
+    }
+
+    /// What chunk `chunk` does with copies the cluster no longer assigns to it, in order;
+    /// `copies` is all of them. A router older than RFC-0009 answers `Other`: keep them all.
+    pub async fn verdicts(
+        &self,
+        chunk: &str,
+        copies: &[LocalCopy],
+    ) -> Result<Vec<Verdict>, StoreError> {
+        let v = self
+            .post(
+                "/cluster/v1/placements",
+                json!({"chunk": chunk, "agents": copies, "complete": true}),
+            )
+            .await?;
+        let got: Vec<Verdict> = serde_json::from_value(v["verdicts"].clone())
+            .map_err(|e| StoreError::Other(format!("router verdicts: {e}")))?;
+        if got.len() != copies.len() {
+            return Err(StoreError::Other("router verdicts: wrong count".into()));
+        }
+        Ok(got)
+    }
+
+    /// Claims a named snapshot for chunk `chunk`'s copy of an agent restored elsewhere; `None`
+    /// when it is no longer wanted.
+    pub async fn rescue(
+        &self,
+        chunk: &str,
+        copy: &LocalCopy,
+    ) -> Result<Option<RescueClaim>, StoreError> {
+        let mut body = json!(copy);
+        body["chunk"] = json!(chunk);
+        match self.post("/cluster/v1/snapshots/rescue", body).await {
+            Ok(v) => serde_json::from_value(v)
+                .map(Some)
+                .map_err(|e| StoreError::Other(format!("router rescue: {e}"))),
+            Err(StoreError::Conflict(m)) if m.contains("fenced") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Records the rescue `claim` as uploaded; false when it no longer counts.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rescued(
+        &self,
+        chunk: &str,
+        copy: &LocalCopy,
+        claim: &RescueClaim,
+        size: i64,
+        memory: bool,
+        sealed: bool,
+    ) -> Result<bool, StoreError> {
+        let mut body = json!(copy);
+        body["chunk"] = json!(chunk);
+        body["snapshot"] = json!(claim.snapshot);
+        body["claim"] = json!(claim.claim);
+        body["size"] = json!(size);
+        body["memory"] = json!(memory);
+        body["sealed"] = json!(sealed);
+        let v = self.post("/cluster/v1/snapshots/rescued", body).await?;
+        Ok(v["recorded"].as_bool().unwrap_or(false))
+    }
+
     /// Ships journal entries for the cluster to keep. `Ok(false)`: the routers don't keep
     /// journals, so there is nothing to ship for now.
     pub async fn ship_journal(&self, entries: &[crate::JournalEntry]) -> Result<bool, StoreError> {
@@ -134,6 +221,10 @@ impl Renew for RouterClient {
                        "capacity": reg.capacity, "warm": reg.warm, "ttlSeconds": ttl.as_secs().max(1)}),
             )
             .await?;
+        // Routers older than RFC-0009 don't say; the chunk then never stops its agents.
+        if let (Some(s), Ok(mut g)) = (v["giveUpAfterSeconds"].as_u64(), self.give_up.lock()) {
+            *g = Some(Duration::from_secs(s));
+        }
         Ok(v["assignments"]
             .as_array()
             .map(|a| {
@@ -144,10 +235,15 @@ impl Renew for RouterClient {
                             name: x["name"].as_str()?.to_owned(),
                             uid: x["uid"].as_str().unwrap_or_default().to_owned(),
                             epoch: x["epoch"].as_i64()?,
+                            durable: x["durable"].as_bool().unwrap_or(false),
                         })
                     })
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    fn give_up_after(&self) -> Option<Duration> {
+        self.give_up.lock().ok().and_then(|g| *g)
     }
 }

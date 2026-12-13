@@ -58,6 +58,7 @@ services:
       - --admin-token-file=/etc/basera/secrets/admin-token
       - --admin-tenant=default
       - --lost-after=4
+      - --move-after=90
       - --pool=shared:shared
       - --pool=dedicated:org-b:org-b
       - --snapshots-kind=s3

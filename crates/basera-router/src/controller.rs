@@ -1,6 +1,6 @@
 //! The cluster controller: one router at a time, elected by the store. It declares chunks lost
-//! once their lease is overdue, so their agents can wake elsewhere, and settles agents whose
-//! start never finished.
+//! once their lease is overdue, moves agents that waited too long for one to their last backup,
+//! and settles agents whose start never finished.
 
 use crate::state::Router;
 use std::sync::atomic::Ordering;
@@ -49,6 +49,9 @@ impl Router {
                 }
                 if leading {
                     r.mark_lapsed_chunks().await;
+                    r.move_lost_agents().await;
+                    r.expire_rescues().await;
+                    r.forget_rescues().await;
                     r.forget_lost_chunks().await;
                     r.settle_stale_starts().await;
                 }
@@ -159,12 +162,63 @@ impl Router {
                 Ok(report) => tracing::warn!(
                     chunk = %chunk,
                     suspended = report.suspended,
-                    failed = report.failed,
-                    "chunk lost: its agents wake elsewhere on their next call"
+                    lost = report.lost,
+                    "chunk lost: agents with a current snapshot wake elsewhere, the rest wait for it"
                 ),
                 Err(e) => {
                     tracing::warn!(chunk = %chunk, error = %e, "could not mark the chunk lost")
                 }
+            }
+        }
+    }
+
+    async fn move_lost_agents(&self) {
+        match self
+            .store()
+            .move_lost_agents(self.config().move_after)
+            .await
+        {
+            Ok(r) if r.moved + r.failed > 0 => tracing::warn!(
+                moved = r.moved,
+                failed = r.failed,
+                "agents waited too long for their chunk: those with a backup wake from it elsewhere"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "could not move agents off lost chunks"),
+        }
+    }
+
+    async fn forget_rescues(&self) {
+        match self
+            .store()
+            .forget_rescues(self.config().rescue_retention)
+            .await
+        {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(
+                agents = n,
+                "stopped waiting for chunks' copies after the rescue retention"
+            ),
+            Err(e) => tracing::warn!(error = %e, "could not forget rescues"),
+        }
+    }
+
+    async fn expire_rescues(&self) {
+        let gone = match self
+            .store()
+            .expire_rescues(self.config().rescue_retention)
+            .await
+        {
+            Ok(g) => g,
+            Err(e) => return tracing::warn!(error = %e, "could not expire rescued snapshots"),
+        };
+        let Some(store) = self.config().snapshots.clone() else {
+            return;
+        };
+        for r in gone {
+            let r = basera_snapshot::SnapshotRef(r);
+            if let Err(e) = store.delete(&r).await {
+                tracing::warn!(snapshot = %r.0, error = %e, "could not delete an expired rescued snapshot");
             }
         }
     }

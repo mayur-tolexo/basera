@@ -84,6 +84,16 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                     config.agents.suspend_after
                 )
             })?,
+            default_backup_every: basera_server::agents::parse_duration(
+                &config.agents.backup_every,
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "agents.backup_every {:?} is not a duration like 15m, or off",
+                    config.agents.backup_every
+                )
+            })
+            .map(|d| Some(d).filter(|d| *d != std::time::Duration::MAX && !d.is_zero()))?,
             journal_sync,
             images: config.images.policy()?,
             capacity: capacity(&config.cluster)?,
@@ -135,7 +145,14 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         // Fenced until the first renewal: routers can't reach an unregistered chunk anyway.
         let fence = Arc::new(std::sync::atomic::AtomicBool::new(true));
         trust = Some(t.with_fence(fence.clone()));
-        start_chunk_lease(router, reg, fence, agents.clone());
+        start_chunk_lease(
+            router,
+            reg,
+            fence,
+            agents.clone(),
+            uploader.clone(),
+            config.cluster.suspend_when_cut_off,
+        );
     }
     if let Some(file) = &config.api.admin_token_file {
         let token = std::fs::read_to_string(file)
@@ -407,37 +424,53 @@ fn router_client(
         .map_err(|e| anyhow::anyhow!("cluster.router: {e}"))
 }
 
-/// Keeps this chunk's lease through its router, and drops local copies of agents the cluster
-/// moved away while this chunk was cut off.
+/// Keeps this chunk's lease through its router, and settles local copies of agents the cluster
+/// no longer assigns here (RFC-0009).
 fn start_chunk_lease(
     router: basera_cluster::RouterClient,
     reg: basera_cluster::ChunkRegistration,
     fence: Arc<std::sync::atomic::AtomicBool>,
     agents: Arc<basera_server::agents::AgentManager>,
+    uploader: Option<crate::snapshots::Uploader>,
+    suspend_when_cut_off: bool,
 ) {
     tracing::info!(chunk = %reg.id, pool = %reg.pool, router = %router.base(), "joining the cluster");
     let reporting = agents.clone();
+    let pause = crate::cutoff::CutOff::new(agents.clone());
+    // A copy recorded since the last renewal (through a router this chunk still reaches) may let
+    // the agent wake elsewhere.
+    if let Some(u) = &uploader {
+        let p = pause.clone();
+        u.on_recorded(Arc::new(move |tenant, name| p.recorded(tenant, name)));
+    }
+    let copies = crate::copies::Copies::new(router.clone(), reg.id.clone(), agents);
+    let tracking = pause.clone();
     let on_assigned: basera_cluster::OnAssigned = Arc::new(move |assigned| {
-        let agents = agents.clone();
-        tokio::spawn(async move {
-            let pairs: Vec<(String, String, String)> = assigned
-                .into_iter()
-                .map(|a| (a.tenant, a.name, a.uid))
-                .collect();
-            agents
-                .reconcile_cluster(&pairs, std::time::Duration::from_secs(10))
-                .await;
-        });
+        tracking.assigned(&assigned);
+        let copies = copies.clone();
+        tokio::spawn(async move { copies.settle(assigned).await });
     });
     let warm: basera_cluster::WarmCounts = Arc::new(move || reporting.warm_counts());
-    basera_cluster::ChunkLease::start_reporting(
+    basera_cluster::ChunkLease::start_hooked(
         Arc::new(router),
         reg,
         std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(10),
         fence,
-        Some(on_assigned),
-        Some(warm),
+        basera_cluster::LeaseHooks {
+            on_assigned: Some(on_assigned),
+            warm: Some(warm),
+            on_cut_off: suspend_when_cut_off.then(|| {
+                let p = pause.clone();
+                Arc::new(move || p.cut_off()) as basera_cluster::OnCutOff
+            }),
+            on_back: suspend_when_cut_off.then(|| {
+                let p = pause.clone();
+                Arc::new(move |assigned| {
+                    p.back(assigned);
+                }) as basera_cluster::OnAssigned
+            }),
+        },
     );
 }
 

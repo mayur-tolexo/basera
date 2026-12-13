@@ -22,7 +22,7 @@ use std::time::Duration;
 const URL_TTL: Duration = Duration::from_secs(15 * 60);
 /// A claim older than this belongs to a router that died mid-snapshot: its upload URL has
 /// expired, so nothing more can arrive for it.
-const STALE_CLAIM: Duration = Duration::from_secs(URL_TTL.as_secs() + 60);
+pub(crate) const STALE_CLAIM: Duration = Duration::from_secs(URL_TTL.as_secs() + 60);
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -327,9 +327,11 @@ impl Claimed {
 
 /// `spec.snapshots.keep`: the oldest snapshots beyond `keep` go.
 async fn keep_newest(r: &Router, tenant: &str, uid: &str, keep: usize, store: &dyn SnapshotStore) {
-    let Ok(all) = r.store().named_snapshots(tenant, uid).await else {
+    let Ok(mut all) = r.store().named_snapshots(tenant, uid).await else {
         return;
     };
+    // A rescued copy expires on its own and never pushes out one of the owner's.
+    all.retain(|n| !n.rescue);
     let extra = all.len().saturating_sub(keep.max(1));
     for n in all.into_iter().take(extra) {
         if let Err(e) = store.delete(&SnapshotRef(n.snapshot_ref.clone())).await {

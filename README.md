@@ -115,8 +115,9 @@ flowchart LR
 - **Pools keep tenants apart.** A pool can be shared or dedicated to one tenant, in its own
   namespace. Chunks hold only their pool's secret: no database or storage credentials.
 - **Nothing is lost with a chunk.** With snapshots configured (`cluster.snapshots`), suspended
-  agents are kept in object storage; if a chunk dies, its agents wake on another one at the next
-  call, in under 100 ms.
+  agents are kept in object storage and running ones back up their files; if a chunk dies, its
+  sleeping agents wake on another one at the next call, in under 100 ms, and the rest wait for
+  it before waking from their backup.
 - **Warm headroom.** With pool scaling on (`scaling.enabled`), each pool keeps spare empty
   chunks, so new agents land on a warm one, and empty chunks are given back. Inside a chunk, a
   class's `warmPool` keeps sandboxes booted (root and disk agents too), so a create claims one.

@@ -502,6 +502,20 @@ pub struct AgentClassSpec {
     /// an agent claims one instead of booting (RFC-0005). Unset or 0: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_pool: Option<u32>,
+    /// In a cluster, how this class's agents keep a durable copy while they run (RFC-0009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durability: Option<Durability>,
+}
+
+/// See [`AgentClassSpec::durability`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Durability {
+    /// How often a running agent's changed files are backed up to the snapshot store, without
+    /// pausing it, e.g. `15m`; `off` takes none. Unset: the chunk's `[agents] backup_every`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"^(off|never|[0-9]+(ms|s|m|h)?)$"))]
+    pub backup_every: Option<String>,
 }
 
 /// See [`AgentClassSpec::restart_policy`].

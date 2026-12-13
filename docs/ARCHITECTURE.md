@@ -839,7 +839,8 @@ flowchart LR
 | `basera-cluster` | `ClusterStore` and its Postgres implementation (with the lifecycle outbox); `ChunkLease` over `Renew`; `RouterClient`, a chunk's client for the router; leadership |
 | `basera-snapshot` | `SnapshotStore` (local, S3-compatible) with presigned URLs; no-follow pack, safe unpack |
 | `basera-router` | Pools and their secrets, chunk view, route cache, placement by pool, forwarding, shared kinds, tokens, the chunk-facing API, waking agents on any chunk, the controller, lifecycle events and their delivery, the route feed, the gateway protocol, plugins (OIDC, verify and admission webhooks, `spread`/`pack` placement, `pack` by default for scaled pools), pool scaling (releasing sleeping agents, waiting briefly for room) and its capacity metrics |
-| `basera-server` | `ClusterTrust`: the router-named principal on chunks, a dedicated pool's tenant pin, 421 for agents a chunk doesn't hold, fencing; restoring from a presigned URL; taking a named snapshot to one and rolling back from one |
+| `basera-server` | `ClusterTrust`: the router-named principal on chunks, a dedicated pool's tenant pin, 421 for agents a chunk doesn't hold, fencing; restoring from a presigned URL; taking a named snapshot to one and rolling back from one; listing copies the cluster no longer assigns, dropping or rescuing them; backups of running agents |
+| `baserad` | A chunk's lease, snapshot and backup uploads, and the verdicts on its unassigned copies, through its router |
 
 ### Placement and calls
 
@@ -849,7 +850,7 @@ flowchart LR
     CALL["call"]:::star --> RC{"route cached"}:::cp
     RC -->|"yes"| FW["forward<br/>no store access"]:::cp
     FW -->|"421: read the<br/>route once more"| RC
-    RC -->|"asleep or chunk lost"| WK["wake: claim in one CAS<br/>epoch + 1"]:::cp
+    RC -->|"asleep, no chunk"| WK["wake: claim in one CAS<br/>epoch + 1"]:::cp
     AD --> PL["place: tenant's pools · selector<br/>spread or pack<br/>creates: free warm slot first"]:::cp
     WK --> PL
     PL --> PG[("Postgres<br/>conditional reservation")]:::store
@@ -866,8 +867,8 @@ flowchart LR
 
 - **Calls.** A call to a running agent is a token check, a cached route and one forwarded
   request. A stale route is caught by the chunk (`421`), dropped and read again. A call to an
-  agent the cluster suspended, or whose chunk was lost, wakes it on a chunk with room from its
-  snapshot (ADR-038).
+  agent the cluster suspended wakes it on a chunk with room from its snapshot (ADR-038); one
+  whose chunk was lost waits for it (below).
 - **Placement** (ADR-039, ADR-041, ADR-043). The tenant's pools filter first, always; then the
   label selector; then `spread` (power of two choices) or `pack` (fullest that fits). A create
   that can take a warm slot tries chunks reporting a free one first, keeping that order; the
@@ -878,3 +879,46 @@ flowchart LR
   accelerators_unavailable` (RFC-0007).
 - **Bodies.** Routers refuse a known oversized body (`413 too_large`) before forwarding, except
   `files/raw` and ports, which stream with their `Content-Length`.
+
+### Lost chunks
+
+A chunk renews its lease through a router every 2 s (10 s TTL) and refuses routed calls once it
+can't, so it never serves an agent the cluster moved; its sandboxes keep running until shortly
+before the cluster could wake them elsewhere (`ttl + lostAfter + moveAfter`, sent with each
+lease), when it suspends every agent that might wake elsewhere, starting them again once it
+renews. Only one the last renewal said has no durable copy (and that recorded none since) keeps
+running: it can't wake elsewhere. The controller declares a chunk lost `--lost-after` past its lease
+([RFC-0009](rfcs/0009-lost-chunks.md), ADR-065):
+
+```mermaid
+stateDiagram-v2
+    Running --> Lost: chunk lost
+    Suspended --> Lost: chunk lost, snapshot not current
+    Suspended --> Unlinked: chunk lost, snapshot current
+    Lost --> Running: chunk renews (earlier phase back)
+    Lost --> Unlinked: moveAfter, durable copy
+    Lost --> Failed: moveAfter, no copy
+    Failed --> Running: chunk renews
+    Unlinked --> Adopted: its chunk reports its copy, if not woken
+    Unlinked --> Woken: next call, on a chunk with room
+```
+
+- **Lost** keeps the agent's chunk and epoch; calls answer `503 agent_lost` with the time. A
+  renewal puts every Lost and Failed agent back in its earlier phase in the same transaction.
+- **Unlinked** is Suspended with no chunk at epoch + 1: the next call restores its snapshot (or,
+  after `--move-after`, its last backup) on a chunk with room. Once woken from a backup, it
+  never lands on the chunk it left until that chunk has uploaded its copy, and that chunk is
+  never drained meanwhile.
+- **Copies.** A chunk reports the full list of copies it is no longer assigned: each is `keep`,
+  `drop` (deleted, or moved on) or `rescue` (woken elsewhere from an older copy: uploaded as the
+  named snapshot `rescued-<time>`, then dropped). An agent unlinked at `--move-after` that nobody
+  woke is adopted instead: moved forward to that chunk with its current spec, its copy kept. A
+  drop deletes only a copy whose uid and epoch still match, in one store transaction. Without an
+  answer it keeps them; only a list without a copy ends an agent's wait for it.
+- **Stale starts** keep an agent on its chunk if it ran at that epoch (`ran_epoch`); otherwise
+  they unlink it to its snapshot.
+- **Backups.** A running agent whose class (or `[agents] backup_every`) sets `backupEvery` has
+  its workspace and root layer scanned that often and uploaded when they changed, without a
+  pause, as its durable copy (`snapshot_current` stays false). A backup is a fuzzy copy, read
+  file by file while the agent runs; it claims nothing, uploads on permits of its own, and never
+  replaces a suspend's snapshot.

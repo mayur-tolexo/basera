@@ -255,4 +255,26 @@ language sql immutable as $$
   from jsonb_object_keys(need) as k
 $$;
 "#,
+    // RFC-0009. `lost_from`: the phase an agent had before its chunk was lost, kept until it
+    // wakes again. `moved_from`: the lost chunk it was unlinked from, whose copy may be newer
+    // than the one it would wake from, until that chunk reports the copy rescued or gone.
+    // `ran_epoch`: the last placement it ran at, so a stale start knows whether its chunk holds
+    // newer state than its snapshot.
+    r#"
+alter table agents add column lost_from text, add column moved_from text,
+  add column moved_at timestamptz, add column ran_epoch bigint;
+update agents set ran_epoch = epoch
+  where phase in ('Running', 'Paused') or (phase in ('Suspended', 'Starting') and chunk_id is not null);
+alter table named_snapshots add column rescued_from text;
+create or replace function basera_snapshot_staleness() returns trigger language plpgsql as $$
+begin
+  if new.phase in ('Starting', 'Running', 'Paused') and new.phase is distinct from old.phase then
+    new.snapshot_current := false;
+  end if;
+  if new.phase = 'Running' and new.phase is distinct from old.phase then
+    new.ran_epoch := new.epoch;
+  end if;
+  return new;
+end $$;
+"#,
 ];

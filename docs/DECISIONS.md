@@ -1314,3 +1314,47 @@ agent's service users (`www-data`) couldn't read them.
 Not chosen: replaying events with a watcher inside the sandbox (it can't fake another process's
 write to a file a program holds open), and writing through the host and then touching the file
 inside (two writes, and still the wrong owner and mode).
+
+## ADR-065 Agents wait for a lost chunk; running agents keep backups (2026-12-13)
+Implements [RFC-0009](rfcs/0009-lost-chunks.md). A chunk declared lost failed its agents
+without a snapshot, moved the rest to whatever snapshot they had, however old, and on its return
+deleted its copies of both, the newest state included.
+
+- **Lost, not failed.** Only agents suspended with a current snapshot are unlinked when their
+  chunk is lost. Every other agent becomes `Lost`, keeps its chunk and epoch, and answers
+  `503 agent_lost` with the time; a chunk that renews gets each back in its earlier phase, with
+  its sandboxes still running if it was only cut off.
+- **Moved after `--move-after` (15 min).** A Lost agent with a durable copy (a backup, or an
+  older snapshot) is then unlinked to wake elsewhere from it, journalled `restored_from_backup`
+  with the copy's age; one without stays `Failed` on its chunk and comes back with it. If the
+  chunk returns holding the copy before anyone woke the agent, the router moves the agent forward
+  to it (epoch + 1, its current spec, nothing restored). A lost chunk is kept, not forgotten,
+  while an agent names it.
+- **Copies go only when superseded.** A returning chunk asks its router about every copy it is
+  no longer assigned, and deletes one only if the agent was deleted or moved on, and only while
+  the copy's uid and epoch still match. A copy of an agent woken elsewhere since it was unlinked
+  is uploaded first as the named snapshot `rescued-<time>` (flagged, kept
+  `--rescue-retention`, 7 days; not counted by `snapshots.keep`). Until then the agent never
+  wakes on that chunk and the chunk is never drained or forgotten. Each report lists every copy
+  the chunk holds, and only a report without the copy (or the retention) ends the wait: silence
+  never does.
+- **Stale starts.** A start abandoned after its agent ran at that epoch keeps the agent on its
+  chunk (Suspended), which holds its newest state; only one that never ran there is unlinked to
+  its snapshot.
+- **No two copies at once.** Leases carry `ttl + lostAfter + moveAfter`; a chunk cut off for that
+  less two renewals and 30 s suspends every agent that might wake elsewhere, and starts those
+  still assigned to it again once it renews. Only an agent the last renewal marked as having no
+  durable copy, with none recorded since, keeps running: it can't move. GPU agents suspend
+  files-only, so their processes are lost.
+- **Backups.** `durability.backupEvery` on a class, else `[agents] backup_every` (the chart sets
+  `15m` on chunks), backs up a running agent's workspace and root layer without pausing it, only
+  when a scan of names, sizes, inodes and change times differs. It is a fuzzy copy, not a point
+  in time; a file that shrinks mid-read fails it. Backups claim nothing, use permits of their
+  own, are recorded as the durable copy but never as current, and are refused once a suspend's
+  snapshot is current or the agent isn't running. New router paths, so an older router refuses
+  them.
+- **Metrics.** `basera_cluster_agents_lost{pool}` on routers; `basera_backups_total{result}` and
+  `basera_backup_age_seconds` on chunks; `lost` lifecycle events.
+
+Not chosen: verdicts in every lease response (a store read per copy every 2 s), and
+deduplicated backup uploads, which need a content-addressed snapshot format.

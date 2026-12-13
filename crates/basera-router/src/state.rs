@@ -22,6 +22,11 @@ pub struct RouterConfig {
     pub lost_after: Duration,
     /// How long a lost chunk is listed before it is deleted, so it no longer holds its pool.
     pub forget_lost_after: Duration,
+    /// How long a Lost agent waits for its chunk before it wakes elsewhere from its last backup
+    /// (or, without one, fails).
+    pub move_after: Duration,
+    /// How long the snapshots of copies rescued from returning chunks are kept.
+    pub rescue_retention: Duration,
     /// How often the controller looks for lost chunks.
     pub controller_every: Duration,
     /// How long an agent may stay Starting before the controller settles it.

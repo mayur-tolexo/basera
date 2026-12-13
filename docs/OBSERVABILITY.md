@@ -70,6 +70,8 @@ family below, which is capped; otherwise they're in traces and the journal.
 | `http_request_duration_seconds` | histogram | `runtime` | API latency by route; the label is named `runtime` but holds the route template |
 | `process_resident_memory_bytes` | gauge | | Daemon RSS |
 | `snapshot_uploads_total` | counter | `outcome` | A single daemon's snapshot uploads after a suspend: `saved`, `failed`, or `skipped` (a newer suspend, a deleted agent, or one that started while being packed) |
+| `backups_total` | counter | `result` | A cluster chunk's backup rounds of running agents: `uploaded`, `unchanged` (nothing written), `skipped` (moved, or no snapshot store) or `failed` |
+| `backup_age_seconds` | gauge | | The oldest durable copy among running agents that take backups: how much work a lost chunk could cost |
 | `janitor_removed_total` | counter | `kind` | What the janitor removed: `orphan`, `checkpoint`, `image` or `snapshot` |
 | `janitor_reclaimed_bytes_total` | counter | `kind` | Bytes those removals freed (not counted for store snapshots) |
 
@@ -121,6 +123,7 @@ or for KEDA or an HPA if Basera doesn't size the pools itself.
 | `cluster_empty_chunks` | gauge | `pool` | Live chunks with no agents |
 | `cluster_free_cpu_millis` | gauge | `pool` | Unreserved CPU across the pool's chunks |
 | `cluster_free_memory_bytes` | gauge | `pool` | Unreserved memory across the pool's chunks |
+| `cluster_agents_lost` | gauge | `pool` | Agents waiting for a lost chunk ([RFC-0009](rfcs/0009-lost-chunks.md)); they wake elsewhere, or fail, after `--move-after` |
 | `cluster_leader` | gauge | | 1 on the router acting as controller |
 
 From the command line:
@@ -182,7 +185,17 @@ groups:
         for: 15m
       - alert: BaseraRestoresLosingMemory
         expr: sum(increase(basera_restore_fallbacks_total[1h])) > 0
+      - alert: BaseraAgentsLost
+        expr: max(basera_cluster_agents_lost) > 0
+        for: 5m
+      - alert: BaseraBackupsStale
+        expr: max(basera_backup_age_seconds) > 2 * 15 * 60
+        for: 15m
 ```
+
+`BaseraAgentsLost` means a chunk is gone and its agents are waiting for it; see [When a node
+goes away](INSTALL.md#when-a-node-goes-away). Set `BaseraBackupsStale`'s bound to twice your
+`backupEvery`.
 
 `BaseraRestoresLosingMemory` fires once after an upgrade that drops a `runsc` (see
 [INSTALL](INSTALL.md#upgrade-and-uninstall)); at any other time it usually means nodes' CPU
@@ -227,6 +240,7 @@ Entries worth watching beyond tool calls:
 | `snapshot_saved`, `snapshot_failed` | A single daemon's copy after a suspend was written (`ref`, `bytes`) or not (`error`) |
 | `snapshot_restored`, `snapshot_missing` | The agent's files were gone from the node and came back from the store, or the store had none and it started empty |
 | `restored_from_snapshot` | `basera snapshots restore` recreated the agent from its snapshot's record |
+| `restored_from_backup` | Cluster: the agent woke from a lost chunk's backup or older snapshot (`snapshot`, `taken_at`, `age_seconds`): work after `taken_at` is in its `rescued-*` snapshot if the chunk came back. A backup is a fuzzy copy, read file by file while the agent ran |
 | `snapshot_created`, `snapshot_deleted`, `rolled_back`, `forked` | Named snapshots ([SNAPSHOTS.md](SNAPSHOTS.md)) |
 | `policy_denied`, `net_allowed`, `net_denied` | A denial Basera observed, with its layer; an egress decision |
 | `process_start`, `process_exit`, `pty_open` | Background processes and terminals |

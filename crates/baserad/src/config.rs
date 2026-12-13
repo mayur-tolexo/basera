@@ -525,6 +525,16 @@ pub struct ClusterSection {
     /// kernel, so agents at their limits can't fill the pod.
     #[serde(default = "default_reserved_memory")]
     pub reserved_memory: String,
+    /// Suspend every agent that might wake elsewhere shortly before the cluster could when this
+    /// chunk can't renew its lease, and start them again when it can (RFC-0009). A chunk can't tell a
+    /// partition from routers that are all down, so a control-plane outage that long suspends
+    /// agents everywhere; off, a partitioned chunk's agents may run in two places for a while.
+    #[serde(default = "default_true")]
+    pub suspend_when_cut_off: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// A quantity written as a string or a bare number: environment variables like
@@ -592,6 +602,7 @@ impl Default for ClusterSection {
             default_cpu: default_agent_cpu(),
             default_memory: default_agent_memory(),
             reserved_memory: default_reserved_memory(),
+            suspend_when_cut_off: true,
         }
     }
 }
@@ -759,6 +770,14 @@ pub struct AgentsSection {
     /// `spec.resources.rootDisk` overrides it): its upper layer lives on an image of this size.
     #[serde(default = "default_root_disk")]
     pub root_disk: String,
+    /// On a cluster chunk, how often a running agent's changed files are backed up to the
+    /// snapshot store when its class doesn't say (`durability.backupEvery`); `off` takes none.
+    #[serde(default = "default_backup_every")]
+    pub backup_every: String,
+}
+
+fn default_backup_every() -> String {
+    "off".into()
 }
 
 fn default_root_disk() -> String {
@@ -791,6 +810,7 @@ impl Default for AgentsSection {
             root_image: default_root_image(),
             warm_concurrency: default_warm_concurrency(),
             root_disk: default_root_disk(),
+            backup_every: default_backup_every(),
         }
     }
 }

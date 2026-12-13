@@ -52,6 +52,9 @@ pub enum Phase {
     Paused,
     Suspended,
     Failed,
+    /// Its chunk was declared lost while its newest state was only there: it waits for the
+    /// chunk (RFC-0009).
+    Lost,
 }
 
 impl Phase {
@@ -62,6 +65,7 @@ impl Phase {
             Phase::Paused => "Paused",
             Phase::Suspended => "Suspended",
             Phase::Failed => "Failed",
+            Phase::Lost => "Lost",
         }
     }
 
@@ -80,6 +84,7 @@ impl std::str::FromStr for Phase {
             "Paused" => Phase::Paused,
             "Suspended" => Phase::Suspended,
             "Failed" => Phase::Failed,
+            "Lost" => Phase::Lost,
             other => return Err(format!("unknown phase {other:?}")),
         })
     }
@@ -130,8 +135,17 @@ pub struct AgentRow {
     pub snapshot_seq: Option<i64>,
     /// A newer snapshot is on its way: a move waits for it rather than restoring an older one.
     pub snapshot_pending: bool,
+    /// The snapshot holds its latest state: recorded by a suspend, not a backup, and it hasn't
+    /// run since.
+    pub snapshot_current: bool,
     /// Why it failed, when it did.
     pub failure_reason: Option<String>,
+    /// When it entered its phase: for a Lost agent, when its chunk was declared lost.
+    pub phase_since: DateTime<Utc>,
+    /// The lost chunk it was unlinked from, until that chunk uploads its copy (RFC-0009).
+    pub moved_from: Option<String>,
+    /// Its phase before its chunk was lost, until it runs again.
+    pub lost_from: Option<Phase>,
 }
 
 /// Where a slug leads: one exposed port of one agent.
@@ -151,16 +165,89 @@ pub struct Assignment {
     /// Its cluster uid: a local copy of an older agent of the same name is not this one.
     pub uid: String,
     pub epoch: i64,
+    /// It has a durable copy elsewhere (a snapshot or backup), so a lost chunk's agent can wake
+    /// on another chunk. Routers older than RFC-0009 never say so.
+    pub durable: bool,
 }
 
 /// What declaring a chunk lost did to its agents.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LostReport {
-    /// Had a durable snapshot: suspended, to wake elsewhere.
+    /// Suspended with a current snapshot: unlinked, to wake elsewhere.
     pub suspended: usize,
-    /// Had none: failed, with nothing to restore.
+    /// Their newest state is only on the chunk: Lost, waiting for it.
+    pub lost: usize,
+}
+
+/// What the controller did with agents Lost for longer than `moveAfter`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoveReport {
+    /// Had a durable copy: suspended off the chunk, to wake from it elsewhere.
+    pub moved: usize,
+    /// Had none: Failed, still on the chunk, so they come back if it does.
     pub failed: usize,
 }
+
+/// A chunk's copy of an agent the cluster no longer assigns to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCopy {
+    pub tenant: String,
+    pub name: String,
+    /// The agent's cluster uid, from its labels.
+    pub uid: String,
+    /// The placement epoch the copy was made at.
+    pub epoch: i64,
+}
+
+/// What a chunk does with a copy the cluster no longer assigns to it (RFC-0009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    /// It may be the newest state: never deleted.
+    Keep,
+    /// The agent was deleted, or moved on from a copy at least as new.
+    Drop,
+    /// The agent woke elsewhere from an older copy: upload this one as a named snapshot, then
+    /// delete it.
+    Rescue,
+    /// The agent was moved off this chunk and hasn't woken since: this copy is its newest, and
+    /// the router gives the agent back to this chunk. Never sent to a chunk (it hears `keep`).
+    Adopt,
+}
+
+/// The verdict on `copy` held by chunk `chunk`, given the agent's row.
+pub fn verdict(row: Option<&AgentRow>, chunk: &str, copy: &LocalCopy) -> Verdict {
+    let Some(row) = row.filter(|r| r.uid == copy.uid) else {
+        return Verdict::Drop;
+    };
+    if row.chunk_id.as_deref() == Some(chunk) || row.epoch <= copy.epoch {
+        return Verdict::Keep;
+    }
+    let unwoken =
+        row.lost_from.is_some() && row.chunk_id.is_none() && row.phase == Phase::Suspended;
+    match (row.moved_from.as_deref(), unwoken) {
+        (Some(m), true) if m == chunk => Verdict::Adopt,
+        (Some(m), false) if m == chunk => Verdict::Rescue,
+        // It stopped waiting for this chunk (the retention passed), but this copy, from the
+        // placement it was moved off, is still its newest.
+        (None, true) if row.epoch == copy.epoch + 1 => Verdict::Rescue,
+        _ => Verdict::Drop,
+    }
+}
+
+/// Where a chunk uploads its rescued copy of an agent, and the claim that records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RescueClaim {
+    pub url: String,
+    pub snapshot: String,
+    pub claim: String,
+}
+
+/// Named snapshots a chunk uploads of a copy it would otherwise delete are named this and the
+/// time.
+pub const RESCUED_PREFIX: &str = "rescued-";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewAgent {
@@ -313,8 +400,8 @@ pub struct Event {
     pub name: String,
     pub uid: String,
     pub epoch: i64,
-    /// `created`, `starting`, `running`, `paused`, `suspended`, `failed`, `moved`, `deleted`, or
-    /// `ports` when a running agent's exposed ports change.
+    /// `created`, `starting`, `running`, `paused`, `suspended`, `failed`, `lost`, `moved`,
+    /// `deleted`, or `ports` when a running agent's exposed ports change.
     pub kind: String,
     pub phase: Option<String>,
     pub chunk: Option<String>,
@@ -403,6 +490,80 @@ mod tests {
             10
         );
     }
+
+    fn row(uid: &str, epoch: i64, chunk: Option<&str>, moved_from: Option<&str>) -> AgentRow {
+        AgentRow {
+            tenant: "t".into(),
+            name: "a".into(),
+            uid: uid.into(),
+            spec: serde_json::json!({}),
+            phase: Phase::Suspended,
+            chunk_id: chunk.map(Into::into),
+            epoch,
+            need: Need::default(),
+            version: 1,
+            pool: "p".into(),
+            snapshot_ref: None,
+            snapshot_epoch: None,
+            snapshot_seq: None,
+            snapshot_pending: false,
+            snapshot_current: false,
+            failure_reason: None,
+            phase_since: Utc::now(),
+            moved_from: moved_from.map(Into::into),
+            lost_from: None,
+        }
+    }
+
+    #[test]
+    fn a_copy_goes_only_when_deleted_or_superseded_and_is_rescued_when_newer() {
+        let copy = LocalCopy {
+            tenant: "t".into(),
+            name: "a".into(),
+            uid: "u1".into(),
+            epoch: 3,
+        };
+        let v = |r: Option<AgentRow>| verdict(r.as_ref(), "c1", &copy);
+        assert_eq!(v(None), Verdict::Drop, "deleted");
+        assert_eq!(
+            v(Some(row("u2", 1, None, None))),
+            Verdict::Drop,
+            "recreated"
+        );
+        assert_eq!(v(Some(row("u1", 3, Some("c1"), None))), Verdict::Keep);
+        // Failed or abandoned at this copy's epoch: it may be the only copy.
+        assert_eq!(v(Some(row("u1", 3, None, None))), Verdict::Keep);
+        assert_eq!(
+            v(Some(row("u1", 4, Some("c2"), None))),
+            Verdict::Drop,
+            "moved"
+        );
+        assert_eq!(
+            v(Some(row("u1", 4, None, Some("c1")))),
+            Verdict::Rescue,
+            "woke elsewhere from an older backup"
+        );
+        let mut unwoken = row("u1", 4, None, Some("c1"));
+        unwoken.lost_from = Some(Phase::Running);
+        assert_eq!(
+            v(Some(unwoken.clone())),
+            Verdict::Adopt,
+            "never woke: this copy is its newest"
+        );
+        unwoken.moved_from = None;
+        assert_eq!(
+            v(Some(unwoken.clone())),
+            Verdict::Rescue,
+            "no longer waited for, but still its newest"
+        );
+        unwoken.epoch = 5;
+        assert_eq!(v(Some(unwoken)), Verdict::Drop, "a copy older than that");
+        assert_eq!(
+            v(Some(row("u1", 4, None, Some("c9")))),
+            Verdict::Drop,
+            "another chunk's copy is the one to rescue"
+        );
+    }
 }
 
 /// How a pool's chunks are added and removed.
@@ -465,6 +626,8 @@ pub struct NamedSnapshotRow {
     pub memory: bool,
     /// Encrypted for `agent_uid`: a fork opens it as that agent.
     pub sealed: bool,
+    /// A returning chunk's copy (RFC-0009): expires, and never counts toward `keep`.
+    pub rescue: bool,
     pub created_at: DateTime<Utc>,
 }
 

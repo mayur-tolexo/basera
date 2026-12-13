@@ -18,6 +18,7 @@ basera-policy.workspace = true
 axum = { workspace = true, features = ["ws"] }
 base64 = "0.23"
 cap-std = "4"
+cap-fs-ext = "4"
 chrono.workspace = true
 prometheus-client = "0.26"
 ring = "0.17"

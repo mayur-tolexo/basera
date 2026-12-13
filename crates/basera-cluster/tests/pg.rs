@@ -337,7 +337,7 @@ fn fence(a: &AgentRow, seq: i64) -> SnapshotFence {
 async fn snapshot(s: &PgStore, a: &AgentRow, seq: i64, r: &str) -> Recorded {
     let f = fence(a, seq);
     s.want_snapshot(&f, &a.pool).await.unwrap();
-    s.record_snapshot(&f, &a.pool, r).await.unwrap()
+    s.record_snapshot(&f, &a.pool, r, true).await.unwrap()
 }
 
 const NOW: Duration = Duration::ZERO;
@@ -403,7 +403,7 @@ async fn stale_epoch_snapshot_is_refused() {
     let moved = s.wake_move("acme", "a", v, "c2").await.unwrap().unwrap();
     assert_eq!(moved.epoch, 2);
     assert!(
-        !s.record_snapshot(&fence(&a, 3), "default", "local:acme/a/1-late.tar")
+        !s.record_snapshot(&fence(&a, 3), "default", "local:acme/a/1-late.tar", true)
             .await
             .unwrap()
             .recorded
@@ -489,33 +489,588 @@ async fn concurrent_wake_moves_one_winner() {
 }
 
 #[tokio::test]
-async fn lost_chunk_suspends_or_fails_its_agents() {
+async fn a_lost_chunks_agents_wait_for_it_unless_their_snapshot_is_current() {
     let Some(s) = store().await else { return };
     s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
         .await
         .unwrap();
-    let saved = running(&s, "acme", "saved", "c1", 1).await;
+    running(&s, "acme", "asleep", "c1", 1).await;
+    suspended(&s, "acme", "asleep", 1).await;
+    // Suspended, ran again, and suspended once more with that upload still under way: its
+    // recorded snapshot is older than its files.
+    running(&s, "acme", "stale", "c1", 1).await;
+    let stale = suspended(&s, "acme", "stale", 1).await;
+    s.reserve_again("acme", "stale").await.unwrap();
+    s.set_phase("acme", "stale", &[Phase::Starting], Phase::Running, false)
+        .await
+        .unwrap();
+    s.set_phase("acme", "stale", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap();
+    s.want_snapshot(&fence(&stale, 2), "default").await.unwrap();
     running(&s, "acme", "unsaved", "c1", 1).await;
-    snapshot(&s, &saved, 1, "local:acme/saved/1.tar").await;
     expire(&s, "c1").await;
     let report = s.mark_chunk_lost("c1", NOW).await.unwrap();
-    assert_eq!((report.suspended, report.failed), (1, 1));
-    let saved = s.agent("acme", "saved").await.unwrap().unwrap();
+    assert_eq!((report.suspended, report.lost), (1, 2));
+    let asleep = s.agent("acme", "asleep").await.unwrap().unwrap();
     assert_eq!(
-        (saved.phase, saved.chunk_id.clone(), saved.epoch),
+        (asleep.phase, asleep.chunk_id, asleep.epoch),
         (Phase::Suspended, None, 2)
     );
-    let unsaved = s.agent("acme", "unsaved").await.unwrap().unwrap();
-    assert_eq!(
-        (unsaved.phase, unsaved.chunk_id, unsaved.epoch),
-        (Phase::Failed, None, 2)
-    );
-    assert_eq!(
-        unsaved.failure_reason.as_deref(),
-        Some("chunk lost, no snapshot")
-    );
-    // A failed agent can still be deleted.
+    for name in ["stale", "unsaved"] {
+        let a = s.agent("acme", name).await.unwrap().unwrap();
+        assert_eq!(
+            (a.phase, a.chunk_id.as_deref(), a.epoch),
+            (Phase::Lost, Some("c1"), 1),
+            "{name} keeps its chunk and epoch"
+        );
+    }
+    // A Lost agent can still be deleted.
     assert!(s.delete_agent("acme", "unsaved").await.unwrap());
+}
+
+#[tokio::test]
+async fn a_returning_chunk_gets_its_lost_agents_back_where_they_were() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 2).await;
+    running(&s, "acme", "p", "c1", 1).await;
+    s.set_phase("acme", "p", &[Phase::Running], Phase::Paused, false)
+        .await
+        .unwrap();
+    expire(&s, "c1").await;
+    s.mark_chunk_lost("c1", NOW).await.unwrap();
+    assert_eq!(
+        s.lost_agents().await.unwrap().get("default").copied(),
+        Some(2)
+    );
+    let got = s
+        .renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 2, "still its agents, at the same epoch: {got:?}");
+    assert!(got.iter().all(|a| a.epoch == 1));
+    let a = s.agent("acme", "a").await.unwrap().unwrap();
+    let p = s.agent("acme", "p").await.unwrap().unwrap();
+    assert_eq!((a.phase, p.phase), (Phase::Running, Phase::Paused));
+    let c1 = s.chunks().await.unwrap().into_iter().find(|c| c.id == "c1");
+    assert_eq!(
+        c1.unwrap().reserved.memory_bytes,
+        3 << 30,
+        "they hold their room again"
+    );
+    assert!(s.lost_agents().await.unwrap().is_empty());
+    let evs = s.events_after(0, Some("acme"), 1000).await.unwrap();
+    let kinds: Vec<_> = evs
+        .iter()
+        .filter(|e| e.name == "a")
+        .map(|e| e.kind.as_str())
+        .collect();
+    assert!(kinds.ends_with(&["lost", "running"]), "{kinds:?}");
+}
+
+#[tokio::test]
+async fn after_move_after_a_lost_agent_moves_to_its_backup_or_fails_in_place() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let backed = running(&s, "acme", "backed", "c1", 1).await;
+    let f = fence(&backed, 1_765_000_000_000);
+    s.want_snapshot(&f, "default").await.unwrap();
+    assert!(
+        s.record_snapshot(&f, "default", "local:backup", false)
+            .await
+            .unwrap()
+            .recorded
+    );
+    running(&s, "acme", "bare", "c1", 1).await;
+    expire(&s, "c1").await;
+    s.mark_chunk_lost("c1", NOW).await.unwrap();
+    assert_eq!(
+        s.move_lost_agents(Duration::from_secs(60)).await.unwrap(),
+        MoveReport::default(),
+        "not lost for long enough"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let r = s.move_lost_agents(Duration::from_millis(10)).await.unwrap();
+    assert_eq!((r.moved, r.failed), (1, 1));
+    let backed = s.agent("acme", "backed").await.unwrap().unwrap();
+    assert_eq!(
+        (backed.phase, backed.chunk_id, backed.epoch),
+        (Phase::Suspended, None, 2)
+    );
+    assert_eq!(backed.moved_from.as_deref(), Some("c1"));
+    assert_eq!(backed.snapshot_ref.as_deref(), Some("local:backup"));
+    let reason = backed.failure_reason.unwrap_or_default();
+    assert!(
+        reason.starts_with("restored_from_backup: chunk c1 lost; backup taken 2025-12-06T"),
+        "{reason}"
+    );
+    let bare = s.agent("acme", "bare").await.unwrap().unwrap();
+    assert_eq!(
+        (bare.phase, bare.chunk_id.as_deref(), bare.epoch),
+        (Phase::Failed, Some("c1"), 1),
+        "no copy elsewhere: it stays the lost chunk's"
+    );
+    assert!(
+        !s.settle_rescue("acme", "backed", &backed.uid, "c2")
+            .await
+            .unwrap(),
+        "only the chunk it was moved off"
+    );
+    // The chunk comes back: the failed agent is its own again. The moved one waits for the
+    // chunk to say it holds its copy.
+    let got = s
+        .renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        got.iter()
+            .map(|a| (a.name.as_str(), a.epoch))
+            .collect::<Vec<_>>(),
+        [("bare", 1)]
+    );
+    let bare = s.agent("acme", "bare").await.unwrap().unwrap();
+    assert_eq!((bare.phase, bare.failure_reason), (Phase::Running, None));
+}
+
+#[tokio::test]
+async fn a_backup_is_the_durable_copy_but_never_current() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    let f = fence(&a, 5);
+    s.record_snapshot(&f, "default", "local:b5", false)
+        .await
+        .unwrap();
+    s.set_phase("acme", "a", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap();
+    // Not releasable: a scale-down or a lost chunk must not move it from the backup.
+    assert!(s.releasable_chunks().await.unwrap().is_empty());
+    // An older backup never replaces the suspend's snapshot.
+    assert!(snapshot(&s, &a, 6, "local:s6").await.recorded);
+    let late = fence(&a, 5);
+    assert!(
+        s.record_snapshot(&late, "default", "local:b5-again", false)
+            .await
+            .unwrap()
+            .outdated
+    );
+    assert_eq!(s.releasable_chunks().await.unwrap().get("c1"), Some(&1));
+    // A backup ranked above the suspend's snapshot still never replaces it.
+    let above = fence(&a, 9);
+    let r = s
+        .record_snapshot(&above, "default", "local:b9", false)
+        .await
+        .unwrap();
+    assert!(!r.recorded && r.outdated, "{r:?}");
+    assert_eq!(
+        s.agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot_ref
+            .as_deref(),
+        Some("local:s6")
+    );
+}
+
+#[tokio::test]
+async fn rescued_snapshots_expire_and_others_dont() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    // A snapshot of the owner's own may have a rescue-like name: only the flag counts.
+    for (snap, r, rescue) in [
+        ("rescued-1", "local:r1", true),
+        ("rescued-mine", "local:m", false),
+    ] {
+        let (NamedClaim::Reserved(claim), _) = s
+            .claim_named("acme", "a", &a.uid, 1, snap, r, Duration::from_secs(60))
+            .await
+            .unwrap()
+        else {
+            panic!("claim {snap}");
+        };
+        if rescue {
+            assert!(s.mark_rescue("acme", &a.uid, snap, "c1").await.unwrap());
+        }
+        s.finish_named("acme", "a", &a.uid, snap, 1, false, false, &claim)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(
+        s.expire_rescues(Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        s.expire_rescues(Duration::from_millis(10)).await.unwrap(),
+        ["local:r1"]
+    );
+    let left = s.named_snapshots("acme", &a.uid).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        (left[0].name.as_str(), left[0].rescue),
+        ("rescued-mine", false)
+    );
+}
+
+/// Agents running on c1 with a backup each, c1 lost, and the agents moved off it to their
+/// backups.
+async fn moved_off(s: &PgStore, names: &[&str]) -> Vec<AgentRow> {
+    for name in names {
+        let a = running(s, "acme", name, "c1", 1).await;
+        let f = fence(&a, 1_765_000_000_000);
+        s.record_snapshot(&f, "default", &format!("local:{name}"), false)
+            .await
+            .unwrap();
+    }
+    expire(s, "c1").await;
+    s.mark_chunk_lost("c1", NOW).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    s.move_lost_agents(Duration::from_millis(10)).await.unwrap();
+    let mut rows = Vec::new();
+    for name in names {
+        let row = s.agent("acme", name).await.unwrap().unwrap();
+        assert_eq!((row.chunk_id.as_deref(), row.epoch), (None, 2));
+        assert_eq!(row.lost_from, Some(Phase::Running), "kept until it runs");
+        rows.push(row);
+    }
+    rows
+}
+
+#[tokio::test]
+async fn a_chunk_holding_the_copy_of_an_agent_nobody_woke_gets_it_back_at_a_new_epoch() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("c2", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let rows = moved_off(&s, &["idle", "woken"]).await;
+    let woken = s
+        .wake_move("acme", "woken", rows[1].version, "c2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(woken.lost_from, None);
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        s.adopt_copy("acme", "woken", &woken.uid, "c1")
+            .await
+            .unwrap()
+            .is_none(),
+        "woke elsewhere: its copy here is only rescued"
+    );
+    let idle = &rows[0];
+    let a = s
+        .adopt_copy("acme", "idle", &idle.uid, "c1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (a.phase, a.chunk_id.as_deref(), a.epoch),
+        (Phase::Starting, Some("c1"), 3),
+        "forward, never back"
+    );
+    assert!(
+        s.finish_adopt("acme", "idle", 3, Phase::Running)
+            .await
+            .unwrap()
+    );
+    let idle = s.agent("acme", "idle").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            idle.phase,
+            idle.moved_from,
+            idle.lost_from,
+            idle.failure_reason
+        ),
+        (Phase::Running, None, None, None)
+    );
+    let c1 = s.chunks().await.unwrap().into_iter().find(|c| c.id == "c1");
+    assert_eq!(c1.unwrap().reserved.memory_bytes, 1 << 30);
+}
+
+#[tokio::test]
+async fn a_chunk_that_may_hold_a_copy_to_rescue_is_never_empty_or_drained() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("c2", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = moved_off(&s, &["a"]).await.remove(0);
+    s.wake_move("acme", "a", a.version, "c2")
+        .await
+        .unwrap()
+        .unwrap();
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(s.chunk_agent_counts().await.unwrap().get("c1"), Some(&1));
+    assert!(!s.drain_chunk("c1").await.unwrap());
+    assert!(!s.drain_chunk_releasing("c1").await.unwrap());
+    let uid = s.agent("acme", "a").await.unwrap().unwrap().uid;
+    s.settle_rescue("acme", "a", &uid, "c1").await.unwrap();
+    assert!(s.drain_chunk("c1").await.unwrap());
+}
+
+#[tokio::test]
+async fn an_agent_stops_waiting_for_a_copy_only_on_its_chunks_word_or_after_the_retention() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let rows = moved_off(&s, &["held", "gone"]).await;
+    // However long nothing is heard, nothing is forgotten before the retention.
+    assert_eq!(
+        s.forget_rescues(Duration::from_secs(3600)).await.unwrap(),
+        0
+    );
+    // The chunk lists what it holds: only the one it doesn't stops waiting.
+    let held = vec![rows[0].uid.clone()];
+    assert_eq!(s.copies_reported("default", "c1", &held).await.unwrap(), 1);
+    assert_eq!(
+        s.agent("acme", "gone").await.unwrap().unwrap().moved_from,
+        None
+    );
+    assert_eq!(
+        s.agent("acme", "held")
+            .await
+            .unwrap()
+            .unwrap()
+            .moved_from
+            .as_deref(),
+        Some("c1")
+    );
+    assert_eq!(
+        s.copies_reported("other", "c1", &[]).await.unwrap(),
+        0,
+        "another pool's chunk can't speak for it"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        s.forget_rescues(Duration::from_millis(10)).await.unwrap(),
+        1,
+        "and none waits past the retention"
+    );
+}
+
+#[tokio::test]
+async fn a_take_back_cut_short_still_waits_for_the_chunks_copy() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = moved_off(&s, &["a"]).await.remove(0);
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let adopted = s
+        .adopt_copy("acme", "a", &a.uid, "c1")
+        .await
+        .unwrap()
+        .unwrap();
+    // The copy now counts as the chunk's own agent, so its report doesn't list it.
+    assert_eq!(s.copies_reported("default", "c1", &[]).await.unwrap(), 0);
+    // The router died before the chunk took it.
+    assert!(
+        s.abandon_start("acme", "a", adopted.epoch, "start interrupted")
+            .await
+            .unwrap()
+    );
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.moved_from.as_deref(), Some("c1"));
+    let copy = LocalCopy {
+        tenant: "acme".into(),
+        name: "a".into(),
+        uid: a.uid.clone(),
+        epoch: 1,
+    };
+    assert_eq!(verdict(Some(&row), "c1", &copy), Verdict::Adopt);
+}
+
+#[tokio::test]
+async fn a_chunk_that_may_hold_a_moved_agents_copy_is_never_forgotten() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = moved_off(&s, &["a"]).await.remove(0);
+    s.exec_for_tests(
+        "update chunks set lost_at = now() - interval '2 days' where id = 'c1'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.forget_lost_chunks(Duration::from_secs(86400))
+            .await
+            .unwrap(),
+        0
+    );
+    // Back two days later, holding the copy: the agent is still its to take back.
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        s.adopt_copy("acme", "a", &a.uid, "c1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_stale_start_keeps_its_chunk_when_it_ran_there() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    // An older backup, then a resume under way when its router died.
+    s.record_snapshot(&fence(&a, 1), "default", "local:old", false)
+        .await
+        .unwrap();
+    s.set_phase("acme", "a", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap();
+    assert!(s.reserve_again("acme", "a").await.unwrap());
+    assert!(
+        s.abandon_start("acme", "a", 1, "start interrupted")
+            .await
+            .unwrap()
+    );
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(
+        (row.phase, row.chunk_id.as_deref(), row.epoch),
+        (Phase::Suspended, Some("c1"), 1),
+        "its chunk holds what it did since the backup"
+    );
+}
+
+#[tokio::test]
+async fn lost_agents_count_toward_running_and_their_devices() {
+    let Some(s) = store().await else { return };
+    let gpu: Devices = [("nvidia.com/gpu".to_string(), 1)].into();
+    let mut c1 = reg("c1", 8);
+    c1.capacity.devices = gpu.clone();
+    s.renew_chunk(&c1, Duration::from_secs(10)).await.unwrap();
+    let mut a = agent("acme", "a", 1);
+    a.need.devices = gpu.clone();
+    assert!(matches!(
+        s.place(&a, "c1").await.unwrap(),
+        Placed::Created(_)
+    ));
+    s.set_phase("acme", "a", &[Phase::Starting], Phase::Running, false)
+        .await
+        .unwrap();
+    expire(&s, "c1").await;
+    s.mark_chunk_lost("c1", NOW).await.unwrap();
+    assert_eq!(s.tenant_counts("acme").await.unwrap(), (1, 1));
+    // It takes its GPU back when the chunk returns: a quota must count it meanwhile.
+    assert_eq!(s.tenant_devices("acme").await.unwrap(), gpu);
+}
+
+#[tokio::test]
+async fn a_rescue_under_way_names_the_chunk_holding_the_copy() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    assert_eq!(s.rescuing_from("acme", &a.uid).await.unwrap(), None);
+    let (NamedClaim::Reserved(claim), _) = s
+        .claim_named(
+            "acme",
+            "a",
+            &a.uid,
+            1,
+            "rescued-1",
+            "local:r",
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("claim");
+    };
+    s.mark_rescue("acme", &a.uid, "rescued-1", "c9")
+        .await
+        .unwrap();
+    assert_eq!(
+        s.rescuing_from("acme", &a.uid).await.unwrap().as_deref(),
+        Some("c9")
+    );
+    s.finish_named("acme", "a", &a.uid, "rescued-1", 1, false, false, &claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.rescuing_from("acme", &a.uid).await.unwrap(), None, "done");
+}
+
+#[tokio::test]
+async fn a_renewal_racing_the_controller_always_ends_with_the_agent_back() {
+    let Some(s) = store().await else { return };
+    for i in 0..20 {
+        s.reset_for_tests().await.unwrap();
+        s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+            .await
+            .unwrap();
+        let a = running(&s, "acme", "a", "c1", 1).await;
+        s.record_snapshot(&fence(&a, 1), "default", "local:b", false)
+            .await
+            .unwrap();
+        expire(&s, "c1").await;
+        let c1 = reg("c1", 8);
+        if i % 2 == 0 {
+            let (r, l) = tokio::join!(
+                s.renew_chunk(&c1, Duration::from_secs(10)),
+                s.mark_chunk_lost("c1", NOW)
+            );
+            r.unwrap();
+            l.unwrap();
+        } else {
+            s.mark_chunk_lost("c1", NOW).await.unwrap();
+            let (r, m) = tokio::join!(
+                s.renew_chunk(&c1, Duration::from_secs(10)),
+                s.move_lost_agents(Duration::ZERO)
+            );
+            r.unwrap();
+            m.unwrap();
+        }
+        // Whichever ran first: the agent is the chunk's, as it was, or unlinked and still
+        // waiting for the chunk's copy, which the chunk then hands back.
+        s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+            .await
+            .unwrap();
+        let row = s.agent("acme", "a").await.unwrap().unwrap();
+        let back = (row.phase, row.chunk_id.as_deref(), row.epoch);
+        let waiting = (row.moved_from.as_deref(), row.lost_from);
+        assert!(
+            back == (Phase::Running, Some("c1"), 1)
+                || (back == (Phase::Suspended, None, 2)
+                    && waiting == (Some("c1"), Some(Phase::Running))),
+            "round {i}: {row:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -535,9 +1090,11 @@ async fn renew_returns_assignments_and_a_lost_chunk_that_renews_rejoins() {
             tenant: "acme".into(),
             name: "a".into(),
             uid: s.agent("acme", "a").await.unwrap().unwrap().uid,
-            epoch: 1
+            epoch: 1,
+            durable: false,
         }]
     );
+    suspended(&s, "acme", "a", 1).await;
     expire(&s, "c1").await;
     s.mark_chunk_lost("c1", NOW).await.unwrap();
     let got = s
@@ -546,7 +1103,7 @@ async fn renew_returns_assignments_and_a_lost_chunk_that_renews_rejoins() {
         .unwrap();
     assert!(
         got.is_empty(),
-        "its agents moved: a returning chunk gets none back"
+        "its agent moved: a returning chunk gets none back"
     );
     // A chunk that restarted under the same id renews again: it takes agents once more.
     let c1 = s
@@ -812,7 +1369,7 @@ async fn record_fences_on_uid_epoch_pool_and_seq() {
             .is_none()
     );
     assert!(
-        !s.record_snapshot(&fence(&a, 6), "other", "local:6")
+        !s.record_snapshot(&fence(&a, 6), "other", "local:6", true)
             .await
             .unwrap()
             .recorded
@@ -1037,19 +1594,21 @@ async fn only_a_lost_race_marks_an_upload_outdated() {
     snapshot(&s, &a, 5, "local:5").await;
     // A fence miss (another pool, another uid) is never "outdated": nothing may be deleted.
     let other = s
-        .record_snapshot(&fence(&a, 9), "other", "local:9")
+        .record_snapshot(&fence(&a, 9), "other", "local:9", true)
         .await
         .unwrap();
     assert_eq!(other, Recorded::default());
     let mut f = fence(&a, 9);
     f.uid = "someone".into();
     assert_eq!(
-        s.record_snapshot(&f, "default", "local:9").await.unwrap(),
+        s.record_snapshot(&f, "default", "local:9", true)
+            .await
+            .unwrap(),
         Recorded::default()
     );
     // An older sequence of the same placement lost to a newer one: its copy is unused.
     let old = s
-        .record_snapshot(&fence(&a, 4), "default", "local:4")
+        .record_snapshot(&fence(&a, 4), "default", "local:4", true)
         .await
         .unwrap();
     assert!(!old.recorded && old.outdated);
@@ -1065,7 +1624,7 @@ async fn an_older_upload_never_clears_a_newer_want() {
     // Suspend, upload T1 starts; resume in place; suspend again, upload T2 starts.
     s.want_snapshot(&fence(&a, 1), "default").await.unwrap();
     s.want_snapshot(&fence(&a, 2), "default").await.unwrap();
-    s.record_snapshot(&fence(&a, 1), "default", "local:1")
+    s.record_snapshot(&fence(&a, 1), "default", "local:1", true)
         .await
         .unwrap();
     assert!(
@@ -1075,7 +1634,7 @@ async fn an_older_upload_never_clears_a_newer_want() {
             .unwrap()
             .snapshot_pending
     );
-    s.record_snapshot(&fence(&a, 2), "default", "local:2")
+    s.record_snapshot(&fence(&a, 2), "default", "local:2", true)
         .await
         .unwrap();
     assert!(
@@ -1185,20 +1744,30 @@ async fn a_lost_chunk_reports_moves_and_failures() {
     s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
         .await
         .unwrap();
-    let saved = running(&s, "acme", "saved", "c1", 1).await;
+    running(&s, "acme", "saved", "c1", 1).await;
+    suspended(&s, "acme", "saved", 1).await;
     running(&s, "acme", "gone", "c1", 1).await;
-    snapshot(&s, &saved, 1, "local:1").await;
     expire(&s, "c1").await;
     s.mark_chunk_lost("c1", NOW).await.unwrap();
     let evs = s.events_after(0, Some("acme"), 1000).await.unwrap();
     let last: Vec<_> = evs.iter().rev().take(2).collect();
     assert!(
         last.iter()
-            .any(|e| e.name == "saved" && e.kind == "suspended" && e.chunk.is_none())
+            .any(|e| e.name == "saved" && e.kind == "moved" && e.chunk.is_none())
     );
-    assert!(last.iter().any(|e| e.name == "gone"
-        && e.kind == "failed"
-        && e.reason.as_deref() == Some("chunk lost, no snapshot")));
+    assert!(
+        last.iter()
+            .any(|e| e.name == "gone" && e.kind == "lost" && e.chunk.as_deref() == Some("c1"))
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    s.move_lost_agents(Duration::from_millis(10)).await.unwrap();
+    let evs = s.events_after(0, Some("acme"), 1000).await.unwrap();
+    let last = evs.last().unwrap();
+    assert_eq!((last.name.as_str(), last.kind.as_str()), ("gone", "failed"));
+    assert_eq!(
+        last.reason.as_deref(),
+        Some("chunk c1 lost, and no backup to restore")
+    );
 }
 
 #[tokio::test]

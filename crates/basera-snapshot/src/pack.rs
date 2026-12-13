@@ -26,20 +26,41 @@ pub fn pack_sealed(
     out: &Path,
     seal: Option<(&Keyring, &str)>,
 ) -> Result<u64, SnapshotError> {
+    pack_with(parts, out, seal, false)
+}
+
+/// [`pack_sealed`] for trees that are being written while they are read: a file that shrinks
+/// while it is read fails the pack, rather than being stored padded with zeros.
+pub fn pack_sealed_live(
+    parts: &[(&str, &Path)],
+    out: &Path,
+    seal: Option<(&Keyring, &str)>,
+) -> Result<u64, SnapshotError> {
+    pack_with(parts, out, seal, true)
+}
+
+fn pack_with(
+    parts: &[(&str, &Path)],
+    out: &Path,
+    seal: Option<(&Keyring, &str)>,
+    strict: bool,
+) -> Result<u64, SnapshotError> {
     let f = File::create(out)?;
     let f = match seal.and_then(|(k, b)| Some((k.current.as_ref()?, b))) {
-        Some((key, bound_to)) => build(SealWriter::new(f, key, bound_to)?, parts)?.finish()?,
-        None => build(f, parts)?,
+        Some((key, bound_to)) => {
+            build(SealWriter::new(f, key, bound_to)?, parts, strict)?.finish()?
+        }
+        None => build(f, parts, strict)?,
     };
     f.sync_all()?;
     Ok(std::fs::metadata(out)?.len())
 }
 
-fn build<W: Write>(w: W, parts: &[(&str, &Path)]) -> Result<W, SnapshotError> {
+fn build<W: Write>(w: W, parts: &[(&str, &Path)], strict: bool) -> Result<W, SnapshotError> {
     let mut b = tar::Builder::new(w);
     for (name, dir) in parts {
         let Some(d) = open_part(dir)? else { continue };
-        append_dir(&mut b, &d, Path::new(name), *name == LAYER)?;
+        append_dir(&mut b, &d, Path::new(name), *name == LAYER, strict)?;
     }
     Ok(b.into_inner()?)
 }
@@ -122,6 +143,7 @@ fn append_dir<W: Write>(
     d: &Dir,
     at: &Path,
     layer: bool,
+    strict: bool,
 ) -> Result<(), SnapshotError> {
     let meta = d.dir_metadata()?;
     let mode = mode_of(&meta, 0o755);
@@ -141,7 +163,7 @@ fn append_dir<W: Write>(
         let ft = e.file_type()?;
         if ft.is_dir() {
             match d.open_dir_nofollow(&name) {
-                Ok(sub) => append_dir(b, &sub, &path, layer)?,
+                Ok(sub) => append_dir(b, &sub, &path, layer, strict)?,
                 // Swapped for a link or removed since it was listed: leave it out.
                 Err(_) => continue,
             }
@@ -161,7 +183,7 @@ fn append_dir<W: Write>(
                 &m,
                 layer,
             );
-            b.append_data(&mut h, &path, Exact::new(f.into_std(), size))?;
+            b.append_data(&mut h, &path, Exact::new(f.into_std(), size, strict))?;
         } else if ft.is_symlink() {
             let Ok(target) = d.read_link_contents(&name) else {
                 continue;
@@ -183,17 +205,19 @@ fn append_dir<W: Write>(
 }
 
 /// Exactly `size` bytes of a file that may shrink or grow while it is read: a short file is
-/// padded with zeros, so the tar stays well-formed.
+/// padded with zeros, so the tar stays well-formed, or with `strict` is an error.
 struct Exact {
     inner: std::io::Take<File>,
     left: u64,
+    strict: bool,
 }
 
 impl Exact {
-    fn new(f: File, size: u64) -> Self {
+    fn new(f: File, size: u64, strict: bool) -> Self {
         Self {
             inner: f.take(size),
             left: size,
+            strict,
         }
     }
 }
@@ -204,6 +228,9 @@ impl Read for Exact {
             return Ok(0);
         }
         let n = match self.inner.read(buf)? {
+            0 if self.strict => {
+                return Err(std::io::Error::other("a file shrank while it was read"));
+            }
             0 => {
                 let n = buf.len().min(self.left as usize);
                 buf[..n].fill(0);
@@ -537,4 +564,27 @@ pub fn read_file_sealed(
         return Ok(Some(out));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_shrank_is_padded_or_with_strict_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        std::fs::write(&p, "abc").unwrap();
+        let mut out = Vec::new();
+        Exact::new(File::open(&p).unwrap(), 5, false)
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, b"abc\0\0");
+        let mut out = Vec::new();
+        assert!(
+            Exact::new(File::open(&p).unwrap(), 5, true)
+                .read_to_end(&mut out)
+                .is_err()
+        );
+    }
 }

@@ -177,7 +177,11 @@ impl AgentManager {
     }
 
     /// The agent, or 404.
-    async fn agent_named(&self, tenant: &str, name: &str) -> Result<(Object, String), ApiErr> {
+    pub(super) async fn agent_named(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<(Object, String), ApiErr> {
         let a = self
             .get(tenant, AGENT, name)
             .await?

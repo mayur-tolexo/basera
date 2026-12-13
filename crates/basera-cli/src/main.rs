@@ -780,6 +780,13 @@ pub struct RouterArgs {
     /// Seconds after its lease runs out before a chunk is declared lost.
     #[arg(long, default_value_t = 10)]
     pub lost_after: u64,
+    /// Seconds an agent waits for its lost chunk before it wakes elsewhere from its last backup
+    /// (or, without one, fails).
+    #[arg(long, default_value_t = 900)]
+    pub move_after: u64,
+    /// Seconds the snapshots of copies rescued from returning chunks are kept.
+    #[arg(long, default_value_t = 7 * 86400)]
+    pub rescue_retention: u64,
     /// Seconds a create or wake with no room waits for a scaled pool below its max to grow; 0
     /// answers 507 at once.
     #[arg(long, env = "BASERA_ROUTER_CAPACITY_WAIT", default_value_t = 20)]

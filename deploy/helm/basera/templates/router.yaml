@@ -38,6 +38,8 @@ spec:
             - --default-memory={{ .Values.cluster.defaultMemory }}
             - --capacity-wait={{ .Values.cluster.router.capacityWait }}
             - --lost-after={{ .Values.cluster.router.lostAfter }}
+            - --move-after={{ .Values.cluster.router.moveAfter | default 900 | int }}
+            - --rescue-retention={{ .Values.cluster.router.rescueRetention | default 604800 | int }}
             {{- range .Values.cluster.pools }}
             - --pool={{ . }}
             {{- end }}

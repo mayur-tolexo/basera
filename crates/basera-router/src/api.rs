@@ -173,6 +173,23 @@ pub fn api(r: Router) -> axum::Router {
             "/cluster/v1/snapshots/abandon",
             post(crate::chunk_api::abandon),
         )
+        .route(
+            "/cluster/v1/backups/upload",
+            post(crate::chunk_api::upload_backup),
+        )
+        .route(
+            "/cluster/v1/backups/record",
+            post(crate::chunk_api::record_backup),
+        )
+        .route("/cluster/v1/placements", post(crate::chunk_api::placements))
+        .route(
+            "/cluster/v1/snapshots/rescue",
+            post(crate::chunk_api::rescue),
+        )
+        .route(
+            "/cluster/v1/snapshots/rescued",
+            post(crate::chunk_api::rescued),
+        )
         .route("/cluster/v1/audit/ship", post(crate::audit::ship))
         .layer(axum::middleware::from_fn_with_state(
             r.clone(),
@@ -304,7 +321,7 @@ pub(crate) async fn class_of(
 }
 
 /// The phase an agent is in once its chunk accepted `spec.state`.
-fn phase_after(v: &Value) -> Phase {
+pub(crate) fn phase_after(v: &Value) -> Phase {
     match v["spec"]["state"].as_str() {
         Some("Paused") => Phase::Paused,
         Some("Suspended") => Phase::Suspended,
@@ -386,17 +403,15 @@ async fn put_agent(
         Ok(Some(_)) => update(&r, &p, &name, &v, need, &headers).await,
         // No route: a new agent, or one with no chunk (its chunk was lost).
         Ok(None) => match r.store().agent(&p.tenant, &name).await {
-            // Lost with its chunk and no snapshot: nothing to update, as calls are told.
-            Ok(Some(row)) if row.chunk_id.is_none() && row.phase == Phase::Failed => error(
-                StatusCode::CONFLICT,
-                "agent_failed",
-                format!(
-                    "agent {name}'s chunk was lost and it had no snapshot; delete and recreate it"
-                ),
-            ),
-            // Its chunk was lost: an update, not a create (nor counted as one).
-            Ok(Some(row)) if row.chunk_id.is_none() => {
-                update(&r, &p, &name, &v, need, &headers).await
+            Ok(Some(row))
+                if row.chunk_id.is_none() || matches!(row.phase, Phase::Lost | Phase::Failed) =>
+            {
+                match unreachable(&r, &row) {
+                    // Waiting for its lost chunk, or failed: nothing to update, as calls are told.
+                    Some(resp) => resp,
+                    // Its chunk was lost: an update, not a create (nor counted as one).
+                    None => update(&r, &p, &name, &v, need, &headers).await,
+                }
             }
             Ok(_) => {
                 let selector = crate::place::selector_of(&v["spec"], class.as_ref());
@@ -920,12 +935,13 @@ async fn resize_by_moving(
         return store_error(e);
     }
     r.forget(&p.tenant, name);
-    // The snapshot taken by this suspend, not an older one, is what it wakes from.
+    // The snapshot taken by this suspend, not an older one or a backup, is what it wakes from.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let row = loop {
         match r.store().agent(&p.tenant, name).await {
             Ok(Some(now))
                 if now.snapshot_seq > before
+                    && now.snapshot_current
                     && !now.snapshot_pending
                     && now.snapshot_ref.is_some() =>
             {
@@ -1050,11 +1066,19 @@ pub(crate) async fn live_route(
     };
     match r.chunk(&route.chunk_id) {
         Some(c) if c.live(chrono::Utc::now()) => Ok(route),
-        _ => Err(Box::new(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "chunk_unavailable",
-            format!("the chunk holding agent {name} is unavailable"),
-        ))),
+        _ => {
+            // Declared lost since this router last read the chunks: say what that means.
+            if let Ok(Some(row)) = r.store().agent(&p.tenant, name).await
+                && let Some(resp) = unreachable(r, &row)
+            {
+                return Err(Box::new(resp));
+            }
+            Err(Box::new(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "chunk_unavailable",
+                format!("the chunk holding agent {name} is unavailable"),
+            )))
+        }
     }
 }
 
@@ -1337,7 +1361,7 @@ async fn list_agents(State(r): State<Router>, Extension(p): Extension<Principal>
                             "metadata": {"name": a.name, "uid": a.uid, "tenant": a.tenant},
                             "spec": a.spec,
                             "status": {"phase": a.phase.as_str(), "chunk": a.chunk_id,
-                                       "reason": a.failure_reason},
+                                       "reason": status_reason(&a)},
                         }),
                     )
                 })
@@ -1346,6 +1370,28 @@ async fn list_agents(State(r): State<Router>, Extension(p): Extension<Principal>
                 .into_response()
         }
         Err(e) => store_error(e),
+    }
+}
+
+/// `15m`, `90s`, `2h`: a duration as flags and configuration write it.
+fn human(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        _ if s >= 3600 && s.is_multiple_of(3600) => format!("{}h", s / 3600),
+        _ if s >= 60 && s.is_multiple_of(60) => format!("{}m", s / 60),
+        _ => format!("{s}s"),
+    }
+}
+
+/// Why an agent is in its phase, for `status.reason`.
+fn status_reason(a: &AgentRow) -> Option<String> {
+    match (a.phase, &a.chunk_id) {
+        (Phase::Lost, Some(c)) => Some(format!(
+            "chunk {c} lost since {}",
+            a.phase_since
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        )),
+        _ => a.failure_reason.clone(),
     }
 }
 
@@ -1397,6 +1443,54 @@ async fn discovery(
     }
 }
 
+/// The answer for an agent no chunk serves: Lost waits for its chunk (503, worth retrying),
+/// Failed won't run until deleted or its chunk comes back (409). `None` for any other phase.
+pub(crate) fn unreachable(r: &Router, row: &AgentRow) -> Option<Response> {
+    let name = &row.name;
+    let chunk = row.chunk_id.as_deref().unwrap_or("?");
+    match row.phase {
+        Phase::Lost => {
+            let since = row
+                .phase_since
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let after = human(r.config().move_after);
+            let then = if row.snapshot_ref.is_some() {
+                format!("wakes elsewhere from its last backup {after} after it was lost")
+            } else {
+                format!("fails {after} after it was lost, having no backup")
+            };
+            let mut resp = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "code": "agent_lost",
+                    "message": format!(
+                        "agent {name}'s chunk {chunk} has been unreachable since {since}; the \
+                         agent continues there if the chunk comes back, or {then}"
+                    ),
+                    "details": [{"chunk": chunk, "lost_since": since}],
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("30"));
+            Some(resp)
+        }
+        Phase::Failed => {
+            let why = row.failure_reason.as_deref().unwrap_or("failed");
+            let back = match &row.chunk_id {
+                Some(c) => format!("; it comes back if chunk {c} does"),
+                None => String::new(),
+            };
+            Some(error(
+                StatusCode::CONFLICT,
+                "agent_failed",
+                format!("agent {name} failed ({why}): delete and recreate it{back}"),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// A call for an agent with no chunk: one the cluster suspended when its chunk was lost. It
 /// wakes on a chunk with room, unless its class says `wakeOnCall: false`.
 #[allow(clippy::result_large_err)]
@@ -1416,12 +1510,8 @@ pub(crate) async fn wake_for_call(
         }
         Err(e) => return Err(store_error(e)),
     };
-    if row.phase == Phase::Failed && row.chunk_id.is_none() {
-        return Err(error(
-            StatusCode::CONFLICT,
-            "agent_failed",
-            format!("agent {name}'s chunk was lost and it had no snapshot; delete and recreate it"),
-        ));
+    if let Some(resp) = unreachable(r, &row) {
+        return Err(resp);
     }
     if row.phase != Phase::Suspended || row.chunk_id.is_some() {
         return Err(error(

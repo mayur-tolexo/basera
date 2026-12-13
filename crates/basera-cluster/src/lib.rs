@@ -8,7 +8,7 @@ mod schema;
 mod types;
 
 pub use client::{RouterClient, UploadUrl};
-pub use lease::{ChunkLease, OnAssigned, Renew, StoreRenew, WarmCounts};
+pub use lease::{ChunkLease, LeaseHooks, OnAssigned, OnCutOff, Renew, StoreRenew, WarmCounts};
 pub use pg::PgStore;
 pub use types::*;
 
@@ -25,7 +25,8 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn migrate(&self) -> Result<(), StoreError>;
     /// Registers or renews a chunk, and recomputes what its agents hold.
     /// Returns the agents the cluster says this chunk holds. A chunk declared lost is active
-    /// again once it renews, and a chunk id stays in the pool it first registered in (Conflict
+    /// again once it renews: its Lost agents (and those Failed while it was gone) are back in
+    /// their earlier phase, and a chunk id stays in the pool it first registered in (Conflict
     /// otherwise).
     async fn renew_chunk(
         &self,
@@ -35,9 +36,11 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn chunks(&self) -> Result<Vec<ChunkRow>, StoreError>;
     async fn agent(&self, tenant: &str, name: &str) -> Result<Option<AgentRow>, StoreError>;
     async fn agents(&self, tenant: &str) -> Result<Vec<AgentRow>, StoreError>;
-    /// How many agents a tenant has, and how many hold room (starting, running or paused).
+    /// How many agents a tenant has, and how many hold room (starting, running or paused) or take
+    /// it back when their chunk returns (Lost).
     async fn tenant_counts(&self, tenant: &str) -> Result<(i64, i64), StoreError>;
-    /// The devices a tenant's agents holding room need, by class.
+    /// The devices a tenant's agents holding room need, by class, Lost agents included: they
+    /// take theirs back when their chunk returns.
     async fn tenant_devices(&self, tenant: &str) -> Result<Devices, StoreError>;
     /// One shared object, unless deleted.
     async fn shared_object(
@@ -103,12 +106,14 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     /// The chunk gave up on upload `f`: the agent stops waiting for it if it was the newest.
     async fn abandon_snapshot(&self, f: &SnapshotFence, pool: &str) -> Result<bool, StoreError>;
     /// Records an uploaded snapshot only while uid, epoch and pool still match and no newer
-    /// sequence is recorded.
+    /// sequence is recorded. `current` says it holds the agent's latest state (a suspend's);
+    /// a running agent's backup is recorded with false.
     async fn record_snapshot(
         &self,
         f: &SnapshotFence,
         pool: &str,
         snapshot: &str,
+        current: bool,
     ) -> Result<Recorded, StoreError>;
     /// Claims snapshot `snapshot` of agent `name` (at `uid` and `epoch`) for an upload to
     /// `snapshot_ref`. Claims older than `stale_after` belong to a router that died: they are
@@ -171,8 +176,10 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
         version: i64,
         to_chunk: &str,
     ) -> Result<Option<AgentRow>, StoreError>;
-    /// A start at `epoch` failed: no chunk and its room released. With a snapshot it is
-    /// Suspended, so the next call starts it again; without one it is Failed with `reason`.
+    /// A start at `epoch` failed: its room is released and it is Suspended, so the next call
+    /// starts it again. One that ran at this epoch stays on its chunk, which holds its newest
+    /// state; one that didn't is unlinked (epoch + 1) to wake from its snapshot, or, without
+    /// one, Failed with `reason`.
     async fn abandon_start(
         &self,
         tenant: &str,
@@ -180,11 +187,67 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
         epoch: i64,
         reason: &str,
     ) -> Result<bool, StoreError>;
-    /// Declares a chunk lost if its lease is still more than `grace` overdue: its agents become
-    /// Suspended (with a snapshot) or Failed, each at a new epoch.
+    /// Declares a chunk lost if its lease is still more than `grace` overdue. Agents suspended
+    /// with a current snapshot are unlinked at a new epoch; every other agent on it becomes
+    /// Lost, keeping its chunk and epoch, and returns to its phase if the chunk renews.
     async fn mark_chunk_lost(&self, chunk: &str, grace: Duration)
     -> Result<LostReport, StoreError>;
-    /// Deletes chunks lost for longer than `older_than` that no agent names, returning how many.
+    /// Agents Lost for longer than `older_than`: with a durable copy they are suspended off the
+    /// chunk at a new epoch, to wake from it elsewhere; without one they become Failed on it.
+    async fn move_lost_agents(&self, older_than: Duration) -> Result<MoveReport, StoreError>;
+    /// Chunk `chunk` uploaded its copy of agent `name` at `uid`: it no longer waits for it.
+    async fn settle_rescue(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        chunk: &str,
+    ) -> Result<bool, StoreError>;
+    /// Marks claimed named snapshot `snapshot` of agent `uid` as the copy chunk `chunk` holds.
+    async fn mark_rescue(
+        &self,
+        tenant: &str,
+        uid: &str,
+        snapshot: &str,
+        chunk: &str,
+    ) -> Result<bool, StoreError>;
+    /// The chunk uploading a copy of agent `uid` right now, if any: no wake lands there meanwhile.
+    async fn rescuing_from(&self, tenant: &str, uid: &str) -> Result<Option<String>, StoreError>;
+    /// Chunk `chunk` of `pool` listed every copy it holds that isn't assigned to it, as cluster
+    /// uids: an agent moved off it whose copy isn't among them stops waiting for that copy.
+    /// Returns how many.
+    async fn copies_reported(
+        &self,
+        pool: &str,
+        chunk: &str,
+        uids: &[String],
+    ) -> Result<u64, StoreError>;
+    /// Stops agents waiting for a chunk's copy more than `retention` after they were moved.
+    async fn forget_rescues(&self, retention: Duration) -> Result<u64, StoreError>;
+    /// Gives agent `name`, moved off `chunk` and not woken since, back to `chunk`, which holds
+    /// its newer copy: epoch + 1, Starting, room reserved unless its spec wants it Suspended.
+    /// `None` when it is no longer such an agent or there is no room.
+    async fn adopt_copy(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        chunk: &str,
+    ) -> Result<Option<AgentRow>, StoreError>;
+    /// The chunk took the agent adopted at `epoch`: it is in phase `to`, waiting for no copy.
+    async fn finish_adopt(
+        &self,
+        tenant: &str,
+        name: &str,
+        epoch: i64,
+        to: Phase,
+    ) -> Result<bool, StoreError>;
+    /// Removes rescued snapshots recorded more than `older_than` ago; returns their refs.
+    async fn expire_rescues(&self, older_than: Duration) -> Result<Vec<String>, StoreError>;
+    /// How many Lost agents each pool has.
+    async fn lost_agents(&self) -> Result<std::collections::HashMap<String, i64>, StoreError>;
+    /// Deletes chunks lost for longer than `older_than` that no agent names (as its chunk, or the
+    /// chunk it was moved off), returning how many.
     /// One that comes back registers again on its next renewal.
     async fn forget_lost_chunks(&self, older_than: Duration) -> Result<u64, StoreError>;
     /// Agents Starting for longer than `older_than`: their starter may have died.
@@ -246,7 +309,7 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     /// removed. Rows set through the API are untouched.
     async fn sync_flag_scalings(&self, flags: &[PoolScaling]) -> Result<(), StoreError>;
     async fn delete_scaling(&self, pool: &str) -> Result<bool, StoreError>;
-    /// How many agent rows each chunk holds.
+    /// How many agent rows each chunk holds, counting copies it may still have to rescue.
     async fn chunk_agent_counts(
         &self,
     ) -> Result<std::collections::HashMap<String, i64>, StoreError>;

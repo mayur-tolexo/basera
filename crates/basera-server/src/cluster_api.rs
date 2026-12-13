@@ -2,7 +2,7 @@
 
 use crate::error::ApiErr;
 use crate::{AppState, Principal};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::Deserialize;
@@ -23,12 +23,21 @@ pub struct RestoreRequest {
     forked_from_uid: Option<String>,
 }
 
+/// Set when a restore wakes an agent from a lost chunk's backup (RFC-0009). A query parameter,
+/// so routers can send it to chunks that predate it.
+#[derive(Debug, Default, Deserialize)]
+pub struct RestoreQuery {
+    /// When the backup was taken, in Unix milliseconds.
+    backup_taken_ms: Option<i64>,
+}
+
 /// `POST /cluster/v1/agents/{name}/restore`: give a not-running agent a snapshot's workspace
 /// and checkpoint; the next start resumes from them.
 pub async fn restore(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(name): Path<String>,
+    Query(q): Query<RestoreQuery>,
     Json(req): Json<RestoreRequest>,
 ) -> Result<Json<Value>, ApiErr> {
     if !p.cluster {
@@ -55,6 +64,10 @@ pub async fn restore(
         .await?;
     if let Some(from) = &req.forked_from {
         mgr.note_fork(&tenant, &name, from, &p.name).await;
+    }
+    if let Some(taken) = q.backup_taken_ms {
+        mgr.note_backup_restore(&tenant, &name, &req.snapshot, taken)
+            .await;
     }
     Ok(Json(json!({"restored": name})))
 }
