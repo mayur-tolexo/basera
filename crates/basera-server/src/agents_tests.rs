@@ -8,6 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use basera_core::{Checkpoint, Isolation, TenantId, Tier};
+use basera_platform::accelerator::Accelerator;
 use basera_platform::*;
 use basera_snapshot::SnapshotStore as _;
 use basera_store::Store;
@@ -68,6 +69,11 @@ struct Fake {
     memory_used: std::sync::atomic::AtomicU64,
     /// The spec of every sandbox restored.
     restored_specs: Mutex<Vec<SandboxSpec>>,
+    /// Attaches accelerator devices.
+    can_accelerate: bool,
+    /// Stops fail, as when runsc can't delete a sandbox; creates fail.
+    fail_stop: std::sync::atomic::AtomicBool,
+    fail_create: std::sync::atomic::AtomicBool,
 }
 
 impl Fake {
@@ -148,6 +154,7 @@ impl Isolator for Fake {
             images: self.can_image,
             pty: true,
             ports: true,
+            accelerators: self.can_accelerate,
             checkpoint: if self.can_checkpoint {
                 Checkpoint::Memory
             } else {
@@ -163,6 +170,9 @@ impl Isolator for Fake {
         spec: &SandboxSpec,
     ) -> Result<WorkerId, PlatformError> {
         assert!(workspace.is_dir());
+        if self.fail_create.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PlatformError::Driver("runsc run failed".into()));
+        }
         self.created.lock().unwrap().push(agent.name.to_string());
         self.specs
             .lock()
@@ -430,6 +440,11 @@ impl Isolator for Fake {
         Ok(Box::new(tokio::net::TcpStream::connect(addr).await?))
     }
     async fn stop(&self, w: &WorkerId) -> Result<(), PlatformError> {
+        if self.fail_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PlatformError::Driver(
+                "runsc delete failed; the sandbox is still there".into(),
+            ));
+        }
         self.stopped.lock().unwrap().push(w.0.clone());
         // As with the real runtimes, commands still running end with the sandbox.
         if let Some(tx) = self.deaths.lock().unwrap().get(&w.0) {
@@ -582,6 +597,7 @@ struct Keeping {
     snapshots: Option<Arc<dyn basera_snapshot::SnapshotStore>>,
     snapshot_secret: Option<crate::agents::sealed::SnapshotSecret>,
     snapshot_keys: Option<basera_snapshot::Keyring>,
+    accelerators: Option<Arc<Inventory>>,
 }
 
 async fn env_build(
@@ -598,6 +614,7 @@ async fn env_build(
         snapshots,
         snapshot_secret,
         snapshot_keys,
+        accelerators,
     } = keep;
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = tempfile::tempdir().unwrap();
@@ -628,6 +645,7 @@ async fn env_build(
             warm_quiet: TEST_WARM_QUIET,
             root_disk: 0,
             labels: Some(Default::default()),
+            accelerators,
         },
     );
     mgr.run_background();
@@ -1907,6 +1925,7 @@ async fn restart_marks_running_agents_suspended() {
             warm_quiet: TEST_WARM_QUIET,
             root_disk: 0,
             labels: Some(Default::default()),
+            accelerators: None,
         },
     );
     fresh.recover().await;
@@ -2019,6 +2038,7 @@ async fn restart_marks_frozen_agents_suspended() {
             warm_quiet: TEST_WARM_QUIET,
             root_disk: 0,
             labels: Some(Default::default()),
+            accelerators: None,
         },
     );
     fresh.recover().await;
@@ -6522,4 +6542,367 @@ async fn a_chunk_opens_a_snapshot_as_its_cluster_agent_or_a_forks_source() {
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(out["sealed"], true);
     assert_eq!(&held.lock().unwrap()[..4], b"BSN1");
+}
+
+/// `n` devices of `example.com/accel`, each attached as one environment variable.
+#[derive(Debug)]
+struct FakeAccelerator(usize);
+
+impl Accelerator for FakeAccelerator {
+    fn class(&self) -> &str {
+        ACCEL
+    }
+    fn discover(&self) -> Result<Vec<Device>, String> {
+        Ok((0..self.0)
+            .map(|i| Device {
+                id: i.to_string(),
+                model: Some("Model-X".into()),
+                edits: basera_platform::cdi::ContainerEdits {
+                    env: vec![format!("ACCEL_{i}=1")],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect())
+    }
+    fn driver_version(&self) -> Result<String, String> {
+        Ok("1.0".into())
+    }
+    fn supports(&self, _: &std::path::Path, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn attach(&self, _: &[Device], _: &mut Value, _: &mut Vec<String>) -> Result<(), String> {
+        Ok(())
+    }
+    fn stamp(&self, _: &[Device]) -> basera_platform::accelerator::Stamp {
+        basera_platform::accelerator::Stamp {
+            driver: "1.0".into(),
+            model: "Model-X".into(),
+        }
+    }
+}
+
+const ACCEL: &str = "example.com/accel";
+
+/// A daemon with `n` devices, on a runtime that attaches them unless `fake` says otherwise.
+async fn env_devices(fake: Fake, n: usize) -> (Env, Arc<Inventory>) {
+    let inv = Arc::new(Inventory::probe(
+        vec![Arc::new(FakeAccelerator(n))],
+        &["runsc".into()],
+        None,
+    ));
+    let e = env_build(
+        fake,
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            accelerators: Some(inv.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    (e, inv)
+}
+
+fn accelerated() -> Fake {
+    Fake {
+        can_accelerate: true,
+        can_checkpoint: true,
+        ..Default::default()
+    }
+}
+
+fn with_devices(n: u32) -> Value {
+    json!({"class": "default", "resources": {"accelerators": {ACCEL: n}}})
+}
+
+fn used(inv: &Inventory) -> usize {
+    inv.status().first().map_or(0, |c| c.used)
+}
+
+#[tokio::test]
+async fn an_agent_gets_the_devices_it_asks_for_and_holds_them_alone() {
+    let (e, inv) = env_devices(accelerated(), 1).await;
+    agent(&e, "a", with_devices(1)).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let spec = e
+        .fake
+        .specs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(n, _)| n == "a")
+        .map(|(_, s)| s.clone())
+        .unwrap();
+    assert_eq!(
+        spec.accelerators[ACCEL],
+        ["0"],
+        "the sandbox is given its device"
+    );
+    let (_, got) = call(&e, "GET", &format!("{A}/a"), None).await;
+    assert_eq!(got["status"]["accelerators"], json!({ACCEL: ["0"]}));
+    assert_eq!(
+        got["status"]["resources"]["applied"]["accelerators"],
+        json!({ACCEL: 1})
+    );
+    assert_eq!(used(&inv), 1);
+    let cap = e.mgr.capacity("n1");
+    assert_eq!((cap.accelerators[0].free, cap.accelerators[0].used), (0, 1));
+
+    let (code, out) = put(
+        &e,
+        &format!("{A}/b"),
+        json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "b"}, "spec": with_devices(1)}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["code"], "accelerators_unavailable");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("0 of this host's 1"),
+        "{out}"
+    );
+    assert_eq!(
+        call(&e, "GET", &format!("{A}/b"), None).await.0,
+        StatusCode::NOT_FOUND,
+        "nothing created"
+    );
+
+    call(&e, "DELETE", &format!("{A}/a"), None).await;
+    until("a's device is released", || used(&inv) == 0).await;
+    agent(&e, "b", with_devices(1)).await;
+    let (code, out) = tool(&e, "b", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(inv.held(&uid_of(&e, "b").await)[ACCEL], ["0"]);
+}
+
+#[tokio::test]
+async fn devices_no_one_here_can_give_are_refused_with_the_reason() {
+    let (e, _) = env_devices(accelerated(), 2).await;
+    let create = |spec: Value| {
+        let e = &e;
+        async move {
+            put(e, &format!("{A}/x"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "x"}, "spec": spec})).await
+        }
+    };
+    let (code, out) = create(with_devices(3)).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    assert!(out["message"].as_str().unwrap().contains("has 2"), "{out}");
+    let (code, out) =
+        create(json!({"class": "default", "resources": {"accelerators": {"other.com/tpu": 1}}}))
+            .await;
+    assert_eq!(
+        (code, out["code"].as_str()),
+        (StatusCode::CONFLICT, Some("accelerators_unavailable"))
+    );
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("no other.com/tpu"),
+        "{out}"
+    );
+    let (code, out) =
+        create(json!({"class": "default", "resources": {"accelerators": {ACCEL: 0}}})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    let (code, out) =
+        create(json!({"class": "default", "resources": {"accelerators": {"gpu": 1}}})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+
+    let (plain, _) = env_devices(Fake::default(), 2).await;
+    let (code, out) = put(&plain, &format!("{A}/x"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "x"}, "spec": with_devices(1)})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("can't attach accelerators"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_of_a_class_with_devices_gets_them_and_never_a_warm_slot() {
+    let (e, inv) = env_devices(accelerated(), 1).await;
+    class_spec(
+        &e,
+        "gpu",
+        json!({"runtimeClass": "fake", "warmPool": 2, "resources": {"accelerators": {ACCEL: 1}}}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        warm_slots(&e).is_empty(),
+        "a slot can't be given devices later"
+    );
+    agent(&e, "a", json!({"class": "gpu"})).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(used(&inv), 1);
+}
+
+#[tokio::test]
+async fn suspending_keeps_only_files_and_frees_the_devices() {
+    let (e, inv) = env_devices(accelerated(), 1).await;
+    agent(&e, "a", with_devices(1)).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(used(&inv), 1);
+    agent(&e, "a", json!({"class": "default", "state": "Suspended", "resources": {"accelerators": {ACCEL: 1}}})).await;
+    wait_phase(&e, "a", "Suspended").await;
+    assert_eq!(used(&inv), 0, "suspend releases them");
+    let (_, got) = call(&e, "GET", &format!("{A}/a"), None).await;
+    assert!(
+        got["status"]["snapshot"].is_null(),
+        "no memory checkpoint: {got}"
+    );
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let suspended = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|x| x["type"] == "lifecycle" && x["payload"]["phase"] == "Suspended")
+        .cloned()
+        .unwrap();
+    assert_eq!(suspended["payload"]["kept"], "files");
+    assert!(
+        suspended["payload"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("files only"),
+        "{suspended}"
+    );
+    agent(&e, "a", with_devices(1)).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(used(&inv), 1, "a resume takes a device again");
+    assert!(e.fake.restored.lock().unwrap().is_empty(), "started cold");
+}
+
+#[tokio::test]
+async fn a_dead_sandbox_gives_its_devices_back() {
+    let (e, inv) = env_devices(accelerated(), 1).await;
+    agent(&e, "a", with_devices(1)).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    let uid = uid_of(&e, "a").await;
+    e.fake.kill(&uid, false);
+    wait_phase(&e, "a", "Failed").await;
+    until("released", || used(&inv) == 0).await;
+    let (code, _) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "restarted on demand, with its device");
+    assert_eq!(used(&inv), 1);
+}
+
+#[tokio::test]
+async fn a_memory_checkpoint_is_not_restored_onto_devices() {
+    let (e, inv) = env_devices(accelerated(), 1).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    agent(&e, "a", json!({"class": "default", "state": "Suspended"})).await;
+    wait_phase(&e, "a", "Suspended").await;
+    let (_, got) = call(&e, "GET", &format!("{A}/a"), None).await;
+    assert!(
+        got["status"]["snapshot"].is_string(),
+        "suspended with memory: {got}"
+    );
+    agent(&e, "a", with_devices(1)).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert!(
+        e.fake.restored.lock().unwrap().is_empty(),
+        "started fresh over its files"
+    );
+    assert!(
+        journal_types(&e, "a")
+            .await
+            .iter()
+            .any(|t| t == "restore_failed")
+    );
+    assert_eq!(used(&inv), 1);
+}
+
+#[tokio::test]
+async fn devices_are_metrics_by_class_and_state() {
+    let (e, _) = env_devices(accelerated(), 2).await;
+    agent(&e, "a", with_devices(1)).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    let req = Request::builder()
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let resp = e.app.clone().oneshot(req).await.unwrap();
+    let text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    for want in [
+        r#"basera_accelerators{class="example.com/accel",state="free"} 1"#,
+        r#"basera_accelerators{class="example.com/accel",state="used"} 1"#,
+        r#"basera_accelerators{class="example.com/accel",state="unavailable"} 0"#,
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+}
+
+#[tokio::test]
+async fn devices_stay_held_while_a_sandbox_may_still_run() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (e, inv) = env_devices(accelerated(), 1).await;
+    agent(&e, "a", with_devices(1)).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    let uid = uid_of(&e, "a").await;
+    e.fake.fail_stop.store(true, SeqCst);
+    agent(&e, "a", json!({"class": "default", "state": "Suspended", "resources": {"accelerators": {ACCEL: 1}}})).await;
+    wait_phase(&e, "a", "Suspended").await;
+    assert_eq!(
+        inv.held(&uid)[ACCEL],
+        ["0"],
+        "its sandbox may still have the device"
+    );
+    let (code, out) = put(&e, &format!("{A}/b"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "b"}, "spec": with_devices(1)})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+
+    e.fake.fail_create.store(true, SeqCst);
+    agent(&e, "a", with_devices(1)).await;
+    let (code, _) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_ne!(code, StatusCode::OK, "the start fails");
+    assert_eq!(
+        inv.held(&uid)[ACCEL],
+        ["0"],
+        "a failed start keeps the earlier hold"
+    );
+
+    e.fake.fail_create.store(false, SeqCst);
+    e.fake.fail_stop.store(false, SeqCst);
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    call(&e, "DELETE", &format!("{A}/a"), None).await;
+    until("released once stopped", || used(&inv) == 0).await;
+}
+
+#[tokio::test]
+async fn a_tenant_quota_caps_the_devices_its_agents_hold() {
+    let (e, inv) = env_devices(accelerated(), 2).await;
+    let q = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Quota", "metadata": {"name": "default"}, "spec": {"maxAccelerators": {ACCEL: 1}}});
+    let (code, out) = put(&e, "/apis/basera.dev/v1alpha1/quotas/default", q).await;
+    assert!(code.is_success(), "{out}");
+    agent(&e, "a", with_devices(1)).await;
+    assert_eq!(
+        tool(&e, "a", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::OK
+    );
+    agent(&e, "b", with_devices(1)).await;
+    let (code, out) = tool(&e, "b", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::TOO_MANY_REQUESTS, "{out}");
+    assert_eq!(out["code"], "quota_exceeded");
+    assert_eq!(used(&inv), 1, "the second device stays free");
 }

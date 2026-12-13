@@ -251,6 +251,28 @@ gvisor:
   # every node. Set it when nodes' CPUs differ, so a checkpoint restores on any of them.
   cpuFeatures: ""
 
+# Whole devices agents ask for by class (`spec.resources.accelerators`, RFC-0007); gvisor only,
+# experimental. Kubernetes gives the pod its devices and the daemon hands them out, one agent per
+# device. A privileged pod sees every GPU on its node, so the daemon offers only the GPUs its
+# allocation names (the device plugin's NVIDIA_VISIBLE_DEVICES or volume-mounts list), the ones
+# `nvidia.devices` lists, or with `nvidia.wholeNode` all of them. Run them as a pool of their own
+# (mode: pool, with this release's nodeSelector and tolerations). See INSTALL.md.
+accelerators:
+  enabled: false
+  # Devices from a device plugin, added to the container's limits, e.g. {nvidia.com/gpu: 2}.
+  resources: {}
+  # Or DRA claims, one ResourceClaimTemplate each:
+  # [{name: gpus, resourceClaimTemplateName: two-gpus}].
+  claims: []
+  # Host directories holding the CDI specs that describe the devices, mounted read-only.
+  cdiDirs: [/etc/cdi, /var/run/cdi]
+  nvidia:
+    # The GPUs the daemon may hand out: "all" its allocation names, or CDI names, indexes or UUIDs.
+    devices: all
+    # One chunk per node (chunk.daemonSet) owns every GPU on it, with no device plugin giving
+    # them to other pods there; the node's container runtime must be NVIDIA's.
+    wholeNode: false
+
 persistence:
   enabled: true
   size: 10Gi

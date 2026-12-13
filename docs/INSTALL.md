@@ -104,6 +104,34 @@ cgroups = true              # each sandbox gets its own cgroup: resources are en
 Without `cgroups = true`, agents' `resources` are not enforced on the gVisor tier: Basera logs a
 warning at start, and runsc manages cgroups as it always has.
 
+### GPUs
+
+Experimental, and off unless enabled: GPU isolation has been checked on single-GPU hosts only. A
+gVisor host with NVIDIA GPUs hands them to agents that ask (`spec.resources.accelerators`,
+[GUIDE](GUIDE.md#run-agents-on-gpus)). Basera finds them in the host's CDI specs and checks the
+driver against the runsc it runs:
+
+1. Install an NVIDIA driver that the pinned runsc supports (`runsc nvproxy
+   list-supported-drivers` lists them, exact point releases), and the NVIDIA Container Toolkit.
+2. Write the CDI spec: `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`.
+3. Set `[accelerators] enabled = true` (below; `BASERA_ACCELERATORS__ENABLED=true` for the
+   installed service) and restart the daemon: devices are found at start. `sudo basera doctor --accelerators` lists them
+   and says which runsc drives them; `scripts/gpu-smoke.sh` then runs `nvidia-smi` and a CUDA
+   check in an agent.
+
+```toml
+[accelerators]
+enabled = true
+cdi_dirs = ["/etc/cdi", "/var/run/cdi"]   # a later directory overrides an earlier one
+nvidia.devices = "all"                    # or names, indexes or UUIDs: ["0", "GPU-..."]
+```
+
+`all` means every GPU whose node the daemon sees only when it owns the host: a daemon outside
+any container and not a cluster chunk (or with `nvidia.whole_host = true`). In a container it
+offers only the GPUs `NVIDIA_VISIBLE_DEVICES` names, or those `nvidia.devices` lists, and says
+so if neither does. A device is one agent's at a time. A host whose driver no runsc here supports offers no GPUs and
+says why in `GET /capacity`, the `gvisor` RuntimeClass's status and the start log.
+
 ### OCI images
 
 On the gVisor tier an agent (or its class) can name an image as its root filesystem:
@@ -587,6 +615,38 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   for the next chunk before answering 507. Without scaling, scale the chunk
   Deployment yourself or with an HPA or KEDA on the routers' metrics
   (`basera_cluster_free_memory_bytes{pool=...}` and friends, on `metrics.port`).
+
+- **A GPU pool.** Install GPU chunks as a pool of their own, on the GPU nodes, so other chunks
+  stay as they are. Kubernetes gives each chunk pod its GPUs, with the NVIDIA device plugin or a
+  DRA claim, and the NVIDIA Container Toolkit puts the driver files in the pod; the chunk reads
+  the host's CDI specs and hands the GPUs out, one agent each:
+
+  ```sh
+  helm install gpu deploy/helm/basera -n gpu-pool --create-namespace \
+    --set mode=pool --set runtime=gvisor --set pool.name=gpu --set pool.secretName=basera-pool \
+    --set pool.routerUrl=http://basera.basera.svc:7878 --set pool.routerNamespace=basera \
+    --set accelerators.enabled=true --set-json 'accelerators.resources={"nvidia.com/gpu": 4}' \
+    --set-json 'nodeSelector={"nvidia.com/gpu.present": "true"}' \
+    --set-json 'tolerations=[{"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"}]'
+  ```
+
+  A privileged pod sees every GPU on its node, so a chunk hands out only the GPUs something names
+  as its own, and offers none (saying why) otherwise; two chunks on a node never share a GPU:
+
+  | How the pod gets GPUs | What names them | Set |
+  |---|---|---|
+  | Device plugin, `deviceListStrategy: envvar` (its default) | `NVIDIA_VISIBLE_DEVICES` | `accelerators.resources` |
+  | Device plugin, `volume-mounts` | `/var/run/nvidia-container-devices` | `accelerators.resources` |
+  | Device plugin, `cdi-annotations` or `cdi-cri` alone | nothing the chunk can read | add `envvar` to the plugin's strategies |
+  | DRA claim | only what the driver sets: if it sets no `NVIDIA_VISIBLE_DEVICES` naming the devices, use one of the others | `accelerators.claims` |
+  | No plugin: one chunk per node owns all its GPUs (the node's container runtime is NVIDIA's) | the node | `chunk.daemonSet=true`, `accelerators.nvidia.wholeNode=true` |
+
+  `accelerators.nvidia.devices` as a list narrows what a chunk's allocation names; without one
+  it names the GPUs outright, the same ones on every chunk, so the chart allows that only with
+  one chunk per node (`chunk.daemonSet`).
+  The routers place an agent asking for GPUs only on a chunk with that many free, and older
+  chunks, which report none, never get one. `Quota.spec.maxAccelerators` caps the devices of
+  each class a tenant's agents hold at once.
 
 Outside Kubernetes, run `basera router --store-dsn-file … --cluster-secret-file … --pool …` and,
 on each machine, `baserad` with `[cluster] router`, `pool` and `secret_file` (the output of

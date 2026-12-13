@@ -2,6 +2,25 @@
 its pool's secret and nothing else of the cluster's. */}}
 {{- define "basera.podSpec" -}}
 {{- $chunk := ne .Values.mode "single" }}
+{{- $accel := .Values.accelerators }}
+{{- if and $accel.enabled (ne .Values.runtime "gvisor") }}
+{{- fail "accelerators need runtime: gvisor (devices reach a sandbox only through gVisor's proxy)" }}
+{{- end }}
+{{- if and $accel.enabled $accel.nvidia.wholeNode (or (not .Values.chunk.daemonSet) (eq .Values.mode "single")) }}
+{{- fail "accelerators.nvidia.wholeNode needs chunk.daemonSet: one chunk per node may own its GPUs" }}
+{{- end }}
+{{- if and $accel.enabled $chunk (kindIs "slice" $accel.nvidia.devices) (not $accel.resources) (not .Values.chunk.daemonSet) }}
+{{- fail "accelerators.nvidia.devices as a list names the same GPUs on every chunk: with chunk replicas, give each its own through accelerators.resources (a device plugin), or run one chunk per node (chunk.daemonSet)" }}
+{{- end }}
+{{- $res := deepCopy (ternary .Values.chunk.resources .Values.resources $chunk) | default dict }}
+{{- if and $accel.enabled $accel.resources }}
+{{- $_ := set $res "limits" (merge (deepCopy (default dict $res.limits)) $accel.resources) }}
+{{- end }}
+{{- if and $accel.enabled $accel.claims }}
+{{- $claims := list }}
+{{- range $accel.claims }}{{ $claims = append $claims (dict "name" .name) }}{{ end }}
+{{- $_ := set $res "claims" $claims }}
+{{- end }}
 containers:
   - name: basera
     image: {{ include "basera.image" . }}
@@ -100,6 +119,20 @@ containers:
       - {name: BASERA_GVISOR__CPU_FEATURES, value: {{ . | quote }}}
       {{- end }}
       {{- end }}
+      {{- if $accel.enabled }}
+      - {name: BASERA_ACCELERATORS__ENABLED, value: "true"}
+      - {name: BASERA_ACCELERATORS__CDI_DIRS, value: {{ toJson $accel.cdiDirs | quote }}}
+      - name: BASERA_ACCELERATORS__NVIDIA__DEVICES
+        value: {{ if kindIs "slice" $accel.nvidia.devices }}{{ join "," $accel.nvidia.devices | quote }}{{ else }}{{ $accel.nvidia.devices | quote }}{{ end }}
+      {{- if $accel.nvidia.wholeNode }}
+      - {name: BASERA_ACCELERATORS__NVIDIA__WHOLE_HOST, value: "true"}
+      # Asks the node's NVIDIA container runtime for the driver files, with no plugin to.
+      - {name: NVIDIA_VISIBLE_DEVICES, value: all}
+      {{- end }}
+      # What the NVIDIA container runtime puts in the pod: the driver libraries and nvidia-smi,
+      # which the CDI specs mount into sandboxes.
+      - {name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility"}
+      {{- end }}
     ports:
       {{- if .Values.api.enabled }}
       - {name: api, containerPort: {{ .Values.api.port }}}
@@ -135,7 +168,7 @@ containers:
       runAsUser: 1000
       runAsGroup: 1000
       {{- end }}
-    resources: {{- toYaml (ternary .Values.chunk.resources .Values.resources $chunk) | nindent 6 }}
+    resources: {{- toYaml $res | nindent 6 }}
     volumeMounts:
       - name: data
         mountPath: /home/basera/.basera
@@ -158,12 +191,26 @@ containers:
       {{- if .Values.images.credentialsSecretName }}
       - {name: registries, mountPath: /etc/basera/registries, readOnly: true}
       {{- end }}
+      {{- if $accel.enabled }}
+      {{- range $i, $d := $accel.cdiDirs }}
+      - {name: cdi-{{ $i }}, mountPath: {{ $d }}, readOnly: true}
+      {{- end }}
+      {{- end }}
+{{- if and $accel.enabled $accel.claims }}
+resourceClaims: {{- toYaml $accel.claims | nindent 2 }}
+{{- end }}
 {{- if and (ne .Values.runtime "gvisor") (eq .Values.security "unconfined") }}
 hostUsers: false
 {{- end }}
 securityContext:
   fsGroup: {{ if eq .Values.runtime "gvisor" }}0{{ else }}1000{{ end }}
 volumes:
+  {{- if $accel.enabled }}
+  {{- range $i, $d := $accel.cdiDirs }}
+  - name: cdi-{{ $i }}
+    hostPath: {path: {{ $d }}, type: DirectoryOrCreate}
+  {{- end }}
+  {{- end }}
   {{- if and .Values.api.enabled (not $chunk) }}
   - name: admin-token
     secret: {secretName: {{ include "basera.adminSecret" . }}, defaultMode: 0440}

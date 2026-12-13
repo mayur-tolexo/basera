@@ -4,8 +4,11 @@
 
 mod control;
 mod cpu;
+pub mod nvidia;
 mod spec;
 mod stamp;
+
+pub use nvidia::{Nvidia, NvidiaConfig};
 
 use crate::light::{Cgroups, base_env, resolve_cwd};
 use async_trait::async_trait;
@@ -13,7 +16,7 @@ use base64::Engine;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput,
-    InterpreterRequest, Isolator, PlatformError, PtyHandle, PtyInput, PtySize, Resized,
+    InterpreterRequest, Inventory, Isolator, PlatformError, PtyHandle, PtyInput, PtySize, Resized,
     ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure, WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, Mode, Request, SandboxInit, TtySize};
@@ -52,6 +55,8 @@ pub struct GvisorConfig {
     /// CPU features sandboxes may use, comma-separated (`runsc cpu-features` on each node, then
     /// what all of them have): a checkpoint then restores on any node. Unset: the host's own.
     pub cpu_features: Option<String>,
+    /// The devices sandboxes may be given (RFC-0007); `None` refuses every agent that asks.
+    pub accelerators: Option<Arc<Inventory>>,
 }
 
 struct Kernel {
@@ -410,7 +415,50 @@ impl GvisorRuntime {
         if rt.unavailable.is_none() {
             rt.reap_stale();
         }
+        // Devices stay held only by sandboxes from before a restart that are still there.
+        if let Some(inv) = &rt.cfg.accelerators {
+            let left = match rt.unavailable {
+                None => rt.sandboxes(),
+                Some(_) => Vec::new(),
+            };
+            inv.retain(|uid| left.contains(&format!("basera-{uid}")));
+        }
         rt
+    }
+
+    /// Every runsc here: the current one and those kept beside it.
+    fn bins(&self) -> Vec<PathBuf> {
+        std::iter::once(self.cfg.runsc.clone())
+            .chain(self.previous.iter().map(|(p, _)| p.clone()))
+            .collect()
+    }
+
+    /// Whether `bin` still has sandbox `cid`.
+    async fn exists(&self, bin: &Path, cid: &str) -> bool {
+        let mut c = self.runsc_with(bin);
+        c.args(["state", cid]);
+        c.output().await.is_ok_and(|o| o.status.success())
+    }
+
+    /// The ids of Basera's sandboxes every runsc here still lists.
+    fn sandboxes(&self) -> Vec<String> {
+        self.bins()
+            .iter()
+            .filter_map(|bin| {
+                std::process::Command::new(bin)
+                    .arg(format!("--root={}", self.root().display()))
+                    .args(["list", "-quiet"])
+                    .output()
+                    .ok()
+            })
+            .flat_map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| l.starts_with("basera-"))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     fn root(&self) -> PathBuf {
@@ -490,7 +538,7 @@ impl GvisorRuntime {
         agent: &AgentRef,
         workspace: &Path,
         spec: &SandboxSpec,
-    ) -> Result<(PathBuf, PathBuf, tokio::net::UnixListener), PlatformError> {
+    ) -> Result<(PathBuf, PathBuf, tokio::net::UnixListener, Vec<String>), PlatformError> {
         let dir = self.cfg.state_dir.join("agents").join(&agent.uid);
         let run = dir.join("run");
         let rootfs = match &spec.image {
@@ -553,7 +601,7 @@ impl GvisorRuntime {
         let empty = run.join("empty");
         std::fs::write(&empty, b"").map_err(driver)?;
         std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o444)).map_err(driver)?;
-        let config = spec::config(
+        let mut config = spec::config(
             &agent.name.to_string(),
             &rootfs,
             workspace,
@@ -569,6 +617,17 @@ impl GvisorRuntime {
                 cpu_features: self.cfg.cpu_features.as_deref(),
             },
         );
+        // Global runsc flags the devices need, such as `--nvproxy`.
+        let mut device_args = Vec::new();
+        if !spec.accelerators.is_empty() {
+            let inv = self
+                .cfg
+                .accelerators
+                .as_ref()
+                .ok_or_else(|| driver("this runtime has no accelerators"))?;
+            inv.attach(&spec.accelerators, &mut config, &mut device_args)
+                .map_err(driver)?;
+        }
         std::fs::write(
             dir.join("config.json"),
             serde_json::to_vec_pretty(&config).map_err(driver)?,
@@ -577,7 +636,7 @@ impl GvisorRuntime {
         let sock = run.join("control.sock");
         let _ = std::fs::remove_file(&sock);
         let listener = tokio::net::UnixListener::bind(&sock).map_err(driver)?;
-        Ok((dir, run, listener))
+        Ok((dir, run, listener, device_args))
     }
 
     async fn launch(
@@ -595,7 +654,7 @@ impl GvisorRuntime {
             )));
         }
         std::fs::create_dir_all(self.root()).map_err(driver)?;
-        let (dir, run, listener) = self.prepare(agent, workspace, spec)?;
+        let (dir, run, listener, device_args) = self.prepare(agent, workspace, spec)?;
         // In the run directory, which the sandbox sees at /run/basera.
         let ingress = crate::ingress::Ingress::bind(&run.join("ports.sock")).map_err(driver)?;
         let cid = format!("basera-{}", agent.uid);
@@ -606,6 +665,7 @@ impl GvisorRuntime {
             "--network=none".into(),
             "--host-uds=open".into(),
         ];
+        args.extend(device_args);
         // An image root is shared and read-only; this agent's writes go to its own directory on
         // local disk, which a checkpoint refers to and restore reopens. A root agent's root is
         // already an overlay of its own, written through as plain files.
@@ -644,6 +704,10 @@ impl GvisorRuntime {
         if !status.success() {
             let what = if image.is_some() { "restore" } else { "run" };
             let detail = std::fs::read_to_string(dir.join("runsc.out")).unwrap_or_default();
+            // A half-made sandbox may have its devices already.
+            let _ = self
+                .run_runsc_on(bin, &["delete", "-force", &cid], "delete")
+                .await;
             return Err(driver(format!("runsc {what} failed: {}", detail.trim())));
         }
         let next_id = match image {
@@ -688,6 +752,15 @@ impl GvisorRuntime {
         Ok((w, next_id))
     }
 
+    /// The runsc a sandbox with `spec`'s devices must start with, when not the current one.
+    fn device_runsc(&self, spec: &SandboxSpec) -> Result<Option<PathBuf>, PlatformError> {
+        match (&self.cfg.accelerators, spec.accelerators.is_empty()) {
+            (_, true) => Ok(None),
+            (Some(inv), false) => inv.runsc_for(&spec.accelerators).map_err(driver),
+            (None, false) => Err(driver("this runtime has no accelerators")),
+        }
+    }
+
     fn register(&self, uid: &str, w: Arc<Worker>) -> Result<WorkerId, PlatformError> {
         self.workers
             .lock()
@@ -711,6 +784,7 @@ impl Isolator for GvisorRuntime {
             images: true,
             pty: true,
             ports: true,
+            accelerators: self.cfg.accelerators.is_some(),
             checkpoint: Checkpoint::Memory,
             unavailable: self.unavailable.clone(),
         }
@@ -722,15 +796,31 @@ impl Isolator for GvisorRuntime {
         workspace: &Path,
         spec: &SandboxSpec,
     ) -> Result<WorkerId, PlatformError> {
+        // A sandbox from before a restart may still have this agent's devices.
+        if !spec.accelerators.is_empty() {
+            let cid = format!("basera-{}", agent.uid);
+            for bin in self.bins() {
+                if self.exists(&bin, &cid).await {
+                    return Err(driver(format!(
+                        "sandbox {cid} from before is still there and may hold its devices; stop it first"
+                    )));
+                }
+            }
+        }
+        // A host driver only the previous runsc supports is driven by that one (RFC-0007).
+        let (bin, stamp) = match self.device_runsc(spec)? {
+            Some(p) => {
+                let stamp = self
+                    .previous
+                    .iter()
+                    .find(|(b, _)| *b == p)
+                    .map(|(_, s)| s.clone());
+                (p, stamp)
+            }
+            None => (self.cfg.runsc.clone(), self.stamp.clone()),
+        };
         let (w, _) = self
-            .launch(
-                agent,
-                workspace,
-                spec,
-                None,
-                &self.cfg.runsc,
-                self.stamp.clone(),
-            )
+            .launch(agent, workspace, spec, None, &bin, stamp)
             .await?;
         self.register(&agent.uid, w)
     }
@@ -1066,10 +1156,25 @@ impl Isolator for GvisorRuntime {
             .lock()
             .map_err(|_| driver("worker table poisoned"))?
             .remove(&worker.0);
-        if let Some(w) = &w {
-            let _ = self
-                .run_runsc_on(&w.runsc, &["delete", "-force", &w.cid], "delete")
-                .await;
+        // One missing from the table may be a sandbox from before a restart: any runsc may have it.
+        let cid = format!("basera-{}", worker.0);
+        let bins = match (&w, &self.unavailable) {
+            (Some(w), _) => vec![w.runsc.clone()],
+            (None, None) => self.bins(),
+            (None, Some(_)) => Vec::new(),
+        };
+        for bin in &bins {
+            if let Err(e) = self
+                .run_runsc_on(bin, &["delete", "-force", &cid], "delete")
+                .await
+                && self.exists(bin, &cid).await
+            {
+                // Still running: it keeps its worker and its devices, and a later stop retries.
+                if let (Some(w), Ok(mut t)) = (w, self.workers.lock()) {
+                    t.insert(worker.0.clone(), w);
+                }
+                return Err(driver(format!("{e}; the sandbox is still there")));
+            }
         }
         // Also for an agent with no live sandbox (suspended, then deleted): its bundle and the
         // ids of its checkpointed interpreters. A root agent's overlay is unmounted first, so

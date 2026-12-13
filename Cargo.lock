@@ -294,6 +294,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "basera-example-accelerator"
+version = "0.4.7"
+dependencies = [
+ "basera-platform",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "basera-example-runtime"
 version = "0.4.7"
 dependencies = [
@@ -372,8 +381,11 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
+ "tracing",
+ "yaml_serde",
 ]
 
 [[package]]

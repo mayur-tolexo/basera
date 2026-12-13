@@ -51,6 +51,7 @@ fn config(state: &std::path::Path, runsc: PathBuf, runsc_previous: Vec<PathBuf>)
         hidden: vec![],
         runsc_previous,
         cpu_features: None,
+        accelerators: None,
     }
 }
 
@@ -92,6 +93,7 @@ fn spec(tenant: Option<Vec<FsRule>>) -> SandboxSpec {
         image: None,
         root: false,
         background: false,
+        accelerators: Default::default(),
     }
 }
 
@@ -1009,6 +1011,7 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
         hidden: vec![d.join("pool"), d.join("token")],
         runsc_previous: vec![],
         cpu_features: None,
+        accelerators: None,
     });
     if let Some(why) = rt.capabilities().unavailable {
         let _ = std::fs::remove_dir_all(&d);
@@ -1139,4 +1142,158 @@ async fn root_agents_keep_what_they_install_across_stops_restores_and_moves() {
     .await;
     assert_eq!(out.stdout, "tool-v1\n70\nyes-gone\n", "{out:?}");
     rt.stop(&w).await.unwrap();
+}
+
+/// One device whose attachment is a CDI mount and an environment variable: what a vendor's
+/// driver adds, without needing any vendor's hardware.
+#[derive(Debug)]
+struct FakeAccelerator(PathBuf);
+
+impl basera_platform::Accelerator for FakeAccelerator {
+    fn class(&self) -> &str {
+        "example.com/accel"
+    }
+    fn discover(&self) -> Result<Vec<basera_platform::Device>, String> {
+        Ok(vec![basera_platform::Device {
+            id: "0".into(),
+            edits: basera_platform::cdi::ContainerEdits {
+                env: vec!["ACCEL_DEVICE=0".into()],
+                mounts: vec![basera_platform::cdi::Mount {
+                    host_path: self.0.to_string_lossy().into_owned(),
+                    container_path: "/opt/accel/driver.txt".into(),
+                    kind: None,
+                    options: vec!["ro".into(), "nosuid".into(), "nodev".into(), "bind".into()],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        }])
+    }
+    fn driver_version(&self) -> Result<String, String> {
+        Ok("1.0".into())
+    }
+    fn supports(&self, _: &std::path::Path, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn attach(
+        &self,
+        devices: &[basera_platform::Device],
+        spec: &mut serde_json::Value,
+        _: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for d in devices {
+            basera_platform::cdi::apply(&d.edits, spec)?;
+        }
+        Ok(())
+    }
+    fn stamp(&self, _: &[basera_platform::Device]) -> basera_platform::accelerator::Stamp {
+        basera_platform::accelerator::Stamp {
+            driver: "1.0".into(),
+            model: String::new(),
+        }
+    }
+}
+
+/// A device reserved for a sandbox is attached when it starts: the driver's mounts are there,
+/// read-only, and only in that sandbox (RFC-0007).
+#[tokio::test]
+async fn reserved_devices_are_attached_at_start() {
+    let state = tempfile::tempdir().unwrap();
+    let driver_file = state.path().join("driver.txt");
+    std::fs::write(&driver_file, "accel driver 1.0\n").unwrap();
+    let inv = std::sync::Arc::new(basera_platform::Inventory::probe(
+        vec![std::sync::Arc::new(FakeAccelerator(driver_file))],
+        &["runsc".into()],
+        None,
+    ));
+    let Some(rt) = start(GvisorConfig {
+        accelerators: Some(inv.clone()),
+        ..config(state.path(), "runsc".into(), vec![])
+    }) else {
+        return;
+    };
+    assert!(rt.capabilities().accelerators);
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("gv-accel");
+    let mut s = spec(None);
+    s.accelerators = inv
+        .reserve(&a.uid, &[("example.com/accel".to_owned(), 1)].into())
+        .unwrap();
+    let w = rt.create(&a, ws.path(), &s).await.unwrap();
+    let out = sh(
+        &rt,
+        &w,
+        "cat /opt/accel/driver.txt; echo x 2>/dev/null > /opt/accel/driver.txt || echo read-only",
+    )
+    .await;
+    assert_eq!(out.stdout, "accel driver 1.0\nread-only\n", "{out:?}");
+    let plain = agent("gv-no-accel");
+    let w2 = rt.create(&plain, ws.path(), &spec(None)).await.unwrap();
+    let out = sh(&rt, &w2, "test -e /opt/accel/driver.txt || echo absent").await;
+    assert_eq!(out.stdout, "absent\n", "another sandbox has no device");
+    rt.stop(&w).await.unwrap();
+    rt.stop(&w2).await.unwrap();
+
+    let Some(without) = runtime(state.path()) else {
+        return;
+    };
+    assert!(!without.capabilities().accelerators);
+    let err = without.create(&a, ws.path(), &s).await.unwrap_err();
+    assert!(err.to_string().contains("no accelerators"), "{err}");
+}
+
+/// A daemon that restarts keeps a device held only while the sandbox holding it is there: the
+/// hold is read back from disk, the new runtime removes the old sandbox, and only then is it
+/// free. Stopping an agent the runtime never started finds nothing left and succeeds.
+#[tokio::test]
+async fn a_restart_frees_devices_only_with_the_sandboxes_holding_them() {
+    let state = tempfile::tempdir().unwrap();
+    let driver_file = state.path().join("driver.txt");
+    std::fs::write(&driver_file, "accel driver 1.0\n").unwrap();
+    let holds = state.path().join("accelerators.json");
+    let inventory = || {
+        std::sync::Arc::new(basera_platform::Inventory::probe(
+            vec![std::sync::Arc::new(FakeAccelerator(driver_file.clone()))],
+            &["runsc".into()],
+            Some(holds.clone()),
+        ))
+    };
+    let listed = || {
+        let o = std::process::Command::new("runsc")
+            .arg(format!("--root={}", state.path().join("runsc").display()))
+            .args(["list", "-quiet"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let before = inventory();
+    let Some(rt) = start(GvisorConfig {
+        accelerators: Some(before.clone()),
+        ..config(state.path(), "runsc".into(), vec![])
+    }) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("gv-accel-restart");
+    let mut s = spec(None);
+    s.accelerators = before
+        .reserve(&a.uid, &[("example.com/accel".to_owned(), 1)].into())
+        .unwrap();
+    rt.create(&a, ws.path(), &s).await.unwrap();
+    drop(rt);
+    let cid = format!("basera-{}", a.uid);
+    assert!(listed().contains(&cid), "the sandbox outlives its daemon");
+
+    let after = inventory();
+    assert!(after.holding(&a.uid).is_some(), "the hold is read back");
+    let rt = start(GvisorConfig {
+        accelerators: Some(after.clone()),
+        ..config(state.path(), "runsc".into(), vec![])
+    })
+    .unwrap();
+    assert!(!listed().contains(&cid), "the new runtime removed it");
+    assert!(after.holding(&a.uid).is_none(), "so its device is free");
+    rt.stop(&basera_platform::WorkerId(a.uid.clone()))
+        .await
+        .unwrap();
 }

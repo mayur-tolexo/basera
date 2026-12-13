@@ -1,19 +1,48 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Devices by class (RFC-0007); a class missing is zero.
+pub type Devices = std::collections::BTreeMap<String, i64>;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Need {
     pub cpu_millis: i64,
     pub memory_bytes: i64,
+    #[serde(default, skip_serializing_if = "Devices::is_empty")]
+    pub devices: Devices,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+impl Need {
+    /// What changes from `self` to `to`, as a pending adjustment.
+    pub fn delta(&self, to: &Need) -> Need {
+        let mut devices = to.devices.clone();
+        for (class, n) in &self.devices {
+            *devices.entry(class.clone()).or_default() -= n;
+        }
+        devices.retain(|_, n| *n != 0);
+        Need {
+            cpu_millis: to.cpu_millis - self.cpu_millis,
+            memory_bytes: to.memory_bytes - self.memory_bytes,
+            devices,
+        }
+    }
+
+    /// The room this gives back.
+    pub fn negated(&self) -> Need {
+        self.delta(&Need::default())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChunkCapacity {
     pub cpu_millis: i64,
     pub memory_bytes: i64,
     pub cpu_overcommit: f64,
+    /// Accelerator devices it offers; older chunks report none, so never get an agent asking.
+    #[serde(default, skip_serializing_if = "Devices::is_empty")]
+    pub devices: Devices,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +351,38 @@ pub fn settled_frontier(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_need_changes_by_its_delta_devices_included() {
+        let gpu = |n: i64| -> Devices { [("nvidia.com/gpu".to_owned(), n)].into() };
+        let a = Need {
+            cpu_millis: 500,
+            memory_bytes: 1 << 30,
+            devices: gpu(1),
+        };
+        let b = Need {
+            cpu_millis: 1000,
+            memory_bytes: 1 << 30,
+            devices: gpu(2),
+        };
+        assert_eq!(
+            a.delta(&b),
+            Need {
+                cpu_millis: 500,
+                memory_bytes: 0,
+                devices: gpu(1)
+            }
+        );
+        assert_eq!(a.delta(&a), Need::default(), "no change, no devices listed");
+        assert_eq!(
+            a.negated(),
+            Need {
+                cpu_millis: -500,
+                memory_bytes: -(1 << 30),
+                devices: gpu(-1)
+            }
+        );
+    }
 
     #[test]
     fn the_frontier_stops_at_a_fresh_gap_and_skips_an_old_one() {

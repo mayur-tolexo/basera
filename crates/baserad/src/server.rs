@@ -21,8 +21,9 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         platform_admin: true,
         cluster: false,
     };
-    let runtimes = crate::bootstrap::runtimes(config);
-    crate::bootstrap::ensure_defaults(&store, &runtimes, config)?;
+    let accelerators = crate::bootstrap::accelerators(config);
+    let runtimes = crate::bootstrap::runtimes(config, &accelerators);
+    crate::bootstrap::ensure_defaults(&store, &runtimes, &accelerators, config)?;
     let default_idle = basera_server::agents::parse_duration(&config.agents.idle_timeout)
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -105,7 +106,8 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 .cluster
                 .router
                 .is_some()
-                .then(|| chunk_labels(&config.cluster)),
+                .then(|| chunk_labels(&config.cluster, &accelerators)),
+            accelerators: Some(accelerators.clone()),
         },
     );
     if let Some((every, cfg)) = janitor {
@@ -124,7 +126,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
     spawn_audit(config, &store, router.clone())?;
     let mut trust = cluster_trust(&config.cluster)?;
     if let (Some(reg), Some(router)) = (
-        registration(&config.cluster, capacity(&config.cluster)?)?,
+        registration(&config.cluster, capacity(&config.cluster)?, &accelerators)?,
         router,
     ) {
         let Some(t) = trust.take() else {
@@ -459,9 +461,14 @@ fn host_labels(cpuinfo: &str) -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-/// A chunk's labels: what the host is, then the operator's, which win.
-fn chunk_labels(c: &crate::config::ClusterSection) -> std::collections::BTreeMap<String, String> {
+/// A chunk's labels: what the host is and the accelerators it offers, then the operator's,
+/// which win.
+fn chunk_labels(
+    c: &crate::config::ClusterSection,
+    accelerators: &basera_platform::Inventory,
+) -> std::collections::BTreeMap<String, String> {
     let mut labels = host_labels(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default());
+    labels.extend(accelerators.labels());
     labels.extend(c.labels.clone());
     labels
 }
@@ -470,6 +477,7 @@ fn chunk_labels(c: &crate::config::ClusterSection) -> std::collections::BTreeMap
 fn registration(
     c: &crate::config::ClusterSection,
     capacity: Option<basera_server::agents::Capacity>,
+    accelerators: &basera_platform::Inventory,
 ) -> anyhow::Result<Option<basera_cluster::ChunkRegistration>> {
     if c.router.is_none() {
         return Ok(None);
@@ -491,7 +499,7 @@ fn registration(
         })
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow::anyhow!("set [cluster] chunk_id"))?;
-    let labels = chunk_labels(c);
+    let labels = chunk_labels(c, accelerators);
     Ok(Some(basera_cluster::ChunkRegistration {
         id,
         pool: c.pool.clone(),
@@ -502,6 +510,7 @@ fn registration(
             cpu_millis: cap.cpu_millis as i64,
             memory_bytes: cap.memory_bytes as i64,
             cpu_overcommit: cap.cpu_overcommit,
+            devices: accelerators.offered(),
         },
     }))
 }
@@ -1042,8 +1051,9 @@ mod tests {
     fn chunk_registration_needs_endpoint_and_capacity() {
         use crate::config::ClusterSection;
         let none = ClusterSection::default();
+        let no_devices = basera_platform::Inventory::default();
         assert!(
-            registration(&none, None).unwrap().is_none(),
+            registration(&none, None, &no_devices).unwrap().is_none(),
             "no router: not a chunk"
         );
         let mut c = ClusterSection {
@@ -1052,7 +1062,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            registration(&c, None).is_err(),
+            registration(&c, None, &no_devices).is_err(),
             "cluster mode needs capacity"
         );
         let cap = basera_server::agents::Capacity {
@@ -1063,12 +1073,12 @@ mod tests {
             default_memory_bytes: 256 << 20,
         };
         assert!(
-            registration(&c, Some(cap)).is_err(),
+            registration(&c, Some(cap), &no_devices).is_err(),
             "cluster mode needs an endpoint"
         );
         c.endpoint = Some("10.0.0.5:7878".into());
         c.labels.insert("disk".into(), "nvme".into());
-        let r = registration(&c, Some(cap)).unwrap().unwrap();
+        let r = registration(&c, Some(cap), &no_devices).unwrap().unwrap();
         assert_eq!(
             (r.id.as_str(), r.pool.as_str(), r.endpoint.as_str()),
             ("chunk-a", "default", "10.0.0.5:7878")
@@ -1076,6 +1086,81 @@ mod tests {
         assert_eq!(r.capacity.memory_bytes, 16 << 30);
         assert_eq!(r.capacity.cpu_overcommit, 1.5);
         assert_eq!(r.labels["disk"], "nvme");
+        assert!(r.capacity.devices.is_empty(), "no devices: none reported");
+    }
+
+    /// Two devices any runsc drives.
+    #[derive(Debug)]
+    struct TwoDevices;
+
+    impl basera_platform::Accelerator for TwoDevices {
+        fn class(&self) -> &str {
+            "example.com/accel"
+        }
+        fn discover(&self) -> Result<Vec<basera_platform::Device>, String> {
+            Ok(["0", "1"]
+                .map(|id| basera_platform::Device {
+                    id: id.into(),
+                    model: Some("Model-X".into()),
+                    memory: Some("16Gi".into()),
+                    ..Default::default()
+                })
+                .to_vec())
+        }
+        fn driver_version(&self) -> Result<String, String> {
+            Ok("1".into())
+        }
+        fn supports(&self, _: &std::path::Path, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn attach(
+            &self,
+            _: &[basera_platform::Device],
+            _: &mut serde_json::Value,
+            _: &mut Vec<String>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn stamp(&self, _: &[basera_platform::Device]) -> basera_platform::accelerator::Stamp {
+            basera_platform::accelerator::Stamp {
+                driver: "1".into(),
+                model: "Model-X".into(),
+            }
+        }
+    }
+
+    #[test]
+    fn a_chunk_reports_its_devices_and_labels_their_model() {
+        let inv = basera_platform::Inventory::probe(
+            vec![std::sync::Arc::new(TwoDevices)],
+            &["runsc".into()],
+            None,
+        );
+        let mut c = crate::config::ClusterSection {
+            router: Some("http://router:7878".into()),
+            chunk_id: Some("chunk-a".into()),
+            endpoint: Some("10.0.0.5:7878".into()),
+            ..Default::default()
+        };
+        let model = "basera.dev/accelerator.example.com/accel.model";
+        c.labels.insert(model.into(), "operator-says".into());
+        let cap = basera_server::agents::Capacity {
+            cpu_millis: 4000,
+            memory_bytes: 16 << 30,
+            cpu_overcommit: 1.0,
+            default_cpu_millis: 250,
+            default_memory_bytes: 256 << 20,
+        };
+        let r = registration(&c, Some(cap), &inv).unwrap().unwrap();
+        assert_eq!(r.capacity.devices["example.com/accel"], 2);
+        assert_eq!(
+            r.labels["basera.dev/accelerator.example.com/accel.memory"],
+            "16Gi"
+        );
+        assert_eq!(
+            r.labels[model], "operator-says",
+            "the operator's label wins"
+        );
     }
 
     #[test]

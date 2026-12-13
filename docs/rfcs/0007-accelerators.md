@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed, not built (0.4.4) |
+| Status | E1 built (after 0.4.7), experimental until a host with two or more GPUs has run `scripts/gpu-smoke.sh`: F1 to F4, F7, N1, N3 and N4; GPU agents suspend with their files only. F5 and F6 (checkpoint stamps, deprecation, upgrade) are E2 |
 | Builds on | RFC-0001 (drivers), RFC-0003 (gVisor tier), RFC-0004 (cluster mode), ADR-053 (checkpoints across runsc upgrades) |
 
 ## Summary

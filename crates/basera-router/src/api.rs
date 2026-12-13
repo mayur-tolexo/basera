@@ -256,7 +256,7 @@ async fn authenticate(
 }
 
 /// What an agent counts as, per field as a chunk counts it: its own resources, then its
-/// class's, then the default.
+/// class's, then the default. Its devices are its own map, else its class's.
 fn need_of(r: &Router, v: &Value, class: Option<&Value>) -> Need {
     let pick = |field: &str| {
         v["spec"]["resources"][field]
@@ -264,8 +264,24 @@ fn need_of(r: &Router, v: &Value, class: Option<&Value>) -> Need {
             .or_else(|| class.and_then(|c| c["spec"]["resources"][field].as_str()))
             .map(str::to_owned)
     };
-    let d = r.config().default_need;
+    let d = &r.config().default_need;
+    let devices = |v: &Value| -> basera_cluster::Devices {
+        v["resources"]["accelerators"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, n)| Some((k.clone(), n.as_i64().filter(|n| *n > 0)?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let own = devices(&v["spec"]);
     Need {
+        devices: if own.is_empty() {
+            class.map(|c| devices(&c["spec"])).unwrap_or_default()
+        } else {
+            own
+        },
         cpu_millis: pick("cpu")
             .as_deref()
             .and_then(basera_core::quantity::parse_cpu)
@@ -346,6 +362,20 @@ async fn put_agent(
     if let Some(resp) = crate::ports::normalize(&p.tenant, &name, &mut v["spec"]) {
         return resp;
     }
+    // Counts reach the store's reservations: a bad one is refused before anything is placed.
+    if let Some(r) = v["spec"].get("resources").filter(|r| !r.is_null()) {
+        let errors = match serde_json::from_value::<basera_api::Resources>(r.clone()) {
+            Ok(r) => r.accelerator_errors(),
+            Err(e) => vec![format!("resources: {e}")],
+        };
+        if !errors.is_empty() {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid",
+                format!("invalid resources: {}", errors.join("; ")),
+            );
+        }
+    }
     let class = match class_of(&r, &p.tenant, &v).await {
         Ok(c) => c,
         Err(e) => return store_error(e),
@@ -405,7 +435,7 @@ async fn create(
         &p.tenant,
         name,
         &v["spec"],
-        need,
+        need.clone(),
     );
     if let Err(resp) = r.admit(&req).await {
         return resp;
@@ -481,12 +511,12 @@ async fn place_new(
         uid: uuid::Uuid::now_v7().to_string(),
         pool: String::new(),
         spec: v["spec"].clone(),
-        need,
+        need: need.clone(),
     };
     let mut rng = seed();
     let placement = crate::place::PlacementRequest {
         pools,
-        need,
+        need: need.clone(),
         selector,
         warm: warm.clone(),
     };
@@ -514,7 +544,7 @@ async fn place_new(
                     return update(r, p, name, v, need, headers).await;
                 }
                 Ok(Placed::Created(row)) => {
-                    r.add_pending(&chunk_id, need);
+                    r.add_pending(&chunk_id, need.clone());
                     if let Some(key) = &warm {
                         r.take_warm(&chunk_id, key);
                     }
@@ -537,6 +567,7 @@ async fn place_new(
                         Ok(resp) => resp,
                         Err(e) if e.is_connect() => {
                             let _ = r.store().delete_agent(&p.tenant, name).await;
+                            r.add_pending(&chunk_id, need.negated());
                             tracing::warn!(chunk = %chunk_id, error = %e, "chunk unreachable on create");
                             continue;
                         }
@@ -584,8 +615,24 @@ async fn place_new(
                         return with_status(resp, StatusCode::CREATED);
                     }
                     let _ = r.store().delete_agent(&p.tenant, name).await;
+                    // Refused: what it was counted as goes back, so the next try may use it.
+                    r.add_pending(&chunk_id, need.negated());
                     if status == StatusCode::INSUFFICIENT_STORAGE {
                         continue;
+                    }
+                    // Its devices went to another agent since the chunk last renewed.
+                    if status == StatusCode::CONFLICT && !need.devices.is_empty() {
+                        let (parts, body) = resp.into_parts();
+                        let bytes = axum::body::to_bytes(body, 64 << 10)
+                            .await
+                            .unwrap_or_default();
+                        let code = serde_json::from_slice::<Value>(&bytes)
+                            .ok()
+                            .and_then(|v| v["code"].as_str().map(str::to_owned));
+                        if code.as_deref() == Some("accelerators_unavailable") {
+                            continue;
+                        }
+                        return Response::from_parts(parts, axum::body::Body::from(bytes));
                     }
                     return resp;
                 }
@@ -594,6 +641,29 @@ async fn place_new(
         if !r.may_grow(&placement.pools) || !r.wait_for_room(deadline).await {
             break;
         }
+    }
+    no_room(&need)
+}
+
+/// The answer when no chunk has room: 409 when it is devices that no chunk has free (the API's
+/// promise for `resources.accelerators`), else 507.
+pub(crate) fn no_room(need: &Need) -> Response {
+    if !need.devices.is_empty() {
+        let want: Vec<String> = need
+            .devices
+            .iter()
+            .map(|(class, n)| format!("{n} {class}"))
+            .collect();
+        return error(
+            StatusCode::CONFLICT,
+            "accelerators_unavailable",
+            format!(
+                "no chunk in your pools has {} free with {}m CPU and {} MiB",
+                want.join(" and "),
+                need.cpu_millis,
+                need.memory_bytes >> 20
+            ),
+        );
     }
     error(
         StatusCode::INSUFFICIENT_STORAGE,
@@ -637,7 +707,7 @@ async fn update(
         && need != row.need
         && let Err(e) = r
             .store()
-            .update_spec(&p.tenant, name, &v["spec"], need)
+            .update_spec(&p.tenant, name, &v["spec"], need.clone())
             .await
     {
         return store_error(e);
@@ -648,7 +718,7 @@ async fn update(
             &p.tenant,
             name,
             &v["spec"],
-            need,
+            need.clone(),
         );
         if let Err(resp) = r.admit(&req).await {
             return resp;
@@ -680,7 +750,7 @@ async fn update(
         if row.chunk_id.is_none() && row.phase == Phase::Suspended {
             return match r
                 .store()
-                .update_spec(&p.tenant, name, &v["spec"], need)
+                .update_spec(&p.tenant, name, &v["spec"], need.clone())
                 .await
             {
                 Ok(()) => Json(v.clone()).into_response(),
@@ -703,22 +773,16 @@ async fn update(
     if !resuming && to != Phase::Suspended && row.phase.holds_room() && need != row.need {
         match r
             .store()
-            .resize_in_place(&p.tenant, name, &v["spec"], need)
+            .resize_in_place(&p.tenant, name, &v["spec"], need.clone())
             .await
         {
-            Ok(true) => r.add_pending(
-                &route.chunk_id,
-                Need {
-                    cpu_millis: need.cpu_millis - row.need.cpu_millis,
-                    memory_bytes: need.memory_bytes - row.need.memory_bytes,
-                },
-            ),
+            Ok(true) => r.add_pending(&route.chunk_id, row.need.delta(&need)),
             Ok(false) => return resize_by_moving(r, p, name, v, need, row, route, headers).await,
             Err(e) => return store_error(e),
         }
     }
     if resuming {
-        r.add_pending(&route.chunk_id, need);
+        r.add_pending(&route.chunk_id, need.clone());
     }
     let body =
         Bytes::from(serde_json::to_vec(&crate::wake::with_placement(v, &row)).unwrap_or_default());
@@ -741,13 +805,7 @@ async fn update(
                     .store()
                     .set_phase(&p.tenant, name, &[Phase::Starting], Phase::Suspended, true)
                     .await;
-                r.add_pending(
-                    &route.chunk_id,
-                    Need {
-                        cpu_millis: -row.need.cpu_millis,
-                        memory_bytes: -row.need.memory_bytes,
-                    },
-                );
+                r.add_pending(&route.chunk_id, row.need.negated());
             }
             return chunk_unavailable(&route.endpoint, e);
         }
@@ -758,13 +816,7 @@ async fn update(
                 .store()
                 .set_phase(&p.tenant, name, &[Phase::Starting], Phase::Suspended, true)
                 .await;
-            r.add_pending(
-                &route.chunk_id,
-                Need {
-                    cpu_millis: -row.need.cpu_millis,
-                    memory_bytes: -row.need.memory_bytes,
-                },
-            );
+            r.add_pending(&route.chunk_id, row.need.negated());
         }
         return resp;
     }
@@ -782,18 +834,12 @@ async fn update(
         {
             tracing::warn!(error = %e, "could not record the agent's phase");
         } else if release {
-            r.add_pending(
-                &route.chunk_id,
-                Need {
-                    cpu_millis: -row.need.cpu_millis,
-                    memory_bytes: -row.need.memory_bytes,
-                },
-            );
+            r.add_pending(&route.chunk_id, row.need.negated());
         }
     }
     if let Err(e) = r
         .store()
-        .update_spec(&p.tenant, name, &v["spec"], need)
+        .update_spec(&p.tenant, name, &v["spec"], need.clone())
         .await
     {
         // Another agent took a slug since the check above: the caller must hear of it.
@@ -856,13 +902,7 @@ async fn resize_by_moving(
         .set_phase(&p.tenant, name, &[row.phase], Phase::Suspended, true)
         .await
     {
-        Ok(Some(_)) => r.add_pending(
-            &route.chunk_id,
-            Need {
-                cpu_millis: -row.need.cpu_millis,
-                memory_bytes: -row.need.memory_bytes,
-            },
-        ),
+        Ok(Some(_)) => r.add_pending(&route.chunk_id, row.need.negated()),
         Ok(None) => {
             return error(
                 StatusCode::CONFLICT,
@@ -874,7 +914,7 @@ async fn resize_by_moving(
     }
     if let Err(e) = r
         .store()
-        .update_spec(&p.tenant, name, &v["spec"], need)
+        .update_spec(&p.tenant, name, &v["spec"], need.clone())
         .await
     {
         return store_error(e);
@@ -1276,13 +1316,7 @@ async fn delete_agent(
         });
     }
     if let (Some(chunk), true) = (&live, row.phase.holds_room()) {
-        r.add_pending(
-            &chunk.id,
-            Need {
-                cpu_millis: -row.need.cpu_millis,
-                memory_bytes: -row.need.memory_bytes,
-            },
-        );
+        r.add_pending(&chunk.id, row.need.negated());
     }
     r.forget(&p.tenant, &name);
     answer.unwrap_or_else(|| Json(json!({"deleted": true})).into_response())
@@ -1415,7 +1449,7 @@ pub(crate) async fn wake_for_call(
         &p.tenant,
         name,
         &row.spec,
-        row.need,
+        row.need.clone(),
     );
     r.admit(&req).await?;
     crate::wake::move_and_start(r, p, row, None, &HeaderMap::new())

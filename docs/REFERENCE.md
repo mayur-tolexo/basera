@@ -15,6 +15,7 @@ router.
 |---|---|
 | `basera up [--tenant T] [--allow-without-cgroup]` | Start a per-user daemon in the foreground (state in ~/.basera); `--allow-without-cgroup` runs Light agents without limits where no cgroup is delegated |
 | `basera doctor [--json]` | Report kernel, Landlock, seccomp, cgroups, namespaces, runsc and KVM support |
+| `basera doctor --accelerators [--runsc PATH] [--driver VERSION] [--config FILE] [--json]` | Each accelerator class on this host: its devices, the driver, and whether each runsc drives them; `--runsc` and `--driver` check a target before an upgrade. Exits 1 when devices would be left with no runsc to drive them |
 
 **Run code in an agent** (the agent is created from the `default` class on first use)
 
@@ -216,6 +217,16 @@ s3_path_style = false         # true for MinIO and most self-hosted stores
 previous_key_files = []       # keys that only decrypt, after secret_key_file is rotated
 require_encryption = false    # refuse to restore a snapshot that isn't encrypted
 
+[accelerators]                # devices agents ask for by class (RFC-0007), gVisor tier; experimental
+enabled = false               # find devices at start and hand them out
+cdi_dirs = ["/etc/cdi", "/var/run/cdi"]   # CDI specs; a later directory overrides an earlier one
+nvidia.devices = "all"        # GPUs this daemon may hand out: "all", "none", or CDI names, indexes or
+                              # UUIDs (a list, or comma-separated). "all": those NVIDIA_VISIBLE_DEVICES
+                              # (or a device plugin's volume-mounts list) names, else every one whose
+                              # node is here only when the daemon owns the host
+nvidia.whole_host = false     # the daemon owns the host's GPUs; assumed outside a container and cluster
+nvidia.driver_version_file = "/sys/module/nvidia/version"   # the driver runsc's list must hold
+
 [janitor]                     # reclaims disk in the background (ADR-044)
 interval = "10m"              # "off" disables it
 image_cache_max = "10Gi"      # images beyond this go, least recently used first; never one an agent names
@@ -228,6 +239,20 @@ dry_run = false               # log what would go, remove nothing
 Each call waits for two fsyncs, about 10 ms on a drive without power-loss protection. With
 `interval`, the journal is written in the background every `journal_interval`. Calls don't wait,
 and a crash loses at most that window. A clean stop flushes everything.
+
+**Accelerators.** `spec.resources.accelerators` maps a class to a count of whole devices,
+`{"nvidia.com/gpu": 1}`; a class's map applies to its agents unless the agent sets its own. Each
+class is `<domain>/<name>` and a count is at least 1 (`422 invalid` otherwise). A running agent's
+`status.accelerators` lists the device ids it holds by class, and `status.resources.pending`
+names `accelerators` when the spec changed them. An agent no node can give its devices to now
+gets `409 accelerators_unavailable` with the reason, on create and on start. `GET /capacity`
+lists each class (`devices`, `free`, `used`, `unavailable`, `model`, `memory`, the `runsc` it
+runs on when not the current one, and a `condition`: `DriverAging` or `AcceleratorsUnavailable`
+with its `reason`); the `gvisor` RuntimeClass's status carries the same list. Chunks report the
+devices they offer in their lease and label themselves `basera.dev/accelerator.<class>.model` and
+`.memory`. Agents with devices take no warm slot and suspend with their files only.
+`Quota.spec.maxAccelerators: {"<class>": N}` caps the devices a tenant's agents hold at once
+(`429 quota_exceeded` from a daemon, `403 admission_denied` from routers).
 
 **Usage and activity.** `GET .../agents/AGENT/stats` (and a gateway's `GET /v1/stats`) answers
 `{last_activity, cpu_seconds, memory_bytes, net_rx, net_tx, sampled_at, running}`, `404` for an

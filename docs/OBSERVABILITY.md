@@ -60,6 +60,7 @@ family below, which is capped; otherwise they're in traces and the journal.
 | `warm_claims_total` | counter | | Agents that started on a warm slot instead of booting |
 | `agents` | gauge | `phase` | Agents by phase, counted at scrape time |
 | `live_agents` | gauge | `runtime` | Agents with a sandbox (running or frozen) |
+| `accelerators` | gauge | `class`, `state` | Accelerator devices by class: `free`, `used` (held by an agent's sandbox), or `unavailable` (found, but no runsc here drives them under the host's driver: `basera doctor --accelerators` says why) |
 | `agent_transitions_total` | counter | `to`, `reason` | Phase changes; `reason` is `idle`, `owner`, `frozen_too_long`, `restart`, `thaw`, `thaw_failed`, `shutdown`, `oom_killed`, `crashed`, `error` or empty |
 | `egress_decisions_total` | counter | `allowed` | Egress gateway decisions |
 | `policy_denials_total` | counter | `layer` | Denials Basera observed: `platform`, `tenant`, `agent`, `workspace`, `sandbox`, or `policy` when no single layer is to blame |

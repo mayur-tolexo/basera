@@ -1239,3 +1239,46 @@ Root agents on the gVisor tier still got ADR-031's workspace, uid 1000's and mod
 
 Not chosen: re-owning a root agent's existing files to root, which would change files the agent
 may have handed to its service users on purpose.
+
+## ADR-063 Whole GPUs for agents, first part (2026-12-13)
+RFC-0007's first part: agents ask for devices by class and get whole ones, NVIDIA on gVisor.
+
+- **A driver per vendor, an inventory per daemon.** `Accelerator` (discover, driver version,
+  supports, attach, stamp) is the only vendor code; the `Inventory` reserves specific ids per
+  agent, all or nothing, and the router counts devices per class with no vendor logic. A start
+  reserves; the ids go back only once the sandbox is gone, so a device is never in two.
+- **Compatibility before offering.** The host driver must be in `runsc nvproxy
+  list-supported-drivers` of the current runsc, else of the previous one (`DriverAging`, and that
+  runsc starts the sandbox), else the class is offered nowhere (`AcceleratorsUnavailable`). Never
+  `--nvproxy-allow-unsupported-driver`, whose ioctl interface may not match.
+- **CDI read and applied in tree.** No maintained Rust crate covers it, and the part needed is
+  small: device nodes, mounts, environment and hooks. gVisor runs no `createContainer` hooks, so
+  the two NVIDIA's specs rely on are done as bind mounts at discovery: `create-symlinks` links,
+  and the SONAME names `update-ldcache` would make, read from each library's ELF header.
+- **The devices' environment reaches commands.** pid 1 gets it from the spec, but commands start
+  with an environment of their own, so it is added to the agent's base environment too.
+- **Files only on suspend, cold starts.** Whether nvproxy can checkpoint a sandbox holding a GPU
+  is RFC-0007's open question 1, so agents with devices suspend with their files and devices go
+  back; a warm slot can't be given a device later, so they take none, and a memory checkpoint
+  taken without devices is not restored onto them (`restore_failed`).
+- **409 at create.** A daemon refuses a new agent whose devices it can't give now, and the router
+  tries the next chunk on that answer, so no agent is created that can't start.
+- **Holds kept on disk, never dropped early.** `accelerators.json` survives a restart, and a hold
+  that can't be written is refused; an unreadable file offers no devices. A device goes back only
+  once its sandbox is gone: a stop that leaves it running keeps the hold, a start that fails puts
+  back what the agent held before, and an agent whose sandbox from before a restart is still
+  there doesn't start.
+- **Fail closed on which GPUs are this daemon's.** A chunk or a privileged pod sees every GPU on
+  its node, so it offers only what its allocation names (`NVIDIA_VISIBLE_DEVICES`, the device
+  plugin's volume-mounts list) or `nvidia.devices` lists; a node being there counts only for a
+  daemon that owns the host. Two chunks on a node never share a GPU.
+- **Only files reach the sandbox.** With `--host-uds=open`, a CDI mount of a host daemon's socket
+  (persistence, MPS, fabric manager) would let a tenant talk to it, so mounts are kept only for
+  regular files and directories outside those daemons' paths, read-only, `noexec` except ELF
+  files (libraries must map executable). nvproxy needs no hook, so none is kept.
+- **Experimental, off by default.** `[accelerators] enabled` turns it on; a tenant `Quota` can
+  cap devices per class (`maxAccelerators`).
+
+Not chosen: one chunk per GPU through Kubernetes (RFC-0004's model has none per agent), device
+time-slicing (no memory isolation), and discovery on SIGHUP for now: a pod's devices are fixed
+for its life, and a restart finds them again.

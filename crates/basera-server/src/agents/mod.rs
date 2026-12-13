@@ -87,6 +87,8 @@ pub struct AgentsConfig {
     /// A cluster chunk's labels: a class placed off this chunk keeps no warm pool here. `None`
     /// outside a cluster, where placement doesn't apply.
     pub labels: Option<std::collections::BTreeMap<String, String>>,
+    /// The devices agents may ask for (RFC-0007); `None` refuses every agent that asks.
+    pub accelerators: Option<Arc<basera_platform::Inventory>>,
 }
 
 /// [`AgentsConfig::root_disk`] in the daemon unless configured.
@@ -145,6 +147,9 @@ pub struct CapacityReport {
     pub reserved_cpu_millis: u64,
     pub reserved_memory_bytes: u64,
     pub agents: usize,
+    /// Each accelerator class: devices free, used and unavailable, and any condition.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accelerators: Vec<basera_platform::accelerator::ClassStatus>,
 }
 
 type Reservations = Arc<Mutex<HashMap<String, (u64, u64)>>>;
@@ -171,6 +176,49 @@ impl Drop for Reservation {
         }
     }
 }
+
+/// Devices reserved for a starting agent; dropped without `keep`, the agent holds what it held
+/// before again (a sandbox from before a restart may still have those).
+pub(super) struct DeviceHold {
+    inventory: Option<Arc<basera_platform::Inventory>>,
+    uid: String,
+    pub held: basera_platform::Held,
+    previous: Option<basera_platform::Held>,
+    kept: bool,
+}
+
+impl DeviceHold {
+    fn none(uid: &str) -> Self {
+        Self {
+            inventory: None,
+            uid: uid.to_owned(),
+            held: Default::default(),
+            previous: None,
+            kept: false,
+        }
+    }
+
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for DeviceHold {
+    fn drop(&mut self) {
+        if let (false, Some(inv)) = (self.kept || self.held.is_empty(), &self.inventory) {
+            inv.put_back(&self.uid, self.previous.take());
+        }
+    }
+}
+
+/// The answer to an agent whose devices this node can't give it.
+fn accelerators_unavailable(why: impl Into<String>) -> ApiErr {
+    ApiErr::new(StatusCode::CONFLICT, "accelerators_unavailable", why)
+}
+
+/// What a suspend journals for an agent that keeps only its files because it holds devices.
+const FILES_ONLY: &str =
+    "agents with accelerators suspend with their files only: device memory isn't checkpointed";
 
 /// When a tool call's journal entries must be on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -335,6 +383,12 @@ impl Live {
         self.inflight.fetch_add(1, Ordering::SeqCst);
         self.touch();
         Busy(self)
+    }
+
+    /// Whether a suspend keeps its memory: its runtime checkpoints and it holds no devices.
+    fn keeps_memory(&self) -> bool {
+        self.runtime.capabilities().checkpoint == basera_core::Checkpoint::Memory
+            && self.sandbox.accelerators.is_empty()
     }
 
     fn idle_for(&self) -> Duration {
@@ -552,6 +606,7 @@ impl Journal {
                 message,
                 resources: None,
                 image: None,
+                accelerators: None,
             },
             wait,
         )
@@ -774,6 +829,12 @@ fn effective_resources(class: Option<&Resources>, agent: Option<&Resources>) -> 
         memory: pick(|r| r.memory.as_ref()),
         disk: pick(|r| r.disk.as_ref()),
         root_disk: pick(|r| r.root_disk.as_ref()),
+        accelerators: agent
+            .map(|r| &r.accelerators)
+            .filter(|a| !a.is_empty())
+            .or(class.map(|r| &r.accelerators))
+            .cloned()
+            .unwrap_or_default(),
     }
 }
 
@@ -1214,7 +1275,103 @@ impl AgentManager {
             reserved_cpu_millis: cpu,
             reserved_memory_bytes: mem,
             agents: n,
+            accelerators: self.accelerator_status(),
         }
+    }
+
+    /// Each accelerator class on this node, with its condition.
+    pub fn accelerator_status(&self) -> Vec<basera_platform::accelerator::ClassStatus> {
+        self.cfg
+            .accelerators
+            .as_ref()
+            .map(|a| a.status())
+            .unwrap_or_default()
+    }
+
+    /// Refuses a new agent whose devices this node can't give it now, so a create answers 409
+    /// (and a router tries another chunk) instead of making an agent that can't start.
+    pub async fn admit_accelerators(
+        &self,
+        tenant: &str,
+        name: &str,
+        spec: &Value,
+    ) -> Result<(), ApiErr> {
+        let Ok(spec) = serde_json::from_value::<AgentSpec>(spec.clone()) else {
+            return Ok(());
+        };
+        if spec.state == DesiredState::Suspended {
+            return Ok(());
+        }
+        let Some(class) = self.get(tenant, "AgentClass", &spec.class).await? else {
+            return Ok(());
+        };
+        let class: AgentClassSpec = serde_json::from_value(class.spec).map_err(ApiErr::internal)?;
+        let want = spec.accelerators(&class);
+        if want.is_empty() || self.get(tenant, AGENT, name).await?.is_some() {
+            return Ok(());
+        }
+        let (runtime, rc) = self.runtime_of(&class).await?;
+        let inv = self.device_inventory(&runtime.capabilities(), &rc)?;
+        inv.check("", &want).map_err(accelerators_unavailable)
+    }
+
+    /// The inventory a runtime with `caps` attaches devices from, or why it can't.
+    fn device_inventory(
+        &self,
+        caps: &basera_platform::RuntimeCapabilities,
+        rc: &RuntimeClassSpec,
+    ) -> Result<&Arc<basera_platform::Inventory>, ApiErr> {
+        match (&self.cfg.accelerators, caps.accelerators) {
+            (Some(inv), true) => Ok(inv),
+            _ => Err(accelerators_unavailable(format!(
+                "runtime {:?} can't attach accelerators; use the gvisor runtime",
+                rc.driver
+            ))),
+        }
+    }
+
+    /// Reserves the devices agent `uid` asks for, for the sandbox about to start.
+    fn hold_devices(
+        &self,
+        uid: &str,
+        want: &std::collections::BTreeMap<String, u32>,
+        caps: &basera_platform::RuntimeCapabilities,
+        rc: &RuntimeClassSpec,
+    ) -> Result<DeviceHold, ApiErr> {
+        if want.is_empty() {
+            return Ok(DeviceHold::none(uid));
+        }
+        let inv = self.device_inventory(caps, rc)?;
+        let previous = inv.holding(uid);
+        let held = inv.reserve(uid, want).map_err(accelerators_unavailable)?;
+        Ok(DeviceHold {
+            inventory: Some(inv.clone()),
+            uid: uid.to_owned(),
+            held,
+            previous,
+            kept: false,
+        })
+    }
+
+    /// Gives back agent `uid`'s devices once its sandbox is gone.
+    fn release_devices(&self, uid: &str) {
+        if let Some(inv) = &self.cfg.accelerators {
+            inv.release(uid);
+        }
+    }
+
+    /// Stops a running agent's sandbox and, once it is gone, frees its devices. A sandbox that
+    /// may still be running keeps them: a device is never in two sandboxes.
+    async fn stop_live(&self, l: &Live) -> Result<(), basera_platform::PlatformError> {
+        let stopped = l.runtime.stop(&l.worker).await;
+        match &stopped {
+            Ok(()) => self.release_devices(&l.uid),
+            Err(e) if !l.sandbox.accelerators.is_empty() => {
+                tracing::warn!(agent = %l.name, error = %e, "the sandbox may still run: its accelerators stay held until the daemon restarts")
+            }
+            Err(_) => {}
+        }
+        stopped
     }
 
     /// Removes a running agent from both tables.
@@ -1434,10 +1591,30 @@ impl AgentManager {
                 ),
             ));
         }
-        if let Some(max) = crate::handlers::quota(&self.store, tenant)
-            .await?
-            .and_then(|q| q.max_running)
-        {
+        let quota = crate::handlers::quota(&self.store, tenant).await?;
+        let want = spec.accelerators(&class);
+        for (class, max) in quota.iter().flat_map(|q| &q.max_accelerators) {
+            let Some(n) = want.get(class) else { continue };
+            let held: usize = self
+                .live
+                .lock()
+                .map(|l| {
+                    l.values()
+                        .filter(|a| a.tenant == tenant)
+                        .filter_map(|a| a.sandbox.accelerators.get(class))
+                        .map(Vec::len)
+                        .sum()
+                })
+                .unwrap_or(0);
+            if held + *n as usize > *max as usize {
+                return Err(ApiErr::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "quota_exceeded",
+                    format!("tenant {tenant}'s agents hold {held} {class}; its quota allows {max}"),
+                ));
+            }
+        }
+        if let Some(max) = quota.and_then(|q| q.max_running) {
             let running = self
                 .live
                 .lock()
@@ -1500,9 +1677,28 @@ impl AgentManager {
         // fails it starts fresh over the same files.
         let snapshot =
             restored_checkpoint.or_else(|| agent.status["snapshot"].as_str().map(PathBuf::from));
-        if let Some(dir) =
-            snapshot.filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory)
+        let snapshot = match snapshot
+            .filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory)
         {
+            // A checkpoint taken without these devices (a fork, a spec changed while asleep)
+            // can't restore with them.
+            Some(dir) if !plan.sandbox.accelerators.is_empty() => {
+                let _ = std::fs::remove_dir_all(&dir);
+                self.journal
+                    .append(
+                        tenant,
+                        &name,
+                        &uid,
+                        "restore_failed",
+                        CONTROLLER,
+                        json!({"reason": "a memory checkpoint doesn't restore onto accelerators: started over its files", "kept": "files"}),
+                    )
+                    .await;
+                None
+            }
+            s => s,
+        };
+        if let Some(dir) = snapshot {
             if let Some(m) = read_parked_memory(&dir) {
                 self.fit_checkpoint(&uid, &mut plan, m);
             }
@@ -1571,6 +1767,13 @@ impl AgentManager {
                 w
             }
             Err(e) => {
+                // A start cut short may have left a sandbox with the devices: they stay held
+                // until it is gone.
+                if !plan.sandbox.accelerators.is_empty()
+                    && runtime.stop(&WorkerId(uid.clone())).await.is_err()
+                {
+                    plan.devices.keep();
+                }
                 crate::metrics::get()
                     .sandbox_start_failures
                     .get_or_create(&crate::metrics::RuntimeLabel {
@@ -1665,6 +1868,7 @@ impl AgentManager {
                 r => break r?,
             }
         };
+        let devices = self.hold_devices(uid, &spec.accelerators(class), caps, rc)?;
         let idle = spec
             .idle_timeout
             .as_deref()
@@ -1758,6 +1962,9 @@ impl AgentManager {
         // The image's environment comes first so the class, the agent and the gateway can
         // override it.
         let mut base_env = image.as_ref().map(|i| i.env.clone()).unwrap_or_default();
+        if let Some(inv) = &devices.inventory {
+            base_env.extend(inv.env(&devices.held));
+        }
         base_env.extend(class.env.iter().cloned());
         let mut env: Vec<String> = Vec::new();
         let grants: egress::Grants = Arc::new(std::sync::RwLock::new(effective.net.clone()));
@@ -1869,12 +2076,14 @@ impl AgentManager {
             }),
             root,
             background: false,
+            accelerators: devices.held.clone(),
         };
         Ok(warm::Planned {
             layers,
             effective,
             resources,
             reservation,
+            devices,
             idle,
             suspend_after,
             restart,
@@ -1927,6 +2136,7 @@ impl AgentManager {
         spec: &AgentSpec,
     ) -> Result<Arc<Live>, ApiErr> {
         plan.reservation.keep();
+        plan.devices.keep();
         if let Ok(mut n) = plan.journal_name.lock() {
             *n = name.to_owned();
         }
@@ -2148,7 +2358,7 @@ impl AgentManager {
         self.forget(&live.uid);
         self.retire(&live).await;
         let reason = live.runtime.exit_reason(&live.worker);
-        let _ = live.runtime.stop(&live.worker).await;
+        let _ = self.stop_live(&live).await;
         let message = format!("sandbox exited: {reason}");
         tracing::warn!(agent = %live.name, tenant = %live.tenant, reason, "sandbox died");
         self.journal
@@ -2293,8 +2503,9 @@ impl AgentManager {
             Some(reason.into()),
         )
         .await;
-        // Runtimes that can checkpoint keep the agent's processes and memory on disk.
-        let memory = live.runtime.capabilities().checkpoint == basera_core::Checkpoint::Memory;
+        // Runtimes that can checkpoint keep the agent's processes and memory on disk, unless it
+        // holds devices, whose memory no checkpoint keeps yet (RFC-0007).
+        let memory = live.keeps_memory();
         let parked = if memory {
             park_procs(&live)
         } else {
@@ -2342,9 +2553,9 @@ impl AgentManager {
                 }
             }
         }
-        if snapshot.is_none()
-            && let Err(e) = live.runtime.stop(&live.worker).await
-        {
+        if snapshot.is_some() {
+            self.release_devices(&live.uid);
+        } else if let Err(e) = self.stop_live(&live).await {
             tracing::warn!(agent = %live.name, error = %e, "stop failed");
         }
         let kept = if snapshot.is_some() {
@@ -2359,18 +2570,17 @@ impl AgentManager {
             message: Some(reason.into()),
             resources: None,
             image: None,
+            accelerators: None,
         };
         crate::metrics::get().transition("Suspended", reason_label(Some(reason)));
         self.journal
             .status(&live.tenant, &live.name, status, true)
             .await;
-        self.journal(
-            &live,
-            "lifecycle",
-            CONTROLLER,
-            json!({"phase": "Suspended", "reason": reason, "kept": kept}),
-        )
-        .await;
+        let mut entry = json!({"phase": "Suspended", "reason": reason, "kept": kept});
+        if !live.sandbox.accelerators.is_empty() {
+            entry["note"] = json!(FILES_ONLY);
+        }
+        self.journal(&live, "lifecycle", CONTROLLER, entry).await;
         if let Some(sink) = &self.cfg.snapshot_sink {
             let checkpoint = self.checkpoint_dir(&live.tenant, &live.uid);
             let (epoch, cluster_uid) = self.placement_of(&live.tenant, &live.name).await;
@@ -2589,6 +2799,12 @@ impl AgentManager {
         Ok(())
     }
 
+    /// The devices a running agent holds, by class; `None` when it holds none.
+    pub fn held_accelerators(&self, uid: &str) -> Option<basera_platform::Held> {
+        let live = self.get_live(uid)?;
+        Some(live.sandbox.accelerators.clone()).filter(|h| !h.is_empty())
+    }
+
     /// The image a running agent's root is (`host` without one); `None` when not running.
     pub fn image_status(&self, uid: &str) -> Option<String> {
         let live = self.get_live(uid)?;
@@ -2613,6 +2829,9 @@ impl AgentManager {
             if w.is_some() && w != a {
                 pending.push(name.to_owned());
             }
+        }
+        if !want.accelerators.is_empty() && want.accelerators != applied.accelerators {
+            pending.push("accelerators".to_owned());
         }
         Some(basera_api::ResourceStatus { applied, pending })
     }
@@ -2701,6 +2920,7 @@ impl AgentManager {
             message: Some("restored from a snapshot".into()),
             resources: None,
             image: None,
+            accelerators: None,
         };
         self.journal.status(tenant, name, status, true).await;
         Ok(())
@@ -2837,7 +3057,7 @@ impl AgentManager {
             self.retire(live).await;
         }
         if let Some(live) = live
-            && let Err(e) = live.runtime.stop(&live.worker).await
+            && let Err(e) = self.stop_live(&live).await
         {
             tracing::warn!(agent = %live.name, error = %e, "stop failed");
         }
@@ -2846,8 +3066,13 @@ impl AgentManager {
         if ckpt.exists() {
             let _ = std::fs::remove_dir_all(&ckpt);
         }
+        let mut gone = true;
         for rt in self.cfg.runtimes.values() {
-            let _ = rt.stop(&WorkerId(uid.to_owned())).await;
+            gone &= rt.stop(&WorkerId(uid.to_owned())).await.is_ok();
+        }
+        // Devices held by a sandbox from before a restart go back once every runtime let it go.
+        if gone {
+            self.release_devices(uid);
         }
         self.remove_files(tenant, uid).await;
         if let Ok(mut s) = self.starting.lock() {

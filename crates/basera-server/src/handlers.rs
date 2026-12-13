@@ -287,6 +287,12 @@ pub async fn put_one(
     if info.builtin == Some(Builtin::Agent) {
         check_env(&obj.spec)?;
     }
+    if matches!(
+        info.builtin,
+        Some(Builtin::Agent) | Some(Builtin::AgentClass)
+    ) {
+        check_accelerators(&obj.spec)?;
+    }
 
     let validator = info
         .versions
@@ -312,6 +318,9 @@ pub async fn put_one(
     if info.builtin == Some(Builtin::Agent) {
         check_agent_quota(&s.store, &tenant, &o.name).await?;
         crate::ports::normalize_spec(&tenant, &o.name, &mut obj.spec)?;
+        if let Some(m) = &s.agents {
+            m.admit_accelerators(&tenant, &o.name, &obj.spec).await?;
+        }
     }
     // A fork's snapshot is fetched before the agent exists, so a missing one creates nothing.
     // A router places forks itself, so a chunk ignores `from`.
@@ -478,6 +487,13 @@ fn live_status(s: &AppState, mut o: Object) -> Object {
         st.insert("image".into(), image.into());
     }
     if o.kind == crate::agents::AGENT
+        && let (Some(m), Some(uid)) = (&s.agents, o.metadata.uid.as_deref())
+        && let Some(held) = m.held_accelerators(uid)
+        && let (Ok(v), Some(st)) = (serde_json::to_value(held), o.status.as_object_mut())
+    {
+        st.insert("accelerators".into(), v);
+    }
+    if o.kind == crate::agents::AGENT
         && let Some(m) = &s.agents
         && let Some(ports) = crate::ports::status(m, &o.spec)
         && let Some(st) = o.status.as_object_mut()
@@ -493,6 +509,22 @@ pub fn reveal(p: &Principal, mut o: Object) -> Object {
         basera_api::secrets::redact_spec(&o.kind, &mut o.spec);
     }
     o
+}
+
+/// `resources.accelerators` names classes and asks for at least one device of each.
+fn check_accelerators(spec: &Value) -> Result<(), ApiErr> {
+    let Some(r) = spec
+        .get("resources")
+        .and_then(|r| serde_json::from_value::<basera_api::Resources>(r.clone()).ok())
+    else {
+        return Ok(());
+    };
+    let errors = r.accelerator_errors();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiErr::invalid("invalid accelerators", errors))
+    }
 }
 
 /// Environment names must be usable and appear once.

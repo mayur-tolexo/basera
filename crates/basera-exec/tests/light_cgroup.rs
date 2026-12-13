@@ -47,6 +47,7 @@ async fn memory_cpu_and_pid_limits_hold() {
         image: None,
         root: false,
         background: false,
+        accelerators: Default::default(),
     };
     let agent = AgentRef {
         tenant: TenantId::new("me").unwrap(),

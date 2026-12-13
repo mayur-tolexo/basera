@@ -192,6 +192,45 @@ pub struct Resources {
     /// the daemon's `[agents] root_disk` when unset. Root agents only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_disk: Option<String>,
+    /// Whole devices by class, e.g. `{"nvidia.com/gpu": 1}` (RFC-0007): the agent gets that
+    /// many, attached for its sandbox's life, or doesn't start (`409 accelerators_unavailable`).
+    /// gvisor only. Agents with accelerators always start cold and suspend with their files only.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub accelerators: std::collections::BTreeMap<String, u32>,
+}
+
+impl Resources {
+    /// Why `accelerators` is malformed, one line per problem: each class is `<domain>/<name>`
+    /// and asks for at least one device.
+    pub fn accelerator_errors(&self) -> Vec<String> {
+        self.accelerators
+            .iter()
+            .filter_map(|(class, n)| {
+                let well_formed = class.split_once('/').is_some_and(|(domain, name)| {
+                    domain.contains('.')
+                        && !name.is_empty()
+                        && !name.contains('/')
+                        && class.len() <= 253
+                        && class.chars().all(|c| {
+                            c.is_ascii_lowercase()
+                                || c.is_ascii_digit()
+                                || matches!(c, '.' | '-' | '/' | '_')
+                        })
+                });
+                if !well_formed {
+                    Some(format!(
+                        "resources.accelerators: {class:?} is not a class like nvidia.com/gpu"
+                    ))
+                } else if *n == 0 {
+                    Some(format!(
+                        "resources.accelerators: {class} asks for no devices; leave it out"
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
 }
 
 /// What a running agent has now, which can trail its spec until the next start.
@@ -221,6 +260,9 @@ pub struct AgentStatus {
     /// or `host` when it runs on the host's directories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// On reads of a running agent with accelerators: the devices it holds, by class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerators: Option<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
 /// JSON Schema for `T`, as served to validators and clients.
@@ -318,6 +360,52 @@ mod tests {
     }
 
     #[test]
+    fn agents_with_accelerators_never_take_a_warm_slot() {
+        let c = class(serde_json::json!({"runtimeClass": "gvisor", "warmPool": 2}));
+        let gpu = agent(
+            serde_json::json!({"class": "c", "resources": {"accelerators": {"nvidia.com/gpu": 1}}}),
+        );
+        assert!(!gpu.takes_warm_slot(&c));
+        let gpu_class = class(
+            serde_json::json!({"runtimeClass": "gvisor", "warmPool": 2, "resources": {"accelerators": {"nvidia.com/gpu": 1}}}),
+        );
+        let plain = agent(serde_json::json!({"class": "c"}));
+        assert!(
+            !plain.takes_warm_slot(&gpu_class),
+            "the class's devices count too"
+        );
+        assert_eq!(plain.accelerators(&gpu_class)["nvidia.com/gpu"], 1);
+        assert_eq!(gpu.accelerators(&gpu_class)["nvidia.com/gpu"], 1);
+        let own = agent(
+            serde_json::json!({"class": "c", "resources": {"accelerators": {"example.com/npu": 2}}}),
+        );
+        assert_eq!(
+            own.accelerators(&gpu_class),
+            [("example.com/npu".to_owned(), 2)].into(),
+            "its own map replaces the class's"
+        );
+    }
+
+    #[test]
+    fn accelerator_classes_are_checked() {
+        let r = |v: serde_json::Value| -> Resources { serde_json::from_value(v).unwrap() };
+        assert!(
+            r(serde_json::json!({"accelerators": {"nvidia.com/gpu": 2}}))
+                .accelerator_errors()
+                .is_empty()
+        );
+        let bad = r(serde_json::json!({"accelerators": {"gpu": 1, "nvidia.com/gpu": 0, "Nvidia.com/GPU": 1, "a.b/c/d": 1}}))
+            .accelerator_errors();
+        assert_eq!(bad.len(), 4, "{bad:?}");
+        assert!(
+            serde_json::from_value::<Resources>(
+                serde_json::json!({"accelerators": {"nvidia.com/gpu": -1}})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn root_false_matches_a_class_without_root() {
         let c = class(serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1}));
         assert!(agent(serde_json::json!({"class": "c", "root": false})).takes_warm_slot(&c));
@@ -340,13 +428,29 @@ impl AgentSpec {
                 && same(&r.disk, &c.disk)
                 && same(&r.root_disk, &c.root_disk)
         });
+        // A warm slot booted without devices, and gVisor can't add one to a running sandbox.
+        let devices = self.accelerators(class);
         class.warm_pool.unwrap_or(0) > 0
+            && devices.is_empty()
             && same(&self.policy, &class.policy)
             && resources
             && same(&self.image, &class.image)
             && self.root.unwrap_or(class.root.unwrap_or(false)) == class.root.unwrap_or(false)
             && self.image_pull_secret.is_none()
             && self.state != basera_core::DesiredState::Suspended
+    }
+
+    /// The devices this agent asks for: its own, else its class's.
+    pub fn accelerators(&self, class: &AgentClassSpec) -> std::collections::BTreeMap<String, u32> {
+        let own = self.resources.as_ref().map(|r| &r.accelerators);
+        match own.filter(|a| !a.is_empty()) {
+            Some(a) => a.clone(),
+            None => class
+                .resources
+                .as_ref()
+                .map(|r| r.accelerators.clone())
+                .unwrap_or_default(),
+        }
     }
 }
 
@@ -450,4 +554,8 @@ pub struct QuotaSpec {
     /// Most agents with a sandbox (running or frozen) at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_running: Option<u32>,
+    /// Most accelerator devices of each class the tenant's agents hold at once, e.g.
+    /// `{"nvidia.com/gpu": 4}`. A class not listed is not limited.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub max_accelerators: std::collections::BTreeMap<String, u32>,
 }

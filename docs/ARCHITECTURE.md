@@ -457,6 +457,16 @@ as Light. The differences:
 | Suspend | Processes stop, files kept | Checkpoint: processes and memory kept on disk; background processes followed again after restore |
 | Resume | New sandbox, about 5 to 8 ms | Restore, about 36 ms, memory intact |
 | Warm pools | No | Yes (section 5b) |
+| Accelerators | No | Whole devices by class (RFC-0007), below |
+
+**Accelerators.** At start the daemon asks each vendor's `Accelerator` driver for the devices the
+host gave it (CDI specs, limited to what the pod or config allows) and which runsc drives them
+under the host's driver; the `Inventory` keeps the answer. A start that asks for devices reserves
+specific ids in it (`spec.resources.accelerators`; none free is `409 accelerators_unavailable`),
+and the gVisor runtime applies the driver's CDI edits and proxy flags (`--nvproxy`) to that
+sandbox's spec and runsc, on the previous runsc when only it supports the driver. The ids are
+released once the sandbox is gone: stop, suspend (files only for now), death or delete. Holds are
+kept in `accelerators.json`, so a sandbox a restart couldn't remove keeps its devices.
 
 ## 7c. Images, root agents and sandbox death
 
@@ -841,6 +851,8 @@ flowchart LR
   that can take a warm slot tries chunks reporting a free one first, keeping that order; the
   counts come with lease renewals, so they are a hint, and a chunk that has run out boots
   instead. A reservation in Postgres confirms room, and the chunk's own admission is the last
-  check.
+  check. Accelerator devices count per class like CPU and memory: chunks report what they offer
+  in their lease, a class a chunk doesn't report is none, and no chunk with them free is `409
+  accelerators_unavailable` (RFC-0007).
 - **Bodies.** Routers refuse a known oversized body (`413 too_large`) before forwarding, except
   `files/raw` and ports, which stream with their `Content-Length`.

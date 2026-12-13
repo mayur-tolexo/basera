@@ -77,6 +77,8 @@ impl Isolator for ExampleRuntime {
             pty: false,
             // false: an agent's shared ports answer 501 (`connect_port` is never called).
             ports: false,
+            // false: agents asking for `resources.accelerators` are refused.
+            accelerators: false,
             checkpoint: Checkpoint::None,
             // YOUR ISOLATION (1 of 4): probe the host and return None once it works here.
             unavailable: Some(
@@ -180,6 +182,7 @@ mod tests {
             image: None,
             root: false,
             background: false,
+            accelerators: Default::default(),
         }
     }
 
