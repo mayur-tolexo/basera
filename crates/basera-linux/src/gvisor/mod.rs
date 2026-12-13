@@ -197,14 +197,28 @@ impl std::fmt::Debug for GvisorRuntime {
     }
 }
 
-/// Hands the workspace to the sandbox's agent user. A workspace from before agents ran
-/// unprivileged is root's throughout, so it's handed over recursively, once.
-fn own_workspace(ws: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, lchown};
-    let id = Some(wire::SANDBOX_UID);
-    if std::fs::symlink_metadata(ws)?.uid() == wire::SANDBOX_UID {
+/// Hands the workspace to the user the agent runs as: root, or the agent user. A workspace from
+/// before agents ran unprivileged is root's throughout, so it's handed over recursively, once;
+/// a root agent's files are never re-owned, only the directory itself.
+fn own_workspace(ws: &Path, root: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
+    let m = std::fs::symlink_metadata(ws)?;
+    // Not 0700: the sandbox is the agent's alone, and its service users (postgres, www-data)
+    // must reach the workspace too.
+    if m.mode() & 0o777 == 0o700 {
+        std::fs::set_permissions(ws, std::fs::Permissions::from_mode(0o755))?;
+    }
+    if root {
+        // From before root agents owned their workspace.
+        if m.uid() == wire::SANDBOX_UID {
+            lchown(ws, Some(0), Some(0))?;
+        }
         return Ok(());
     }
+    if m.uid() == wire::SANDBOX_UID {
+        return Ok(());
+    }
+    let id = Some(wire::SANDBOX_UID);
     let mut stack = vec![ws.to_path_buf()];
     while let Some(p) = stack.pop() {
         lchown(&p, id, id)?;
@@ -497,7 +511,7 @@ impl GvisorRuntime {
         };
         std::fs::create_dir_all(&run).map_err(driver)?;
         std::fs::copy(&self.cfg.exec_path, run.join("basera-exec")).map_err(driver)?;
-        own_workspace(workspace).map_err(driver)?;
+        own_workspace(workspace, spec.root).map_err(driver)?;
         let cgroups_path = match &self.cgroups {
             Some(c) => {
                 let leaf = c
@@ -1331,5 +1345,71 @@ mod tests {
         );
         assert_eq!(runsc_stats(b"not json"), None);
         assert_eq!(runsc_stats(br#"{"type":"stats","data":{}}"#), None);
+    }
+
+    #[test]
+    fn the_workspace_belongs_to_the_user_the_agent_runs_as() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return eprintln!("skipped: needs root to own files as other users");
+        }
+        let u = wire::SANDBOX_UID;
+        let ws = |dir: u32, file: u32, mode: u32| {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::write(t.path().join("f"), "f").unwrap();
+            chown(t.path().join("f"), Some(file), Some(file)).unwrap();
+            chown(t.path(), Some(dir), Some(dir)).unwrap();
+            std::fs::set_permissions(t.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+            t
+        };
+        let got = |t: &tempfile::TempDir| {
+            let (d, f) = (
+                std::fs::metadata(t.path()).unwrap(),
+                std::fs::metadata(t.path().join("f")).unwrap(),
+            );
+            (d.uid(), d.gid(), d.mode() & 0o777, f.uid())
+        };
+        // (case, workspace owner, a file's owner, mode, root, want: owner, group, mode, file's)
+        let cases = [
+            ("new root agent", 0, 0, 0o700, true, (0, 0, 0o755, 0)),
+            (
+                "root agent from before",
+                u,
+                u,
+                0o700,
+                true,
+                (0, 0, 0o755, u),
+            ),
+            (
+                "new unprivileged agent",
+                0,
+                0,
+                0o700,
+                false,
+                (u, u, 0o755, u),
+            ),
+            (
+                "unprivileged, handed over",
+                u,
+                0,
+                0o700,
+                false,
+                (u, u, 0o755, 0),
+            ),
+            (
+                "a mode the agent chose",
+                0,
+                0,
+                0o750,
+                true,
+                (0, 0, 0o750, 0),
+            ),
+        ];
+        for (name, dir, file, mode, root, want) in cases {
+            let t = ws(dir, file, mode);
+            own_workspace(t.path(), root).unwrap();
+            assert_eq!(got(&t), want, "{name}");
+        }
     }
 }

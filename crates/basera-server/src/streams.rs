@@ -615,19 +615,14 @@ pub async fn raw_write(
     let r2 = rel.clone();
     let start = range.map_or(0, |(a, _, _)| a);
     let (file, had) = tools::fs_blocking(&live, move |dir| {
-        if let Some(parent) = r2.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            dir.create_dir_all(parent)?;
-            files::own_path(dir, parent)?;
-        }
+        files::make_parents(dir, &r2)?;
         regular(dir, &r2)?;
         let mut opts = cap_std::fs::OpenOptions::new();
         // Resuming needs the file to exist; a range from 0 starts it.
         opts.write(true).create(start == 0).truncate(start == 0);
         #[cfg(unix)]
         cap_std::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
-        let f = dir.open_with(&r2, &opts)?;
+        let f = files::open_for_write(dir, &r2, &opts, start == 0)?;
         let m = f.metadata()?;
         if !m.is_file() {
             return Err(FsError::Invalid(format!(
@@ -671,7 +666,6 @@ pub async fn raw_write(
             opts.write(true);
             dir.open_with(&r3, &opts)?.set_len(total)?;
         }
-        files::own_path(dir, &r3)?;
         Ok(dir.metadata(&r3)?.len())
     })
     .await?;

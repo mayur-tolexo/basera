@@ -208,53 +208,73 @@ pub fn write(
     } else {
         content.as_bytes().to_vec()
     };
-    if let Some(parent) = rel.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        dir.create_dir_all(parent)?;
+    make_parents(dir, rel)?;
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(offset.is_none());
+    let mut f = open_for_write(dir, rel, &opts, true)?;
+    if let Some(off) = offset {
+        f.seek(SeekFrom::Start(off))?;
     }
-    match offset {
-        None => dir.write(rel, &bytes)?,
-        Some(off) => {
-            let mut opts = cap_std::fs::OpenOptions::new();
-            opts.write(true).create(true);
-            let mut f = dir.open_with(rel, &opts)?;
-            f.seek(SeekFrom::Start(off))?;
-            f.write_all(&bytes)?;
-        }
-    }
-    own(dir, rel)?;
+    f.write_all(&bytes)?;
     Ok(bytes.len() as u64)
 }
 
-/// Gives `rel` and its parents the workspace's owner, for files written outside the tools.
-pub fn own_path(dir: &Dir, rel: &Path) -> Result<()> {
-    own(dir, rel)
+/// Creates the missing parents of `rel`, each with the workspace's owner. Existing ones are
+/// left as they are: re-owning an agent's directories breaks it (git refuses a repository whose
+/// owner isn't the user running it).
+pub fn make_parents(dir: &Dir, rel: &Path) -> Result<()> {
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    let mut path = PathBuf::new();
+    for c in parent.components() {
+        path.push(c);
+        match dir.create_dir(&path) {
+            // A read-only open, not open_dir: its O_PATH descriptor can't be chowned.
+            Ok(()) => own(dir, &dir.open(&path)?)?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
-/// Gives `rel` and its parents the workspace's owner. A root daemon (the gVisor tier) would
-/// otherwise leave them root's, and the agent's unprivileged user couldn't change them.
+/// Opens `rel` with `opts`. When `create`, a file this call creates gets the workspace's owner;
+/// an existing one keeps its owner and mode.
+pub fn open_for_write(
+    dir: &Dir,
+    rel: &Path,
+    opts: &cap_std::fs::OpenOptions,
+    create: bool,
+) -> Result<cap_std::fs::File> {
+    if create {
+        match dir.open_with(rel, opts.clone().create_new(true)) {
+            Ok(f) => {
+                own(dir, &f)?;
+                return Ok(f);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(dir.open_with(rel, opts)?)
+}
+
+/// Gives `f`, which this call created, the workspace's owner. A root daemon (the gVisor tier)
+/// would otherwise leave it root's, and an unprivileged agent couldn't change it.
 #[cfg(unix)]
-fn own(dir: &Dir, rel: &Path) -> Result<()> {
+fn own(dir: &Dir, f: &cap_std::fs::File) -> Result<()> {
     use cap_std::fs::MetadataExt;
     use std::os::unix::fs::fchown;
-    let root = dir.dir_metadata()?;
-    let (uid, gid) = (root.uid(), root.gid());
-    let mut path = PathBuf::new();
-    for c in rel.components() {
-        path.push(c);
-        let m = dir.symlink_metadata(&path)?;
-        if m.is_symlink() || (m.uid() == uid && m.gid() == gid) {
-            continue;
-        }
-        // A read-only open, not open_dir: its O_PATH descriptor can't be chowned.
-        fchown(dir.open(&path)?, Some(uid), Some(gid))?;
+    let (root, m) = (dir.dir_metadata()?, f.metadata()?);
+    if (m.uid(), m.gid()) != (root.uid(), root.gid()) {
+        fchown(f, Some(root.uid()), Some(root.gid()))?;
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn own(_: &Dir, _: &Path) -> Result<()> {
+fn own(_: &Dir, _: &cap_std::fs::File) -> Result<()> {
     Ok(())
 }
 
@@ -306,17 +326,8 @@ pub fn rename(dir: &Dir, from: &Path, to: &Path) -> Result<Entry> {
     if from.as_os_str().is_empty() || to.as_os_str().is_empty() {
         return Err(FsError::Invalid("cannot move the workspace root".into()));
     }
-    if let Some(parent) = to.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        dir.create_dir_all(parent)?;
-    }
+    make_parents(dir, to)?;
     dir.rename(from, dir, to)?;
-    if let Some(parent) = to.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        own(dir, parent)?;
-    }
     entry(dir, to)
 }
 
@@ -421,5 +432,83 @@ mod tests {
         assert!(remove(&dir, Path::new("e"), true).unwrap());
         assert!(!remove(&dir, Path::new("e"), true).unwrap());
         assert!(remove(&dir, Path::new(""), true).is_err());
+    }
+
+    #[test]
+    fn overwriting_keeps_the_mode() {
+        let ws = tempfile::tempdir().unwrap();
+        let dir = open(ws.path()).unwrap();
+        write(&dir, Path::new("run.sh"), "#!/bin/sh\n", None, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = ws.path().join("run.sh");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750)).unwrap();
+            write(&dir, Path::new("run.sh"), "#!/bin/sh\ntrue\n", None, false).unwrap();
+            write(&dir, Path::new("run.sh"), "#", Some(0), false).unwrap();
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o750
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("run.sh")).unwrap(),
+            "#!/bin/sh\ntrue\n"
+        );
+    }
+
+    /// The bug this guards: an fs_write in a root agent handed the agent's own repository to
+    /// uid 1000, and git then refused it.
+    #[cfg(unix)]
+    #[test]
+    fn only_what_a_call_creates_gets_the_workspace_owner() {
+        use std::os::unix::fs::{MetadataExt, chown};
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return eprintln!("skipped: needs root to own files as other users");
+        }
+        let ws = tempfile::tempdir().unwrap();
+        let p = ws.path();
+        std::fs::create_dir(p.join("r")).unwrap();
+        std::fs::write(p.join("r/f"), "a\n").unwrap();
+        chown(p, Some(1000), Some(1000)).unwrap();
+        let dir = open(p).unwrap();
+        let owner = |rel: &str| {
+            let m = std::fs::symlink_metadata(p.join(rel)).unwrap();
+            (m.uid(), m.gid())
+        };
+
+        write(&dir, Path::new("r/f"), "b\n", None, false).unwrap();
+        write(&dir, Path::new("r/f"), "c", Some(0), false).unwrap();
+        assert_eq!((owner("r"), owner("r/f")), ((0, 0), (0, 0)), "existing");
+        assert_eq!(std::fs::read_to_string(p.join("r/f")).unwrap(), "c\n");
+
+        write(&dir, Path::new("r/new/deeper/g"), "g", None, false).unwrap();
+        assert_eq!(owner("r"), (0, 0), "an existing parent keeps its owner");
+        for rel in ["r/new", "r/new/deeper", "r/new/deeper/g"] {
+            assert_eq!(owner(rel), (1000, 1000), "{rel} was created by the call");
+        }
+
+        let opts = {
+            let mut o = cap_std::fs::OpenOptions::new();
+            o.write(true).create(true).truncate(true);
+            o
+        };
+        make_parents(&dir, Path::new("up/load")).unwrap();
+        open_for_write(&dir, Path::new("up/load"), &opts, true).unwrap();
+        assert_eq!(
+            (owner("up"), owner("up/load")),
+            ((1000, 1000), (1000, 1000))
+        );
+        open_for_write(&dir, Path::new("r/f"), &opts, true).unwrap();
+        assert_eq!(owner("r/f"), (0, 0), "a raw upload over an existing file");
+
+        std::fs::write(p.join("m"), "m").unwrap();
+        rename(&dir, Path::new("m"), Path::new("r/to/m")).unwrap();
+        assert_eq!(
+            (owner("r"), owner("r/to"), owner("r/to/m")),
+            ((0, 0), (1000, 1000), (0, 0)),
+            "a move creates only the missing parents and keeps what it moves"
+        );
     }
 }

@@ -349,6 +349,8 @@ basera fork dev dev-2 --snapshot with-jq
   `/tmp` spends disk, not memory. Snapshots carry the layer with the workspace, so its size counts
   toward the snapshot. The root directory keeps the image's mode, so other users (`postgres`,
   `_apt`, `agent`) can run programs too.
+- **Whose `/workspace`.** A root agent's `/workspace` is root's; without root it is uid 1000's.
+  Either way it is mode 0755, so the agent's service users (`postgres`, `www-data`) can enter it.
 - **How much.** That layer is on a filesystem of its own, `spec.resources.rootDisk` in size, or
   the daemon's `[agents] root_disk` (10Gi) when the agent doesn't say: past it, writes fail with
   "no space left on device", so an agent can't fill the node's disk. It is mounted `nosuid` and
@@ -593,7 +595,9 @@ Creating, restarting and deleting are journalled as `interpreter_created`,
 For small text files the file tools are simplest: `basera cp app.py demo:app.py`, or the
 `fs_write` and `fs_read` tools. For large or binary files, and transfers you may need to resume,
 use `files/raw`, which moves the bytes as a plain HTTP body. Paths are relative to the agent's
-`/workspace`, and nothing can leave it.
+`/workspace`, and nothing can leave it. Files and directories a write creates belong to the
+workspace's owner; ones that exist keep their owner and mode, so an agent's repository stays its
+own.
 
 ```sh
 # Upload: the body becomes the file. Parent directories are created.
