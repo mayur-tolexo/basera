@@ -152,6 +152,7 @@ runs on a tool call except authentication, which is cached.
 | **Scaling** | The Kubernetes scaler, a scale webhook for any orchestrator, or KEDA/HPA on the metrics |
 | **Snapshots** | S3-compatible storage or a local directory |
 | **Sandboxes** | Light (namespaces, Landlock, seccomp) or gVisor; the `Isolator` trait for more |
+| **Accelerators** | Experimental: whole NVIDIA GPUs for gVisor agents (`resources.accelerators`), placed by free devices and model; the `Accelerator` trait for other vendors |
 | **Your own kinds** | A `ResourceDefinition` gets validation, storage, a journal and watch; a controller in any language does the work |
 
 The [extension catalogue](docs/EXTENDING.md#extension-points) walks through each one, with runnable examples.

@@ -392,6 +392,108 @@ flowchart LR
 
 A 403 is policy and won't change on retry; a 502 or 504 is the network and may.
 
+## Run agents on GPUs
+
+An agent can ask for whole devices by class, such as NVIDIA GPUs, and run CUDA inside its
+gVisor sandbox. The device is its alone from the moment its sandbox starts until it stops
+([RFC-0007](rfcs/0007-accelerators.md)). This is **experimental** and off unless the operator
+enables it: it has been checked on single-GPU hosts only. It needs a gVisor host or chunk that
+was given GPUs; [INSTALL.md](INSTALL.md#gpus) sets one up, and `basera doctor --accelerators`
+says whether a host is ready.
+
+### Ask for a GPU
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: train}
+spec:
+  class: py                      # an AgentClass with runtimeClass: gvisor
+  image: docker.io/pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+  resources:
+    memory: 16Gi
+    accelerators: {"nvidia.com/gpu": 1}
+```
+
+```sh
+basera apply -f train.yaml
+basera exec train -- nvidia-smi -L                         # GPU 0: NVIDIA ... (UUID: GPU-...)
+basera exec train -- python -c 'import torch; print(torch.cuda.get_device_name(0))'
+basera get agents train -o yaml                            # status.accelerators: {nvidia.com/gpu: ["0"]}
+```
+
+- **Whole devices.** The count is how many devices the agent gets, never a share of one. A class
+  can set `resources.accelerators` for all its agents; an agent's own map replaces the class's.
+- **Only what the driver needs.** The device reaches the sandbox only through gVisor's proxy
+  for that vendor (nvproxy), with the `compute` and `utility` driver capabilities: CUDA and
+  `nvidia-smi`, no graphics or video. The host's driver files are mounted read-only; sockets
+  of host daemons (persistence, MPS, fabric manager) and CDI hooks never reach the sandbox.
+- **Quotas.** A tenant's `Quota` can cap the devices its agents hold at once:
+  `maxAccelerators: {"nvidia.com/gpu": 4}`.
+- **gVisor only.** An agent of a Light class that asks for a device is refused.
+
+### Choose a model
+
+In a cluster, the router places an agent that asks for devices only on a chunk with that many
+free, as it does with CPU and memory. Each chunk labels itself with its devices' model and
+memory, so a selector picks a model:
+
+```yaml
+spec:
+  resources:
+    accelerators: {"nvidia.com/gpu": 1}
+  placement:
+    selector: {"basera.dev/accelerator.nvidia.com/gpu.model": "NVIDIA-H100-80GB-HBM3"}
+```
+
+The model is the product name with spaces as dashes; `.memory` is the device memory, like
+`81559Mi`. `basera doctor --accelerators` on a host, or its daemon's `GET /capacity`, shows both.
+
+### Starting, freezing and suspending
+
+| What happens | An agent with devices |
+|---|---|
+| Created | Always boots its own sandbox: a warm slot can't be given a device once it has started, so classes with devices keep no warm pool |
+| Idle | Frozen in place, keeping its devices and memory |
+| Suspended (idle too long, by its owner, or a node draining) | Keeps its **files only**, and its devices go back to the node. GPU memory isn't checkpointed yet, so its processes stop; the journal's `lifecycle` entry says `kept: files` with a note saying why |
+| Resumed | Starts cold over its files and takes free devices again, maybe not the same ones |
+| Its sandbox dies, or it is deleted | Its devices go back at once |
+
+A memory snapshot taken while an agent had no devices doesn't restore onto devices: such an
+agent starts over its files, journalled `restore_failed`.
+
+### Errors
+
+| Answer | Why |
+|---|---|
+| `409 accelerators_unavailable` | No node can give the agent its devices now. The message says why: the class doesn't exist here, all its devices are in use, the host's driver isn't one this runsc supports, or the runtime can't attach devices. A create is refused rather than leaving an agent that can't start; a resume or call answers the same until devices are free |
+| `422 invalid` | A class that isn't `<domain>/<name>`, or a count of 0 |
+
+### Driver and runsc compatibility
+
+gVisor's nvproxy supports an exact list of NVIDIA driver versions per runsc release. A node
+checks its host driver against the runsc it starts sandboxes with, and against the previous
+one it keeps for older checkpoints:
+
+| The host driver is in | The node |
+|---|---|
+| the current runsc's list | offers its GPUs |
+| only the previous runsc's list | offers them on the previous runsc, with the condition `DriverAging`: the next Basera upgrade may drop that runsc, so upgrade the driver first |
+| neither | offers none, with the condition `AcceleratorsUnavailable` and the exact reason |
+
+The condition is in `GET /capacity`, the `gvisor` RuntimeClass's status, the daemon's start log
+and `basera_accelerators{state="unavailable"}`. Ask before you change either side:
+
+```sh
+basera doctor --accelerators                                # this host: devices, driver, each runsc
+basera doctor --accelerators --driver 550.163.01            # before a driver upgrade
+basera doctor --accelerators --runsc /opt/runsc-next/runsc  # before a Basera upgrade
+```
+
+It exits 1 when devices would be left with no runsc to drive them. To upgrade a host's driver,
+check the target with `--driver`, drain the node (its agents suspend with their files and resume
+elsewhere), upgrade, and restart the daemon: devices are found again at start.
+
 ## Working with a running agent
 
 Once an agent is running you can do four things with it besides calling its tools:

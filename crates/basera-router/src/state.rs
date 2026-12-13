@@ -528,6 +528,9 @@ impl Router {
         {
             c.pending.cpu_millis += need.cpu_millis;
             c.pending.memory_bytes += need.memory_bytes;
+            for (class, n) in need.devices {
+                *c.pending.devices.entry(class).or_default() += n;
+            }
         }
     }
 

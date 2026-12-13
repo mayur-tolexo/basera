@@ -399,6 +399,21 @@ async fn serve_metrics(
                 .get_or_create(&metrics::RuntimeLabel { runtime })
                 .set(n as i64);
         }
+        m.accelerators.clear();
+        for c in mgr.accelerator_status() {
+            for (state, n) in [
+                ("free", c.free),
+                ("used", c.used),
+                ("unavailable", c.unavailable),
+            ] {
+                m.accelerators
+                    .get_or_create(&metrics::AcceleratorLabels {
+                        class: c.class.clone(),
+                        state: state.into(),
+                    })
+                    .set(n as i64);
+            }
+        }
     }
     axum::response::Response::builder()
         .header(

@@ -16,6 +16,21 @@ fn free(c: &ChunkView) -> (i64, i64) {
     )
 }
 
+/// Whether `need` fits in what `c` has free: CPU, memory and every device class it asks for,
+/// a class the chunk doesn't report counting as none.
+fn fits(c: &ChunkView, need: &Need) -> bool {
+    let (cpu, mem) = free(c);
+    let count = |d: &basera_cluster::Devices, class: &str| d.get(class).copied().unwrap_or(0);
+    cpu >= need.cpu_millis
+        && mem >= need.memory_bytes
+        && need.devices.iter().all(|(class, n)| {
+            count(&c.capacity.devices, class)
+                - count(&c.reserved.devices, class)
+                - count(&c.pending.devices, class)
+                >= *n
+        })
+}
+
 /// The higher of CPU and memory use, in [0, 1].
 fn load(c: &ChunkView) -> f64 {
     let cpu_cap = (c.capacity.cpu_millis as f64 * c.capacity.cpu_overcommit.max(1.0)).max(1.0);
@@ -39,10 +54,7 @@ pub fn candidates(
         // The pool filter comes first and is never optional: it is the tenant boundary.
         .filter(|c| pools.contains(&c.pool))
         .filter(|c| c.lease_until > now)
-        .filter(|c| {
-            let (cpu, mem) = free(c);
-            cpu >= need.cpu_millis && mem >= need.memory_bytes
-        })
+        .filter(|c| fits(c, need))
         .collect();
     let mut out = Vec::with_capacity(fit.len());
     if fit.len() >= 2 {
@@ -139,10 +151,7 @@ fn order(
                 .iter()
                 .filter(|c| pools.contains(&c.pool))
                 .filter(|c| c.lease_until > now)
-                .filter(|c| {
-                    let (cpu, mem) = free(c);
-                    cpu >= need.cpu_millis && mem >= need.memory_bytes
-                })
+                .filter(|c| fits(c, need))
                 .collect();
             fit.sort_by(|x, y| load(y).total_cmp(&load(x)).then_with(|| x.id.cmp(&y.id)));
             fit.into_iter().map(|c| c.id.clone()).collect()
@@ -185,10 +194,12 @@ mod tests {
                 cpu_millis: 4000,
                 memory_bytes: mem_gib << 30,
                 cpu_overcommit: 1.0,
+                devices: Default::default(),
             },
             reserved: Need {
                 cpu_millis: 0,
                 memory_bytes: used_gib << 30,
+                devices: Default::default(),
             },
             pending: Need::default(),
             lease_until: if live {
@@ -210,6 +221,7 @@ mod tests {
             need: Need {
                 cpu_millis: 100,
                 memory_bytes: mem_gib << 30,
+                devices: Default::default(),
             },
             selector: selector
                 .iter()
@@ -340,6 +352,7 @@ mod tests {
         let need = Need {
             cpu_millis: 100,
             memory_bytes: 1 << 30,
+            devices: Default::default(),
         };
         assert_eq!(
             candidates(&cs, &p(), &need, Utc::now(), &mut |_| 0),
@@ -358,6 +371,7 @@ mod tests {
         let need = Need {
             cpu_millis: 100,
             memory_bytes: 1 << 30,
+            devices: Default::default(),
         };
         let mut seq = [0usize, 0].into_iter();
         let got = candidates(&cs, &p(), &need, Utc::now(), &mut |_| seq.next().unwrap());
@@ -374,6 +388,7 @@ mod tests {
         let need = Need {
             cpu_millis: 100,
             memory_bytes: 1 << 30,
+            devices: Default::default(),
         };
         assert_eq!(
             candidates(&cs, &p(), &need, Utc::now(), &mut |_| 0),
@@ -382,8 +397,47 @@ mod tests {
         let big = Need {
             cpu_millis: 100,
             memory_bytes: 8 << 30,
+            devices: Default::default(),
         };
         assert!(candidates(&cs, &p(), &big, Utc::now(), &mut |_| 0).is_empty());
+    }
+
+    #[test]
+    fn devices_are_counted_by_class_like_cpu_and_memory() {
+        let gpu = |n: i64| -> basera_cluster::Devices { [("nvidia.com/gpu".to_owned(), n)].into() };
+        let mut two = chunk("two", 16, 0, true);
+        two.capacity.devices = gpu(2);
+        let mut one_used = chunk("one-used", 16, 0, true);
+        one_used.capacity.devices = gpu(2);
+        one_used.reserved.devices = gpu(1);
+        let mut pending = chunk("pending", 16, 0, true);
+        pending.capacity.devices = gpu(1);
+        pending.pending.devices = gpu(1);
+        let cs = vec![chunk("cpu-only", 64, 0, true), two, one_used, pending];
+        let mut r = req(1, &[]);
+        r.need.devices = gpu(2);
+        for s in [Strategy::Spread, Strategy::Pack] {
+            assert_eq!(place(&all(s), &r, &cs, Utc::now(), &mut |_| 0), vec!["two"]);
+        }
+        r.need.devices = gpu(1);
+        let mut got = place(&all(Strategy::Pack), &r, &cs, Utc::now(), &mut |_| 0);
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["one-used", "two"],
+            "pending devices count as taken"
+        );
+        r.need.devices = [("example.com/npu".to_owned(), 1)].into();
+        assert!(
+            place(&all(Strategy::Spread), &r, &cs, Utc::now(), &mut |_| 0).is_empty(),
+            "a class no chunk reports is none"
+        );
+        let plain = req(1, &[]);
+        assert_eq!(
+            place(&all(Strategy::Pack), &plain, &cs, Utc::now(), &mut |_| 0).len(),
+            4,
+            "an agent without devices may go anywhere"
+        );
     }
 
     #[test]
@@ -392,6 +446,7 @@ mod tests {
         c.pending = Need {
             cpu_millis: 0,
             memory_bytes: 4 << 30,
+            devices: Default::default(),
         };
         assert!(
             candidates(
@@ -399,7 +454,8 @@ mod tests {
                 &p(),
                 &Need {
                     cpu_millis: 1,
-                    memory_bytes: 1
+                    memory_bytes: 1,
+                    devices: Default::default(),
                 },
                 Utc::now(),
                 &mut |_| 0

@@ -325,6 +325,10 @@ pub struct SandboxSpec {
     /// doesn't take CPU from running agents.
     #[serde(default)]
     pub background: bool,
+    /// Devices reserved for this sandbox, by class, attached when it starts. Only given to a
+    /// runtime whose `capabilities().accelerators` is true.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub accelerators: crate::accelerator::Held,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +398,9 @@ pub struct RuntimeCapabilities {
     /// Can reach a port the agent listens on from outside (`connect_port`).
     #[serde(default)]
     pub ports: bool,
+    /// Can attach whole accelerator devices at sandbox start (`spec.resources.accelerators`).
+    #[serde(default)]
+    pub accelerators: bool,
     pub checkpoint: Checkpoint,
     /// Why the runtime cannot run on this host, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]

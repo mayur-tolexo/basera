@@ -1,11 +1,14 @@
 //! The seam between Basera's core and the operating system. The core only talks to the
 //! traits here; each OS crate implements them, and [`stub`] covers the rest.
 
+pub mod accelerator;
+pub mod cdi;
 pub mod driver;
 pub mod kernel;
 pub mod probe;
 pub mod stub;
 
+pub use accelerator::{Accelerator, Device, Held, Inventory};
 pub use driver::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, FsPolicy, FsPolicyCapabilities,
     INTERRUPT_GRACE, InterpreterContext, InterpreterError, InterpreterEvent, InterpreterOutput,

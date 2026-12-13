@@ -460,6 +460,13 @@ check "metrics: tool calls"     'basera_tool_calls_total{tool="exec",outcome="ok
 check "metrics: denials"        "basera_policy_denials_total" "$basera" metrics policy_denials
 check "metrics: agents by phase" 'basera_agents{phase="Running"}' "$basera" metrics basera_agents
 
+echo "== accelerators"
+# No host here has GPUs: an agent asking for one is refused at create, with the reason.
+printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: gpu}\nspec: {class: default, resources: {accelerators: {"nvidia.com/gpu": 1}}}\n' >"$HOME/gpu.yaml"
+check   "asking for a GPU: 409"  "accelerators_unavailable" bash -c "$basera apply -f $HOME/gpu.yaml 2>&1; true"
+refuses "and nothing created"    "$basera" get agents gpu
+check   "doctor --accelerators"  "nvidia.com/gpu" "$basera" doctor --accelerators
+
 echo "== journal"
 check "events"          "tool_result"       "$basera" events demo
 check "policy denial"   "policy_denied"     bash -c "$basera tool demo fs_read '{\"path\":\"/etc/passwd\"}' >/dev/null 2>&1; $basera events demo"

@@ -41,6 +41,117 @@ pub struct Config {
     pub audit: AuditSection,
     #[serde(default)]
     pub policy: PolicySection,
+    #[serde(default)]
+    pub accelerators: AcceleratorsSection,
+}
+
+/// Devices agents may ask for by class (RFC-0007), on the gVisor tier. Experimental, and off
+/// unless `enabled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceleratorsSection {
+    /// Find devices at start and hand them to agents that ask.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Where CDI specs are read, a later directory overriding an earlier one.
+    #[serde(default = "default_cdi_dirs")]
+    pub cdi_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub nvidia: NvidiaSection,
+}
+
+impl Default for AcceleratorsSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cdi_dirs: default_cdi_dirs(),
+            nvidia: NvidiaSection::default(),
+        }
+    }
+}
+
+fn default_cdi_dirs() -> Vec<PathBuf> {
+    vec!["/etc/cdi".into(), "/var/run/cdi".into()]
+}
+
+/// NVIDIA GPUs, through gVisor's nvproxy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NvidiaSection {
+    /// The GPUs this daemon may hand out: `all`, `none`, or CDI device names, indexes or UUIDs,
+    /// as a list or comma-separated. Only GPUs the host gave the daemon are offered either way.
+    #[serde(default = "all_devices", deserialize_with = "device_names")]
+    pub devices: Vec<String>,
+    /// Holds the loaded driver's version, which the runsc in use must support.
+    #[serde(default = "default_driver_version_file")]
+    pub driver_version_file: PathBuf,
+    /// This daemon owns every GPU on the host, so `devices = "all"` offers each whose node it
+    /// sees. Assumed for a single daemon outside a container; a chunk or a pod sees its node's
+    /// GPUs, so it offers only those its device plugin or `devices` names.
+    #[serde(default)]
+    pub whole_host: bool,
+}
+
+impl Default for NvidiaSection {
+    fn default() -> Self {
+        Self {
+            devices: all_devices(),
+            driver_version_file: default_driver_version_file(),
+            whole_host: false,
+        }
+    }
+}
+
+fn all_devices() -> Vec<String> {
+    vec!["all".into()]
+}
+
+fn default_driver_version_file() -> PathBuf {
+    "/sys/module/nvidia/version".into()
+}
+
+/// A list of names, or one string of them separated by commas; `none` is no names. Numbers
+/// are names too: an environment variable `0` arrives as one.
+fn device_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    struct Names;
+    impl<'de> serde::de::Visitor<'de> for Names {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("`all`, `none`, or device names")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.split(',')
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && *n != "none")
+                .map(str::to_owned)
+                .collect())
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(vec![v.to_string()])
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(vec![v.to_string()])
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut a: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(v) = a.next_element::<serde_json::Value>()? {
+                match v {
+                    serde_json::Value::String(s) => out.push(s),
+                    serde_json::Value::Number(n) => out.push(n.to_string()),
+                    other => {
+                        return Err(serde::de::Error::custom(format!(
+                            "{other} is not a device name"
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_any(Names)
 }
 
 /// Platform-wide policy settings.
@@ -954,6 +1065,33 @@ mod tests {
                 c.host.owner_tenant.as_ref().map(TenantId::as_str),
                 Some("acme")
             );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn accelerator_devices_are_a_list_or_one_string() {
+        Jail::expect_with(|jail| {
+            let c = Config::load(None).map_err(|e| e.to_string())?;
+            assert!(!c.accelerators.enabled, "off unless asked for");
+            assert_eq!(c.accelerators.nvidia.devices, ["all"]);
+            assert_eq!(c.accelerators.cdi_dirs, default_cdi_dirs());
+            jail.create_file(
+                "a.toml",
+                r#"
+                [accelerators]
+                cdi_dirs = ["/etc/cdi"]
+                nvidia.devices = ["0", "GPU-aaaa"]
+                "#,
+            )?;
+            let c = Config::load(Some(Path::new("a.toml"))).map_err(|e| e.to_string())?;
+            assert_eq!(c.accelerators.nvidia.devices, ["0", "GPU-aaaa"]);
+            assert_eq!(c.accelerators.cdi_dirs, [PathBuf::from("/etc/cdi")]);
+            for (env, want) in [("0", vec!["0"]), ("0,1", vec!["0", "1"]), ("none", vec![])] {
+                jail.set_env("BASERA_ACCELERATORS__NVIDIA__DEVICES", env);
+                let c = Config::load(None).map_err(|e| e.to_string())?;
+                assert_eq!(c.accelerators.nvidia.devices, want, "{env}");
+            }
             Ok(())
         });
     }

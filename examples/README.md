@@ -18,6 +18,7 @@ uses only standard libraries. The Python and Node clients also reach a remote Ba
 | [event-receiver/](event-receiver) | A lifecycle event receiver: verifies, drops duplicates, prints and stores each event |
 | [audit-receiver/](audit-receiver) | An audit trail receiver: verifies, drops duplicates, adds your own fields, stores and forwards |
 | [custom-runtime/](custom-runtime) | A skeleton sandbox driver (the `Isolator` trait), built and tested with the workspace |
+| [custom-accelerator/](custom-accelerator) | A skeleton accelerator driver (the `Accelerator` trait) for any CDI-described device class, built and tested with the workspace |
 
 ```sh
 basera up &

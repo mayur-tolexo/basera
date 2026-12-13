@@ -8,7 +8,7 @@ use crate::forward;
 use crate::state::{AgentRoute, ChunkView, Principal, Router};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use basera_cluster::{AgentRow, Need, Phase};
+use basera_cluster::{AgentRow, Phase};
 use basera_core::cluster;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -54,7 +54,7 @@ pub(crate) async fn move_and_start(
     headers: &HeaderMap,
 ) -> Result<(AgentRoute, Response), Response> {
     let name = row.name.clone();
-    let need = row.need;
+    let need = row.need.clone();
     let mut seed = crate::api::seed();
     // A resume brings its own spec; a wake on call uses the stored one.
     let spec = desired.map_or(&row.spec, |d| &d["spec"]).clone();
@@ -63,7 +63,7 @@ pub(crate) async fn move_and_start(
         .map_err(store_error)?;
     let placement = crate::place::PlacementRequest {
         pools: vec![row.pool.clone()],
-        need,
+        need: need.clone(),
         selector: crate::place::selector_of(&spec, class.as_ref()),
         warm: None,
     };
@@ -119,6 +119,9 @@ pub(crate) async fn move_and_start(
         if !r.may_grow(&placement.pools) || !r.wait_for_room(deadline).await {
             break;
         }
+    }
+    if !need.devices.is_empty() {
+        return Err(crate::api::no_room(&need));
     }
     Err(error(
         StatusCode::INSUFFICIENT_STORAGE,
@@ -233,13 +236,7 @@ async fn undo(r: &Router, p: &Principal, chunk: &ChunkView, moved: &AgentRow) {
     {
         tracing::warn!(agent = %moved.name, error = %e, "could not record the failed wake");
     }
-    r.add_pending(
-        &chunk.id,
-        Need {
-            cpu_millis: -moved.need.cpu_millis,
-            memory_bytes: -moved.need.memory_bytes,
-        },
-    );
+    r.add_pending(&chunk.id, moved.need.negated());
     let path = format!("{AGENTS}/{}", moved.name);
     let _ = forward::send(
         r,

@@ -29,6 +29,7 @@ Points marked *cluster* exist only in cluster mode, where routers place agents o
 | Shared-port edges (*cluster*) | Who carries traffic for an agent's shared ports | Routers serve `<slug>.<preview domain>` and `.../ports/{port}/proxy/` | HTTP: an edge proxy that follows the route feed (`GET /cluster/v1/routes`, each route listing its ports) and sends slug hosts straight to chunks | [Share a port](GUIDE.md#share-a-port-from-an-agent) |
 | Snapshot stores | Where suspended agents are kept between machines | A local directory; S3-compatible storage | Config: `[snapshots]`, or `--snapshots-kind` on routers. Rust: `SnapshotStore` in `basera-snapshot` | [INSTALL](INSTALL.md#snapshots-and-disk-housekeeping) |
 | Runtimes | How an agent is isolated | Light (namespaces, Landlock, seccomp); gVisor | Rust: `Isolator` in `basera-platform`, registered under a `RuntimeClass` | [custom-runtime](../examples/custom-runtime) |
+| Accelerators | Which devices agents can ask for by class, and how a sandbox gets them | NVIDIA GPUs on gVisor (nvproxy), from CDI specs | Rust: `Accelerator` in `basera-platform`, registered in `accelerator_drivers()` ([section 6](#accelerator-drivers)) | [custom-accelerator](../examples/custom-accelerator) |
 | Custom kinds and controllers | New resource types with their own lifecycle | `ResourceDefinition`: validation, storage, journal, watch, `/status` | Config: the definition. HTTP: a controller in any language that watches it | [controller](../examples/controller) |
 | Tools | The verbs every agent gets | The catalogue: `exec`, `fs_*`, `process_*`, `interpreter_run` | Rust: a catalogue entry and a dispatch arm ([section 5](#5-add-a-tool)) | [section 5](#5-add-a-tool) |
 | Clients | How your app or agent loop drives agents | The HTTP API; MCP (`basera mcp`) | HTTP: any language, no SDK | [python](../examples/python), [node](../examples/node) |
@@ -79,6 +80,7 @@ flowchart LR
 | Model your own concept (notebooks, evals, jobs) with lifecycle and audit | `ResourceDefinition` plus a controller (4) | None |
 | Add a capability every agent gets | A tool (5) | A few dozen lines |
 | Run agents on a new isolation technology | A driver (6) | One trait |
+| Give agents another vendor's devices | An accelerator driver (6) | One trait |
 | Teach `basera doctor` about a host feature | A probe (7) | One function |
 
 ## 1. Call the API from any language
@@ -543,6 +545,44 @@ and then `restore` on the same agent, which must return the same `WorkerId`; the
 ignores the stop in between. A fork calls `restore` with another agent's checkpoint, under the
 new agent's uid and workspace, so a checkpoint must not depend on the paths or ids it was taken
 with. A driver without `freeze` has its files read while the agent runs.
+
+### Accelerator drivers
+
+Agents ask for devices by class (`resources.accelerators: {"nvidia.com/gpu": 1}`). Everything
+above the driver works by class and count: the API, the router's placement, capacity, chunk
+labels, metrics and `basera doctor`. A vendor is one implementation of `Accelerator`
+(`crates/basera-platform/src/accelerator.rs`), beside the runtimes:
+
+```rust
+pub trait Accelerator: Send + Sync + std::fmt::Debug {
+    /// The class it serves, as agents ask for it: `nvidia.com/gpu`.
+    fn class(&self) -> &str;
+    /// The devices the host gave this daemon that it may hand out.
+    fn discover(&self) -> Result<Vec<Device>, String>;
+    /// The host's driver version, as the compatibility lists name it.
+    fn driver_version(&self) -> Result<String, String>;
+    /// `Ok` when `runsc` can drive devices under driver `driver`, else why not.
+    fn supports(&self, runsc: &Path, driver: &str) -> Result<(), String>;
+    /// Adds what `devices` need to a sandbox's OCI spec and to its runsc's global flags.
+    fn attach(&self, devices: &[Device], spec: &mut Value, args: &mut Vec<String>) -> Result<(), String>;
+    /// What a checkpoint of a sandbox holding `devices` must match to restore.
+    fn stamp(&self, devices: &[Device]) -> Stamp;
+}
+```
+
+| Contract | Detail |
+|---|---|
+| Find only what you were given | `discover` returns the devices the host, a device plugin or a DRA claim gave this daemon. A `Device` carries an `id`, its `model` and `memory` (for chunk labels) and the CDI edits that attach it; `basera_platform::cdi` reads specs and applies edits |
+| Refuse unknown drivers | `supports` checks the driver against the list the gVisor proxy for your devices was built for. A device is offered only under a runsc that passes: the current one, else the previous one (`DriverAging`), else none (`AcceleratorsUnavailable` with your reason) |
+| Attach through gVisor's proxy | `attach` adds device nodes, mounts and environment to the spec, and the flag that turns your proxy on. Never a flag that lets an unsupported driver through |
+| Whole devices | The `Inventory` reserves specific ids per agent and gives them back when its sandbox is gone: your driver never decides who holds what |
+
+To add a vendor, copy [`examples/custom-accelerator`](../examples/custom-accelerator) (a working
+driver for any CDI-described class, built and tested with the workspace), fill in its three
+`YOUR VENDOR` places, and add it to `accelerator_drivers()` in `crates/baserad/src/bootstrap.rs`.
+Test it as the NVIDIA driver is tested (`crates/basera-linux/src/gvisor/nvidia.rs`): fixture
+CDI specs, a fake `runsc` script that prints the supported list, and the manager's behaviour
+against a fake driver in `crates/basera-server/src/agents_tests.rs`.
 
 ## 7. Add a host probe
 

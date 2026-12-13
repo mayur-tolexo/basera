@@ -51,6 +51,7 @@ pub fn config() -> RouterConfig {
         default_need: Need {
             cpu_millis: 250,
             memory_bytes: 256 << 20,
+            devices: Default::default(),
         },
         token_cache_ttl: Duration::from_millis(50),
         lost_after: Duration::from_millis(300),
@@ -86,17 +87,43 @@ pub async fn register_in(
     mem_gib: i64,
     ttl: Duration,
 ) {
+    register_with(
+        store,
+        id,
+        pool,
+        endpoint,
+        mem_gib,
+        ttl,
+        Default::default(),
+        serde_json::json!({}),
+    )
+    .await
+}
+
+/// As `register_in`, offering `devices` and carrying `labels`, as a chunk with accelerators does.
+#[allow(clippy::too_many_arguments)]
+pub async fn register_with(
+    store: &PgStore,
+    id: &str,
+    pool: &str,
+    endpoint: &str,
+    mem_gib: i64,
+    ttl: Duration,
+    devices: basera_cluster::Devices,
+    labels: serde_json::Value,
+) {
     store
         .renew_chunk(
             &ChunkRegistration {
                 id: id.into(),
                 pool: pool.into(),
                 endpoint: endpoint.into(),
-                labels: serde_json::json!({}),
+                labels,
                 capacity: ChunkCapacity {
                     cpu_millis: 8000,
                     memory_bytes: mem_gib << 30,
                     cpu_overcommit: 1.0,
+                    devices,
                 },
                 warm: serde_json::json!({}),
             },
@@ -127,6 +154,7 @@ pub async fn place(store: &PgStore, tenant: &str, name: &str, chunk: &str) {
         need: Need {
             cpu_millis: 250,
             memory_bytes: 256 << 20,
+            devices: Default::default(),
         },
     };
     assert!(matches!(
@@ -254,6 +282,12 @@ pub struct Fake {
     pub seal: AtomicBool,
     /// (name, spec.state) of every agent PUT, in order.
     pub puts: Mutex<Vec<(String, String)>>,
+    /// Accelerator devices it offers by class, and the labels it renews with.
+    pub devices: Mutex<basera_cluster::Devices>,
+    pub labels: Mutex<Option<serde_json::Value>>,
+    /// Devices it says are free, whatever the cluster thinks: below what it offers, another
+    /// agent took them since the last renewal.
+    pub free_devices: Mutex<Option<i64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +391,18 @@ async fn put_agent(
     }
     if let Some(u) = v["metadata"]["labels"]["basera.dev/uid"].as_str() {
         f.uids.lock().unwrap().insert(key.clone(), u.to_owned());
+    }
+    let wants_devices = v["spec"]["resources"]["accelerators"]
+        .as_object()
+        .is_some_and(|m| !m.is_empty());
+    if wants_devices && *f.free_devices.lock().unwrap() == Some(0) {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(
+                serde_json::json!({"code": "accelerators_unavailable", "message": "0 free"}),
+            ),
+        )
+            .into_response();
     }
     let mut agents = f.agents.lock().unwrap();
     let existed = agents.contains_key(&key);
@@ -1065,6 +1111,9 @@ impl ClusterStore for ToggleStore {
     async fn tenant_counts(&self, t: &str) -> Result<(i64, i64), StoreError> {
         fwd!(self, self.inner.tenant_counts(t))
     }
+    async fn tenant_devices(&self, t: &str) -> Result<basera_cluster::Devices, StoreError> {
+        fwd!(self, self.inner.tenant_devices(t))
+    }
     async fn shared_object(
         &self,
         k: &str,
@@ -1296,7 +1345,15 @@ fn renew_loop(store: Arc<PgStore>, s: StandIn, pool: String, gib: i64, ttl: Dura
             tokio::time::sleep(Duration::from_millis(100)).await;
             let _renewal = s.renewal.lock().await;
             if s.renewing.load(Ordering::SeqCst) {
-                register_in(&store, &s.id, &pool, &s.endpoint, gib, ttl).await;
+                let devices = s.fake.devices.lock().unwrap().clone();
+                let labels = s
+                    .fake
+                    .labels
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                register_with(&store, &s.id, &pool, &s.endpoint, gib, ttl, devices, labels).await;
             }
         }
     });

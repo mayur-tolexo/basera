@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use basera_api::GROUP;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
-    AgentRef, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Isolator, PlatformError,
-    RuntimeCapabilities, SandboxSpec, SandboxStats, WorkerId,
+    AgentRef, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput, Inventory, Isolator,
+    PlatformError, RuntimeCapabilities, SandboxSpec, SandboxStats, WorkerId,
 };
 use basera_store::{Apply, Key, Store};
 use serde_json::json;
@@ -38,6 +38,7 @@ impl Isolator for Unavailable {
             images: false,
             pty: false,
             ports: false,
+            accelerators: false,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: Some(self.0.clone()),
         }
@@ -84,8 +85,80 @@ pub fn default_exec_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("basera-exec"))
 }
 
+/// Each vendor's accelerator driver (RFC-0007). A new vendor is registered here; everything
+/// after this sees classes, never vendors.
 #[cfg(target_os = "linux")]
-pub fn runtimes(config: &Config) -> HashMap<String, Arc<dyn Isolator>> {
+pub fn accelerator_drivers(config: &Config) -> Vec<Arc<dyn basera_platform::Accelerator>> {
+    use basera_linux::gvisor::{Nvidia, NvidiaConfig};
+    let a = &config.accelerators;
+    vec![Arc::new(Nvidia::new(NvidiaConfig {
+        cdi_dirs: a.cdi_dirs.clone(),
+        devices: a.nvidia.devices.clone(),
+        driver_version_file: a.nvidia.driver_version_file.clone(),
+        whole_host: a.nvidia.whole_host || (config.cluster.router.is_none() && !in_container()),
+        ..Default::default()
+    }))]
+}
+
+/// Whether the daemon runs in a container, where it can't tell which of the node's devices
+/// are its own by looking.
+#[cfg(target_os = "linux")]
+fn in_container() -> bool {
+    // systemd-nspawn, LXC and podman set `container`.
+    ["KUBERNETES_SERVICE_HOST", "container"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some())
+        || ["/.dockerenv", "/run/.containerenv"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists())
+}
+
+/// None off Linux: every driver proxies devices into gVisor, which needs Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn accelerator_drivers(_: &Config) -> Vec<Arc<dyn basera_platform::Accelerator>> {
+    Vec::new()
+}
+
+/// The runsc releases sandboxes may start with: the current one, then the ones kept beside it,
+/// newest first, since a device goes to the newest runsc that drives it. Their paths name their
+/// releases, so they sort by age.
+pub fn runsc_releases(config: &Config) -> Vec<PathBuf> {
+    let mut previous = config.gvisor.runsc_previous();
+    previous.sort_by(|a, b| b.cmp(a));
+    let mut runsc = vec![config.gvisor.runsc.clone()];
+    runsc.extend(previous);
+    runsc
+}
+
+/// The devices this daemon may hand out, found once at start; none unless enabled.
+pub fn accelerators(config: &Config) -> Arc<Inventory> {
+    let drivers = match config.accelerators.enabled {
+        true => accelerator_drivers(config),
+        false => Vec::new(),
+    };
+    let inv = Inventory::probe(
+        drivers,
+        &runsc_releases(config),
+        Some(config.daemon.state_dir.join("accelerators.json")),
+    );
+    for c in inv.status() {
+        match &c.condition {
+            Some(cond) => {
+                tracing::warn!(class = %c.class, devices = c.devices, condition = %cond.kind, reason = %cond.reason, "accelerators")
+            }
+            None => {
+                tracing::info!(class = %c.class, devices = c.devices, model = c.model.as_deref().unwrap_or(""), "accelerators")
+            }
+        }
+    }
+    Arc::new(inv)
+}
+
+#[cfg(target_os = "linux")]
+pub fn runtimes(
+    config: &Config,
+    accelerators: &Arc<Inventory>,
+) -> HashMap<String, Arc<dyn Isolator>> {
     use basera_linux::light::{LightConfig, LightRuntime};
     let mut cfg = LightConfig::new(
         config
@@ -118,6 +191,7 @@ pub fn runtimes(config: &Config) -> HashMap<String, Arc<dyn Isolator>> {
         hidden: config.hidden_paths(),
         runsc_previous: config.gvisor.runsc_previous(),
         cpu_features: config.gvisor.cpu_features.clone(),
+        accelerators: Some(accelerators.clone()),
     });
     if let Some(why) = basera_platform::Isolator::capabilities(&gvisor).unavailable {
         tracing::info!(reason = %why, "the gVisor tier is unavailable on this host");
@@ -129,7 +203,7 @@ pub fn runtimes(config: &Config) -> HashMap<String, Arc<dyn Isolator>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn runtimes(_: &Config) -> HashMap<String, Arc<dyn Isolator>> {
+pub fn runtimes(_: &Config, _: &Arc<Inventory>) -> HashMap<String, Arc<dyn Isolator>> {
     let why = format!(
         "the Light tier needs a Linux kernel and this is {}; run baserad in a Linux VM or the Docker image (see the README)",
         std::env::consts::OS
@@ -186,12 +260,17 @@ fn default_runtime(runtimes: &HashMap<String, Arc<dyn Isolator>>) -> &'static st
 pub fn ensure_defaults(
     store: &Store,
     runtimes: &HashMap<String, Arc<dyn Isolator>>,
+    accelerators: &Inventory,
     config: &Config,
 ) -> anyhow::Result<()> {
     for (driver, rt) in runtimes {
         ensure(store, "", "RuntimeClass", driver, json!({"driver": driver}))?;
         // Status always reflects this host and this binary, so rewrite it on every start.
-        let status = json!({"capabilities": rt.capabilities()});
+        let caps = rt.capabilities();
+        let mut status = json!({"capabilities": caps});
+        if caps.accelerators {
+            status["accelerators"] = json!(accelerators.status());
+        }
         store.update_status(
             Key {
                 tenant: "",
@@ -215,4 +294,27 @@ pub fn ensure_defaults(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_runsc_are_tried_newest_first() {
+        let mut c = Config::default();
+        c.gvisor.runsc = "/usr/local/bin/runsc".into();
+        c.gvisor.runsc_previous = Some(vec![
+            "/usr/local/lib/basera/runsc/release-20261019/runsc".into(),
+            "/usr/local/lib/basera/runsc/release-20261109/runsc".into(),
+        ]);
+        assert_eq!(
+            runsc_releases(&c),
+            [
+                PathBuf::from("/usr/local/bin/runsc"),
+                "/usr/local/lib/basera/runsc/release-20261109/runsc".into(),
+                "/usr/local/lib/basera/runsc/release-20261019/runsc".into(),
+            ]
+        );
+    }
 }

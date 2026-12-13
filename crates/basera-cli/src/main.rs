@@ -192,11 +192,29 @@ The Helm chart (mode=cluster) runs this for you; see docs/INSTALL.md.")]
     /// Report what this host supports: kernel, Landlock ABI, seccomp, cgroups, namespaces, runsc, KVM.
     #[command(after_help = "Examples:
   basera doctor
-  basera doctor --json")]
+  basera doctor --json
+  basera doctor --accelerators
+  basera doctor --accelerators --driver 615.78.08              # before a driver upgrade
+  basera doctor --accelerators --runsc /opt/runsc-new/runsc    # before a Basera upgrade
+
+With --accelerators it exits 1 when a class has devices that no runsc checked can drive.")]
     Doctor {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+        /// Report each accelerator class instead: its devices, the host's driver, and which
+        /// runsc drives them.
+        #[arg(long)]
+        accelerators: bool,
+        /// Check this runsc instead of the daemon's own.
+        #[arg(long, requires = "accelerators")]
+        runsc: Option<PathBuf>,
+        /// Check this driver version instead of the host's.
+        #[arg(long, requires = "accelerators")]
+        driver: Option<String>,
+        /// The daemon's configuration, for its accelerator and runsc settings.
+        #[arg(long, env = "BASERA_CONFIG")]
+        config: Option<PathBuf>,
     },
     /// Run a command in an agent and stream its output; exits with the command's exit code.
     #[command(
@@ -868,7 +886,32 @@ fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let socket = cli.socket.unwrap_or_else(default_socket);
     match cli.command {
-        Command::Doctor { json } => doctor(json),
+        Command::Doctor {
+            json,
+            accelerators: false,
+            ..
+        } => doctor(json),
+        Command::Doctor {
+            json,
+            accelerators: true,
+            runsc,
+            driver,
+            config,
+        } => {
+            let config = baserad::config::Config::load(config.as_deref())?;
+            let checks = baserad::host::accelerators(&config, runsc, driver);
+            let mut out = std::io::stdout().lock();
+            if json {
+                serde_json::to_writer_pretty(&mut out, &checks)?;
+                writeln!(out)?;
+            } else {
+                write_accelerators(&mut out, &checks)?;
+            }
+            if checks.iter().any(|c| c.stranded()) {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         #[cfg(unix)]
         other => {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1078,6 +1121,68 @@ fn write_text(out: &mut impl Write, r: &HostReport) -> std::io::Result<()> {
     Ok(())
 }
 
+fn write_accelerators(
+    out: &mut impl Write,
+    checks: &[baserad::host::AcceleratorCheck],
+) -> std::io::Result<()> {
+    if checks.is_empty() {
+        return writeln!(out, "no accelerator drivers on this platform");
+    }
+    for c in checks {
+        let models: std::collections::BTreeSet<&str> = c
+            .devices
+            .iter()
+            .filter_map(|d| d.model.as_deref())
+            .collect();
+        let ids: Vec<&str> = c.devices.iter().map(|d| d.id.as_str()).collect();
+        writeln!(
+            out,
+            "{:<20} {} device(s) {}{}",
+            c.class,
+            c.devices.len(),
+            if ids.is_empty() {
+                String::new()
+            } else {
+                format!("[{}]", ids.join(", "))
+            },
+            if models.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", models.into_iter().collect::<Vec<_>>().join(", "))
+            }
+        )?;
+        if !c.enabled {
+            writeln!(
+                out,
+                "{:<20} off: set [accelerators] enabled = true",
+                "  enabled"
+            )?;
+        }
+        if let Some(d) = &c.driver {
+            writeln!(out, "{:<20} {d}", "  driver")?;
+        }
+        if let Some(e) = &c.error {
+            writeln!(out, "{:<20} {e}", "  error")?;
+        }
+        for (i, r) in c.runsc.iter().enumerate() {
+            let verdict = match (&r.refused, i) {
+                (None, 0) => "ok".to_owned(),
+                (None, _) => "ok (kept for older checkpoints: DriverAging)".to_owned(),
+                (Some(why), _) => format!("no: {why}"),
+            };
+            writeln!(out, "{:<20} {} {verdict}", "  runsc", r.runsc.display())?;
+        }
+        if c.stranded() {
+            writeln!(
+                out,
+                "{:<20} no runsc checked drives these devices",
+                "  offered"
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// How `basera exec` runs its command.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1106,6 +1211,53 @@ fn exec_mode(interactive: bool, tty: bool, timeout: Option<u64>) -> anyhow::Resu
 mod tests {
     use super::*;
     use basera_platform::Probe;
+
+    #[test]
+    fn accelerator_report() {
+        use baserad::host::{AcceleratorCheck, RunscCheck};
+        let device = |id: &str| basera_platform::Device {
+            id: id.into(),
+            model: Some("Model-X".into()),
+            ..Default::default()
+        };
+        let check = AcceleratorCheck {
+            class: "nvidia.com/gpu".into(),
+            enabled: true,
+            devices: vec![device("0"), device("1")],
+            driver: Some("550.54.15".into()),
+            error: None,
+            runsc: vec![
+                RunscCheck {
+                    runsc: "/new/runsc".into(),
+                    refused: Some("driver 550.54.15 is not supported by runsc new".into()),
+                },
+                RunscCheck {
+                    runsc: "/old/runsc".into(),
+                    refused: None,
+                },
+            ],
+        };
+        assert!(!check.stranded());
+        let mut buf = Vec::new();
+        write_accelerators(&mut buf, std::slice::from_ref(&check)).unwrap();
+        let s = String::from_utf8(buf).unwrap();
+        assert!(s.contains("2 device(s) [0, 1] Model-X"), "{s}");
+        assert!(s.contains("/new/runsc no: driver 550.54.15"), "{s}");
+        assert!(
+            s.contains("/old/runsc ok (kept for older checkpoints"),
+            "{s}"
+        );
+        let mut none = check;
+        none.runsc.truncate(1);
+        assert!(none.stranded());
+        let mut buf = Vec::new();
+        write_accelerators(&mut buf, &[none]).unwrap();
+        assert!(
+            String::from_utf8(buf)
+                .unwrap()
+                .contains("no runsc checked drives")
+        );
+    }
 
     #[test]
     fn text_report() {

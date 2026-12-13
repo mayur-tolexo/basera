@@ -37,6 +37,8 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn agents(&self, tenant: &str) -> Result<Vec<AgentRow>, StoreError>;
     /// How many agents a tenant has, and how many hold room (starting, running or paused).
     async fn tenant_counts(&self, tenant: &str) -> Result<(i64, i64), StoreError>;
+    /// The devices a tenant's agents holding room need, by class.
+    async fn tenant_devices(&self, tenant: &str) -> Result<Devices, StoreError>;
     /// One shared object, unless deleted.
     async fn shared_object(
         &self,

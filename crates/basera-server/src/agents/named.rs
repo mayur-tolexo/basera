@@ -454,9 +454,7 @@ impl AgentManager {
         let _held = gate.lock().await;
         let workspace = self.workspace_dir(tenant, uid);
         let live = self.get_live(uid);
-        let memory_runtime = live.as_ref().is_some_and(|l| {
-            l.runtime.capabilities().checkpoint == basera_core::Checkpoint::Memory
-        });
+        let memory_runtime = live.as_ref().is_some_and(|l| l.keeps_memory());
         let packed = match live {
             Some(l) if memory_runtime => return self.capture_memory(&l, record, out, seal).await,
             Some(l) => {
@@ -573,6 +571,7 @@ impl AgentManager {
     /// its next call restores it again.
     async fn suspend_with_checkpoint(&self, l: &Arc<Live>, checkpoint: &Path) {
         self.forget(&l.uid);
+        self.release_devices(&l.uid);
         // Status is written by name: never onto an agent recreated under it meanwhile.
         if self
             .agent_named(&l.tenant, &l.name)
@@ -602,6 +601,7 @@ impl AgentManager {
             phase: Phase::Suspended,
             resources: None,
             image: None,
+            accelerators: None,
             worker: None,
             snapshot: kept.then(|| ckpt.to_string_lossy().into_owned()),
             message: Some(message.into()),
@@ -675,7 +675,7 @@ impl AgentManager {
                 for p in l.procs.all() {
                     p.finish(super::procs::State::Killed, None);
                 }
-                if let Err(e) = l.runtime.stop(&l.worker).await {
+                if let Err(e) = self.stop_live(&l).await {
                     tracing::warn!(agent = %name, error = %e, "stop failed");
                 }
                 true
@@ -710,6 +710,7 @@ impl AgentManager {
             message: Some(message),
             resources: None,
             image: None,
+            accelerators: None,
         };
         self.journal.status(tenant, name, status, true).await;
         installed?;
@@ -864,6 +865,7 @@ impl AgentManager {
             phase: Phase::Suspended,
             resources: None,
             image: None,
+            accelerators: None,
             worker: None,
             snapshot: memory.then(|| ckpt.to_string_lossy().into_owned()),
             message: Some(format!("{FORKED_FROM}{agent}/{snapshot}")),

@@ -39,6 +39,7 @@ fn reg(id: &str, mem_gib: i64) -> ChunkRegistration {
             cpu_millis: 4000,
             memory_bytes: mem_gib << 30,
             cpu_overcommit: 1.0,
+            devices: Default::default(),
         },
         warm: serde_json::json!({}),
     }
@@ -54,6 +55,7 @@ fn agent(tenant: &str, name: &str, mem_gib: i64) -> NewAgent {
         need: Need {
             cpu_millis: 500,
             memory_bytes: mem_gib << 30,
+            devices: Default::default(),
         },
     }
 }
@@ -80,6 +82,122 @@ async fn placement_reserves_and_refuses_when_full() {
         Placed::Exists(_)
     ));
     assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 3 << 30);
+}
+
+fn gpus(n: i64) -> Devices {
+    [("nvidia.com/gpu".to_owned(), n)].into()
+}
+
+/// A chunk offering `n` GPUs.
+fn gpu_chunk(id: &str, n: i64) -> ChunkRegistration {
+    let mut r = reg(id, 64);
+    r.capacity.devices = gpus(n);
+    r
+}
+
+fn gpu_agent(name: &str, n: i64) -> NewAgent {
+    let mut a = agent("acme", name, 1);
+    a.need.devices = gpus(n);
+    a
+}
+
+#[tokio::test]
+async fn devices_are_reserved_and_released_like_cpu_and_memory() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&gpu_chunk("g1", 2), Duration::from_secs(10))
+        .await
+        .unwrap();
+    s.renew_chunk(&reg("plain", 64), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            s.place(&gpu_agent("on-plain", 1), "plain").await.unwrap(),
+            Placed::NoRoom
+        ),
+        "a chunk that reports no devices has none"
+    );
+    assert!(matches!(
+        s.place(&gpu_agent("a", 1), "g1").await.unwrap(),
+        Placed::Created(_)
+    ));
+    assert!(matches!(
+        s.place(&gpu_agent("b", 2), "g1").await.unwrap(),
+        Placed::NoRoom
+    ));
+    assert!(matches!(
+        s.place(&gpu_agent("b", 1), "g1").await.unwrap(),
+        Placed::Created(_)
+    ));
+    let g1 = |cs: Vec<ChunkRow>| cs.into_iter().find(|c| c.id == "g1").unwrap();
+    let c = g1(s.chunks().await.unwrap());
+    assert_eq!(c.capacity.devices, gpus(2));
+    assert_eq!(c.reserved.devices, gpus(2));
+    assert_eq!(
+        s.agent("acme", "a").await.unwrap().unwrap().need.devices,
+        gpus(1)
+    );
+    assert!(matches!(
+        s.place(&gpu_agent("c", 1), "g1").await.unwrap(),
+        Placed::NoRoom
+    ));
+
+    s.set_phase("acme", "a", &[Phase::Starting], Phase::Suspended, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(g1(s.chunks().await.unwrap()).reserved.devices, gpus(1));
+    // A renewal recounts what the agents holding room need.
+    s.renew_chunk(&gpu_chunk("g1", 2), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(g1(s.chunks().await.unwrap()).reserved.devices, gpus(1));
+    assert!(matches!(
+        s.place(&gpu_agent("c", 1), "g1").await.unwrap(),
+        Placed::Created(_)
+    ));
+    assert!(!s.reserve_again("acme", "a").await.unwrap(), "both taken");
+    assert!(s.delete_agent("acme", "c").await.unwrap());
+    assert!(s.reserve_again("acme", "a").await.unwrap());
+
+    // Growing in place needs the devices free; shrinking gives them back.
+    let spec = serde_json::json!({});
+    let mut more = s.agent("acme", "a").await.unwrap().unwrap().need;
+    more.devices = gpus(2);
+    assert!(!s.resize_in_place("acme", "a", &spec, more).await.unwrap());
+    let mut none = s.agent("acme", "a").await.unwrap().unwrap().need;
+    none.devices = Devices::new();
+    assert!(s.resize_in_place("acme", "a", &spec, none).await.unwrap());
+    assert_eq!(g1(s.chunks().await.unwrap()).reserved.devices, gpus(1));
+    s.renew_chunk(&gpu_chunk("g1", 2), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        g1(s.chunks().await.unwrap()).reserved.devices,
+        gpus(1),
+        "the recount agrees"
+    );
+}
+
+#[tokio::test]
+async fn an_older_chunk_reports_no_devices_and_gets_no_agent_asking() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&gpu_chunk("g1", 1), Duration::from_secs(10))
+        .await
+        .unwrap();
+    // Rolled back to a release without accelerators: its renewal carries none.
+    s.renew_chunk(&reg("g1", 64), Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(s.chunks().await.unwrap()[0].capacity.devices.is_empty());
+    assert!(matches!(
+        s.place(&gpu_agent("a", 1), "g1").await.unwrap(),
+        Placed::NoRoom
+    ));
+    assert!(matches!(
+        s.place(&agent("acme", "plain", 1), "g1").await.unwrap(),
+        Placed::Created(_)
+    ));
 }
 
 #[tokio::test]
@@ -1032,7 +1150,7 @@ async fn every_lifecycle_change_writes_one_event() {
         .unwrap();
     let a = running(&s, "acme", "a", "c1", 1).await;
     // A spec edit and a snapshot record are not lifecycle changes.
-    s.update_spec("acme", "a", &serde_json::json!({"x": 1}), a.need)
+    s.update_spec("acme", "a", &serde_json::json!({"x": 1}), a.need.clone())
         .await
         .unwrap();
     snapshot(&s, &a, 1, "local:1").await;
@@ -1434,6 +1552,7 @@ async fn a_resize_takes_room_on_its_chunk_or_changes_nothing() {
     let need = |gib: i64| Need {
         cpu_millis: 500,
         memory_bytes: gib << 30,
+        devices: Default::default(),
     };
     let spec = serde_json::json!({"state": "Running", "resources": {"memory": "2Gi"}});
     assert!(
@@ -1499,11 +1618,13 @@ async fn exposed_ports_follow_the_spec_and_a_slug_is_unique() {
     b.spec = serde_json::json!({"state": "Running"});
     s.place(&b, "c1").await.unwrap();
     let need = b.need;
-    let taken = s.update_spec("globex", "web", &a.spec, need).await;
+    let taken = s.update_spec("globex", "web", &a.spec, need.clone()).await;
     assert!(matches!(taken, Err(StoreError::Conflict(_))), "{taken:?}");
     // A change of ports on a running agent is an event, so the route feed sees it.
     let ports = serde_json::json!({"state": "Running", "ports": [{"port": 3000, "slug": "app", "public": true}]});
-    s.update_spec("acme", "web", &ports, need).await.unwrap();
+    s.update_spec("acme", "web", &ports, need.clone())
+        .await
+        .unwrap();
     assert_eq!(s.port("docs").await.unwrap(), None);
     assert!(s.port("app").await.unwrap().unwrap().public);
     let kinds: Vec<String> = s
@@ -1515,7 +1636,9 @@ async fn exposed_ports_follow_the_spec_and_a_slug_is_unique() {
         .collect();
     assert_eq!(kinds.last().map(String::as_str), Some("ports"), "{kinds:?}");
     // The same spec again is no event.
-    s.update_spec("acme", "web", &ports, need).await.unwrap();
+    s.update_spec("acme", "web", &ports, need.clone())
+        .await
+        .unwrap();
     assert_eq!(
         s.events_after(0, Some("acme"), 100).await.unwrap().len(),
         kinds.len()

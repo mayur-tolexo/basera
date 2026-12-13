@@ -247,6 +247,27 @@ impl crate::state::Router {
                     req.tenant
                 )));
             }
+            let limits = q.body["spec"]["maxAccelerators"].as_object();
+            if starts
+                && !req.need.devices.is_empty()
+                && let Some(limits) = limits
+            {
+                let held = self
+                    .store()
+                    .tenant_devices(&req.tenant)
+                    .await
+                    .map_err(store_error)?;
+                for (class, n) in &req.need.devices {
+                    if let Some(m) = limits.get(class).and_then(|m| m.as_i64())
+                        && held.get(class).copied().unwrap_or(0) + n > m
+                    {
+                        return Err(deny(format!(
+                            "tenant {} is at its quota of {m} {class}",
+                            req.tenant
+                        )));
+                    }
+                }
+            }
         }
         let starts = req.action == Action::Start
             || (req.action == Action::Create && req.spec["state"] != "Suspended");

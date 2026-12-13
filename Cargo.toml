@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/custom-runtime"]
+members = ["crates/*", "examples/custom-runtime", "examples/custom-accelerator"]
 exclude = ["poc"]
 
 [workspace.package]

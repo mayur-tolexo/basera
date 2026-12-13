@@ -92,6 +92,13 @@ pub struct AgentNetLabels {
     pub direction: String,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct AcceleratorLabels {
+    pub class: String,
+    /// `free`, `used` or `unavailable` (found, but no runsc here drives them).
+    pub state: String,
+}
+
 pub type FloatCounter = Counter<f64, std::sync::atomic::AtomicU64>;
 pub type FloatGauge = Gauge<f64, std::sync::atomic::AtomicU64>;
 
@@ -120,6 +127,7 @@ pub struct Metrics {
     pub transitions: Family<TransitionLabels, Counter>,
     pub agents: Family<PhaseLabels, Gauge>,
     pub live_agents: Family<RuntimeLabel, Gauge>,
+    pub accelerators: Family<AcceleratorLabels, Gauge>,
     pub egress: Family<EgressLabels, Counter>,
     pub policy_denials: Family<LayerLabels, Counter>,
     pub journal_batch: Histogram,
@@ -152,6 +160,7 @@ impl Metrics {
             transitions: Family::default(),
             agents: Family::default(),
             live_agents: Family::default(),
+            accelerators: Family::default(),
             egress: Family::default(),
             policy_denials: Family::default(),
             journal_batch: batch(),
@@ -220,6 +229,11 @@ impl Metrics {
             "live_agents",
             "Agents with a sandbox (running or frozen) by runtime",
             m.live_agents.clone(),
+        );
+        r.register(
+            "accelerators",
+            "Accelerator devices on this node by class and state",
+            m.accelerators.clone(),
         );
         r.register(
             "egress_decisions",

@@ -6,7 +6,7 @@
 //! the uid (workspace, egress and ports sockets, the runtime's own state) is already the agent's;
 //! its start then takes the slot (`take`) instead of booting.
 
-use super::{AgentManager, ApiErr, Live, Reservation, START_TIMEOUT, egress};
+use super::{AgentManager, ApiErr, DeviceHold, Live, Reservation, START_TIMEOUT, egress};
 use basera_api::{AgentClassSpec, AgentSpec, Resources};
 use basera_platform::{AgentRef, Isolator, ResourceLimits, SandboxSpec, WorkerId};
 use basera_policy::{Layer, Layers};
@@ -21,6 +21,7 @@ pub(super) struct Planned {
     pub effective: Layer,
     pub resources: ResourceLimits,
     pub reservation: Reservation,
+    pub devices: DeviceHold,
     pub idle: Duration,
     pub suspend_after: Duration,
     pub restart: basera_api::RestartPolicy,
@@ -357,7 +358,15 @@ impl AgentManager {
                 continue;
             };
             let size = spec.warm_pool.unwrap_or(0) as usize;
-            if size == 0 || !placed_here(spec.placement.as_ref(), self.cfg.labels.as_ref()) {
+            // A slot can't be given devices once booted, so such a class keeps no pool.
+            let devices = spec
+                .resources
+                .as_ref()
+                .is_some_and(|r| !r.accelerators.is_empty());
+            if size == 0
+                || devices
+                || !placed_here(spec.placement.as_ref(), self.cfg.labels.as_ref())
+            {
                 continue;
             }
             let tenant = c.metadata.tenant.clone().unwrap_or_default();

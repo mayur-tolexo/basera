@@ -5,18 +5,30 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_postgres::{Row, error::SqlState};
 
-/// Reserves room on chunk $1 of pool $4.
+/// Reserves room on chunk $1 of pool $4, devices ($5) included.
 const RESERVE: &str = "
-update chunks set res_cpu_millis = res_cpu_millis + $2, res_memory_bytes = res_memory_bytes + $3
+update chunks set res_cpu_millis = res_cpu_millis + $2, res_memory_bytes = res_memory_bytes + $3,
+                  res_devices = basera_devices_add(res_devices, $5, 1)
 where id = $1 and pool = $4 and state = 'active' and lease_until > now()
   and res_cpu_millis + $2 <= (cap_cpu_millis * cpu_overcommit)::bigint
   and res_memory_bytes + $3 <= cap_memory_bytes
+  and basera_devices_fit(cap_devices, res_devices, $5)
 returning id";
 
 const RELEASE: &str = "
 update chunks set res_cpu_millis = greatest(res_cpu_millis - $2, 0),
-                  res_memory_bytes = greatest(res_memory_bytes - $3, 0)
+                  res_memory_bytes = greatest(res_memory_bytes - $3, 0),
+                  res_devices = basera_devices_add(res_devices, $4, -1)
 where id = $1";
+
+fn devices_json(d: &Devices) -> serde_json::Value {
+    serde_json::to_value(d).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+fn devices_of(r: &Row, column: &str) -> Result<Devices, StoreError> {
+    let v: serde_json::Value = r.try_get(column).map_err(db)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
 
 /// The advisory lock that elects the controller; session-scoped, so it goes with the connection.
 const LEADER_LOCK: i64 = 4243;
@@ -86,6 +98,7 @@ fn agent_row(r: &Row) -> Result<AgentRow, StoreError> {
         need: Need {
             cpu_millis: r.try_get("cpu_millis").map_err(db)?,
             memory_bytes: r.try_get("memory_bytes").map_err(db)?,
+            devices: devices_of(r, "devices")?,
         },
         version: r.try_get("version").map_err(db)?,
         pool: r.try_get("pool_id").map_err(db)?,
@@ -107,10 +120,12 @@ fn chunk_row(r: &Row) -> Result<ChunkRow, StoreError> {
             cpu_millis: r.try_get("cap_cpu_millis").map_err(db)?,
             memory_bytes: r.try_get("cap_memory_bytes").map_err(db)?,
             cpu_overcommit: r.try_get("cpu_overcommit").map_err(db)?,
+            devices: devices_of(r, "cap_devices")?,
         },
         reserved: Need {
             cpu_millis: r.try_get("res_cpu_millis").map_err(db)?,
             memory_bytes: r.try_get("res_memory_bytes").map_err(db)?,
+            devices: devices_of(r, "res_devices")?,
         },
         lease_until: r.try_get("lease_until").map_err(db)?,
         state: r.try_get("state").map_err(db)?,
@@ -336,11 +351,12 @@ impl ClusterStore for PgStore {
         // A lost chunk that renews (one restarted under its id) takes agents again; those moved
         // off it stay moved, as the assignments below tell it.
         let sql =
-            "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until, warm)
-             values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9)
+            "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until, warm, cap_devices)
+             values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9, $10)
              on conflict (id) do update set endpoint = excluded.endpoint,
                labels = excluded.labels, warm = excluded.warm, cap_cpu_millis = excluded.cap_cpu_millis,
                cap_memory_bytes = excluded.cap_memory_bytes, cpu_overcommit = excluded.cpu_overcommit,
+               cap_devices = excluded.cap_devices,
                lease_until = excluded.lease_until,
                lost_at = null,
                state = case when chunks.state = 'draining' then chunks.state else 'active' end
@@ -359,6 +375,7 @@ impl ClusterStore for PgStore {
                     &c.capacity.cpu_overcommit,
                     &ttl.as_secs_f64(),
                     &c.warm,
+                    &devices_json(&c.capacity.devices),
                 ],
             )
             .await
@@ -376,7 +393,11 @@ impl ClusterStore for PgStore {
                res_cpu_millis = (select coalesce(sum(cpu_millis), 0)::bigint from agents
                                  where chunk_id = $1 and phase in {HOLDING}),
                res_memory_bytes = (select coalesce(sum(memory_bytes), 0)::bigint from agents
-                                   where chunk_id = $1 and phase in {HOLDING})
+                                   where chunk_id = $1 and phase in {HOLDING}),
+               res_devices = (select coalesce(jsonb_object_agg(k, n), '{{}}') from
+                               (select k, sum((a.devices->>k)::bigint) as n
+                                from agents a, jsonb_object_keys(a.devices) as k
+                                where a.chunk_id = $1 and a.phase in {HOLDING} group by k) d)
              where id = $1"
         );
         tx.execute(&sql, &[&c.id]).await.map_err(db)?;
@@ -456,6 +477,21 @@ impl ClusterStore for PgStore {
         Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?))
     }
 
+    async fn tenant_devices(&self, tenant: &str) -> Result<Devices, StoreError> {
+        let c = self.client().await?;
+        let sql = format!(
+            "select k, sum((a.devices->>k)::bigint)::bigint from agents a, jsonb_object_keys(a.devices) as k
+             where a.tenant = $1 and a.phase in {HOLDING} group by k"
+        );
+        let st = c.prepare_cached(&sql).await.map_err(db)?;
+        c.query(&st, &[&tenant])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(|r| Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?)))
+            .collect()
+    }
+
     async fn shared_object(
         &self,
         kind: &str,
@@ -517,6 +553,7 @@ impl ClusterStore for PgStore {
     }
 
     async fn place(&self, a: &NewAgent, chunk_id: &str) -> Result<Placed, StoreError> {
+        let devices = devices_json(&a.need.devices);
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
         // A look without locks first: a create refused for room then writes nothing, not even
@@ -526,8 +563,15 @@ impl ClusterStore for PgStore {
                 "select exists (select 1 from chunks
                    where id = $1 and pool = $4 and state = 'active' and lease_until > now()
                      and res_cpu_millis + $2 <= (cap_cpu_millis * cpu_overcommit)::bigint
-                     and res_memory_bytes + $3 <= cap_memory_bytes)",
-                &[&chunk_id, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
+                     and res_memory_bytes + $3 <= cap_memory_bytes
+                     and basera_devices_fit(cap_devices, res_devices, $5))",
+                &[
+                    &chunk_id,
+                    &a.need.cpu_millis,
+                    &a.need.memory_bytes,
+                    &a.pool,
+                    &devices,
+                ],
             )
             .await
             .map_err(db)?
@@ -547,10 +591,10 @@ impl ClusterStore for PgStore {
         }
         let inserted = tx
             .query_opt(
-                "insert into agents (tenant, name, uid, spec, phase, chunk_id, cpu_millis, memory_bytes, pool_id)
-                 values ($1, $2, $3, $4, 'Starting', $5, $6, $7, $8)
+                "insert into agents (tenant, name, uid, spec, phase, chunk_id, cpu_millis, memory_bytes, pool_id, devices)
+                 values ($1, $2, $3, $4, 'Starting', $5, $6, $7, $8, $9)
                  on conflict (tenant, name) do nothing returning *",
-                &[&a.tenant, &a.name, &a.uid, &a.spec, &chunk_id, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
+                &[&a.tenant, &a.name, &a.uid, &a.spec, &chunk_id, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool, &devices],
             )
             .await;
         let inserted = match inserted {
@@ -573,7 +617,13 @@ impl ClusterStore for PgStore {
         let reserved = tx
             .query_opt(
                 RESERVE,
-                &[&chunk_id, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
+                &[
+                    &chunk_id,
+                    &a.need.cpu_millis,
+                    &a.need.memory_bytes,
+                    &a.pool,
+                    &devices,
+                ],
             )
             .await
             .map_err(db)?;
@@ -610,9 +660,17 @@ impl ClusterStore for PgStore {
         };
         let a = agent_row(&row)?;
         if release && let Some(chunk) = &a.chunk_id {
-            tx.execute(RELEASE, &[chunk, &a.need.cpu_millis, &a.need.memory_bytes])
-                .await
-                .map_err(db)?;
+            tx.execute(
+                RELEASE,
+                &[
+                    chunk,
+                    &a.need.cpu_millis,
+                    &a.need.memory_bytes,
+                    &devices_json(&a.need.devices),
+                ],
+            )
+            .await
+            .map_err(db)?;
         }
         tx.commit().await.map_err(db)?;
         Ok(Some(a))
@@ -641,7 +699,13 @@ impl ClusterStore for PgStore {
         if tx
             .query_opt(
                 RESERVE,
-                &[chunk, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
+                &[
+                    chunk,
+                    &a.need.cpu_millis,
+                    &a.need.memory_bytes,
+                    &a.pool,
+                    &devices_json(&a.need.devices),
+                ],
             )
             .await
             .map_err(db)?
@@ -669,9 +733,17 @@ impl ClusterStore for PgStore {
     ) -> Result<(), StoreError> {
         let c = self.client().await?;
         c.execute(
-            "update agents set spec = $3, cpu_millis = $4, memory_bytes = $5, version = version + 1
+            "update agents set spec = $3, cpu_millis = $4, memory_bytes = $5, devices = $6,
+               version = version + 1
              where tenant = $1 and name = $2",
-            &[&tenant, &name, spec, &need.cpu_millis, &need.memory_bytes],
+            &[
+                &tenant,
+                &name,
+                spec,
+                &need.cpu_millis,
+                &need.memory_bytes,
+                &devices_json(&need.devices),
+            ],
         )
         .await
         .map_err(db)?;
@@ -707,13 +779,16 @@ impl ClusterStore for PgStore {
             let fits = tx
                 .query_opt(
                     "update chunks set res_cpu_millis = greatest(res_cpu_millis + $2::bigint, 0),
-                       res_memory_bytes = greatest(res_memory_bytes + $3::bigint, 0)
+                       res_memory_bytes = greatest(res_memory_bytes + $3::bigint, 0),
+                       res_devices = basera_devices_add(basera_devices_add(res_devices, $4, -1), $5, 1)
                      where id = $1
                        and ($2::bigint <= 0
                             or res_cpu_millis + $2::bigint <= (cap_cpu_millis * cpu_overcommit)::bigint)
                        and ($3::bigint <= 0 or res_memory_bytes + $3::bigint <= cap_memory_bytes)
+                       and ($4::jsonb = $5::jsonb
+                            or basera_devices_fit(cap_devices, basera_devices_add(res_devices, $4, -1), $5))
                      returning id",
-                    &[chunk, &dc, &dm],
+                    &[chunk, &dc, &dm, &devices_json(&a.need.devices), &devices_json(&need.devices)],
                 )
                 .await
                 .map_err(db)?
@@ -723,9 +798,17 @@ impl ClusterStore for PgStore {
             }
         }
         tx.execute(
-            "update agents set spec = $3, cpu_millis = $4, memory_bytes = $5, version = version + 1
+            "update agents set spec = $3, cpu_millis = $4, memory_bytes = $5, devices = $6,
+               version = version + 1
              where tenant = $1 and name = $2",
-            &[&tenant, &name, spec, &need.cpu_millis, &need.memory_bytes],
+            &[
+                &tenant,
+                &name,
+                spec,
+                &need.cpu_millis,
+                &need.memory_bytes,
+                &devices_json(&need.devices),
+            ],
         )
         .await
         .map_err(db)?;
@@ -750,9 +833,17 @@ impl ClusterStore for PgStore {
         if a.phase.holds_room()
             && let Some(chunk) = &a.chunk_id
         {
-            tx.execute(RELEASE, &[chunk, &a.need.cpu_millis, &a.need.memory_bytes])
-                .await
-                .map_err(db)?;
+            tx.execute(
+                RELEASE,
+                &[
+                    chunk,
+                    &a.need.cpu_millis,
+                    &a.need.memory_bytes,
+                    &devices_json(&a.need.devices),
+                ],
+            )
+            .await
+            .map_err(db)?;
         }
         tx.commit().await.map_err(db)?;
         Ok(true)
@@ -1166,7 +1257,13 @@ impl ClusterStore for PgStore {
         if tx
             .query_opt(
                 RESERVE,
-                &[&to_chunk, &a.need.cpu_millis, &a.need.memory_bytes, &a.pool],
+                &[
+                    &to_chunk,
+                    &a.need.cpu_millis,
+                    &a.need.memory_bytes,
+                    &a.pool,
+                    &devices_json(&a.need.devices),
+                ],
             )
             .await
             .map_err(db)?
@@ -1210,9 +1307,17 @@ impl ClusterStore for PgStore {
         };
         let a = agent_row(&row)?;
         if let Some(chunk) = &a.chunk_id {
-            tx.execute(RELEASE, &[chunk, &a.need.cpu_millis, &a.need.memory_bytes])
-                .await
-                .map_err(db)?;
+            tx.execute(
+                RELEASE,
+                &[
+                    chunk,
+                    &a.need.cpu_millis,
+                    &a.need.memory_bytes,
+                    &devices_json(&a.need.devices),
+                ],
+            )
+            .await
+            .map_err(db)?;
         }
         tx.execute(
             "update agents set chunk_id = null, version = version + 1, phase_since = now(),
@@ -1238,7 +1343,7 @@ impl ClusterStore for PgStore {
         let lost = tx
             .execute(
                 "update chunks set state = 'lost', lost_at = now(), res_cpu_millis = 0,
-                   res_memory_bytes = 0
+                   res_memory_bytes = 0, res_devices = '{}'
                  where id = $1 and state = 'active'
                    and lease_until < now() - make_interval(secs => $2)",
                 &[&chunk, &grace.as_secs_f64()],

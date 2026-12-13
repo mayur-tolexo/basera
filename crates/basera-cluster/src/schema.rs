@@ -235,4 +235,24 @@ create table named_snapshots (
     "alter table chunks add column warm jsonb not null default '{}';",
     // Named snapshots a chunk encrypted (RFC-0008); every earlier one is in the clear.
     "alter table named_snapshots add column sealed boolean not null default false;",
+    // Accelerator devices by class (RFC-0007): what a chunk offers, what its agents hold and
+    // what each agent needs, counted like CPU and memory. A class missing from a map is zero.
+    r#"
+alter table chunks add column cap_devices jsonb not null default '{}',
+                   add column res_devices jsonb not null default '{}';
+alter table agents add column devices jsonb not null default '{}';
+create function basera_devices_add(have jsonb, delta jsonb, sign bigint) returns jsonb
+language sql immutable as $$
+  select coalesce(jsonb_object_agg(k, v), '{}') from (
+    select k, coalesce((have->>k)::bigint, 0) + sign * coalesce((delta->>k)::bigint, 0) as v
+    from jsonb_object_keys(have || delta) as k
+  ) s where v > 0
+$$;
+create function basera_devices_fit(cap jsonb, res jsonb, need jsonb) returns boolean
+language sql immutable as $$
+  select coalesce(bool_and(coalesce((res->>k)::bigint, 0) + (need->>k)::bigint
+                           <= coalesce((cap->>k)::bigint, 0)), true)
+  from jsonb_object_keys(need) as k
+$$;
+"#,
 ];

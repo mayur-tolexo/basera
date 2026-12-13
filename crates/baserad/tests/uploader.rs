@@ -32,6 +32,7 @@ async fn placed(store: &PgStore) -> AgentRow {
                     cpu_millis: 4000,
                     memory_bytes: 8 << 30,
                     cpu_overcommit: 1.0,
+                    devices: Default::default(),
                 },
                 warm: serde_json::json!({}),
             },
@@ -48,6 +49,7 @@ async fn placed(store: &PgStore) -> AgentRow {
         need: Need {
             cpu_millis: 100,
             memory_bytes: 1 << 20,
+            devices: Default::default(),
         },
     };
     match store.place(&a, "c1").await.unwrap() {
