@@ -100,7 +100,76 @@ pub enum ToInit {
     CloseInput { id: u64 },
     /// Connect to 127.0.0.1:`port` inside the sandbox and hand the connection to the daemon:
     /// a child dials the ports socket, sends an [`IngressHello`] line, then relays bytes.
-    Connect { id: u64, port: u16 },
+    Connect {
+        id: u64,
+        port: u16,
+        /// Echoed in the hello; empty from a daemon that predates it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        nonce: String,
+    },
+    /// Make `change` in the workspace as the agent's user: a child dials the ports socket with
+    /// an [`IngressHello`] line, then answers with [`FileReply`] lines (see [`FileChange`]).
+    File {
+        id: u64,
+        nonce: String,
+        change: FileChange,
+    },
+}
+
+/// A workspace change pid 1 makes for the daemon, so the agent's own kernel sees it. Paths
+/// are relative to `/workspace` and resolved beneath it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FileChange {
+    /// Open the file (with its missing parents when `create`), answer with its length, write
+    /// what the daemon sends at `offset` until it half-closes, and answer with the bytes written,
+    /// on disk first when `sync`.
+    Write {
+        path: PathBuf,
+        offset: u64,
+        create: bool,
+        truncate: bool,
+        #[serde(default)]
+        sync: bool,
+    },
+    SetLen {
+        path: PathBuf,
+        len: u64,
+    },
+    Remove {
+        path: PathBuf,
+        recursive: bool,
+    },
+    /// Creates the destination's missing parents.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+}
+
+/// A [`ToInit::File`] child's answer, one JSON line. Nothing follows an error.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<FileFailure>,
+    /// A write's file length when opened.
+    #[serde(default)]
+    pub size: u64,
+    /// A write's bytes written, in its last answer.
+    #[serde(default)]
+    pub written: u64,
+    /// A removal found something to remove.
+    #[serde(default)]
+    pub existed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFailure {
+    pub errno: i32,
+    pub message: String,
+    /// The path leads out of the workspace (a symlink, say).
+    #[serde(default)]
+    pub outside: bool,
 }
 
 /// The first line a [`ToInit::Connect`] child writes on the ports socket: which request it
@@ -108,6 +177,9 @@ pub enum ToInit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IngressHello {
     pub id: u64,
+    /// The request's nonce, so a process in the sandbox that guesses an id can't answer for it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nonce: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

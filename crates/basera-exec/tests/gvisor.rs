@@ -5,7 +5,9 @@
 
 use basera_core::{AgentName, FsAccess::*, FsRule, PolicyLayer, PolicyLayers, TenantId};
 use basera_linux::gvisor::{GvisorConfig, GvisorRuntime};
-use basera_platform::{AgentRef, ExecLimits, ExecSpec, Isolator, SandboxSpec, WorkerId};
+use basera_platform::{
+    AgentRef, ExecLimits, ExecSpec, Isolator, PlatformError, SandboxSpec, WorkerId, WriteAt,
+};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -1097,6 +1099,15 @@ async fn root_agents_keep_what_they_install_across_stops_restores_and_moves() {
     )
     .await;
     assert_eq!(out.stdout, "755\nuser-ok\nagent\n", "{out:?}");
+    // What the files API writes is root's, 0644 in 0755 directories: a service user reads it.
+    put(&rt, &w, "srv/index.html", &[b"served"]).await;
+    let out = sh(
+        &rt,
+        &w,
+        "cd /workspace && stat -c '%u:%g %a' srv srv/index.html && setpriv --reuid=33 --regid=33 --clear-groups cat srv/index.html",
+    )
+    .await;
+    assert_eq!(out.stdout, "0:0 755\n0:0 644\nserved", "{out:?}");
     // /tmp is on the root disk too, so a build unpacking there doesn't fill memory.
     let out = sh(
         &rt,
@@ -1296,4 +1307,460 @@ async fn a_restart_frees_devices_only_with_the_sandboxes_holding_them() {
     rt.stop(&basera_platform::WorkerId(a.uid.clone()))
         .await
         .unwrap();
+}
+
+/// Prints the inotify events on `/workspace/<dir>` as `EVENT name` lines to `/tmp/events`.
+const WATCHER: &str = r#"
+import ctypes, os, struct, sys
+libc = ctypes.CDLL(None, use_errno=True)
+names = [(0x100, "CREATE"), (0x2, "MODIFY"), (0x8, "CLOSE_WRITE"), (0x40, "MOVED_FROM"),
+         (0x80, "MOVED_TO"), (0x200, "DELETE")]
+fd = libc.inotify_init()
+mask = sum(f for f, _ in names)
+if libc.inotify_add_watch(fd, ("/workspace/" + sys.argv[1]).encode(), mask) < 0:
+    sys.exit("inotify_add_watch: errno %d" % ctypes.get_errno())
+out = open("/tmp/events", "a", buffering=1)
+print("READY", file=out)
+while True:
+    buf = os.read(fd, 65536)
+    i = 0
+    while i < len(buf):
+        _, m, _, n = struct.unpack_from("iIII", buf, i)
+        name = buf[i + 16:i + 16 + n].rstrip(b"\0").decode()
+        i += 16 + n
+        for flag, label in names:
+            if m & flag:
+                print(label, name, file=out)
+"#;
+
+/// Starts [`WATCHER`] on `/workspace/<dir>` inside the sandbox and waits for it to watch.
+async fn watch(rt: &GvisorRuntime, w: &WorkerId, ws: &std::path::Path, dir: &str) {
+    std::fs::write(ws.join("watch.py"), WATCHER).unwrap();
+    let out = sh(
+        rt,
+        w,
+        &format!("mkdir -p /workspace/{dir} && (python3 /workspace/watch.py {dir} >/tmp/watch.log 2>&1 &)"),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    events_with(rt, w, "READY").await;
+}
+
+/// The watcher's lines once they include `want`.
+async fn events_with(rt: &GvisorRuntime, w: &WorkerId, want: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let got = sh(rt, w, "cat /tmp/events /tmp/watch.log 2>/dev/null")
+            .await
+            .stdout;
+        if got.contains(want) || Instant::now() > deadline {
+            return got;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn put(rt: &GvisorRuntime, w: &WorkerId, path: &str, parts: &[&[u8]]) -> u64 {
+    let files = rt
+        .files(w)
+        .expect("a running sandbox makes its own changes");
+    let at = WriteAt {
+        offset: 0,
+        create: true,
+        truncate: true,
+        sync: false,
+    };
+    let mut f = files.write(std::path::Path::new(path), at).await.unwrap();
+    for p in parts {
+        f.write(p).await.unwrap();
+    }
+    f.finish().await.unwrap()
+}
+
+/// The bug: gVisor's inotify lives in its own kernel, so a file the daemon wrote on the host
+/// woke no watcher inside, and dev servers kept serving the old code.
+#[tokio::test]
+async fn workspace_changes_wake_watchers_inside_and_belong_to_the_agent() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("gvwatch");
+    let sp = spec(None);
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    watch(&rt, &w, ws.path(), "src").await;
+
+    std::fs::write(ws.path().join("src/host.txt"), "behind gVisor's back").unwrap();
+    assert_eq!(put(&rt, &w, "src/a.txt", &[b"hello"]).await, 5);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("src/a.txt")).unwrap(),
+        "hello",
+        "read on the host right after"
+    );
+    assert_eq!(
+        put(&rt, &w, "src/b.bin", &[b"one ", b"two ", b"three"]).await,
+        13
+    );
+    let files = rt.files(&w).unwrap();
+    files
+        .rename(
+            std::path::Path::new("src/a.txt"),
+            std::path::Path::new("src/c.txt"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        files
+            .remove(std::path::Path::new("src/c.txt"), false)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !files
+            .remove(std::path::Path::new("src/c.txt"), false)
+            .await
+            .unwrap()
+    );
+    let got = events_with(&rt, &w, "DELETE c.txt").await;
+    for want in [
+        "CREATE a.txt",
+        "CLOSE_WRITE a.txt",
+        "CREATE b.bin",
+        "MODIFY b.bin",
+        "CLOSE_WRITE b.bin",
+        "MOVED_FROM a.txt",
+        "MOVED_TO c.txt",
+        "DELETE c.txt",
+    ] {
+        assert!(got.contains(want), "{want} missing from:\n{got}");
+    }
+    eprintln!(
+        "NOTE gvisor a write on the host woke the watcher: {}",
+        got.contains("host.txt")
+    );
+
+    // Made as the agent's user, with the usual modes, in directories it can use.
+    put(&rt, &w, "new/dir/f", &[b"x"]).await;
+    let out = sh(
+        &rt,
+        &w,
+        "cd /workspace && stat -c '%u:%g %a' src/b.bin new new/dir new/dir/f && echo more >> new/dir/f",
+    )
+    .await;
+    assert_eq!(
+        out.stdout, "1000:1000 644\n1000:1000 755\n1000:1000 755\n1000:1000 644\n",
+        "{out:?}"
+    );
+    assert_eq!(
+        out.exit_code, 0,
+        "the agent edits what the API wrote: {out:?}"
+    );
+
+    // A path out of the workspace is refused inside too.
+    std::os::unix::fs::symlink("/etc", ws.path().join("etc-link")).unwrap();
+    let at = WriteAt {
+        offset: 0,
+        create: true,
+        truncate: true,
+        sync: false,
+    };
+    assert!(matches!(
+        files.write(std::path::Path::new("etc-link/x"), at).await,
+        Err(PlatformError::OutsideWorkspace(_))
+    ));
+
+    // 1 KiB writes: on the host as before, and through the sandbox now.
+    let kib = vec![b'k'; 1024];
+    let mut host = vec![];
+    let mut inside = vec![];
+    for i in 0..50 {
+        let p = ws.path().join(format!("src/h{i}"));
+        let data = kib.clone();
+        let t = Instant::now();
+        tokio::task::spawn_blocking(move || std::fs::write(p, data))
+            .await
+            .unwrap()
+            .unwrap();
+        host.push(t.elapsed().as_secs_f64() * 1000.0);
+        let t = Instant::now();
+        put(&rt, &w, &format!("src/s{i}"), &[&kib]).await;
+        inside.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    host.sort_by(f64::total_cmp);
+    inside.sort_by(f64::total_cmp);
+    eprintln!(
+        "MEASURE gvisor fs_write_1k host_p50_ms={:.2} sandbox_p50_ms={:.2} sandbox_p90_ms={:.2}",
+        host[25], inside[25], inside[45]
+    );
+
+    // Suspended, the agent has no sandbox: the daemon writes on the host, as before.
+    let ck = state.path().join("ck");
+    rt.checkpoint(&w, &ck).await.unwrap();
+    assert!(rt.files(&w).is_none());
+    let w = rt.restore(&a, ws.path(), &sp, &ck).await.unwrap();
+    assert_eq!(put(&rt, &w, "src/after.txt", &[b"restored"]).await, 8);
+    assert!(
+        events_with(&rt, &w, "CLOSE_WRITE after.txt")
+            .await
+            .contains("CLOSE_WRITE after.txt")
+    );
+
+    // A checkpoint whose pid 1 predates workspace changes, restored after a daemon restart,
+    // leaves them to the daemon.
+    rt.checkpoint(&w, &ck).await.unwrap();
+    let parked = ck.join("parked.json");
+    let mut p: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&parked).unwrap()).unwrap();
+    p.as_object_mut().unwrap().remove("files");
+    std::fs::write(&parked, serde_json::to_vec(&p).unwrap()).unwrap();
+    let rt = runtime(state.path()).unwrap();
+    let w = rt.restore(&a, ws.path(), &sp, &ck).await.unwrap();
+    assert!(rt.files(&w).is_none());
+    assert_eq!(sh(&rt, &w, "echo still").await.stdout, "still\n");
+    rt.stop(&w).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_large_upload_streams_and_a_read_only_workspace_refuses_writes() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let w = rt
+        .create(&agent("gvbig"), ws.path(), &spec(None))
+        .await
+        .unwrap();
+    let files = rt.files(&w).unwrap();
+    let at = WriteAt {
+        offset: 0,
+        create: true,
+        truncate: true,
+        sync: true,
+    };
+    let peak = || {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .and_then(|v| v.trim().trim_end_matches(" kB").parse::<u64>().ok())
+            .unwrap()
+    };
+    // Resets the peak to what is resident now.
+    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+    let before = peak();
+    let chunk = vec![b'z'; 1 << 20];
+    let t = Instant::now();
+    let mut f = files
+        .write(std::path::Path::new("big.bin"), at)
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        f.write(&chunk).await.unwrap();
+    }
+    assert_eq!(f.finish().await.unwrap(), 200 << 20);
+    let secs = t.elapsed().as_secs_f64();
+    let grew = peak().saturating_sub(before);
+    assert_eq!(
+        std::fs::metadata(ws.path().join("big.bin")).unwrap().len(),
+        200 << 20
+    );
+    eprintln!(
+        "MEASURE gvisor upload_200mib_s={secs:.2} mib_per_s={:.0} peak_rss_growth_mib={}",
+        200.0 / secs,
+        grew >> 10
+    );
+    assert!(grew < 64 << 10, "the upload was held in memory: {grew} kB");
+    rt.stop(&w).await.unwrap();
+
+    let ro = vec![
+        FsRule {
+            path: "/usr".into(),
+            access: vec![Read, Execute],
+        },
+        FsRule {
+            path: "/lib".into(),
+            access: vec![Read, Execute],
+        },
+        FsRule {
+            path: "/lib64".into(),
+            access: vec![Read, Execute],
+        },
+        FsRule {
+            path: "/workspace".into(),
+            access: vec![Read],
+        },
+    ];
+    let ws = tempfile::tempdir().unwrap();
+    let w = rt
+        .create(&agent("gvro"), ws.path(), &spec(Some(ro)))
+        .await
+        .unwrap();
+    let files = rt.files(&w).unwrap();
+    let err = files
+        .write(std::path::Path::new("f"), at)
+        .await
+        .err()
+        .expect("a read-only mount refuses the write");
+    assert!(matches!(err, PlatformError::Io(_)), "{err}");
+    assert!(!ws.path().join("f").exists());
+    rt.stop(&w).await.unwrap();
+}
+
+#[tokio::test]
+async fn file_changes_stay_beneath_resume_remove_trees_and_finish_before_a_checkpoint() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("gvedge");
+    let sp = spec(None);
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    let files = rt.files(&w).unwrap();
+    let p = std::path::Path::new;
+    let at = |offset, create| WriteAt {
+        offset,
+        create,
+        truncate: create,
+        sync: false,
+    };
+
+    // A relative symlink the agent made, climbing out.
+    sh(&rt, &w, "ln -s ../.. /workspace/up").await;
+    assert!(matches!(
+        files.write(p("up/etc/x"), at(0, true)).await,
+        Err(PlatformError::OutsideWorkspace(_))
+    ));
+
+    // A resumed upload: written at an offset, the length reported, the tail cut at the end.
+    put(&rt, &w, "r.bin", &[b"abcd"]).await;
+    let mut f = files.write(p("r.bin"), at(4, false)).await.unwrap();
+    assert_eq!(f.size(), 4);
+    f.write(b"efXX").await.unwrap();
+    f.finish().await.unwrap();
+    let past = files.write(p("r.bin"), at(20, false)).await.unwrap();
+    assert_eq!(past.size(), 8, "the daemon refuses a gap from this");
+    drop(past);
+    files.set_len(p("r.bin"), 6).await.unwrap();
+    assert_eq!(std::fs::read(ws.path().join("r.bin")).unwrap(), b"abcdef");
+    assert!(matches!(
+        files.write(p("missing"), at(3, false)).await,
+        Err(PlatformError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound
+    ));
+
+    // A tree the agent made, removed whole as its user, a symlink in it removed, not followed.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("keep"), "k").unwrap();
+    let out = sh(
+        &rt,
+        &w,
+        &format!(
+            "mkdir -p t/a/b/c t/d && touch t/a/1 t/a/b/2 t/a/b/c/3 t/d/4 && ln -s {} t/a/out && stat -c %u t/a/b/c/3",
+            outside.path().display()
+        ),
+    )
+    .await;
+    assert_eq!(out.stdout, "1000\n", "{out:?}");
+    assert!(files.remove(p("t"), true).await.unwrap());
+    assert!(!ws.path().join("t").exists());
+    assert!(outside.path().join("keep").is_file());
+
+    // A checkpoint waits for an upload in flight instead of cutting it in half.
+    let mut f = files.write(p("up.bin"), at(0, true)).await.unwrap();
+    f.write(&[1u8; 1 << 20]).await.unwrap();
+    let ck = state.path().join("ck");
+    let t = Instant::now();
+    let (checkpointed, finished) = tokio::join!(rt.checkpoint(&w, &ck), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.write(&[2u8; 1 << 20]).await.unwrap();
+        f.finish().await
+    });
+    checkpointed.unwrap();
+    assert_eq!(finished.unwrap(), 2 << 20);
+    assert!(t.elapsed() >= Duration::from_millis(300));
+    assert_eq!(
+        std::fs::metadata(ws.path().join("up.bin")).unwrap().len(),
+        2 << 20
+    );
+    let w = rt.restore(&a, ws.path(), &sp, &ck).await.unwrap();
+    rt.stop(&w).await.unwrap();
+}
+
+/// The file child runs as the agent's user, so the agent can stop it; the call gives up.
+#[tokio::test]
+async fn a_file_change_the_agent_stops_gives_up_instead_of_hanging() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let w = rt
+        .create(&agent("gvstop"), ws.path(), &spec(None))
+        .await
+        .unwrap();
+    let files = rt.files(&w).unwrap();
+    let at = WriteAt {
+        offset: 0,
+        create: true,
+        truncate: true,
+        sync: false,
+    };
+    let mut f = files
+        .write(std::path::Path::new("stuck.bin"), at)
+        .await
+        .unwrap();
+    let stop = "for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = basera-exec ] && kill -STOP ${d#/proc/} 2>/dev/null; done; true";
+    sh(&rt, &w, stop).await;
+    let t = Instant::now();
+    let mut failed = Ok(());
+    while failed.is_ok() && t.elapsed() < Duration::from_secs(120) {
+        failed = f.write(&[0u8; 1 << 20]).await;
+    }
+    assert!(
+        matches!(failed, Err(PlatformError::Timeout(_))),
+        "{failed:?}"
+    );
+    assert!(matches!(f.finish().await, Err(PlatformError::Timeout(_))));
+    eprintln!(
+        "MEASURE gvisor stopped_file_child_gave_up_s={:.1}",
+        t.elapsed().as_secs_f64()
+    );
+    let resume = "for d in /proc/[0-9]*; do [ \"$(cat $d/comm 2>/dev/null)\" = basera-exec ] && kill -CONT ${d#/proc/} 2>/dev/null; done; true";
+    sh(&rt, &w, resume).await;
+    assert_eq!(put(&rt, &w, "after.txt", &[b"ok"]).await, 2);
+
+    // A checkpoint (a daemon stop gives it 20 s) cuts a stuck change soon rather than wait it
+    // out and lose the agent's memory.
+    let mut f = files
+        .write(std::path::Path::new("cut.bin"), at)
+        .await
+        .unwrap();
+    f.write(b"kept").await.unwrap();
+    sh(&rt, &w, stop).await;
+    let t = Instant::now();
+    rt.checkpoint(&w, &state.path().join("ck")).await.unwrap();
+    let waited = t.elapsed();
+    assert!(
+        waited >= Duration::from_secs(4) && waited < Duration::from_secs(15),
+        "{waited:?}"
+    );
+    let mut failed = Ok(());
+    for _ in 0..64 {
+        failed = f.write(&[0u8; 1 << 20]).await;
+        if failed.is_err() {
+            break;
+        }
+    }
+    assert!(
+        matches!(failed, Err(PlatformError::Driver(_))),
+        "{failed:?}"
+    );
+    assert!(matches!(f.finish().await, Err(PlatformError::Driver(_))));
+    eprintln!(
+        "MEASURE gvisor checkpoint_waited_for_stuck_change_s={:.1}",
+        waited.as_secs_f64()
+    );
+    rt.stop(&w).await.unwrap();
 }

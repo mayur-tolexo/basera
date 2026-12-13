@@ -258,8 +258,8 @@ impl Control {
     }
 
     /// Asks pid 1 to connect to `port` inside the agent and dial the ports socket back.
-    pub async fn connect(&self, id: u64, port: u16) -> io::Result<()> {
-        self.send(&ToInit::Connect { id, port }, &[]).await
+    pub async fn connect(&self, id: u64, port: u16, nonce: String) -> io::Result<()> {
+        self.send(&ToInit::Connect { id, port, nonce }, &[]).await
     }
 
     /// Stops or continues every process of the agent except pid 1.

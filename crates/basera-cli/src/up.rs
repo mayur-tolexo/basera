@@ -22,6 +22,7 @@ pub async fn run(
     tenant: Option<String>,
     allow_without_cgroup: bool,
 ) -> Result<()> {
+    crate::serving();
     let user = std::env::var("USER").unwrap_or_else(|_| "local".into());
     let tenant = TenantId::new(tenant.unwrap_or_else(|| tenant_from_user(&user)))?;
     let mut config = Config::default();

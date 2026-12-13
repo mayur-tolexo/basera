@@ -80,6 +80,7 @@ fn snapshots(
 }
 
 pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
+    crate::serving();
     let dsn = read(&a.store_dsn_file)?;
     let secret = router_key(&a.cluster_secret_file)?;
     let pools = a

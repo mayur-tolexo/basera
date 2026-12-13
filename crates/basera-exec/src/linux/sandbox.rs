@@ -347,9 +347,19 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             }
             // The gVisor driver freezes with runsc pause, outside the sandbox.
             ToInit::Freeze { .. } => {}
-            ToInit::Connect { id, port } => {
+            ToInit::Connect { id, port, nonce } => {
                 if let Some(ports) = &spec.ports {
-                    start_ingress(id, port, ports);
+                    start_ingress(id, port, ports, nonce);
+                }
+            }
+            ToInit::File { id, nonce, change } => {
+                if let Some(ports) = &spec.ports {
+                    let hello = wire::IngressHello {
+                        id,
+                        nonce,
+                        error: None,
+                    };
+                    super::files::start(hello, change, ports, (spec.uid, spec.gid), &seccomp);
                 }
             }
         }

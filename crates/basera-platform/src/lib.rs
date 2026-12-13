@@ -10,12 +10,12 @@ pub mod stub;
 
 pub use accelerator::{Accelerator, Device, Held, Inventory};
 pub use driver::{
-    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, FsPolicy, FsPolicyCapabilities,
-    INTERRUPT_GRACE, InterpreterContext, InterpreterError, InterpreterEvent, InterpreterOutput,
-    InterpreterRequest, InterpreterResult, InterpreterSink, Isolator, MAX_CELL_OUTPUT, MAX_COMMAND,
-    MAX_CONTEXTS, MAX_STDIN, NetPolicy, NetPolicyCapabilities, PlatformError, PortStream,
-    PtyHandle, PtyInput, PtySize, Resized, ResourceLimits, RuntimeCapabilities, SandboxImage,
-    SandboxSpec, SandboxStats, SetupFailure, Signal, SnapshotRef, Snapshotter, TraceEvent,
-    WorkerId, default_shell,
+    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, FileWriter, FsPolicy,
+    FsPolicyCapabilities, INTERRUPT_GRACE, InterpreterContext, InterpreterError, InterpreterEvent,
+    InterpreterOutput, InterpreterRequest, InterpreterResult, InterpreterSink, Isolator,
+    MAX_CELL_OUTPUT, MAX_COMMAND, MAX_CONTEXTS, MAX_STDIN, NetPolicy, NetPolicyCapabilities,
+    PlatformError, PortStream, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits,
+    RuntimeCapabilities, SandboxImage, SandboxSpec, SandboxStats, SetupFailure, Signal,
+    SnapshotRef, Snapshotter, TraceEvent, WorkerId, WorkspaceFiles, WriteAt, default_shell,
 };
 pub use probe::{HostReport, Probe, ProbeStatus};

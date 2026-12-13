@@ -307,6 +307,66 @@ fn wire_round_trip() {
 }
 
 #[test]
+fn file_changes_and_their_answers_round_trip() {
+    for change in [
+        wire::FileChange::Write {
+            path: "a/b.txt".into(),
+            offset: 4,
+            create: true,
+            truncate: false,
+            sync: true,
+        },
+        wire::FileChange::SetLen {
+            path: "a/b.txt".into(),
+            len: 9,
+        },
+        wire::FileChange::Remove {
+            path: "a".into(),
+            recursive: true,
+        },
+        wire::FileChange::Rename {
+            from: "a".into(),
+            to: "c/d".into(),
+        },
+    ] {
+        let req = wire::ToInit::File {
+            id: 3,
+            nonce: "ab".into(),
+            change,
+        };
+        let text = serde_json::to_string(&req).unwrap();
+        assert!(text.contains("\"op\":\"file\""), "{text}");
+        assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), req);
+    }
+    let text = serde_json::to_string(&wire::ToInit::File {
+        id: 3,
+        nonce: "ab".into(),
+        change: wire::FileChange::Remove {
+            path: "x".into(),
+            recursive: false,
+        },
+    })
+    .unwrap();
+    assert!(text.contains("\"kind\":\"remove\""), "{text}");
+    // A success is short; the fields a change doesn't set read as zero.
+    let ok: wire::FileReply = serde_json::from_str(r#"{"existed":true}"#).unwrap();
+    assert_eq!((ok.error, ok.size, ok.existed), (None, 0, true));
+    let failed = wire::FileReply {
+        error: Some(wire::FileFailure {
+            errno: 18,
+            message: "outside".into(),
+            outside: true,
+        }),
+        ..Default::default()
+    };
+    let text = serde_json::to_string(&failed).unwrap();
+    assert_eq!(
+        serde_json::from_str::<wire::FileReply>(&text).unwrap(),
+        failed
+    );
+}
+
+#[test]
 fn hosts_and_wildcards() {
     for (p, h, ok) in [
         ("pypi.org", "pypi.org", true),
@@ -388,14 +448,29 @@ fn frames_round_trip() {
 
 #[test]
 fn connect_and_its_hello_round_trip() {
-    let c = wire::ToInit::Connect { id: 9, port: 8000 };
+    let c = wire::ToInit::Connect {
+        id: 9,
+        port: 8000,
+        nonce: "ab".into(),
+    };
     let text = serde_json::to_string(&c).unwrap();
     assert!(text.contains("\"op\":\"connect\""), "{text}");
     assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), c);
+    // A request and a hello from before nonces parse with none.
+    let old: wire::ToInit = serde_json::from_str(r#"{"op":"connect","id":9,"port":80}"#).unwrap();
+    assert!(matches!(old, wire::ToInit::Connect { nonce, .. } if nonce.is_empty()));
     let ok: wire::IngressHello = serde_json::from_str(r#"{"id":9}"#).unwrap();
-    assert_eq!(ok, wire::IngressHello { id: 9, error: None });
+    assert_eq!(
+        ok,
+        wire::IngressHello {
+            id: 9,
+            nonce: String::new(),
+            error: None
+        }
+    );
     let refused = wire::IngressHello {
         id: 9,
+        nonce: "ab".into(),
         error: Some("connection refused".into()),
     };
     let back: wire::IngressHello =

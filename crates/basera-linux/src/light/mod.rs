@@ -725,7 +725,9 @@ impl Isolator for LightRuntime {
             .ok_or_else(|| driver("this agent was started without a ports socket"))?;
         let control = w.control.clone();
         let stream = ingress
-            .connect(port, |id| async move { control.connect(id, port).await })
+            .connect(port, true, |id, nonce| async move {
+                control.connect(id, port, nonce).await
+            })
             .await?;
         Ok(Box::new(stream))
     }

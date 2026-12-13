@@ -538,7 +538,10 @@ checkpoints keep processes reports each exec's id through `ExecIo::started`, lis
 a restored sandbox still runs in `surviving`, and follows one again with `reattach`; background
 processes then survive a suspend (both default to none). A warm slot is created with
 `SandboxSpec.background` and given `foreground` when an agent claims it; a driver that can, runs
-it at its lowest CPU priority in between (both default to doing nothing).
+it at its lowest CPU priority in between (both default to doing nothing). `files` hands the
+daemon a `WorkspaceFiles` that writes, truncates, moves and removes workspace paths from inside a
+running sandbox, for a runtime whose kernel wouldn't otherwise notice changes made on the host
+(gVisor's file watchers); the default, `None`, has the daemon make them on the host.
 
 Named snapshots (ADR-049) use the same methods. A snapshot of a running agent calls `checkpoint`
 and then `restore` on the same agent, which must return the same `WorkerId`; the death watcher

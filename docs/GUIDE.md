@@ -698,8 +698,16 @@ For small text files the file tools are simplest: `basera cp app.py demo:app.py`
 `fs_write` and `fs_read` tools. For large or binary files, and transfers you may need to resume,
 use `files/raw`, which moves the bytes as a plain HTTP body. Paths are relative to the agent's
 `/workspace`, and nothing can leave it. Files and directories a write creates belong to the
-workspace's owner; ones that exist keep their owner and mode, so an agent's repository stays its
-own.
+workspace's owner, with modes 0644 and 0755; ones that exist keep their owner and mode, so an
+agent's repository stays its own.
+
+On a running gVisor agent, writes, uploads, moves and removals are made inside the sandbox, as
+the user the agent runs as, so file watchers there see them: Vite and webpack reload, `nodemon`,
+`uvicorn --reload`, `jest --watch` and `tsc -w` pick up an edit made through the API. A path the
+sandbox mounts read-only refuses the write as it would refuse a command. Reads, and every call on
+Light, go straight to the workspace on the host. A change that makes no progress for 30 s
+(something in the agent stopped it) fails with `504 deadline_exceeded`, and a suspend waits up to
+5 s for one in flight before it cuts it, keeping what arrived.
 
 ```sh
 # Upload: the body becomes the file. Parent directories are created.
@@ -827,6 +835,7 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 429 | `too_many_contexts` | The agent has 16 interpreter contexts |
 | 500 | `sandbox_error` | The sandbox stopped under the call; the message ends `out of memory (OOMKilled)` when memory was why |
 | 501 | `unsupported` | The agent's runtime has no terminals |
+| 504 | `deadline_exceeded` | A file change on a gVisor agent made no progress for 30 s |
 
 #### `POST exec`
 
