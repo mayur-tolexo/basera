@@ -259,6 +259,7 @@ YAML
   check   "runs behind gVisor"      "gvisor-ok"   "$basera" exec gva -- sh -c 'echo gvisor-ok'
   refuses "host home absent"        "$basera" exec gva -- ls /home/
   check   "runs unprivileged"       "1000"        "$basera" exec gva -- id -u
+  check   "workspace is the agent user's" "1000:1000 755" "$basera" exec gva -- stat -c '%u:%g %a' /workspace
   refuses "read /etc/shadow"        "$basera" exec gva -- cat /etc/shadow
   if [[ -f /etc/basera/e2e-token ]]; then
     refuses "daemon secret unread"  sh -c "\"$basera\" exec gva -- cat /etc/basera/e2e-token | grep -q e2e-s3cret"
@@ -366,6 +367,11 @@ YAML
   "$basera" apply -f "$HOME/root.yaml" >/dev/null
   check   "root: uid 0"              "0"         "$basera" exec rootie -- id -u
   check   "root: chunk files absent" "absent"    "$basera" exec rootie -- sh -c 'test -e /etc/basera/e2e-token || echo absent'
+  check   "root: workspace is root's" "0:0 755"  "$basera" exec rootie -- stat -c '%u:%g %a' /workspace
+  check   "root: service users enter it" "entered" "$basera" exec rootie -- setpriv --reuid=65534 --regid=65534 --clear-groups sh -c 'cd /workspace && echo entered'
+  "$basera" exec rootie -- sh -c 'mkdir -p r && echo a > r/f' >/dev/null
+  "$basera" tool rootie fs_write '{"path":"r/f","content":"b\n"}' >/dev/null
+  check   "root: fs_write keeps owners" "0:0 0:0 b" "$basera" exec rootie -- sh -c 'echo $(stat -c %u:%g r r/f) $(cat r/f)'
   # The package checks need the Ubuntu archive; an outage there is not a Basera failure.
   if curl -s -o /dev/null -m 15 http://archive.ubuntu.com/ubuntu/; then
     check   "root: apt-get install"    "jq-1."     "$basera" exec rootie --timeout 300 -- sh -c 'apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq jq >/dev/null 2>&1; jq --version'
