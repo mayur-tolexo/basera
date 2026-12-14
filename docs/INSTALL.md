@@ -727,15 +727,15 @@ come back from their files, journalled as `restore_failed` with the reason. The 
 pins its Debian base and packages, which agents without an image run their programs from
 (`basera doctor` shows the pin as `sandbox-root`). Each checkpoint records the pin, or for an
 agent on another image that image's digest, and restores only over the same files: after a
-release that moves the pin (it says so), or a tag that moved, those agents come back from their
-files, journalled as `restore_failed` with the reason. On a host installed with the script
-nothing pins the host's files, so a package upgrade there can cost suspended agents without an
-image their processes.
-A checkpoint whose `runsc` is no longer kept (an agent suspended across two such releases) resumes from its
-files without its processes, journalled as `restore_failed`. On a host installed with the script, the
-installer replaces `/usr/local/bin/runsc`; to keep restoring older checkpoints with their memory,
-keep the old binary and list it in `[gvisor] runsc_previous` (`BASERA_GVISOR__RUNSC_PREVIOUS` in
-the unit).
+release that moves the pin (it says so; releases move it at least every 30 days, for security
+updates), or a tag that moved, those agents come back from their files, journalled as
+`restore_failed` with the reason. On a host installed with the script nothing pins the host's
+files, so a package upgrade there can cost suspended agents without an image their processes. A
+checkpoint whose `runsc` is no longer kept (an agent suspended across two such releases) resumes
+from its files without its processes, journalled as `restore_failed`. On a host installed with
+the script, the installer replaces `/usr/local/bin/runsc`; to keep restoring older checkpoints
+with their memory, keep the old binary and list it in `[gvisor] runsc_previous`
+(`BASERA_GVISOR__RUNSC_PREVIOUS` in the unit).
 
 ```mermaid
 flowchart LR
