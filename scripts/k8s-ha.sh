@@ -57,11 +57,8 @@ kubectl config use-context "kind-$CLUSTER" >/dev/null
 docker image inspect "$IMAGE" >/dev/null 2>&1 || docker tag "$POD_IMAGE" "$IMAGE"
 kind load docker-image "$POD_IMAGE" "$IMAGE" --name "$CLUSTER" >/dev/null
 
-# The chunks' state directory, owned by the Light chunk's user (a hostPath is root's).
+# The chunks' state directory on each node; the chart gives a Light chunk its own.
 state=/var/lib/basera-ha
-for node in $(kind get nodes --name "$CLUSTER" | grep worker); do
-  docker exec "$node" sh -c "mkdir -p $state/basera-chunk-$node && chown -R 1000:1000 $state"
-done
 
 step "helm install (cluster mode on $RUNTIME, 2 routers, a chunk per worker)"
 # Room to spare: a router counts each agent it placed until its next read of the chunks, so

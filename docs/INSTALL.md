@@ -403,7 +403,7 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `images.registries` | Basera's list | The registries agents may pull from; naming any replaces the default list, and `"*"` adds any public registry |
 | `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait |
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
-| `chunk.stateDir` | | A node directory for chunks' workspaces and image cache, instead of an `emptyDir` |
+| `chunk.stateDir` | | A node directory for chunks' workspaces and image cache, instead of an `emptyDir`; a Light chunk's own directory in it is made its user's (1000) by an init container |
 | `chunk.resources` | 4 CPU, 16 GiB | Requests equal limits; a chunk offers its limits to agents |
 | `cluster.defaultCpu`, `cluster.defaultMemory` | `250m`, `256Mi` | What an agent without `resources` counts as on its chunk |
 | `cluster.reservedMemory` | `512Mi` | Kept back from each chunk's memory limit for the daemon and the kernel |
