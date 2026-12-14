@@ -144,6 +144,74 @@ impl Signal {
             Signal::Term => 15,
         }
     }
+
+    /// From its name without `SIG`, as clients send it: `INT`, `TERM`, `KILL`, `HUP`, `QUIT`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "HUP" => Signal::Hup,
+            "INT" => Signal::Int,
+            "QUIT" => Signal::Quit,
+            "KILL" => Signal::Kill,
+            "TERM" => Signal::Term,
+            _ => return None,
+        })
+    }
+}
+
+/// A Linux signal's name without `SIG`, for the common ones a program dies of.
+pub fn signal_name(number: i32) -> Option<&'static str> {
+    Some(match number {
+        1 => "HUP",
+        2 => "INT",
+        3 => "QUIT",
+        4 => "ILL",
+        5 => "TRAP",
+        6 => "ABRT",
+        7 => "BUS",
+        8 => "FPE",
+        9 => "KILL",
+        10 => "USR1",
+        11 => "SEGV",
+        12 => "USR2",
+        13 => "PIPE",
+        14 => "ALRM",
+        15 => "TERM",
+        24 => "XCPU",
+        25 => "XFSZ",
+        _ => return None,
+    })
+}
+
+/// How a program ended: its exit code, or the signal that killed it (`code` is then 128 + it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitStatus {
+    pub code: i32,
+    pub signal: Option<i32>,
+}
+
+impl ExitStatus {
+    pub fn killed(signal: i32) -> Self {
+        Self {
+            code: 128 + signal,
+            signal: Some(signal),
+        }
+    }
+}
+
+/// A program whose standard streams are byte pipes to the caller, with no terminal between.
+/// Dropping `stdin` ends its input. Dropping `signals` kills it; `exit` then says how it ended.
+pub struct PipeHandle {
+    pub stdin: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    pub stdout: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    pub stderr: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    pub signals: tokio::sync::mpsc::Sender<Signal>,
+    pub exit: tokio::sync::oneshot::Receiver<ExitStatus>,
+}
+
+impl std::fmt::Debug for PipeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipeHandle").finish_non_exhaustive()
+    }
 }
 
 /// A terminal's window size.
@@ -399,6 +467,9 @@ pub struct RuntimeCapabilities {
     /// Can run a program on a terminal (`pty`).
     #[serde(default)]
     pub pty: bool,
+    /// Can run a program with its standard streams as binary pipes to the caller (`pipe`).
+    #[serde(default)]
+    pub pipes: bool,
     /// Can reach a port the agent listens on from outside (`connect_port`).
     #[serde(default)]
     pub ports: bool,
@@ -546,6 +617,21 @@ pub trait Isolator: Send + Sync {
             what: "terminals",
             platform: "this runtime",
             hint: "use exec or process_start",
+        })
+    }
+    /// Runs a program as `exec` would, its stdin, stdout and stderr streamed to and from the
+    /// caller with backpressure: a caller that stops reading stops the program at its next
+    /// write. Answers once it runs, so a missing or refused program is an error here. Only
+    /// called when `capabilities().pipes`.
+    async fn pipe(
+        &self,
+        _worker: &WorkerId,
+        _spec: &ExecSpec,
+    ) -> Result<PipeHandle, PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "pipe attach",
+            platform: "this runtime",
+            hint: "use exec, or attach with a terminal",
         })
     }
     /// A connection to 127.0.0.1:`port` inside the sandbox, as a host stream. Fails with

@@ -3,7 +3,7 @@
 //! socket back with an [`IngressHello`], which pairs the connection with the waiting request.
 
 use basera_platform::PlatformError;
-use basera_policy::wire::IngressHello;
+use basera_policy::wire::{Dial, IngressHello};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -121,28 +121,79 @@ impl Ingress {
         F: FnOnce(u64, String) -> Fut,
         Fut: std::future::Future<Output = io::Result<()>>,
     {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let nonce = nonce()?;
-        let (tx, rx) = oneshot::channel();
-        let pending = Pending {
-            nonce: nonce.clone(),
-            strict,
-            tx,
-        };
-        self.waiting
-            .lock()
-            .map_err(|_| PlatformError::Driver("ingress table poisoned".into()))?
-            .insert(id, pending);
-        // However this ends (an answer, a timeout, a caller that went away), the id is dropped.
-        let _forget = Forget(&self.waiting, id);
-        send(id, nonce).await.map_err(PlatformError::Io)?;
-        Ok(match tokio::time::timeout(DIAL_BACK, rx).await {
-            Ok(Ok(Ok(stream))) => Dialed::Stream(stream),
-            Ok(Ok(Err(why))) => Dialed::Refused(why),
-            // The sender went away without an answer: the agent's pid 1 is gone.
-            Ok(Err(_)) => Dialed::Gone,
-            Err(_) => Dialed::Late,
+        let expected = self.expect(1, strict)?;
+        let d = expected.dials()[0].clone();
+        send(d.id, d.nonce).await.map_err(PlatformError::Io)?;
+        Ok(expected.wait().await.remove(0))
+    }
+
+    /// Registers `n` dial-backs a request will ask for: send it with [`Expected::dials`], then
+    /// [`Expected::wait`]. Dropping it forgets them.
+    pub fn expect(&self, n: usize, strict: bool) -> Result<Expected<'_>, PlatformError> {
+        let mut dials = Vec::with_capacity(n);
+        let mut rx = Vec::with_capacity(n);
+        let mut forget = Vec::with_capacity(n);
+        for _ in 0..n {
+            let id = self.next.fetch_add(1, Ordering::Relaxed);
+            let nonce = nonce()?;
+            let (tx, r) = oneshot::channel();
+            let pending = Pending {
+                nonce: nonce.clone(),
+                strict,
+                tx,
+            };
+            self.waiting
+                .lock()
+                .map_err(|_| PlatformError::Driver("ingress table poisoned".into()))?
+                .insert(id, pending);
+            // However this ends (an answer, a timeout, a caller that went away), the id is dropped.
+            forget.push(Forget(&self.waiting, id));
+            dials.push(Dial { id, nonce });
+            rx.push(r);
+        }
+        Ok(Expected {
+            dials,
+            rx,
+            _forget: forget,
         })
+    }
+}
+
+/// Dial-backs a request is about to ask for (see [`Ingress::expect`]).
+pub struct Expected<'a> {
+    dials: Vec<Dial>,
+    rx: Vec<oneshot::Receiver<Result<UnixStream, String>>>,
+    _forget: Vec<Forget<'a>>,
+}
+
+impl std::fmt::Debug for Expected<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Expected")
+            .field("dials", &self.dials)
+            .finish()
+    }
+}
+
+impl Expected<'_> {
+    /// The hellos the request carries, in the order [`Self::wait`] answers them.
+    pub fn dials(&self) -> &[Dial] {
+        &self.dials
+    }
+
+    /// Each dial-back, within [`DIAL_BACK`] of the call for all of them.
+    pub async fn wait(self) -> Vec<Dialed> {
+        let deadline = tokio::time::Instant::now() + DIAL_BACK;
+        let mut out = Vec::with_capacity(self.rx.len());
+        for rx in self.rx {
+            out.push(match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(Ok(stream))) => Dialed::Stream(stream),
+                Ok(Ok(Err(why))) => Dialed::Refused(why),
+                // The sender went away without an answer: the agent's pid 1 is gone.
+                Ok(Err(_)) => Dialed::Gone,
+                Err(_) => Dialed::Late,
+            });
+        }
+        out
     }
 }
 

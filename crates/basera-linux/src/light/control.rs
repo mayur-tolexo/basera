@@ -60,7 +60,7 @@ impl Tracer {
                 }),
                 _ => None,
             },
-            FromInit::Exited { id, code } => match r.remove(id) {
+            FromInit::Exited { id, code, .. } => match r.remove(id) {
                 Some(Ok(pid)) => Some(TraceEvent::Exit {
                     pid,
                     exit_code: *code,
@@ -188,7 +188,19 @@ impl Control {
         cwd: std::path::PathBuf,
         stdio: [&OwnedFd; 3],
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, stdio, None).await
+        self.spawn_with(argv, env, cwd, stdio, None, false).await
+    }
+
+    /// Like [`Control::spawn`], but `Started` comes only once the program is exec'd, so a
+    /// missing or refused one is `Failed` first.
+    pub async fn spawn_confirmed(
+        &self,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: std::path::PathBuf,
+        stdio: [&OwnedFd; 3],
+    ) -> io::Result<(u64, Events)> {
+        self.spawn_with(argv, env, cwd, stdio, None, true).await
     }
 
     /// Like [`Control::spawn`], with the three descriptors being a terminal's slave end: the
@@ -201,7 +213,7 @@ impl Control {
         slave: &OwnedFd,
         size: TtySize,
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, [slave, slave, slave], Some(size))
+        self.spawn_with(argv, env, cwd, [slave, slave, slave], Some(size), false)
             .await
     }
 
@@ -212,6 +224,7 @@ impl Control {
         cwd: std::path::PathBuf,
         stdio: [&OwnedFd; 3],
         tty: Option<TtySize>,
+        confirm: bool,
     ) -> io::Result<(u64, Events)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -234,6 +247,8 @@ impl Control {
                     cwd,
                     stdin: false,
                     tty,
+                    streams: None,
+                    confirm,
                 },
                 &fds,
             )

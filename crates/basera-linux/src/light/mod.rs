@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput,
-    InterpreterRequest, Isolator, PlatformError, ProbeStatus, PtyHandle, PtySize, Resized,
-    ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure, TraceEvent,
-    WorkerId, kernel,
+    InterpreterRequest, Isolator, PipeHandle, PlatformError, ProbeStatus, PtyHandle, PtySize,
+    Resized, ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure,
+    TraceEvent, WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, InitSpec, Mode, Request, TtySize};
 use control::{Control, Events};
@@ -283,6 +283,7 @@ impl Isolator for LightRuntime {
             freeze: true,
             images: false,
             pty: true,
+            pipes: true,
             ports: true,
             accelerators: false,
             checkpoint: Checkpoint::FilesystemOnly,
@@ -540,6 +541,36 @@ impl Isolator for LightRuntime {
         // pid 1 holds its own copy; ours would keep the terminal open after the command ends.
         drop(slave);
         pty::start(master, w.control.clone(), id, events, &spec.program).await
+    }
+
+    async fn pipe(&self, worker: &WorkerId, spec: &ExecSpec) -> Result<PipeHandle, PlatformError> {
+        let w = self.worker(worker)?;
+        let cwd = resolve_cwd(spec.cwd.as_deref())?;
+        let mut argv = vec![spec.program.clone()];
+        argv.extend(spec.args.iter().cloned());
+        let (in_r, in_w) = os_pipe()?;
+        let (out_r, out_w) = os_pipe()?;
+        let (err_r, err_w) = os_pipe()?;
+        let (id, mut events) = w
+            .control
+            .spawn_confirmed(argv, base_env(&spec.env), cwd, [&in_r, &out_w, &err_w])
+            .await?;
+        // pid 1 holds its own copies; ours would keep the pipes from ever reaching EOF.
+        drop((in_r, out_w, err_w));
+        crate::started(&mut events, &spec.program).await?;
+        let (signals, sig_rx) = tokio::sync::mpsc::channel(4);
+        let control = w.control.clone();
+        let exit = crate::follow_pipe(events, sig_rx, move |sig| {
+            let control = control.clone();
+            async move { control.signal(id, sig).await }
+        });
+        Ok(PipeHandle {
+            stdin: Box::new(pipe::Sender::from_owned_fd(in_w)?),
+            stdout: Box::new(pipe::Receiver::from_owned_fd(out_r)?),
+            stderr: Box::new(pipe::Receiver::from_owned_fd(err_r)?),
+            signals,
+            exit,
+        })
     }
 
     async fn interpreter_run(

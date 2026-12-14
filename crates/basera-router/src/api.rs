@@ -94,6 +94,10 @@ pub fn api(r: Router) -> axum::Router {
         .route(&format!("{AGENTS}/{{name}}/attach"), get(agent_call))
         .route(&format!("{AGENTS}/{{name}}/ports"), get(crate::ports::list))
         .route(
+            &format!("{AGENTS}/{{name}}/ports/{{port}}/connect"),
+            get(agent_call),
+        )
+        .route(
             &format!("{AGENTS}/{{name}}/ports/{{port}}/proxy"),
             axum::routing::any(agent_call),
         )

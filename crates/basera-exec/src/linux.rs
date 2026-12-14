@@ -773,12 +773,8 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
                     break;
                 }
                 if let Some(id) = running.remove(&pid) {
-                    let code = if libc::WIFEXITED(st) {
-                        libc::WEXITSTATUS(st)
-                    } else {
-                        128 + libc::WTERMSIG(st)
-                    };
-                    send(&FromInit::Exited { id, code });
+                    let (code, signal) = exit_status(st);
+                    send(&FromInit::Exited { id, code, signal });
                 }
             }
         }
@@ -826,6 +822,7 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
                 env,
                 cwd,
                 tty,
+                confirm,
                 ..
             } => {
                 if received.len() != 3 || argv.is_empty() {
@@ -839,14 +836,15 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
                     send(&FromInit::Exited {
                         id,
                         code: SETUP_FAILED,
+                        signal: None,
                     });
                     continue;
                 }
                 // A terminal's caller learns at once whether the program started, so it never
                 // opens a session for a program that isn't there: execve closes this pipe, a
                 // failure writes to it first.
-                let status = match tty {
-                    Some(_) => match cloexec_pipe() {
+                let status = match tty.is_some() || confirm {
+                    true => match cloexec_pipe() {
                         Ok(p) => Some(p),
                         Err(f) => {
                             send(&FromInit::Failed {
@@ -856,11 +854,12 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
                             send(&FromInit::Exited {
                                 id,
                                 code: SETUP_FAILED,
+                                signal: None,
                             });
                             continue;
                         }
                     },
-                    None => None,
+                    false => None,
                 };
                 // SAFETY: pid 1 is single-threaded, so the child may run any code.
                 let pid = unsafe { libc::fork() };
@@ -895,6 +894,7 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
                         send(&FromInit::Exited {
                             id,
                             code: SETUP_FAILED,
+                            signal: None,
                         });
                         drop(received);
                         continue;
@@ -908,6 +908,7 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
                     send(&FromInit::Exited {
                         id,
                         code: SETUP_FAILED,
+                        signal: None,
                     });
                 } else {
                     running.insert(pid, id);
@@ -916,6 +917,15 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
                 drop(received);
             }
         }
+    }
+}
+
+/// A wait status as an exit code (128 + the signal when killed) and the signal.
+pub(crate) fn exit_status(st: libc::c_int) -> (i32, Option<i32>) {
+    if libc::WIFEXITED(st) {
+        (libc::WEXITSTATUS(st), None)
+    } else {
+        (128 + libc::WTERMSIG(st), Some(libc::WTERMSIG(st)))
     }
 }
 

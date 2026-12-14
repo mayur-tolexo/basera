@@ -9,6 +9,8 @@ mod commands;
 #[cfg(unix)]
 mod mcp;
 #[cfg(unix)]
+mod pipe;
+#[cfg(unix)]
 mod router;
 #[cfg(unix)]
 mod shell;
@@ -31,7 +33,7 @@ Getting started:
   doctor         Check what this host supports
 
 Run code in an agent:
-  exec           Run a command and stream its output (-it: in a terminal)
+  exec           Run a command and stream its output (-i: your stdin, -it: a terminal)
   run            Copy a local script in and run it (python, node, bash, perl, C, ...)
   python         Run Python in the agent's persistent interpreter
   shell          Open an interactive terminal in an agent
@@ -51,6 +53,7 @@ Manage agents:
   rm             Delete agents
   events         Show an agent's journal: everything it did
   ports          Expose an agent's server ports by slug or path
+  port-forward   Reach a port inside an agent from a local port
   snapshot       Save an agent under a name (files; memory too on gVisor)
   snapshots      List or delete an agent's snapshots; restore agents after losing the database
   rollback       Put an agent back to one of its snapshots
@@ -227,10 +230,11 @@ agent is created from the `default` class if it does not exist. Put the command 
   basera exec demo -w src -e DEBUG=1 -- make test
   basera exec demo --timeout 10 -- sh -c 'echo $HOSTNAME; ls -la'
   basera exec -it demo -- bash              # an interactive terminal, like docker exec -it
-  basera exec -t demo -- top -b -n 1        # a terminal for output, no keyboard"
+  basera exec -t demo -- top -b -n 1        # a terminal for output, no keyboard
+  basera exec -i demo -- sh -c 'cat > a.tgz' < a.tgz    # your stdin, byte for byte"
     )]
     Exec {
-        /// Send your keyboard (stdin) to the program; needs -t.
+        /// Send your stdin to the program: byte for byte without -t, as keys with -t.
         #[arg(short, long)]
         interactive: bool,
         /// Run the program in a terminal (colours, ^C, window size), like `basera shell`.
@@ -244,7 +248,7 @@ agent is created from the `default` class if it does not exist. Put the command 
         /// Working directory, relative to /workspace or absolute inside it.
         #[arg(short = 'w', long)]
         cwd: Option<String>,
-        /// Kill the command after this many seconds (default 300); not with -t.
+        /// Kill the command after this many seconds (default 300); not with -i or -t.
         #[arg(long)]
         timeout: Option<u64>,
         /// The program and its arguments, after `--`.
@@ -383,6 +387,21 @@ Use --context for separate sessions in one agent. Other languages run through `b
         agent: String,
         #[command(subcommand)]
         action: Option<PortsAction>,
+    },
+    /// Reach a port inside an agent from a local port, like `kubectl port-forward`.
+    #[command(
+        long_about = "Listen on 127.0.0.1 and tunnel each connection to a port on the agent's own \
+loopback, until Ctrl-C. The port needn't be exposed: this is your own access, like exec. Give \
+LOCAL:REMOTE, or one port for both; LOCAL 0 picks a free port.",
+        after_help = "Examples:
+  basera port-forward demo 8000              # localhost:8000 reaches port 8000 in demo
+  basera port-forward demo 15432:5432        # a database inside, on local port 15432"
+    )]
+    PortForward {
+        /// The agent.
+        agent: String,
+        /// LOCAL:REMOTE, or one port for both.
+        ports: String,
     },
     /// Signal a background process (TERM by default).
     #[command(after_help = "Examples:
@@ -1003,7 +1022,9 @@ async fn dispatch(
             ExecMode::Terminal { stdin } => {
                 shell::run(&client, &agent, command, cwd, env, stdin).await
             }
+            ExecMode::Pipe => pipe::run(&client, &agent, command, cwd, env).await,
         },
+        Command::PortForward { agent, ports } => pipe::forward(&client, &agent, &ports).await,
         Command::Shell {
             agent,
             cwd,
@@ -1224,15 +1245,16 @@ enum ExecMode {
     Stream { timeout: u64 },
     /// In a terminal on the agent's PTY; `stdin` sends the keyboard.
     Terminal { stdin: bool },
+    /// No terminal: this process's stdin, stdout and stderr are the program's.
+    Pipe,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
 fn exec_mode(interactive: bool, tty: bool, timeout: Option<u64>) -> anyhow::Result<ExecMode> {
     match (interactive, tty, timeout) {
-        (true, false, _) => anyhow::bail!(
-            "-i needs -t: input reaches a command only through a terminal (basera exec -it AGENT -- CMD)"
-        ),
-        (_, true, Some(_)) => anyhow::bail!("--timeout applies only without -t"),
+        (true, false, Some(_)) => anyhow::bail!("--timeout applies only without -i or -t"),
+        (true, false, None) => Ok(ExecMode::Pipe),
+        (_, true, Some(_)) => anyhow::bail!("--timeout applies only without -i or -t"),
         (_, true, None) => Ok(ExecMode::Terminal { stdin: interactive }),
         (false, false, t) => Ok(ExecMode::Stream {
             timeout: t.unwrap_or(300),
@@ -1464,7 +1486,12 @@ mod tests {
             exec_mode(false, false, Some(5)).unwrap(),
             ExecMode::Stream { timeout: 5 }
         );
-        assert!(exec_mode(true, false, None).is_err(), "-i needs -t");
+        assert_eq!(
+            exec_mode(true, false, None).unwrap(),
+            ExecMode::Pipe,
+            "-i alone pipes stdin"
+        );
+        assert!(exec_mode(true, false, Some(5)).is_err());
         assert!(
             exec_mode(true, true, Some(5)).is_err(),
             "a terminal has no timeout"

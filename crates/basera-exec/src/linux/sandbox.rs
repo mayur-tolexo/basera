@@ -1,7 +1,8 @@
 //! `basera-exec --sandbox SPEC`: pid 1 inside a sandbox someone else built (gVisor). The
 //! sandbox already provides the namespaces and root, and gVisor implements no Landlock, so this
 //! mode only applies the seccomp programs. Descriptors can't cross gVisor's host-socket bridge,
-//! so stdio is framed: each command's output comes back as `Output` messages.
+//! so stdio is framed: each command's output comes back as `Output` messages, or, for a pipe
+//! attach, the command dials its stdio back to the daemon itself.
 //!
 //! The control socket is reconnected whenever it ends: after a checkpoint is restored, the old
 //! connection reads EOF while every process, interpreter and pipe in here carries on.
@@ -32,7 +33,7 @@ struct Job {
     pid: i32,
     /// Output pipes still open; `Exited` waits until both are drained.
     open: usize,
-    exit: Option<(i32, std::time::Instant)>,
+    exit: Option<(i32, Option<i32>, std::time::Instant)>,
     stdin: Option<OwnedFd>,
     /// A command's input pipe is written without blocking: what it hasn't taken yet waits
     /// here, so a large input it reads slowly, or never, can't stall this loop. A terminal's
@@ -147,7 +148,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             .values()
             .filter_map(|j| {
                 j.exit
-                    .map(|(_, at)| OUTPUT_GRACE.saturating_sub(at.elapsed()).as_millis() as i32)
+                    .map(|(_, _, at)| OUTPUT_GRACE.saturating_sub(at.elapsed()).as_millis() as i32)
             })
             .min()
             .unwrap_or(-1);
@@ -190,10 +191,10 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 if let Some(job) = jobs.get_mut(&id) {
                     job.open -= 1;
                     if job.open == 0
-                        && let Some((code, _)) = job.exit
+                        && let Some((code, signal, _)) = job.exit
                     {
                         jobs.remove(&id);
-                        send(&mut ctl, &FromInit::Exited { id, code });
+                        send(&mut ctl, &FromInit::Exited { id, code, signal });
                     }
                 }
             }
@@ -209,38 +210,37 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 if pid <= 0 {
                     break;
                 }
-                let code = if libc::WIFEXITED(st) {
-                    libc::WEXITSTATUS(st)
-                } else {
-                    128 + libc::WTERMSIG(st)
-                };
+                let (code, signal) = super::exit_status(st);
                 let Some(id) = jobs.values().find(|j| j.pid == pid).map(|j| j.id) else {
                     continue;
                 };
                 let done = match jobs.get_mut(&id) {
                     Some(job) => {
-                        job.exit = Some((code, std::time::Instant::now()));
+                        job.exit = Some((code, signal, std::time::Instant::now()));
                         job.open == 0
                     }
                     None => false,
                 };
                 if done {
                     jobs.remove(&id);
-                    send(&mut ctl, &FromInit::Exited { id, code });
+                    send(&mut ctl, &FromInit::Exited { id, code, signal });
                 }
             }
         }
         // Grace over: report the exit and stop reading pipes a background child still holds.
         let overdue: Vec<u64> = jobs
             .values()
-            .filter(|j| j.exit.is_some_and(|(_, at)| at.elapsed() >= OUTPUT_GRACE))
+            .filter(|j| {
+                j.exit
+                    .is_some_and(|(_, _, at)| at.elapsed() >= OUTPUT_GRACE)
+            })
             .map(|j| j.id)
             .collect();
         for id in overdue {
             if let Some(job) = jobs.remove(&id) {
                 outputs.retain(|_, (owner, _, _)| *owner != id);
-                if let Some((code, _)) = job.exit {
-                    send(&mut ctl, &FromInit::Exited { id, code });
+                if let Some((code, signal, _)) = job.exit {
+                    send(&mut ctl, &FromInit::Exited { id, code, signal });
                 }
             }
         }
@@ -262,15 +262,27 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 cwd,
                 stdin,
                 tty,
-            } => match start(
-                &seccomp,
-                (spec.uid, spec.gid),
-                &argv,
-                &env,
-                &cwd,
-                stdin,
-                tty,
-            ) {
+                streams,
+                ..
+            } => match match &streams {
+                Some(dials) => spawn_dialed(
+                    &seccomp,
+                    (spec.uid, spec.gid),
+                    &argv,
+                    &env,
+                    &cwd,
+                    (spec.ports.as_deref(), dials),
+                ),
+                None => start(
+                    &seccomp,
+                    (spec.uid, spec.gid),
+                    &argv,
+                    &env,
+                    &cwd,
+                    stdin,
+                    tty,
+                ),
+            } {
                 Ok(Started {
                     pid,
                     outs,
@@ -308,6 +320,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                         &FromInit::Exited {
                             id,
                             code: SETUP_FAILED,
+                            signal: None,
                         },
                     );
                 }
@@ -575,6 +588,89 @@ fn spawn(
     Ok((pid, out_r, err_r, in_w))
 }
 
+/// Like [`spawn`], with the command's stdin, stdout and stderr being connections it dials to
+/// the daemon's ports socket, one per hello, before it execs: pid 1 holds none of them, so the
+/// daemon reading slowly holds the command up and nobody else.
+fn spawn_dialed(
+    seccomp: &[seccompiler::BpfProgram],
+    ids: (u32, u32),
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    (socket, dials): (Option<&Path>, &[wire::Dial; 3]),
+) -> Result<Started> {
+    if argv.is_empty() {
+        return Err(fail_msg("request", "empty argv"));
+    }
+    let Some(socket) = socket else {
+        return Err(fail_msg(
+            "request",
+            "this sandbox has no ports socket to stream over",
+        ));
+    };
+    let (st_r, st_w) = pipe()?;
+    // SAFETY: this pid 1 is single-threaded (the relay is a separate process).
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(last_err("fork"));
+    }
+    if pid == 0 {
+        let f = child_dialed(seccomp, ids, argv, env, cwd, socket, dials);
+        report(&st_w, f);
+    }
+    drop(st_w);
+    wait_started(st_r, pid)?;
+    Ok(Started {
+        pid,
+        outs: vec![],
+        input: None,
+        buffered: false,
+    })
+}
+
+/// The child of [`spawn_dialed`]: each stream is a dialled connection that opens with its hello.
+fn child_dialed(
+    seccomp: &[seccompiler::BpfProgram],
+    ids: (u32, u32),
+    argv: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    socket: &Path,
+    dials: &[wire::Dial; 3],
+) -> Failure {
+    for (target, d) in dials.iter().enumerate() {
+        let mut s = match UnixStream::connect(socket) {
+            Ok(s) => s,
+            Err(e) => return fail_at("connect", e, socket.display()),
+        };
+        let hello = wire::IngressHello {
+            id: d.id,
+            nonce: d.nonce.clone(),
+            error: None,
+        };
+        let mut line = serde_json::to_vec(&hello).unwrap_or_default();
+        line.push(b'\n');
+        if let Err(e) = s.write_all(&line) {
+            return fail_at("connect", e, socket.display());
+        }
+        if s.as_raw_fd() == target as i32 {
+            // Already in place (that standard descriptor was closed): keep it, inheritable.
+            let fd = std::os::fd::IntoRawFd::into_raw_fd(s);
+            // SAFETY: clears close-on-exec on the descriptor we just took.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+            continue;
+        }
+        // SAFETY: dup2 onto a standard descriptor in a single-threaded child; the copy drops
+        // close-on-exec, the original closes with `s`.
+        if unsafe { libc::dup2(s.as_raw_fd(), target as i32) } < 0 {
+            return last_err("dup2");
+        }
+    }
+    // SAFETY: plain process-group call in a single-threaded child.
+    unsafe { libc::setpgid(0, 0) };
+    finish_child(seccomp, ids, argv, env, cwd)
+}
+
 /// Setup failure stages are a handful of fixed words; keep them `'static` like local ones.
 fn leak(s: String) -> &'static str {
     match s.as_str() {
@@ -585,6 +681,7 @@ fn leak(s: String) -> &'static str {
         "setgroups" => "setgroups",
         "setgid" => "setgid",
         "setuid" => "setuid",
+        "connect" => "connect",
         _ => "spawn",
     }
 }

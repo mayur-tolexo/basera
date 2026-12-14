@@ -252,6 +252,79 @@ async fn websockets_are_spliced_to_the_agents_chunk() {
 }
 
 #[tokio::test]
+async fn pipe_attaches_and_port_tunnels_are_spliced_to_the_agents_chunk() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    running(&h).await;
+    let base = h.base.replacen("http://", "ws://", 1);
+    let auth = format!("Bearer {}", h.tokens["acme"]);
+    let mut s = ws(
+        &format!("{base}{A}/a/attach?pty=false&command=cat&arg=-u"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    let first = tokio::time::timeout(Duration::from_secs(5), s.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first,
+        Message::Text("c1 pty=false&command=cat&arg=-u".into()),
+        "the query reaches the chunk as sent"
+    );
+    let mut t = ws(
+        &format!("{base}{A}/a/ports/8000/connect"),
+        &[("authorization", &auth)],
+    )
+    .await;
+    let Message::Text(hello) = tokio::time::timeout(Duration::from_secs(5), t.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("a text frame first")
+    };
+    let hello: serde_json::Value = serde_json::from_str(&hello).unwrap();
+    assert_eq!(
+        (hello["chunk"].as_str(), hello["port"].as_u64()),
+        (Some("c1"), Some(8000))
+    );
+    let uid = basera_cluster::ClusterStore::agent(&*h.store, "acme", "a")
+        .await
+        .unwrap()
+        .unwrap()
+        .uid;
+    assert_eq!(
+        (hello["uid"].as_str(), hello["epoch"].as_str()),
+        (Some(uid.as_str()), Some("1")),
+        "the chunk is told which agent the tunnel is for"
+    );
+    t.send(Message::Binary(vec![0, 1, 2, 255].into()))
+        .await
+        .unwrap();
+    let back = tokio::time::timeout(Duration::from_secs(5), t.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(back, Message::Binary(vec![0, 1, 2, 255].into()));
+    // Another tenant's token finds no such agent, before any upgrade.
+    let other = format!("Bearer {}", h.tokens["globex"]);
+    let mut req = format!("{base}{A}/a/ports/8000/connect")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("authorization", other.parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => assert_eq!(r.status(), 404),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn a_misdirected_attach_forgets_its_stale_route() {
     let Some(h) = common::harness(&[("c1", 8), ("c2", 8)]).await else {
         return;

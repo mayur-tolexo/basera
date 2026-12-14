@@ -126,6 +126,23 @@ direct() { # secret tenant
 "${compose[@]}" exec -T org-b-1 sh -c 'env; ls /etc/basera' | grep -qiE 'postgres|s3-credentials|router-key' \
   && fail "a chunk can see cluster credentials"
 
+echo "== a pipe attach and a port tunnel go through the router to the agent's chunk"
+in_router() { "${compose[@]}" exec -T -e BASERA_TOKEN="$1" -e BASERA_URL=http://127.0.0.1:7878 router sh -c "$2"; }
+want=$(in_router "$token" 'head -c 8388608 /dev/urandom >/tmp/pipe.bin; sha256sum </tmp/pipe.bin')
+got=$(in_router "$token" 'basera exec -i a2 -- cat </tmp/pipe.bin | sha256sum')
+[ "$got" = "$want" ] || fail "8 MiB through a pipe attach came back as $got, not $want"
+[ "$(in_router "$token" "basera exec -i a2 -- sh -c 'exit 7' </dev/null; echo \$?")" = 7 ] \
+  || fail "a pipe attach lost its exit code"
+[ "$(api POST "$agents/a2/tools/process_start" \
+      -d '{"program":"python3","args":["-m","http.server","8123","--bind","127.0.0.1"]}')" = 200 ] \
+  || fail "start a server in a2: $(body)"
+tunneled=$(in_router "$token" 'basera port-forward a2 18123:8123 2>/dev/null & pf=$!
+  for _ in $(seq 50); do curl -sf http://127.0.0.1:18123/ && break; sleep 0.2; done; kill $pf')
+echo "$tunneled" | grep -q "Directory listing" || fail "port-forward through the router: $tunneled"
+code=$(as_b GET "$agents/a2/ports/8123/connect" -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+[ "$code" = 404 ] || fail "another tenant reached a2's port: $code $(body)"
+
 echo "== lifecycle events reach the webhook as CloudEvents, signed and in order"
 # Each line is one delivery: a batch of CloudEvents; lifecycle batches have ids "events-...".
 lifecycle='[.[] | select((.id // "") | startswith("events-")) | .body | fromjson | .[].data]'

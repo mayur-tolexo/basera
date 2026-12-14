@@ -40,3 +40,65 @@ pub(crate) fn setup_error(
         _ => PlatformError::Driver(format!("{program} did not start: {}", f.message)),
     }
 }
+
+/// Waits for a command to start, so a caller learns "not found" or "refused" from the call.
+#[cfg(target_os = "linux")]
+pub(crate) async fn started(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<basera_policy::wire::FromInit>,
+    program: &str,
+) -> Result<(), basera_platform::PlatformError> {
+    use basera_platform::PlatformError;
+    use basera_policy::wire::FromInit;
+    loop {
+        match events.recv().await {
+            Some(FromInit::Started { .. }) => return Ok(()),
+            Some(FromInit::Failed { failure, .. }) => return Err(setup_error(program, failure)),
+            Some(FromInit::Output { .. }) => {}
+            Some(FromInit::Exited { code, .. }) => {
+                return Err(PlatformError::Driver(format!(
+                    "{program} exited with {code} before it started"
+                )));
+            }
+            None => return Err(PlatformError::Driver("the agent's sandbox stopped".into())),
+        }
+    }
+}
+
+/// Follows a started pipe command until it exits: `signals` reach its process group, and
+/// their sender going away kills it, so a caller that drops its handle leaves nothing running.
+#[cfg(target_os = "linux")]
+pub(crate) fn follow_pipe<S, Fut>(
+    mut events: tokio::sync::mpsc::UnboundedReceiver<basera_policy::wire::FromInit>,
+    mut signals: tokio::sync::mpsc::Receiver<basera_platform::Signal>,
+    signal: S,
+) -> tokio::sync::oneshot::Receiver<basera_platform::ExitStatus>
+where
+    S: Fn(i32) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    use basera_platform::ExitStatus;
+    use basera_policy::wire::FromInit;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut held = true;
+        let status = loop {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Some(FromInit::Exited { code, signal, .. }) => break ExitStatus { code, signal },
+                    Some(_) => {}
+                    // The sandbox stopped, and the command with it.
+                    None => break ExitStatus::killed(libc::SIGKILL),
+                },
+                s = signals.recv(), if held => match s {
+                    Some(s) => signal(s.number()).await,
+                    None => {
+                        held = false;
+                        signal(libc::SIGKILL).await;
+                    }
+                },
+            }
+        };
+        let _ = tx.send(status);
+    });
+    rx
+}

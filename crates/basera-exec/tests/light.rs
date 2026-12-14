@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod pipes;
+
 /// One interpreter cell, as the daemon runs it, with nothing streamed.
 async fn cell(
     rt: &impl Isolator,
@@ -1234,4 +1236,33 @@ async fn a_watch_sees_the_agents_changes_and_the_daemons_and_ends_with_the_sandb
         "{rest:?}"
     );
     assert!(rt.watch(&id, &ws, Path::new("src"), false).await.is_err());
+}
+
+#[tokio::test]
+async fn pipes_carry_binary_data_both_ways_with_backpressure() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "pipes", None, None, None).await;
+    pipes::round_trips_binary_data(rt.as_ref(), &a.id, 50).await;
+    pipes::a_reader_that_stops_stops_the_program(rt.as_ref(), &a.id).await;
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn pipes_keep_streams_apart_report_exits_and_die_with_their_handle() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "pipe-codes", None, None, None).await;
+    pipes::streams_codes_signals_and_input_end(rt.as_ref(), &a.id).await;
+    pipes::dropping_the_handle_kills_the_program(rt.as_ref(), &a.id).await;
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn a_port_is_reached_only_on_the_agents_own_loopback() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "loop-a", None, None, None).await;
+    let b = Agent::start(&rt, "loop-b", None, None, None).await;
+    pipes::ports_reach_only_the_agents_own_loopback(rt.as_ref(), &a.id, &b.id).await;
+    pipes::a_half_close_reaches_the_server_inside(rt.as_ref(), &a.id).await;
+    a.stop().await;
+    b.stop().await;
 }

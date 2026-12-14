@@ -250,7 +250,8 @@ Entries worth watching beyond tool calls:
 | `snapshot_created`, `snapshot_deleted`, `rolled_back`, `forked` | Named snapshots ([SNAPSHOTS.md](SNAPSHOTS.md)) |
 | `policy_denied`, `net_allowed`, `net_denied` | A denial Basera observed, with its layer; an egress decision |
 | `process_start`, `process_exit`, `pty_open` | Background processes and terminals |
-| `port_opened`, `port_closed` | A connection to a shared port, and how long it lasted (`ms`) |
+| `pipe_open`, `pipe_close` | A pipe attach: its program, then its `exit_code` (and `signal`) and how long it ran (`ms`) |
+| `port_opened`, `port_closed` | A connection to a shared port or a port tunnel (`tunnel: true`), and how long it lasted (`ms`) |
 | `trace_exec`, `trace_exit`, `trace_dropped` | Process trace, below; past 200 entries a second, one `trace_dropped` counts those left out |
 
 ### The audit trail

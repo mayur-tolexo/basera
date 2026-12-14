@@ -37,6 +37,7 @@ impl Isolator for Unavailable {
             freeze: false,
             images: false,
             pty: false,
+            pipes: false,
             ports: false,
             accelerators: false,
             checkpoint: Checkpoint::FilesystemOnly,

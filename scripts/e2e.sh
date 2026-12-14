@@ -183,7 +183,7 @@ check   "attach"                "pty-42"    sh -c "printf 'echo pty-\$((40+2))\n
 check   "attach exit code"      "exit=3"    sh -c "printf 'exit 3\n' | $basera shell demo; echo exit=\$?"
 check   "exec -it"              "it-42 V=7" sh -c "printf 'echo it-\$((40+2)) V=\$V\nexit\n' | $basera exec -it -e V=7 demo -- sh"
 check   "exec -t is a terminal" "terminal"  "$basera" exec -t demo -- sh -c 'test -t 0 && test -t 1 && echo terminal'
-refuses "exec -i needs -t"      "$basera" exec -i demo -- cat
+check   "exec -i pipes stdin"   "piped-in"  sh -c "echo piped-in | $basera exec -i demo -- cat"
 check   "streamed exec"         '{"exit":0}' acurl -X POST "$ag/demo/exec" -d '{"program":"echo","args":["streamed"]}'
 acurl -X PUT "$ag/demo/files/raw?path=up/resume.txt" -H 'Content-Range: bytes 0-5/11' --data-binary 'hello ' >/dev/null
 check   "upload resumes"        "content-length: 6" acurl -I "$ag/demo/files/raw?path=up/resume.txt"
@@ -258,6 +258,41 @@ check   "connections journalled" "port_opened" "$basera" events demo
 "$basera" ports demo rm 8000 >/dev/null
 check   "revoked"               "no port is exposed as site" acurl -H 'Host: site.preview.localhost' http://basera/
 
+echo "== pipe attach and port forwarding"
+upgrade=(-H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+# Pipe checks for an agent whose http.server serves site/ on port 8000.
+pipes() {
+  local a="$1"
+  check   "$a: 50 MiB through cat" "$big_sum" sh -c "$basera exec -i $a -- cat <'$HOME/big.bin' | sha256sum"
+  check   "$a: stdout apart"       "out"       sh -c "$basera exec -i $a -- sh -c 'echo out; echo err >&2' </dev/null 2>/dev/null"
+  check   "$a: stderr apart"       "err"       sh -c "$basera exec -i $a -- sh -c 'echo out; echo err >&2' </dev/null 2>&1 >/dev/null"
+  check   "$a: end of input"       "12345"     sh -c "head -c 12345 /dev/zero | $basera exec -i $a -- wc -c"
+  check   "$a: exit code"          "exit=7"    sh -c "$basera exec -i $a -- sh -c 'exit 7' </dev/null; echo exit=\$?"
+  "$basera" port-forward "$a" 0:8000 2>"$HOME/pf.err" &
+  local pf=$! lp
+  for _ in $(seq 50); do grep -q Forwarding "$HOME/pf.err" && break; sleep 0.1; done
+  lp=$(sed -n 's/^Forwarding 127.0.0.1:\([0-9]*\).*/\1/p' "$HOME/pf.err")
+  check   "$a: port-forward, port not exposed" "served from inside" curl -sS "http://127.0.0.1:$lp/index.html"
+  kill $pf 2>/dev/null || true
+  check   "$a: tunnel to a closed port" "port_closed" acurl "${upgrade[@]}" "$ag/$a/ports/9/connect"
+  ("$basera" exec -i "$a" -- sleep 60 </dev/null || echo "exit=$?") >"$HOME/pipe-susp.out" 2>&1 &
+  for _ in $(seq 50); do "$basera" events "$a" 2>/dev/null | tail -1 | grep -q pipe_open && break; sleep 0.1; done
+  "$basera" suspend "$a" >/dev/null
+  for _ in $(seq 100); do grep -q exit= "$HOME/pipe-susp.out" && break; sleep 0.1; done
+  check   "$a: a suspend ends a pipe attach" "exit=137" cat "$HOME/pipe-susp.out"
+  "$basera" resume "$a" >/dev/null
+}
+serve_site() { # serve_site AGENT: site/index.html on 127.0.0.1:8000 inside it
+  "$basera" exec "$1" -- mkdir -p site >/dev/null
+  "$basera" cp "$HOME/index.html" "$1:site/index.html" >/dev/null
+  "$basera" start "$1" -- python3 -m http.server 8000 --bind 127.0.0.1 --directory site >/dev/null
+  for _ in $(seq 100); do "$basera" exec "$1" -- python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000")' >/dev/null 2>&1 && break; sleep 0.1; done
+}
+head -c 52428800 /dev/urandom >"$HOME/big.bin"
+big_sum=$(sha256sum <"$HOME/big.bin" | cut -d' ' -f1)
+serve_site piper
+pipes piper
+
 if [[ "${E2E_GVISOR:-}" == 1 ]]; then
   echo "== gVisor tier: freeze, checkpoint, restore with memory"
   cat >"$HOME/gv.yaml" <<'YAML'
@@ -267,9 +302,19 @@ metadata: {name: gv}
 spec: {runtimeClass: gvisor, idleTimeout: 1s, suspendAfter: 2s}
 ---
 apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: gv-awake}
+spec: {runtimeClass: gvisor}
+---
+apiVersion: basera.dev/v1alpha1
 kind: Agent
 metadata: {name: gva}
 spec: {class: gv}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: gvp}
+spec: {class: gv-awake}
 ---
 apiVersion: basera.dev/v1alpha1
 kind: Agent
@@ -325,6 +370,10 @@ print("CLOSE_WRITE app.js")'
   "$basera" ports gva expose 8000 --slug gv-site >/dev/null
   for _ in $(seq 100); do curl -sf --unix-socket "$BASERA_SOCKET" -H 'Host: gv-site.preview.localhost' http://basera/ >/dev/null 2>&1 && break; sleep 0.1; done
   check   "port in gVisor"          "Directory listing" curl -sS --unix-socket "$BASERA_SOCKET" -H 'Host: gv-site.preview.localhost' http://basera/
+  serve_site gvp
+  pipes gvp
+  # Not left running: a clean stop below checkpoints every running gVisor agent at once.
+  "$basera" rm gvp >/dev/null
   "$basera" python gva -c 'forked = "copied with memory"' >/dev/null
   check   "snapshot with memory"    "files+memory" "$basera" snapshot gva warm
   check   "fork"                    "forked from gva/warm" "$basera" fork gva gva-fork --snapshot warm
@@ -501,6 +550,12 @@ BASERA_TOKEN="$token" "$basera" "${remote[@]}" suspend envy --no-wait >/dev/null
 check   "a rewrite keeps the values" "changed-env" "$basera" get agents envy -o json
 "$basera" token revoke "$("$basera" token list | awk '$2 == "e2e" {print $1}')" >/dev/null
 refuses "revoked token refused"  env BASERA_TOKEN="$token" "$basera" "${remote[@]}" get agents
+stranger=$("$basera" token create e2e-other --tenant e2e-other 2>/dev/null)
+cacert=(); [[ -n "${BASERA_API__TLS_CERT:-}" ]] && cacert=(--cacert "$BASERA_API__TLS_CERT")
+for path in "attach?pty=false&command=cat" "ports/8000/connect"; do
+  check "another tenant can't reach demo: $path" "not_found" curl -sS "${cacert[@]}" \
+    -H "Authorization: Bearer $stranger" "${upgrade[@]}" "$api_url/apis/basera.dev/v1alpha1/agents/demo/$path"
+done
 
 echo "== observability"
 # Counters live in the daemon, which the gVisor section may have restarted: make some first.

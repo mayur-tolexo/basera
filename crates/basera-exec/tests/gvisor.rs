@@ -12,6 +12,8 @@ use basera_platform::{
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod pipes;
+
 /// One interpreter cell, as the daemon runs it, with nothing streamed.
 async fn cell(
     rt: &impl Isolator,
@@ -2115,4 +2117,114 @@ async fn a_watch_that_falls_behind_ends_with_overflow() {
         Err(PlatformError::Unsupported { .. })
     ));
     rt.stop(&w).await.unwrap();
+}
+
+#[tokio::test]
+async fn pipes_carry_binary_data_both_ways_with_backpressure() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let w = rt
+        .create(&agent("gv-pipes"), ws.path(), &spec(None))
+        .await
+        .unwrap();
+    pipes::round_trips_binary_data(&rt, &w, 50).await;
+    pipes::a_reader_that_stops_stops_the_program(&rt, &w).await;
+    rt.stop(&w).await.unwrap();
+}
+
+#[tokio::test]
+async fn pipes_keep_streams_apart_report_exits_and_die_with_their_handle() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let w = rt
+        .create(&agent("gv-pipe-codes"), ws.path(), &spec(None))
+        .await
+        .unwrap();
+    pipes::streams_codes_signals_and_input_end(&rt, &w).await;
+    pipes::dropping_the_handle_kills_the_program(&rt, &w).await;
+    rt.stop(&w).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_port_is_reached_only_on_the_agents_own_loopback() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let (wa, wb) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = rt
+        .create(&agent("gv-loop-a"), wa.path(), &spec(None))
+        .await
+        .unwrap();
+    let b = rt
+        .create(&agent("gv-loop-b"), wb.path(), &spec(None))
+        .await
+        .unwrap();
+    pipes::ports_reach_only_the_agents_own_loopback(&rt, &a, &b).await;
+    pipes::a_half_close_reaches_the_server_inside(&rt, &a).await;
+    rt.stop(&a).await.unwrap();
+    rt.stop(&b).await.unwrap();
+}
+
+/// A pipe command can't be kept by a checkpoint (its stdio leave the sandbox): the checkpoint
+/// kills it and goes through, as it does with a port connection still open, and the restored
+/// agent takes new ones.
+#[tokio::test]
+async fn a_checkpoint_ends_pipe_commands_and_open_port_connections_dont_stop_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("gv-pipe-ckpt");
+    let sp = spec(None);
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    let out = sh(
+        &rt,
+        &w,
+        "cd /workspace && (python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null 2>&1 &)",
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // Half a request: the server holds the connection open, waiting for the rest.
+    let mut open = loop {
+        match rt.connect_port(&w, 8000).await {
+            Ok(s) => break s,
+            Err(PlatformError::Refused(_)) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
+    open.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    let h = pipes::pipe(&rt, &w, "sleep", &["1000"]).await;
+    let img = state.path().join("img");
+    rt.checkpoint(&w, &img).await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(10), h.exit)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.signal, Some(9), "{status:?}");
+    let mut rest = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), open.read_to_end(&mut rest)).await;
+    let w2 = rt.restore(&a, ws.path(), &sp, &img).await.unwrap();
+    let h = pipes::pipe(&rt, &w2, "echo", &["after"]).await;
+    let basera_platform::PipeHandle { mut stdout, .. } = h;
+    let mut got = String::new();
+    stdout.read_to_string(&mut got).await.unwrap();
+    assert_eq!(got, "after\n");
+    let mut s = rt.connect_port(&w2, 8000).await.unwrap();
+    s.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+    let mut page = String::new();
+    s.read_to_string(&mut page).await.unwrap();
+    assert!(page.starts_with("HTTP/1.0 200"), "{page}");
+    rt.stop(&w2).await.unwrap();
 }

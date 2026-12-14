@@ -85,6 +85,9 @@ struct Fake {
     changes: Arc<Mutex<Vec<String>>>,
     /// Open watches by worker, with the path each watches: a test plays their changes.
     watches: Mutex<HashMap<String, Watching>>,
+    /// Pipe programs running now, and the spec of every one started.
+    piped: Arc<std::sync::atomic::AtomicUsize>,
+    pipe_specs: Mutex<Vec<ExecSpec>>,
 }
 
 /// [`Fake`]'s workspace changes: plain host writes, recorded. A path under `out` leads out of
@@ -261,6 +264,7 @@ impl Isolator for Fake {
             freeze: self.can_freeze,
             images: self.can_image,
             pty: true,
+            pipes: true,
             ports: true,
             accelerators: self.can_accelerate,
             checkpoint: if self.can_checkpoint {
@@ -568,6 +572,62 @@ impl Isolator for Fake {
             exit,
         })
     }
+    /// `cat` copies its input to its output; `split` writes `out` and `err` and exits 3;
+    /// `sleep` runs until signalled. Each ends, killed, with its sandbox.
+    async fn pipe(&self, w: &WorkerId, spec: &ExecSpec) -> Result<PipeHandle, PlatformError> {
+        use tokio::io::AsyncWriteExt;
+        if !["cat", "split", "sleep"].contains(&spec.program.as_str()) {
+            return Err(PlatformError::NotFound(format!(
+                "{}: not found",
+                spec.program
+            )));
+        }
+        self.pipe_specs.lock().unwrap().push(spec.clone());
+        let (stdin, mut prog_in) = tokio::io::duplex(1 << 16);
+        let (mut prog_out, stdout) = tokio::io::duplex(1 << 16);
+        let (mut prog_err, stderr) = tokio::io::duplex(1 << 16);
+        let (signals, mut sig_rx) = tokio::sync::mpsc::channel(4);
+        let (tx, exit) = tokio::sync::oneshot::channel();
+        let mut death = self.deaths.lock().unwrap().get(&w.0).map(|d| d.subscribe());
+        let (program, running) = (spec.program.clone(), self.piped.clone());
+        running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::spawn(async move {
+            let run = async {
+                match program.as_str() {
+                    "cat" => {
+                        let _ = tokio::io::copy(&mut prog_in, &mut prog_out).await;
+                        ExitStatus {
+                            code: 0,
+                            signal: None,
+                        }
+                    }
+                    "split" => {
+                        let _ = prog_out.write_all(b"out").await;
+                        let _ = prog_err.write_all(b"err").await;
+                        ExitStatus {
+                            code: 3,
+                            signal: None,
+                        }
+                    }
+                    _ => std::future::pending().await,
+                }
+            };
+            let status = tokio::select! {
+                s = run => s,
+                sig = sig_rx.recv() => ExitStatus::killed(sig.map_or(9, |s: Signal| s.number())),
+                _ = async { match death.as_mut() { Some(d) => { let _ = d.wait_for(|gone| *gone).await; } None => std::future::pending().await } } => ExitStatus::killed(9),
+            };
+            running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx.send(status);
+        });
+        Ok(PipeHandle {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            stderr: Box::new(stderr),
+            signals,
+            exit,
+        })
+    }
     async fn connect_port(
         &self,
         _: &WorkerId,
@@ -711,6 +771,8 @@ struct Env {
 
 /// How long the refill waits for claims to pause, in these tests.
 const TEST_WARM_QUIET: Duration = Duration::from_millis(400);
+/// Small, so a test reaches the limit quickly.
+const TEST_MAX_STREAMS: usize = 3;
 
 fn owner(t: &str) -> Principal {
     Principal {
@@ -794,6 +856,7 @@ async fn env_build(
             presets: Default::default(),
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
+            max_streams: TEST_MAX_STREAMS,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators,
@@ -2077,6 +2140,7 @@ async fn restart_marks_running_agents_suspended() {
             presets: Default::default(),
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
+            max_streams: TEST_MAX_STREAMS,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators: None,
@@ -2193,6 +2257,7 @@ async fn restart_marks_frozen_agents_suspended() {
             presets: Default::default(),
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
+            max_streams: TEST_MAX_STREAMS,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators: None,
@@ -4946,6 +5011,483 @@ async fn the_gateway_serves_only_the_tool_protocol() {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {uri}");
     }
+}
+
+// ---- pipe attach and port tunnels ----
+
+/// An app on a real listener, for clients that need a socket.
+async fn listen_app(app: Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("ws://{addr}")
+}
+
+/// A pipe attach's output until its exit frame: stdout, stderr, the exit frame and the close.
+async fn pipe_output(
+    ws: &mut Ws,
+) -> (
+    Vec<u8>,
+    Vec<u8>,
+    Value,
+    Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
+) {
+    use tokio_tungstenite::tungstenite::Message;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let exit = loop {
+        match next_ws(ws).await {
+            Message::Binary(b) => match b[0] {
+                1 => out.extend_from_slice(&b[1..]),
+                2 => err.extend_from_slice(&b[1..]),
+                other => panic!("stream {other}"),
+            },
+            Message::Text(t) => break serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("{other:?} before the exit"),
+        }
+    };
+    let close = match next_ws(ws).await {
+        Message::Close(c) => c,
+        other => panic!("{other:?} after the exit"),
+    };
+    (out, err, exit, close)
+}
+
+/// The status a WebSocket request was refused with, and its body.
+async fn refused(url: String) -> (u16, Value) {
+    match tokio_tungstenite::connect_async(url).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => (
+            r.status().as_u16(),
+            r.body()
+                .as_deref()
+                .and_then(|b| serde_json::from_slice(b).ok())
+                .unwrap_or(Value::Null),
+        ),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("upgraded"),
+    }
+}
+
+async fn wait_piped(e: &Env, want: usize) {
+    for _ in 0..200 {
+        if e.fake.piped.load(std::sync::atomic::Ordering::SeqCst) == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "{} pipe programs running, not {want}",
+        e.fake.piped.load(std::sync::atomic::Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn a_pipe_attach_carries_binary_input_and_output_and_reports_the_exit() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "env": [{"name": "FROM_SPEC", "value": "1"}]}),
+    )
+    .await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "{base}{A}/a/attach?pty=false&command=cat&arg=-u&cwd=src&env=A%3D1"
+    ))
+    .await
+    .unwrap();
+    // Every byte value, in more than the program's pipe holds, so input and output overlap.
+    let data: Vec<u8> = (0..600_000u32).map(|i| (i * 7 % 256) as u8).collect();
+    let (mut sink, mut stream) = futures_util::StreamExt::split(ws);
+    let sent = data.clone();
+    let writer = tokio::spawn(async move {
+        for part in sent.chunks(50_000) {
+            sink.send(Message::Binary(part.to_vec().into()))
+                .await
+                .unwrap();
+        }
+        sink.send(Message::Text(json!({"type": "eof"}).to_string().into()))
+            .await
+            .unwrap();
+        sink
+    });
+    let mut got = Vec::new();
+    let exit = loop {
+        let m = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures_util::StreamExt::next(&mut stream),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        match m {
+            Message::Binary(b) => {
+                assert_eq!(b[0], 1, "stdout");
+                got.extend_from_slice(&b[1..]);
+            }
+            Message::Text(t) => break serde_json::from_str::<Value>(&t).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(got == data, "{} bytes back of {}", got.len(), data.len());
+    assert_eq!(exit, json!({"type": "exit", "code": 0}));
+    ws = writer.await.unwrap().reunite(stream).unwrap();
+    match next_ws(&mut ws).await {
+        Message::Close(Some(c)) => assert_eq!(u16::from(c.code), 1000),
+        other => panic!("{other:?}"),
+    }
+    let spec = e.fake.pipe_specs.lock().unwrap()[0].clone();
+    assert_eq!(
+        (spec.program.as_str(), spec.args.as_slice()),
+        ("cat", &["-u".to_owned()][..])
+    );
+    assert_eq!(spec.cwd, Some("src".into()));
+    assert!(
+        spec.env.contains(&"FROM_SPEC=1".to_owned()) && spec.env.last().unwrap() == "A=1",
+        "the agent's environment, then the call's: {:?}",
+        spec.env
+    );
+    let types = journal_types(&e, "a").await;
+    assert!(
+        types.contains(&"pipe_open".to_owned()) && types.contains(&"pipe_close".to_owned()),
+        "{types:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pipe_attach_keeps_stderr_apart_and_reports_codes_and_signals() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=split"))
+            .await
+            .unwrap();
+    let (out, err, exit, _) = pipe_output(&mut ws).await;
+    assert_eq!((out.as_slice(), err.as_slice()), (&b"out"[..], &b"err"[..]));
+    assert_eq!(exit, json!({"type": "exit", "code": 3}));
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=sleep"))
+            .await
+            .unwrap();
+    // Unknown names are ignored; the program runs on.
+    for name in ["WINCH", "TERM"] {
+        ws.send(Message::Text(
+            json!({"type": "signal", "name": name}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    }
+    let (_, _, exit, close) = pipe_output(&mut ws).await;
+    assert_eq!(exit, json!({"type": "exit", "signal": "TERM"}));
+    assert_eq!(u16::from(close.unwrap().code), 1000);
+}
+
+#[tokio::test]
+async fn a_client_that_goes_away_kills_its_pipe_program() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=sleep"))
+            .await
+            .unwrap();
+    wait_piped(&e, 1).await;
+    drop(ws);
+    wait_piped(&e, 0).await;
+}
+
+#[tokio::test]
+async fn a_pipe_attach_is_refused_before_the_upgrade() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    for (q, status, code) in [
+        ("pty=false", 400, "invalid_request"),
+        ("pty=false&command=cat&cols=80", 400, "invalid_request"),
+        ("pty=false&command=cat&session=x", 400, "invalid_request"),
+        ("pty=maybe&command=cat", 400, "invalid_request"),
+        ("pty=false&command=nope", 404, "not_found"),
+    ] {
+        let (got, body) = refused(format!("{base}{A}/a/attach?{q}")).await;
+        assert_eq!(
+            (got, body["code"].as_str()),
+            (status, Some(code)),
+            "{q}: {body}"
+        );
+    }
+    let (got, _) = refused(format!("{base}{A}/nobody/attach?pty=false&command=cat")).await;
+    assert_eq!(got, 404);
+}
+
+/// A server inside the agent on `port`: echoes each connection, closing once its client has.
+async fn echo_port(e: &Env, port: u16) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    e.fake
+        .ports
+        .lock()
+        .unwrap()
+        .insert(port, l.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let (mut r, mut w) = c.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+                use tokio::io::AsyncWriteExt;
+                let _ = w.shutdown().await;
+            });
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_port_tunnel_carries_bytes_both_ways_to_any_port_the_agent_listens_on() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    // No spec.ports: a tunnel is the owner's own access, like exec.
+    agent(&e, "a", json!({"class": "default"})).await;
+    echo_port(&e, 5432).await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/5432/connect"))
+        .await
+        .unwrap();
+    let data: Vec<u8> = (0..=255u8).cycle().take(200_000).collect();
+    ws.send(Message::Binary(data.clone().into())).await.unwrap();
+    // Half-closed: the server sees the end of what was sent, answers it all, then closes.
+    ws.send(Message::Text(json!({"type": "eof"}).to_string().into()))
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    loop {
+        match next_ws(&mut ws).await {
+            Message::Binary(b) => got.extend_from_slice(&b),
+            Message::Text(t) => {
+                assert_eq!(t.as_str(), json!({"type": "eof"}).to_string());
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(got == data, "{} bytes back of {}", got.len(), data.len());
+    match next_ws(&mut ws).await {
+        Message::Close(Some(c)) => assert_eq!(u16::from(c.code), 1000, "both sides are done"),
+        other => panic!("{other:?}"),
+    }
+    let (status, body) = refused(format!("{base}{A}/a/ports/9/connect")).await;
+    assert_eq!((status, body["code"].as_str()), (502, Some("port_closed")));
+    let (status, _) = refused(format!("{base}{A}/a/ports/0/connect")).await;
+    assert_eq!(status, 400);
+    let types = journal_types(&e, "a").await;
+    assert!(types.contains(&"port_opened".to_owned()), "{types:?}");
+}
+
+#[tokio::test]
+async fn a_tunnel_passes_half_closes_on_in_both_directions() {
+    use futures_util::SinkExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    // A server inside that answers only once its client is done: how many bytes came.
+    let counter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    e.fake
+        .ports
+        .lock()
+        .unwrap()
+        .insert(7000, counter.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut c, _) = counter.accept().await.unwrap();
+        let mut all = Vec::new();
+        c.read_to_end(&mut all).await.unwrap();
+        c.write_all(format!("{} bytes", all.len()).as_bytes())
+            .await
+            .unwrap();
+        c.shutdown().await.unwrap();
+    });
+    // And one that says its piece and stops sending, then reads what still comes.
+    let greeter = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    e.fake
+        .ports
+        .lock()
+        .unwrap()
+        .insert(7001, greeter.local_addr().unwrap());
+    let (heard_tx, heard) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut c, _) = greeter.accept().await.unwrap();
+        c.write_all(b"hello").await.unwrap();
+        c.shutdown().await.unwrap();
+        let mut all = Vec::new();
+        c.read_to_end(&mut all).await.unwrap();
+        let _ = heard_tx.send(all);
+    });
+    let base = listen(&e).await;
+    let eof = || Message::Text(json!({"type": "eof"}).to_string().into());
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/7000/connect"))
+        .await
+        .unwrap();
+    ws.send(Message::Binary(vec![1u8; 70_000].into()))
+        .await
+        .unwrap();
+    ws.send(eof()).await.unwrap();
+    assert_eq!(
+        next_ws(&mut ws).await,
+        Message::Binary(b"70000 bytes".to_vec().into())
+    );
+    assert_eq!(next_ws(&mut ws).await, eof());
+    assert!(matches!(next_ws(&mut ws).await, Message::Close(Some(c)) if u16::from(c.code) == 1000));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/7001/connect"))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_ws(&mut ws).await,
+        Message::Binary(b"hello".to_vec().into())
+    );
+    assert_eq!(next_ws(&mut ws).await, eof(), "the server's half-close");
+    ws.send(Message::Binary(b"still here".to_vec().into()))
+        .await
+        .unwrap();
+    ws.send(eof()).await.unwrap();
+    assert!(matches!(next_ws(&mut ws).await, Message::Close(Some(c)) if u16::from(c.code) == 1000));
+    let heard = tokio::time::timeout(Duration::from_secs(5), heard)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        heard, b"still here",
+        "what the client sent after the server's half-close arrived"
+    );
+}
+
+#[tokio::test]
+async fn pipe_attaches_and_tunnels_are_limited_per_agent() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    echo_port(&e, 8000).await;
+    let base = listen(&e).await;
+    let mut open = Vec::new();
+    for _ in 0..TEST_MAX_STREAMS - 1 {
+        let (ws, _) =
+            tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=sleep"))
+                .await
+                .unwrap();
+        open.push(ws);
+    }
+    let (ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/8000/connect"))
+        .await
+        .unwrap();
+    open.push(ws);
+    for url in [
+        format!("{base}{A}/a/attach?pty=false&command=sleep"),
+        format!("{base}{A}/a/ports/8000/connect"),
+    ] {
+        let (status, body) = refused(url).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (429, Some("too_many_streams"))
+        );
+    }
+    // A terminal isn't counted.
+    let (_t, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach"))
+        .await
+        .unwrap();
+    open.pop();
+    let mut opened = false;
+    for _ in 0..100 {
+        if let Ok((ws, _)) =
+            tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/8000/connect")).await
+        {
+            open.push(ws);
+            opened = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(opened, "a closed one frees its slot");
+}
+
+#[tokio::test]
+async fn a_suspend_ends_pipe_attaches_and_tunnels_and_a_call_wakes_the_agent_again() {
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env_with(
+        Fake {
+            can_checkpoint: true,
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+    )
+    .await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    echo_port(&e, 8000).await;
+    let base = listen(&e).await;
+    let (mut pipe, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=sleep"))
+            .await
+            .unwrap();
+    let (mut tunnel, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/8000/connect"))
+            .await
+            .unwrap();
+    wait_piped(&e, 1).await;
+    agent(&e, "a", json!({"class": "default", "state": "Suspended"})).await;
+    let (_, _, exit, close) = pipe_output(&mut pipe).await;
+    assert_eq!(exit, json!({"type": "exit", "signal": "KILL"}));
+    let close = close.unwrap();
+    assert_eq!(
+        (u16::from(close.code), close.reason.as_str()),
+        (1001, "agent suspended")
+    );
+    match next_ws(&mut tunnel).await {
+        Message::Close(Some(c)) => {
+            assert_eq!(
+                (u16::from(c.code), c.reason.as_str()),
+                (1001, "agent suspended")
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    wait_phase(&e, "a", "Suspended").await;
+    assert_eq!(e.fake.piped.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // Back to Running, the next attach wakes it and works.
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=split"))
+            .await
+            .unwrap();
+    let (out, _, exit, _) = pipe_output(&mut ws).await;
+    assert_eq!(
+        (out.as_slice(), exit["code"].as_i64()),
+        (&b"out"[..], Some(3))
+    );
+    assert_eq!(phase(&e, "a").await, "Running");
+}
+
+#[tokio::test]
+async fn another_tenant_can_neither_attach_nor_tunnel() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    echo_port(&e, 8000).await;
+    let stranger = Principal {
+        name: "token:other".into(),
+        tenant: Some(TenantId::new("other").unwrap()),
+        platform_admin: false,
+        cluster: false,
+    };
+    let base =
+        listen_app(routes_with_agents(e.store.clone(), stranger, Some(e.mgr.clone())).unwrap())
+            .await;
+    for path in ["attach?pty=false&command=cat", "ports/8000/connect"] {
+        let (status, _) = refused(format!("{base}{A}/a/{path}")).await;
+        assert_eq!(status, 404, "{path}");
+    }
+    assert_eq!(e.fake.piped.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 // ---- preview ports ----

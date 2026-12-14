@@ -43,6 +43,7 @@ impl Isolator for StubIsolator {
             freeze: false,
             images: false,
             pty: false,
+            pipes: false,
             ports: false,
             accelerators: false,
             checkpoint: Checkpoint::None,

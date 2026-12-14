@@ -273,6 +273,8 @@ fn wire_round_trip() {
         cwd: "/workspace".into(),
         stdin: false,
         tty: None,
+        streams: None,
+        confirm: false,
     };
     let text = serde_json::to_string(&spawn).unwrap();
     assert!(text.contains("\"op\":\"spawn\""), "{text}");
@@ -290,6 +292,8 @@ fn wire_round_trip() {
         cwd: "/workspace".into(),
         stdin: false,
         tty: Some(wire::TtySize { cols: 80, rows: 24 }),
+        streams: None,
+        confirm: false,
     };
     let text = serde_json::to_string(&pty).unwrap();
     assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), pty);
@@ -303,7 +307,40 @@ fn wire_round_trip() {
     assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), resize);
     let ev: wire::FromInit =
         serde_json::from_str(r#"{"event":"exited","id":7,"code":137}"#).unwrap();
-    assert_eq!(ev, wire::FromInit::Exited { id: 7, code: 137 });
+    assert_eq!(
+        ev,
+        wire::FromInit::Exited {
+            id: 7,
+            code: 137,
+            signal: None
+        },
+        "an exit from a pid 1 that predates signals"
+    );
+    let piped = wire::ToInit::Spawn {
+        id: 9,
+        argv: vec!["cat".into()],
+        env: vec![],
+        cwd: "/workspace".into(),
+        stdin: false,
+        tty: None,
+        streams: Some([1, 2, 3].map(|id| wire::Dial {
+            id,
+            nonce: format!("n{id}"),
+        })),
+        confirm: true,
+    };
+    let text = serde_json::to_string(&piped).unwrap();
+    assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), piped);
+    let killed = wire::FromInit::Exited {
+        id: 9,
+        code: 137,
+        signal: Some(9),
+    };
+    let text = serde_json::to_string(&killed).unwrap();
+    assert_eq!(
+        serde_json::from_str::<wire::FromInit>(&text).unwrap(),
+        killed
+    );
 }
 
 #[test]
@@ -437,7 +474,11 @@ fn frames_round_trip() {
         fd: 1,
         data: "aGk=".into(),
     };
-    let b = wire::FromInit::Exited { id: 3, code: 0 };
+    let b = wire::FromInit::Exited {
+        id: 3,
+        code: 0,
+        signal: None,
+    };
     wire::write_frame(&mut buf, &a).unwrap();
     wire::write_frame(&mut buf, &b).unwrap();
     let mut r = std::io::Cursor::new(buf);

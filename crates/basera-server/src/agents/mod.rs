@@ -97,12 +97,19 @@ pub struct AgentsConfig {
     pub max_watches: usize,
     /// The longest a watch stays open, and how long one that names no timeout does.
     pub watch_timeout: Duration,
+    /// The most pipe attaches and port tunnels one agent may have open at once.
+    pub max_streams: usize,
 }
 
 /// [`AgentsConfig::max_watches`] in the daemon unless configured.
 pub const MAX_WATCHES: usize = 32;
 /// [`AgentsConfig::watch_timeout`] in the daemon unless configured.
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// [`AgentsConfig::max_streams`] in the daemon unless configured.
+pub const MAX_STREAMS: usize = 64;
+/// How long a suspend, delete or snapshot waits for the streams it ends to close.
+const STREAMS_WAIT: Duration = Duration::from_secs(3);
 
 /// [`AgentsConfig::root_disk`] in the daemon unless configured.
 pub const ROOT_DISK: u64 = 10 << 30;
@@ -326,6 +333,55 @@ pub struct Live {
     pub deleting: std::sync::atomic::AtomicBool,
     /// Its open watches.
     pub watches: AtomicUsize,
+    streams: Streams,
+}
+
+/// The pipe attaches and port tunnels open on a sandbox: how many, and a bump each time the
+/// sandbox is about to be checkpointed or stopped, which ends those open then.
+#[derive(Debug)]
+struct Streams {
+    open: tokio::sync::watch::Sender<usize>,
+    end: tokio::sync::watch::Sender<(u64, &'static str)>,
+}
+
+impl Default for Streams {
+    fn default() -> Self {
+        Self {
+            open: tokio::sync::watch::channel(0).0,
+            end: tokio::sync::watch::channel((0, "")).0,
+        }
+    }
+}
+
+/// One open pipe attach or port tunnel: counted against [`AgentsConfig::max_streams`], keeps
+/// the agent from being parked, and learns when it must end.
+#[derive(Debug)]
+pub struct StreamSlot {
+    _busy: OwnedBusy,
+    live: Arc<Live>,
+    seq: u64,
+}
+
+impl StreamSlot {
+    /// Resolves, with the reason, once the sandbox is about to be checkpointed or stopped.
+    pub async fn ended(&self) -> &'static str {
+        let mut end = self.live.streams.end.subscribe();
+        let seq = self.seq;
+        let why = end.wait_for(|(n, _)| *n != seq).await.map(|v| v.1);
+        match why {
+            Ok(why) => why,
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.live
+            .streams
+            .open
+            .send_modify(|n| *n = n.saturating_sub(1));
+    }
 }
 
 #[derive(Debug, Default)]
@@ -377,6 +433,60 @@ impl Drop for OwnedBusy {
 }
 
 impl Live {
+    /// A slot for a new pipe attach or port tunnel, or `429 too_many_streams` past `max`.
+    pub fn open_stream(self: &Arc<Self>, max: usize) -> Result<StreamSlot, ApiErr> {
+        if self.deleting.load(Ordering::SeqCst) {
+            return Err(ApiErr::not_found(format!(
+                "agent {} was deleted",
+                self.name
+            )));
+        }
+        if self.suspending.load(Ordering::SeqCst) {
+            return Err(ApiErr::new(
+                StatusCode::CONFLICT,
+                "agent_suspended",
+                format!("agent {} is being suspended", self.name),
+            ));
+        }
+        let mut taken = false;
+        self.streams.open.send_if_modified(|n| {
+            taken = *n < max;
+            if taken {
+                *n += 1;
+            }
+            taken
+        });
+        if !taken {
+            return Err(ApiErr::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_streams",
+                format!(
+                    "agent {} already has {max} pipe attaches and port tunnels open",
+                    self.name
+                ),
+            ));
+        }
+        Ok(StreamSlot {
+            _busy: self.busy_owned(),
+            live: self.clone(),
+            seq: self.streams.end.borrow().0,
+        })
+    }
+
+    /// Ends the open pipe attaches and port tunnels, saying `why`, and waits a little for them
+    /// to close: their programs and connections can't outlive the sandbox they reach into.
+    pub(crate) async fn end_streams(&self, why: &'static str) {
+        if *self.streams.open.borrow() == 0 {
+            return;
+        }
+        self.streams.end.send_modify(|(n, w)| {
+            *n += 1;
+            *w = why;
+        });
+        let mut open = self.streams.open.subscribe();
+        let _ = tokio::time::timeout(STREAMS_WAIT, open.wait_for(|n| *n == 0)).await;
+    }
+
     /// The environment new commands get.
     pub fn env(&self) -> Vec<String> {
         let mut env = self.env.base.clone();
@@ -1439,6 +1549,10 @@ impl AgentManager {
         (self.cfg.max_watches, self.cfg.watch_timeout)
     }
 
+    pub fn max_streams(&self) -> usize {
+        self.cfg.max_streams
+    }
+
     fn get_live(&self, uid: &str) -> Option<Arc<Live>> {
         self.live.lock().ok()?.get(uid).cloned()
     }
@@ -2306,6 +2420,7 @@ impl AgentManager {
             suspending: Default::default(),
             deleting: Default::default(),
             watches: AtomicUsize::new(0),
+            streams: Streams::default(),
         });
         self.live
             .lock()
@@ -2541,6 +2656,7 @@ impl AgentManager {
         let live = self.forget(uid);
         let Some(live) = live else { return };
         live.suspending.store(true, Ordering::SeqCst);
+        live.end_streams("agent suspended").await;
         self.retire(&live).await;
         self.set_phase(
             &live.tenant,
@@ -3042,6 +3158,7 @@ impl AgentManager {
         let live = self.forget(uid);
         if let Some(live) = &live {
             live.deleting.store(true, Ordering::SeqCst);
+            live.end_streams("agent deleted").await;
             self.retire(live).await;
         }
         if let Some(live) = live

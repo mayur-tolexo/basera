@@ -507,6 +507,8 @@ impl AgentManager {
         let dir = self.scratch("exports", &format!("{}-checkpoint", l.uid))?;
         // From here the sandbox may stop: its watcher must not take that for a death.
         l.sandbox_gen.fetch_add(1, Ordering::SeqCst);
+        // Pipe attaches and tunnels reach out of the sandbox, which no checkpoint can keep.
+        l.end_streams("agent checkpointed for a snapshot").await;
         let parked = super::park_procs(l);
         let saved = l.runtime.checkpoint(&l.worker, &dir.0).await;
         let saved =

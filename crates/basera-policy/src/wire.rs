@@ -86,6 +86,15 @@ pub enum ToInit {
         /// the terminal and frames it like any output.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tty: Option<TtySize>,
+        /// Framed mode: the command's stdin, stdout and stderr are connections its child
+        /// dials to the ports socket with these hellos, in that order, instead of pipes pid 1
+        /// frames; nothing passes through pid 1, so a reader that stops stalls the writer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        streams: Option<[Dial; 3]>,
+        /// Descriptor mode: send `Started` only once the program is exec'd, so a missing or
+        /// refused one is `Failed` before any `Started`. A terminal and framed mode always do.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirm: bool,
     },
     /// Framed mode: a terminal command's window size changed.
     Resize { id: u64, cols: u16, rows: u16 },
@@ -155,6 +164,13 @@ pub enum WatchEnd {
     Stopped,
     /// Changes were lost (the kernel's queue or the watch's own filled up): rescan.
     Overflow,
+}
+
+/// One dial-back a request expects: the hello its connection opens with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dial {
+    pub id: u64,
+    pub nonce: String,
 }
 
 /// A workspace change pid 1 makes for the daemon, so the agent's own kernel sees it. Paths
@@ -241,6 +257,9 @@ pub enum FromInit {
     Exited {
         id: u64,
         code: i32,
+        /// The signal that killed it; absent from a pid 1 that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<i32>,
     },
     /// Framed mode: output from a command; `fd` is 1 (stdout) or 2 (stderr), `data` base64.
     Output {

@@ -86,6 +86,25 @@ async fn a_running_agent_waits_for_its_chunk_and_carries_on_there() {
     assert_eq!(watch.status(), 503, "nor does a watch");
     let v: Value = watch.json().await.unwrap();
     assert_eq!(v["code"], "agent_lost");
+    // Nor can a pipe attach or a tunnel, before any upgrade.
+    for path in ["attach?pty=false&command=cat", "ports/8000/connect"] {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let url = format!(
+            "{}/apis/basera.dev/v1alpha1/agents/a/{path}",
+            h.base.replacen("http://", "ws://", 1)
+        );
+        let mut req = url.into_client_request().unwrap();
+        req.headers_mut().insert(
+            "authorization",
+            format!("Bearer {}", h.tokens["acme"]).parse().unwrap(),
+        );
+        match tokio_tungstenite::connect_async(req).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
+                assert_eq!(r.status(), 503, "{path}")
+            }
+            other => panic!("{path}: {other:?}"),
+        }
+    }
     // An update can't reach it either, and says why.
     let r = h
         .put("acme", "a", json!({"spec": {"state": "Suspended"}}))

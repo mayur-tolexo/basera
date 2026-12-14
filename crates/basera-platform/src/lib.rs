@@ -11,12 +11,13 @@ pub mod stub;
 pub use accelerator::{Accelerator, Device, Held, Inventory};
 pub use basera_policy::wire::{WatchChange, WatchEnd, WatchEvent};
 pub use driver::{
-    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, FileWriter, FsPolicy,
+    AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, ExitStatus, FileWriter, FsPolicy,
     FsPolicyCapabilities, INTERRUPT_GRACE, InterpreterContext, InterpreterError, InterpreterEvent,
     InterpreterOutput, InterpreterRequest, InterpreterResult, InterpreterSink, Isolator,
     MAX_CELL_OUTPUT, MAX_COMMAND, MAX_CONTEXTS, MAX_STDIN, NetPolicy, NetPolicyCapabilities,
-    PlatformError, PortStream, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits,
+    PipeHandle, PlatformError, PortStream, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits,
     RuntimeCapabilities, SandboxImage, SandboxSpec, SandboxStats, SetupFailure, Signal,
     SnapshotRef, Snapshotter, TraceEvent, WorkerId, WorkspaceFiles, WriteAt, default_shell,
+    signal_name,
 };
 pub use probe::{HostReport, Probe, ProbeStatus};

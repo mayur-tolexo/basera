@@ -1291,6 +1291,17 @@ pub struct PortPath {
     port: u16,
 }
 
+/// `GET .../ports/{port}/connect`: a TCP tunnel to the port over a WebSocket.
+pub async fn port_connect(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<PortPath>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Result<Response, ApiErr> {
+    let t = port_target(&s, &p, &o).await?;
+    crate::streams::tunnel(t, o.port, ws).await
+}
+
 pub async fn ports_list(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

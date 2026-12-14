@@ -22,7 +22,9 @@ router.
 | Command | Does |
 |---|---|
 | `basera exec AGENT [-e K=V] [-w DIR] [--timeout S] -- CMD...` | Run any command, stream its output, exit with its code |
-| `basera exec -it AGENT [-e K=V] [-w DIR] -- CMD...` | Run CMD in a terminal with your keyboard, as `basera shell` does; `-t` alone sends no input; `-i` needs `-t` |
+| `basera exec -it AGENT [-e K=V] [-w DIR] -- CMD...` | Run CMD in a terminal with your keyboard, as `basera shell` does; `-t` alone sends no input |
+| `basera exec -i AGENT [-e K=V] [-w DIR] -- CMD...` | Run CMD with your stdin, stdout and stderr as its own, byte for byte, no terminal; exits with its code (128 + the signal if killed) |
+| `basera port-forward AGENT [LOCAL:]REMOTE` | Listen on 127.0.0.1:LOCAL and tunnel each connection to port REMOTE on the agent's loopback; LOCAL 0 picks one. The port needn't be exposed |
 | `basera run AGENT FILE [--with PROG] [-e K=V] [--timeout S] [-- ARGS...]` | Copy a local script into /workspace and run it, choosing the interpreter by extension (`.py` `.js` `.ts` `.sh` `.pl` `.rb` `.php` `.go` `.lua` `.c` `.cpp`) |
 | `basera python AGENT [-c CODE \| FILE] [--context NAME]` | Run Python in the agent's persistent interpreter: variables and imports survive between calls |
 | `basera shell AGENT [-w DIR] [-- CMD...]` | An interactive terminal: a shell, or CMD; ^C reaches the remote program and the size follows your window |
@@ -31,9 +33,21 @@ router.
 | `basera cp SRC DST` | Copy files in or out: `app.py demo:app.py` or `demo:out.csv .`. What a copy in creates is 0644 (directories 0755) and the agent's; on a running gVisor agent it is written inside the sandbox, so its file watchers see it |
 | `basera tool AGENT TOOL [JSON]` | Call any of the 14 tools directly |
 
-`exec`, `shell` and `logs -f` stream: output arrives as it is written (see
+`exec`, `shell`, `port-forward` and `logs -f` stream: output arrives as it is written (see
 [Working with a running agent](GUIDE.md#working-with-a-running-agent)). Ctrl-C ends the remote
 program of `exec` and `shell`; for `logs -f` it only stops following.
+
+`basera exec -i` and `basera port-forward` use two WebSockets any client can open
+([protocol](GUIDE.md#protocol-reference)):
+
+| | Client → server | Server → client |
+|---|---|---|
+| Pipe attach, `GET attach?pty=false&command=P` | binary: stdin; `{"type": "eof"}`: end of input; `{"type": "signal", "name": "INT"}` and the like | binary whose first byte is 1 (stdout) or 2 (stderr); last `{"type": "exit", "code": N}` or `{"type": "exit", "signal": "KILL"}`, then close |
+| Port tunnel, `GET ports/PORT/connect` | binary: bytes; `{"type": "eof"}`: no more bytes, the connection's write half is shut | binary: bytes; `{"type": "eof"}`: the agent's side read end of file; close 1000 once both sides sent `eof` |
+
+Binary frames are data only. A close from either side ends both directions; a suspend, delete or
+snapshot closes with 1001 and the reason. Before the upgrade: `404` (no such agent or program),
+`502 port_closed`, `429 too_many_streams`, `503 agent_lost` (cluster).
 
 The official image has `python3`, `node` 20, `bash`, `perl` and `gcc`/`g++`; other languages need an
 image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
@@ -203,6 +217,7 @@ root_disk = "10Gi"            # what a root agent may write outside its workspac
 backup_every = "off"          # cluster chunks: back up running agents' changed files this often; a class's durability.backupEvery overrides
 max_watches = 32              # files/watch streams one agent may have open; more answer 429
 watch_timeout = "1h"          # the longest a watch stays open, and how long one without timeout_ms does
+max_streams = 64              # pipe attaches and port tunnels one agent may have open at once; more answer 429 too_many_streams
 
 [policy.presets]              # your own policy.net presets, beside the built-in ones
 # artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # host:port; "*:443" is any host

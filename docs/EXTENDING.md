@@ -222,8 +222,9 @@ transfer are on the resource API. In a cluster, routers serve the same listener 
 
 ### Exec, attach and file transfer
 
-Besides tool calls, a running agent serves streamed commands (`POST exec`), terminals
-(`GET attach`), followed process logs (`POST processes/logs`) and file transfer that resumes
+Besides tool calls, a running agent serves streamed commands (`POST exec`), terminals and
+binary pipes (`GET attach`), TCP tunnels to its ports (`GET ports/{port}/connect`), followed
+process logs (`POST processes/logs`) and file transfer that resumes
 (`GET`/`HEAD`/`PUT files/raw`). The guide's
 [Working with a running agent](GUIDE.md#working-with-a-running-agent) shows each from the CLI
 and curl, and specifies the protocol exactly.
@@ -531,8 +532,10 @@ To test it:
 
 Optional trait methods default to `Unsupported`, and a capability flag advertises each: `freeze`
 and `thaw` (`capabilities().freeze`), `checkpoint` and `restore`
-(`capabilities().checkpoint == Checkpoint::Memory`), `pty` for terminals (`pty`), `connect_port`
-for shared ports (`ports`), and the interpreter context calls. `resize` applies new limits to a
+(`capabilities().checkpoint == Checkpoint::Memory`), `pty` for terminals (`pty`), `pipe` for
+pipe attach (`pipes`: the program's stdio as byte streams, with backpressure, and killed when
+the handle's `signals` sender is dropped), `connect_port` for shared ports and port tunnels
+(`ports`), and the interpreter context calls. `resize` applies new limits to a
 running sandbox and says which took effect (default: none, until the next start); `exited` and
 `exit_reason` (`OOMKilled` or `exited`) let the manager notice a sandbox that died. A runtime whose
 checkpoints keep processes reports each exec's id through `ExecIo::started`, lists the commands
