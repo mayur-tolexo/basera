@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Built for 0.4.8 (ADR-065) |
+| Status | Built for 0.5.0 (ADR-065) |
 | Builds on | RFC-0004 (cluster mode), ADR-038 (lost chunks), ADR-043 (`snapshot_current`), ADR-049 (named snapshots) |
 
 ## Summary
