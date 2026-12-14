@@ -806,6 +806,13 @@ pub struct RouterArgs {
     /// Seconds the snapshots of copies rescued from returning chunks are kept.
     #[arg(long, default_value_t = 7 * 86400)]
     pub rescue_retention: u64,
+    /// Seconds between sweeps that delete snapshots no agent or named snapshot refers to; 0
+    /// turns them off.
+    #[arg(long, default_value_t = 3600)]
+    pub snapshot_gc_every: u64,
+    /// Seconds an unreferenced snapshot must be old before a sweep deletes it.
+    #[arg(long, default_value_t = 86400)]
+    pub snapshot_gc_grace: u64,
     /// Seconds a create or wake with no room waits for a scaled pool below its max to grow; 0
     /// answers 507 at once.
     #[arg(long, env = "BASERA_ROUTER_CAPACITY_WAIT", default_value_t = 20)]

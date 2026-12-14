@@ -38,6 +38,10 @@ cluster:
     moveAfter: 900
     # Seconds the named snapshots `rescued-*` that returning chunks upload are kept.
     rescueRetention: 604800
+    # Every snapshotGcEvery seconds the controller deletes agent snapshots that no agent or named
+    # snapshot refers to and that are older than snapshotGcGrace seconds (0 turns it off).
+    snapshotGcEvery: 3600
+    snapshotGcGrace: 86400
     # Stopping (an upgrade, a node drain, a deleted pod): the router fails /readyz at once and
     # keeps serving for drainDelay seconds while Services and load balancers stop sending to it,
     # then calls in flight get up to drainTimeout seconds; streams and WebSockets still open after

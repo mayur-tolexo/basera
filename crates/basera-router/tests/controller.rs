@@ -228,3 +228,73 @@ async fn end_lease(h: &common::Harness, chunk: &str) {
             .unwrap();
     }
 }
+
+/// Puts an empty snapshot under `name`, made `age` ago.
+async fn put_snapshot(
+    store: &dyn basera_snapshot::SnapshotStore,
+    name: &str,
+    age: Duration,
+) -> String {
+    let made = chrono::Utc::now().timestamp_millis() - age.as_millis() as i64;
+    let key = basera_snapshot::SnapshotKey {
+        tenant: "acme".into(),
+        name: name.into(),
+        epoch: 1,
+        seq: made as u64,
+        named: None,
+    };
+    let f = tempfile::NamedTempFile::new().unwrap();
+    store.put(&key, f.path()).await.unwrap().0
+}
+
+#[tokio::test]
+async fn a_sweep_deletes_only_old_snapshots_nothing_refers_to() {
+    let Some(h) = common::harness(&[("c1", 4)]).await else {
+        return;
+    };
+    let store = h.router.config().snapshots.clone().unwrap();
+    let old = Duration::from_secs(2 * 3600);
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    let uid = h.store.agent("acme", "a").await.unwrap().unwrap().uid;
+    // The agent's own, and one a named snapshot holds: both kept however old.
+    let its = put_snapshot(store.as_ref(), "a", old).await;
+    h.store
+        .exec_for_tests(
+            "update agents set snapshot_ref = $1 where tenant = 'acme' and name = 'a'",
+            &[&its],
+        )
+        .await
+        .unwrap();
+    let named = put_snapshot(store.as_ref(), "a", old + Duration::from_secs(1)).await;
+    h.store
+        .exec_for_tests(
+            "insert into named_snapshots (tenant, agent_uid, name, snapshot_ref, epoch, state)
+             values ('acme', $1, 'keep', $2, 1, 'ready')",
+            &[&uid, &named],
+        )
+        .await
+        .unwrap();
+    // A backup whose agent was deleted while it uploaded, and one still within the grace.
+    let orphan = put_snapshot(store.as_ref(), "gone", old).await;
+    let fresh = put_snapshot(store.as_ref(), "gone", Duration::from_secs(60)).await;
+
+    assert_eq!(h.router.sweep_snapshots().await, 1);
+    let mut left: Vec<String> = store
+        .list("tenants/")
+        .await
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.0)
+        .collect();
+    left.sort();
+    let mut want = vec![its, named, fresh];
+    want.sort();
+    assert_eq!(left, want, "{orphan} alone was deleted");
+    assert_eq!(
+        h.router.sweep_snapshots().await,
+        0,
+        "nothing more to delete"
+    );
+}

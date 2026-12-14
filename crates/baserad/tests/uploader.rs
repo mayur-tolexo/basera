@@ -82,6 +82,8 @@ async fn router_with(
             forget_lost_after: Duration::from_secs(3600),
             move_after: Duration::from_secs(3600),
             rescue_retention: Duration::from_secs(3600),
+            snapshot_gc_every: Duration::ZERO,
+            snapshot_gc_grace: Duration::from_secs(3600),
             controller_every: Duration::from_secs(60),
             stale_start_after: Duration::from_secs(600),
             event_sinks: vec![],

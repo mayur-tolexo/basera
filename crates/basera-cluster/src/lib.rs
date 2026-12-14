@@ -244,6 +244,9 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     ) -> Result<bool, StoreError>;
     /// Removes rescued snapshots recorded more than `older_than` ago; returns their refs.
     async fn expire_rescues(&self, older_than: Duration) -> Result<Vec<String>, StoreError>;
+    /// Every snapshot ref an agent or a named snapshot (rescues included) holds: what a sweep
+    /// of the snapshot store must keep.
+    async fn snapshot_refs(&self) -> Result<std::collections::HashSet<String>, StoreError>;
     /// How many Lost agents each pool has.
     async fn lost_agents(&self) -> Result<std::collections::HashMap<String, i64>, StoreError>;
     /// Deletes chunks lost for longer than `older_than` that no agent names (as its chunk, or the

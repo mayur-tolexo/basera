@@ -1641,6 +1641,20 @@ impl ClusterStore for PgStore {
         .collect()
     }
 
+    async fn snapshot_refs(&self) -> Result<std::collections::HashSet<String>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "select snapshot_ref from agents where snapshot_ref is not null
+             union select snapshot_ref from named_snapshots",
+            &[],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.try_get("snapshot_ref").map_err(db))
+        .collect()
+    }
+
     async fn lost_agents(&self) -> Result<std::collections::HashMap<String, i64>, StoreError> {
         let c = self.client().await?;
         c.query(

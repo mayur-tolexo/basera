@@ -1,9 +1,12 @@
 //! The cluster controller: one router at a time, elected by the store. It declares chunks lost
 //! once their lease is overdue, moves agents that waited too long for one to their last backup,
-//! and settles agents whose start never finished.
+//! settles agents whose start never finished, and deletes snapshots nothing refers to.
 
 use crate::state::Router;
 use std::sync::atomic::Ordering;
+
+/// Most snapshots one sweep deletes, so a large backlog drains over several sweeps.
+const SWEEP_MAX: usize = 1000;
 
 impl Router {
     /// Whether this router is the controller right now.
@@ -24,6 +27,86 @@ impl Router {
                 }
             }
         });
+    }
+
+    /// Deletes snapshots nothing refers to, on the controller only.
+    pub(crate) fn spawn_snapshot_gc(&self) {
+        let every = self.config().snapshot_gc_every;
+        if every.is_zero() || self.config().snapshots.is_none() {
+            return;
+        }
+        let r = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                if r.leading() {
+                    r.sweep_snapshots().await;
+                }
+            }
+        });
+    }
+
+    /// Deletes the agent snapshots in the store that no agent or named snapshot refers to and
+    /// that are older than the grace: backups whose agent was deleted while they uploaded, or
+    /// whose recording never came. Returns how many it deleted.
+    pub async fn sweep_snapshots(&self) -> usize {
+        let Some(store) = self.config().snapshots.clone() else {
+            return 0;
+        };
+        // Listed before the refs are read, so one recorded in between is kept.
+        let listed = match store.list("tenants/").await {
+            Ok(Some(l)) => l,
+            Ok(None) => return 0,
+            Err(e) => {
+                tracing::warn!(error = %e, "snapshot sweep: could not list the store");
+                return 0;
+            }
+        };
+        let kept = match self.store().snapshot_refs().await {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::warn!(error = %e, "snapshot sweep: could not read the refs to keep");
+                return 0;
+            }
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let grace_ms =
+            i64::try_from(self.config().snapshot_gc_grace.as_millis()).unwrap_or(i64::MAX);
+        let mut deleted = 0;
+        for r in listed {
+            if kept.contains(&r.0) {
+                continue;
+            }
+            // `<epoch>-<ms>.tar`: the key says when it was made. Anything else is left alone.
+            let Some(made_ms) =
+                r.0.rsplit('/')
+                    .next()
+                    .and_then(|f| f.strip_suffix(".tar"))
+                    .and_then(|f| f.rsplit_once('-'))
+                    .and_then(|(_, ms)| ms.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            if now_ms.saturating_sub(made_ms) < grace_ms {
+                continue;
+            }
+            match store.delete(&r).await {
+                Ok(()) => deleted += 1,
+                Err(e) => {
+                    tracing::warn!(snapshot = %r.0, error = %e, "snapshot sweep: could not delete")
+                }
+            }
+            if deleted >= SWEEP_MAX {
+                break;
+            }
+        }
+        if deleted > 0 {
+            tracing::info!(
+                deleted,
+                "snapshot sweep: deleted snapshots nothing refers to"
+            );
+        }
+        deleted
     }
 
     pub(crate) fn spawn_controller(&self) {
