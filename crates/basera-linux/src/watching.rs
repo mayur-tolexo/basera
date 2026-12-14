@@ -37,6 +37,8 @@ pub(crate) async fn follow(
             let ev = tokio::select! {
                 got = next_line(&mut rd, &mut line) => match got {
                     Ok(true) => parse(&line, &prefix),
+                    // Longer than any path it may report: what it said is lost.
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => Some(overflow()),
                     // The watch is gone with its sandbox.
                     _ => return,
                 },
@@ -95,19 +97,32 @@ async fn next_line(
     }
 }
 
-/// A line the watch may send: a change under `prefix`, or an overflow. A root agent can reach
-/// its watch child, so nothing else is passed on.
+fn overflow() -> WatchEvent {
+    WatchEvent::End {
+        reason: WatchEnd::Overflow,
+    }
+}
+
+/// A line the watch may send: a change under `prefix`, an overflow, or that `prefix` itself
+/// went. A root agent can reach its watch child, so nothing else is passed on, and a path too
+/// long to report is a change lost.
 fn parse(line: &[u8], prefix: &Path) -> Option<WatchEvent> {
     let ev: WatchEvent = serde_json::from_slice(line).ok()?;
-    let ok = match &ev {
-        WatchEvent::End { reason } => *reason == WatchEnd::Overflow,
+    match &ev {
+        WatchEvent::End { reason } => {
+            matches!(reason, WatchEnd::Overflow | WatchEnd::Stopped).then_some(ev)
+        }
         WatchEvent::Create(c)
         | WatchEvent::Write(c)
         | WatchEvent::Remove(c)
         | WatchEvent::Rename(c)
-        | WatchEvent::Chmod(c) => basera_policy::watch::plain(&c.path, prefix),
-    };
-    ok.then_some(ev)
+        | WatchEvent::Chmod(c) => {
+            if c.path.len() > basera_policy::watch::MAX_PATH {
+                return Some(overflow());
+            }
+            basera_policy::watch::plain(&c.path, prefix).then_some(ev)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -117,7 +132,7 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     async fn watch_on(
-        lines: &'static [u8],
+        lines: &[u8],
         stopped_as: Option<WatchEnd>,
     ) -> (mpsc::Receiver<WatchEvent>, watch::Sender<bool>, UnixStream) {
         let (ours, mut theirs) = UnixStream::pair().unwrap();
@@ -186,15 +201,42 @@ mod tests {
         let (mut events, _stop, theirs) = watch_on(b"", Some(WatchEnd::Suspended)).await;
         drop(theirs);
         assert_eq!(events.recv().await, None);
+    }
 
-        // A line longer than any path ends it too.
+    #[tokio::test]
+    async fn what_is_too_long_to_pass_on_is_an_overflow_and_a_gone_directory_stops() {
+        // A line longer than any line a watch writes.
         let (ours, mut theirs) = UnixStream::pair().unwrap();
         theirs.write_all(b"{}\n").await.unwrap();
         let (_stop, rx) = watch::channel(false);
         let mut events = follow(ours, PathBuf::new(), rx, None, None).await.unwrap();
         let long = vec![b'x'; MAX_LINE * 2];
         let _ = theirs.write_all(&long).await;
+        assert_eq!(events.recv().await, Some(overflow()));
         assert_eq!(events.recv().await, None);
+
+        // A path longer than any it may report.
+        let path = format!("src/{}", "p".repeat(basera_policy::watch::MAX_PATH));
+        let line = format!("{{\"type\":\"create\",\"path\":\"{path}\",\"is_dir\":false}}\n");
+        let (mut events, _stop, theirs) = watch_on(line.as_bytes(), None).await;
+        assert_eq!(events.recv().await, Some(overflow()));
+        assert_eq!(events.recv().await, None);
+        drop(theirs);
+
+        // The watched directory went: its watch says so and stops.
+        let (mut events, _stop, theirs) = watch_on(
+            b"{\"type\":\"remove\",\"path\":\"src\",\"is_dir\":true}\n\
+              {\"type\":\"end\",\"reason\":\"stopped\"}\n",
+            None,
+        )
+        .await;
+        assert!(matches!(events.recv().await, Some(WatchEvent::Remove(_))));
+        let stopped = WatchEvent::End {
+            reason: WatchEnd::Stopped,
+        };
+        assert_eq!(events.recv().await, Some(stopped));
+        assert_eq!(events.recv().await, None);
+        drop(theirs);
     }
 
     #[tokio::test]

@@ -127,6 +127,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                         config.agents.watch_timeout
                     )
                 })?,
+            watch_max_depth: config.agents.watch_max_depth,
         },
     );
     if let Some((every, cfg)) = janitor {

@@ -88,6 +88,8 @@ struct Fake {
     /// Pipe programs running now, and the spec of every one started.
     piped: Arc<std::sync::atomic::AtomicUsize>,
     pipe_specs: Mutex<Vec<ExecSpec>>,
+    /// Refuse watches, as a host out of room for them does.
+    no_watch_room: std::sync::atomic::AtomicBool,
 }
 
 /// [`Fake`]'s workspace changes: plain host writes, recorded. A path under `out` leads out of
@@ -321,7 +323,11 @@ impl Isolator for Fake {
         _workspace: &std::path::Path,
         path: &std::path::Path,
         _recursive: bool,
+        _max_depth: usize,
     ) -> Result<tokio::sync::mpsc::Receiver<WatchEvent>, PlatformError> {
+        if self.no_watch_room.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PlatformError::Exhausted("no room".into()));
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         self.watches
             .lock()
@@ -862,6 +868,7 @@ async fn env_build(
             accelerators,
             max_watches: crate::agents::MAX_WATCHES,
             watch_timeout: crate::agents::WATCH_TIMEOUT,
+            watch_max_depth: crate::agents::WATCH_MAX_DEPTH,
         },
     );
     mgr.run_background();
@@ -2146,6 +2153,7 @@ async fn restart_marks_running_agents_suspended() {
             accelerators: None,
             max_watches: crate::agents::MAX_WATCHES,
             watch_timeout: crate::agents::WATCH_TIMEOUT,
+            watch_max_depth: crate::agents::WATCH_MAX_DEPTH,
         },
     );
     fresh.recover().await;
@@ -2263,6 +2271,7 @@ async fn restart_marks_frozen_agents_suspended() {
             accelerators: None,
             max_watches: crate::agents::MAX_WATCHES,
             watch_timeout: crate::agents::WATCH_TIMEOUT,
+            watch_max_depth: crate::agents::WATCH_MAX_DEPTH,
         },
     );
     fresh.recover().await;
@@ -4281,6 +4290,71 @@ async fn watches_end_with_their_agent_suspended_or_deleted() {
     call(&e, "DELETE", &format!("{A}/a"), None).await;
     let (_, lines) = w.await.unwrap();
     assert_eq!(lines, [json!({"type": "end", "reason": "stopped"})]);
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_ended_at_its_timeout_and_gives_its_place_back() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("{A}/a/files/watch"))
+        .body(Body::from(json!({"timeout_ms": 300}).to_string()))
+        .unwrap();
+    // Held, never read.
+    let _resp = e.app.clone().oneshot(req).await.unwrap();
+    let open = watching(&e, 1).await;
+    let tx = open[0].1.clone();
+    tokio::spawn(async move {
+        for i in 0.. {
+            let change = WatchChange {
+                path: format!("f{i}"),
+                is_dir: false,
+            };
+            if tx.send(WatchEvent::Create(change)).await.is_err() {
+                return;
+            }
+        }
+    });
+    let live = e.mgr.live("me", "a").await.unwrap();
+    until("the slot to come back", || {
+        live.watches.load(std::sync::atomic::Ordering::SeqCst) == 0
+    })
+    .await;
+    until("the runtime's watch to end", || open[0].1.is_closed()).await;
+}
+
+#[tokio::test]
+async fn a_watch_whose_directory_goes_or_that_has_no_room_says_so() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let w = open_watch(&e, "a", json!({}));
+    let open = watching(&e, 1).await;
+    let gone = WatchChange {
+        path: String::new(),
+        is_dir: true,
+    };
+    open[0].1.send(WatchEvent::Remove(gone)).await.unwrap();
+    let stopped = WatchEvent::End {
+        reason: WatchEnd::Stopped,
+    };
+    open[0].1.send(stopped).await.unwrap();
+    assert_eq!(
+        w.await.unwrap().1,
+        [
+            json!({"type": "remove", "path": "", "is_dir": true}),
+            json!({"type": "end", "reason": "stopped"}),
+        ]
+    );
+
+    e.fake
+        .no_watch_room
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, lines) = open_watch(&e, "a", json!({})).await.unwrap();
+    assert_eq!(
+        (status, lines[0]["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("too_many_watches"))
+    );
 }
 
 #[tokio::test]

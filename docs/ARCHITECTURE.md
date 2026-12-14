@@ -496,13 +496,17 @@ the same way; its child takes the agent's identity and restrictions, opens the d
 `/workspace` and runs inotify there, so it sees the agent's changes and the API's (made by `File`
 in the same kernel). Each directory is opened a component at a time with `O_NOFOLLOW` and watched
 through that descriptor (`fchdir` and `.`), never by path; directories that appear are added as
-they do. The child writes one JSON line per change on its dial-back connection and holds at most
-16384 unsent; past that, or a kernel queue overflow, or 8192 directories, it ends with
-`overflow`. A checkpoint first tells every watch to end, hangs up and waits (within the 5 s it
+they do, walked with a list rather than a call per level, and kept as their parent and name. The
+child writes one JSON line per change on its dial-back connection and holds at most 16384
+unsent; past that, a kernel queue overflow, 8192 directories, 256 levels or a path over 4096
+bytes, it ends with `overflow`. Once the watched directory is no longer at its path (checked
+when the watch is quiet, as its own delete event waits for the descriptors the watch holds), it
+reports its removal and ends `stopped`. A checkpoint first tells every watch to end, hangs up and waits (within the 5 s it
 gives changes) for each child to close, so no connection is open in the checkpointed sandbox, and
 the stream ends `suspended`. On Light the daemon runs the same code on the host (through
-`/proc/self/fd`), ending when the agent's pid 1 does. The daemon caps watches per agent (32) and
-their life (1 h).
+`/proc/self/fd`), a thread per watch, ending when the agent's pid 1 does; a host has at most 64,
+each an inotify instance of the daemon's user. The daemon caps watches per agent (32) and their
+life (1 h).
 
 ## 7c. Images, root agents and sandbox death
 

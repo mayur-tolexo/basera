@@ -833,7 +833,7 @@ pub async fn watch(t: Target, body: Bytes) -> Result<Response, ApiErr> {
     if !is_dir {
         return Err(not_a_directory(&req.path));
     }
-    let (max, longest) = t.mgr.watch_limits();
+    let (max, longest, max_depth) = t.mgr.watch_limits();
     let slot = WatchSlot(live.clone());
     if live.watches.fetch_add(1, Ordering::SeqCst) >= max {
         return Err(ApiErr::new(
@@ -844,11 +844,20 @@ pub async fn watch(t: Target, body: Bytes) -> Result<Response, ApiErr> {
     }
     let mut events = live
         .runtime
-        .watch(&live.worker, &live.workspace, &rel, req.recursive)
+        .watch(
+            &live.worker,
+            &live.workspace,
+            &rel,
+            req.recursive,
+            max_depth,
+        )
         .await
         .map_err(|e| match e {
             PlatformError::OutsideWorkspace(m) => {
                 ApiErr::new(StatusCode::BAD_REQUEST, "outside_workspace", m)
+            }
+            PlatformError::Exhausted(m) => {
+                ApiErr::new(StatusCode::TOO_MANY_REQUESTS, "too_many_watches", m)
             }
             PlatformError::Io(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
                 not_a_directory(&req.path)
@@ -867,18 +876,17 @@ pub async fn watch(t: Target, body: Bytes) -> Result<Response, ApiErr> {
     };
     let (tx, rx) = mpsc::channel(256);
     tokio::spawn(async move {
-        let _slot = slot;
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
         let reason = loop {
             tokio::select! {
                 ev = events.recv() => match ev {
                     Some(WatchEvent::End { reason }) => break reason,
-                    Some(ev) => {
-                        if tx.send(ev).await.is_err() {
-                            return;
-                        }
-                    }
+                    // A client that stops reading still ends at its deadline.
+                    Some(ev) => tokio::select! {
+                        sent = tx.send(ev) => if sent.is_err() { return },
+                        _ = &mut deadline => break WatchEnd::Timeout,
+                    },
                     // The sandbox went: suspended, deleted or dead.
                     None if live.suspending.load(Ordering::SeqCst)
                         && !live.deleting.load(Ordering::SeqCst) => break WatchEnd::Suspended,
@@ -888,6 +896,9 @@ pub async fn watch(t: Target, body: Bytes) -> Result<Response, ApiErr> {
                 _ = tx.closed() => return,
             }
         };
+        // Ended: its place and the runtime's watch go now, not once a slow client reads.
+        drop(events);
+        drop(slot);
         let _ = tx.send(WatchEvent::End { reason }).await;
     });
     Ok(ndjson(rx))

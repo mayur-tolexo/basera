@@ -1468,6 +1468,7 @@ impl Isolator for GvisorRuntime {
         _workspace: &Path,
         path: &Path,
         recursive: bool,
+        max_depth: usize,
     ) -> Result<tokio::sync::mpsc::Receiver<basera_platform::WatchEvent>, PlatformError> {
         let w = self.worker(worker)?;
         if !w.watch.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1484,7 +1485,7 @@ impl Isolator for GvisorRuntime {
         let dialed = w
             .ingress
             .dial(true, |id, nonce| async move {
-                control.watch(id, nonce, rel, recursive).await
+                control.watch(id, nonce, rel, recursive, max_depth).await
             })
             .await;
         let stream = files::dialed_back(dialed, "watch")?;

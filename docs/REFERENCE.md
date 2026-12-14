@@ -64,7 +64,7 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 | `basera rm AGENT...` | Delete agents and their workspaces |
 | `basera events NAME [--resource KIND] [--since N] [--uid UID] [-f]` | An object's journal: every tool call, file write, process and denial; `--uid` reads a deleted object's |
 | `basera ports AGENT [ls \| expose PORT [--slug S] [--public] \| rm PORT]` | Share a server the agent runs: list, add or remove entries of `spec.ports`; `expose` prints `https://<slug>.<preview domain>` ([guide](GUIDE.md#share-a-port-from-an-agent)) |
-| `basera snapshot AGENT NAME` | Save the agent as a named snapshot: its files, and its memory on gVisor ([guide](SNAPSHOTS.md)) |
+| `basera snapshot AGENT NAME` | Save the agent as a named snapshot: its files, and its memory on gVisor ([guide](SNAPSHOTS.md)). A snapshot with memory checkpoints the agent, which ends its open `files/watch` streams with `suspended` though it keeps running: clients open them again |
 | `basera snapshots ls AGENT [-o json\|yaml]`, `snapshots rm AGENT NAME...` | List (name, size, what it keeps, age) or delete an agent's named snapshots |
 | `basera rollback AGENT SNAPSHOT` | Put the agent back to a snapshot in place: same name and uid, files (and memory on gVisor) from the snapshot |
 | `basera fork AGENT NEW [--snapshot S]` | Create NEW with AGENT's spec, starting from snapshot S (from AGENT as it is now when omitted) |
@@ -189,6 +189,7 @@ allow_without_cgroup = false  # run agents without limits when no cgroup is dele
 # exec_path = "/usr/libexec/basera-exec"   # defaults to the one next to baserad
 allow_root = false            # let a root daemon run Light agents (as the host's root)
 trace = false                 # journal each command pid 1 starts and its exit (trace_exec/exit)
+max_watches = 64              # files/watch streams open at once across all Light agents, each an inotify instance of the daemon's user; more answer 429
 
 [api]
 # listen = "0.0.0.0:7878"     # network API, bearer tokens required
@@ -218,6 +219,7 @@ backup_every = "off"          # cluster chunks: back up running agents' changed 
 max_watches = 32              # files/watch streams one agent may have open; more answer 429
 watch_timeout = "1h"          # the longest a watch stays open, and how long one without timeout_ms does
 max_streams = 64              # pipe attaches and port tunnels one agent may have open at once; more answer 429 too_many_streams
+watch_max_depth = 256         # how deep a recursive watch follows directories; deeper ends it with overflow
 
 [policy.presets]              # your own policy.net presets, beside the built-in ones
 # artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # host:port; "*:443" is any host

@@ -654,17 +654,20 @@ pub trait Isolator: Send + Sync {
     fn files(&self, _worker: &WorkerId) -> Option<std::sync::Arc<dyn WorkspaceFiles>> {
         None
     }
-    /// Watches the directory `path` (relative to `workspace`, and under it when `recursive`) for
-    /// changes made inside the sandbox and through [`Self::files`]. Dropping the receiver ends
-    /// the watch. The runtime ends it with `Overflow` when changes were lost and `Suspended`
-    /// before a checkpoint; the channel closes without an end when the sandbox stops. Fails as
-    /// [`WorkspaceFiles`] does for a missing path or one that leaves the workspace.
+    /// Watches the directory `path` (relative to `workspace`, and `max_depth` deep under it when
+    /// `recursive`) for changes made inside the sandbox and through [`Self::files`]. Dropping
+    /// the receiver ends the watch. The runtime ends it with `Overflow` when changes were lost,
+    /// `Stopped` when `path` itself went, and `Suspended` before a checkpoint; the channel closes
+    /// without an end when the sandbox stops. Fails as [`WorkspaceFiles`] does for a missing
+    /// path or one that leaves the workspace, and with `Exhausted` when the runtime has no
+    /// room for another.
     async fn watch(
         &self,
         _worker: &WorkerId,
         _workspace: &Path,
         _path: &Path,
         _recursive: bool,
+        _max_depth: usize,
     ) -> Result<tokio::sync::mpsc::Receiver<WatchEvent>, PlatformError> {
         Err(PlatformError::Unsupported {
             what: "watches",

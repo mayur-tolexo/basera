@@ -1899,6 +1899,9 @@ async fn a_file_change_the_agent_stops_gives_up_instead_of_hanging() {
     rt.stop(&w).await.unwrap();
 }
 
+/// How deep a recursive watch goes, as the daemon's default has it.
+const DEPTH: usize = 256;
+
 /// Watch events until `want` arrives, the watch ends, or ten seconds pass.
 async fn watched_until(
     events: &mut tokio::sync::mpsc::Receiver<WatchEvent>,
@@ -1935,7 +1938,10 @@ async fn a_watch_sees_changes_from_inside_and_from_the_api() {
     let w = rt.create(&a, ws.path(), &sp).await.unwrap();
     sh(&rt, &w, "mkdir -p /workspace/src").await;
     let p = std::path::Path::new;
-    let mut events = rt.watch(&w, ws.path(), p("src"), true).await.unwrap();
+    let mut events = rt
+        .watch(&w, ws.path(), p("src"), true, DEPTH)
+        .await
+        .unwrap();
 
     let out = sh(
         &rt,
@@ -2006,17 +2012,33 @@ async fn a_watch_sees_changes_from_inside_and_from_the_api() {
     for escape in ["etc-link", "src/up", "src/up/etc"] {
         assert!(
             matches!(
-                rt.watch(&w, ws.path(), p(escape), false).await,
+                rt.watch(&w, ws.path(), p(escape), false, DEPTH).await,
                 Err(PlatformError::OutsideWorkspace(_))
             ),
             "{escape}"
         );
     }
     assert!(matches!(
-        rt.watch(&w, ws.path(), p("src/new/deep/b"), false).await,
+        rt.watch(&w, ws.path(), p("src/new/deep/b"), false, DEPTH).await,
         Err(PlatformError::Io(e)) if e.kind() == std::io::ErrorKind::NotADirectory
     ));
-    let mut all = rt.watch(&w, ws.path(), p(""), true).await.unwrap();
+    // The watched directory itself going ends its watch.
+    sh(&rt, &w, "mkdir -p /workspace/gone/sub").await;
+    let mut gone = rt
+        .watch(&w, ws.path(), p("gone"), true, DEPTH)
+        .await
+        .unwrap();
+    sh(&rt, &w, "rm -rf /workspace/gone").await;
+    let stopped = WatchEvent::End {
+        reason: WatchEnd::Stopped,
+    };
+    let got = watched_until(&mut gone, &stopped).await;
+    assert_eq!(
+        got[got.len().saturating_sub(2)..],
+        [changed(WatchEvent::Remove, "gone", true), stopped],
+        "{got:?}"
+    );
+    let mut all = rt.watch(&w, ws.path(), p(""), true, DEPTH).await.unwrap();
     sh(&rt, &w, "touch /tmp/outside /workspace/inside").await;
     let got = watched_until(&mut all, &changed(WatchEvent::Create, "inside", false)).await;
     assert!(
@@ -2037,7 +2059,10 @@ async fn a_watch_sees_changes_from_inside_and_from_the_api() {
         assert_eq!(events.recv().await, None);
     }
     let w = rt.restore(&a, ws.path(), &sp, &ck).await.unwrap();
-    let mut events = rt.watch(&w, ws.path(), p("src"), false).await.unwrap();
+    let mut events = rt
+        .watch(&w, ws.path(), p("src"), false, DEPTH)
+        .await
+        .unwrap();
     put(&rt, &w, "src/restored.txt", &[b"r"]).await;
     watched_until(
         &mut events,
@@ -2076,7 +2101,7 @@ async fn a_watch_that_falls_behind_ends_with_overflow() {
     let w = rt.create(&a, ws.path(), &sp).await.unwrap();
     sh(&rt, &w, "mkdir -p /workspace/flood").await;
     let mut events = rt
-        .watch(&w, ws.path(), std::path::Path::new("flood"), false)
+        .watch(&w, ws.path(), std::path::Path::new("flood"), false, DEPTH)
         .await
         .unwrap();
     let t = Instant::now();
@@ -2112,7 +2137,7 @@ async fn a_watch_that_falls_behind_ends_with_overflow() {
     let rt = runtime(state.path()).unwrap();
     let w = rt.restore(&a, ws.path(), &sp, &ck).await.unwrap();
     assert!(matches!(
-        rt.watch(&w, ws.path(), std::path::Path::new("flood"), false)
+        rt.watch(&w, ws.path(), std::path::Path::new("flood"), false, DEPTH)
             .await,
         Err(PlatformError::Unsupported { .. })
     ));

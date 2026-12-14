@@ -433,6 +433,14 @@ pub struct LightSection {
     /// (`trace_exec`, `trace_exit`). Programs those commands start themselves aren't seen.
     #[serde(default)]
     pub trace: bool,
+    /// Watches (`files/watch`) open at once across all Light agents, each an inotify instance
+    /// of the daemon's user; more answer 429, so the owner's own tools keep some.
+    #[serde(default = "default_light_max_watches")]
+    pub max_watches: usize,
+}
+
+fn default_light_max_watches() -> usize {
+    64
 }
 
 impl Default for LightSection {
@@ -443,6 +451,7 @@ impl Default for LightSection {
             allow_without_cgroup: false,
             allow_root: false,
             trace: false,
+            max_watches: default_light_max_watches(),
         }
     }
 }
@@ -789,6 +798,13 @@ pub struct AgentsSection {
     /// `429 too_many_streams`.
     #[serde(default = "default_max_streams")]
     pub max_streams: usize,
+    /// How deep under its directory a recursive watch follows; deeper ends it with `overflow`.
+    #[serde(default = "default_watch_max_depth")]
+    pub watch_max_depth: usize,
+}
+
+fn default_watch_max_depth() -> usize {
+    basera_server::agents::WATCH_MAX_DEPTH
 }
 
 fn default_max_watches() -> usize {
@@ -841,6 +857,7 @@ impl Default for AgentsSection {
             max_watches: default_max_watches(),
             watch_timeout: default_watch_timeout(),
             max_streams: default_max_streams(),
+            watch_max_depth: default_watch_max_depth(),
         }
     }
 }
