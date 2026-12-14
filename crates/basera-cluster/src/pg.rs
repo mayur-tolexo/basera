@@ -1960,6 +1960,7 @@ impl ClusterStore for PgStore {
             .map_err(db)?;
         let mut added = 0;
         for e in entries {
+            let (principal, detail) = (no_nul(&e.principal), without_nul(&e.detail));
             added += tx
                 .execute(
                     &st,
@@ -1970,8 +1971,8 @@ impl ClusterStore for PgStore {
                         &e.seq,
                         &e.at,
                         &e.kind,
-                        &e.principal,
-                        &e.detail,
+                        &&*principal,
+                        &*detail,
                         &pool,
                         &e.cluster_uid,
                     ],
@@ -2422,4 +2423,65 @@ where
         }
         held.store(false, std::sync::atomic::Ordering::SeqCst);
     });
+}
+
+/// Postgres refuses U+0000 in text and jsonb. An entry carries what an agent sent (a path, a
+/// command), so a NUL there is stored as U+FFFD rather than holding up every entry after it.
+fn no_nul(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\0') {
+        s.replace('\0', "\u{FFFD}").into()
+    } else {
+        s.into()
+    }
+}
+
+/// [`no_nul`] over every string and key of `v`.
+fn without_nul(v: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+    use serde_json::Value;
+    fn has(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.contains('\0'),
+            Value::Array(a) => a.iter().any(has),
+            Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has(v)),
+            _ => false,
+        }
+    }
+    fn clean(v: &Value) -> Value {
+        match v {
+            Value::String(s) => Value::String(no_nul(s).into_owned()),
+            Value::Array(a) => Value::Array(a.iter().map(clean).collect()),
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .map(|(k, v)| (no_nul(k).into_owned(), clean(v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    if has(v) {
+        std::borrow::Cow::Owned(clean(v))
+    } else {
+        std::borrow::Cow::Borrowed(v)
+    }
+}
+
+#[cfg(test)]
+mod nul_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn nuls_become_replacement_characters_everywhere() {
+        let v = json!({"path": "a\u{0}b", "args": ["x", "\u{0}"], "k\u{0}": {"n": 1}});
+        assert_eq!(
+            *without_nul(&v),
+            json!({"path": "a\u{FFFD}b", "args": ["x", "\u{FFFD}"], "k\u{FFFD}": {"n": 1}})
+        );
+        let plain = json!({"path": "a\\u0000b"});
+        assert!(
+            matches!(without_nul(&plain), std::borrow::Cow::Borrowed(_)),
+            "an escape is not a NUL"
+        );
+        assert_eq!(no_nul("user:\u{0}x"), "user:\u{FFFD}x");
+    }
 }
