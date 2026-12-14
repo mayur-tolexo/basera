@@ -81,10 +81,10 @@ nodes=$(kubectl get pods -l app.kubernetes.io/component=router -o jsonpath='{.it
 token=$(kubectl get secret basera-admin -o jsonpath='{.data.token}' | base64 -d)
 
 # Execs and reads on six agents from three threads, four threads doing the same on kept-alive
-# connections, a thread of one-second exec streams, and create, exec and delete churn: about 200
-# calls a second.
+# connections, a thread of one-second exec streams, two threads of pipe attaches (WebSockets, 64 KiB
+# through `wc -c` with the CLI), and create, exec and delete churn: about 200 calls a second.
 read -r -d '' LOAD <<'PY' || true
-import http.client, json, os, threading, time
+import http.client, json, os, subprocess, threading, time
 host, token, duration = os.environ["HOST"], os.environ["TOKEN"], float(os.environ["DURATION"])
 A = "/apis/basera.dev/v1alpha1/agents"
 H = {"authorization": "Bearer " + token, "content-type": "application/json"}
@@ -176,6 +176,21 @@ def streams():
             note("stream " + a, None, repr(e))
         finally:
             c.close()
+def pipes():
+    # Pipe attaches through the CLI: a WebSocket each, 64 KiB in and its count back.
+    env = dict(os.environ, BASERA_URL="http://%s:7878" % host, BASERA_TOKEN=token)
+    data = os.urandom(64 << 10)
+    while time.time() < end:
+        a = agents[2]
+        try:
+            r = subprocess.run(["basera", "exec", "-i", a, "--", "wc", "-c"], input=data,
+                               capture_output=True, timeout=60, env=env)
+            ok = r.returncode == 0 and r.stdout.strip() == str(len(data)).encode()
+            note("pipe " + a, 200 if ok else r.returncode,
+                 "" if ok else (r.stderr or r.stdout)[-200:].decode(errors="replace"))
+        except Exception as e:
+            note("pipe " + a, None, repr(e))
+        time.sleep(0.1)
 def churn():
     n = 0
     while time.time() < end:
@@ -191,6 +206,7 @@ end = start + duration
 threads = [threading.Thread(target=steady, args=(i,)) for i in range(3)]
 threads += [threading.Thread(target=kept, args=(i,)) for i in range(4)]
 threads += [threading.Thread(target=streams), threading.Thread(target=churn)]
+threads += [threading.Thread(target=pipes) for _ in range(2)]
 for t in threads:
     t.start()
 for t in threads:
