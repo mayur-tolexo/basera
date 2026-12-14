@@ -113,6 +113,19 @@ async fn dead_chunk_gets_nothing_new_and_fails_fast() {
     }
 }
 
+/// Calls `name` until a call succeeds, which leaves its route and token cached.
+async fn warm(h: &common::Harness, name: &str) {
+    let mut status = 0;
+    for _ in 0..100 {
+        status = h.call("acme", name, "exec").await.status().as_u16();
+        if status == 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(status, 200, "{name} never answered");
+}
+
 #[tokio::test]
 async fn tool_calls_survive_a_store_outage() {
     let Some(h) = common::harness(&[("c1", 8)]).await else {
@@ -120,7 +133,7 @@ async fn tool_calls_survive_a_store_outage() {
     };
     h.put("acme", "a", json!({"spec": {"state": "Running"}}))
         .await;
-    h.call("acme", "a", "exec").await; // warms the route and token caches
+    warm(&h, "a").await;
     h.break_store();
     assert_eq!(h.call("acme", "a", "exec").await.status(), 200);
     assert_eq!(
@@ -138,7 +151,7 @@ async fn calls_on_a_cached_route_survive_a_store_restart() {
     };
     h.put("acme", "a", json!({"spec": {"state": "Running"}}))
         .await;
-    h.call("acme", "a", "exec").await; // warms the route and token caches
+    warm(&h, "a").await;
     h.break_store();
     // Long enough for the change feed to end and a resubscribe to fail.
     tokio::time::sleep(Duration::from_millis(1500)).await;

@@ -1033,10 +1033,11 @@ program runs as `exec` runs it: the same user, environment and policy.
 | server → client | binary, first byte 1 or 2 | Output: the rest of the frame is what the program wrote to stdout (1) or stderr (2) |
 | server → client | text `{"type": "exit", "code": CODE}` or `{"type": "exit", "signal": NAME}` | The last frame: how it ended (`NAME` like `KILL`); then a normal close |
 
-Messages may be up to 1 MiB. A client must keep reading while it writes: the server stops
-taking input while the program doesn't read it, and stops reading the program while the client
-doesn't read. A client that disconnects kills the program. A suspend, delete or snapshot kills it
-too and closes with 1001 and the reason.
+Messages may be up to 64 KiB; a bigger one ends the stream. A client must keep reading while it
+writes: the server stops taking input while the program doesn't read it, and stops reading the
+program while the client doesn't read. A client that disconnects kills the program. A suspend,
+delete or snapshot kills it too and closes with 1001 and the reason, within about a second even
+for a client that stopped reading.
 
 #### `GET ports/{port}/connect`
 
@@ -1048,12 +1049,14 @@ nothing answers there). The port needn't be in `spec.ports`.
 | both | binary | The connection's bytes, nothing else |
 | client → server | text `{"type": "eof"}` | No more bytes from the client: the connection's write half is shut, so the server inside reads end of file and may still answer |
 | server → client | text `{"type": "eof"}` | No more bytes from the server inside: it closed its side; the client may still send |
-| server → client | close 1000 | Both sides have sent `eof`, or the connection broke |
+| server → client | close 1000 | Both sides have sent `eof`, and everything the client sent reached the agent's side |
+| server → client | close 1011 with a reason | The connection broke, or the agent's side took no more of what the client sent |
 | server → client | close 1001 with a reason | The agent is being suspended, deleted or snapshotted |
 
 A WebSocket close from either side ends both directions at once.
 
-`502 port_closed` before the upgrade when nothing listens. Messages may be up to 1 MiB.
+`502 port_closed` before the upgrade when nothing listens. Messages may be up to 64 KiB; a
+bigger one ends the tunnel.
 
 #### `POST processes/logs`
 
@@ -1091,7 +1094,7 @@ process does.
 | Terminal output replayed on reattach | 256 KiB |
 | Terminal reattach window | 5 min, 30 min with `persistent=true` |
 | Pipe attaches and port tunnels open on one agent | 64 (`agents.max_streams`) |
-| One WebSocket message of a pipe attach or port tunnel | 1 MiB |
+| One WebSocket message of a pipe attach or port tunnel | 64 KiB |
 | One `files/raw` request body | 4 GiB |
 | Open watches per agent | 32 (`[agents] max_watches`) |
 | A watch's longest life | 1 h (`[agents] watch_timeout`) |

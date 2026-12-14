@@ -1508,13 +1508,15 @@ terminal, which translates bytes and mixes stderr into stdout, or `exec`, whose 
   for sharing a URL, a tunnel is the owner's own access, like exec. A WebSocket can't
   half-close, so either side sends `{"type": "eof"}` for "no more bytes from me": the client's
   shuts the connection's write half, and the server sends one when the agent's side reads end of
-  file. The server closes once both have; a close from either side ends both directions.
+  file. The server closes once both have (1000), after the client's last bytes reach the agent's
+  side (1011 if they couldn't); a close from either side ends both directions.
 - **Bytes don't pile up.** On gVisor a pipe command's stdin, stdout and stderr are connections
   its child dials back to the agent's ports socket before it execs (`Spawn.streams`), not pipes
   pid 1 frames onto the shared control socket, where one slow reader would stall every command.
   On Light they are host pipes passed to pid 1. Either way a reader that stops blocks the
-  program at its next write; the daemon queues a few 64 KiB frames, and messages are capped at
-  1 MiB. Exits now carry the signal (`Exited.signal`) so `exit` can say `KILL` rather than 137.
+  program at its next write. Messages are capped at 64 KiB and a few wait each way, so a stream
+  holds at most about 320 KiB of input and of output; every send races the stream's end, so a
+  client that stops reading can't keep it past a suspend or delete. Exits now carry the signal (`Exited.signal`) so `exit` can say `KILL` rather than 137.
 - **Suspend ends them.** Their connections leave the sandbox, which no checkpoint can keep. A
   suspend, delete or named snapshot ends them first (a bounded wait of 3 s), killing a pipe's
   program and closing with 1001 and the reason; a gVisor checkpoint also kills any pipe command

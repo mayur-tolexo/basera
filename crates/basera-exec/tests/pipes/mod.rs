@@ -143,8 +143,11 @@ pub async fn a_reader_that_stops_stops_the_program(rt: &dyn Isolator, w: &Worker
     );
     drop((stdin, stdout, signals));
     let status = exit.await.unwrap();
-    // Killed, or first stopped by its closed output (SIGPIPE).
-    assert!(matches!(status.signal, Some(9 | 13)), "{status:?}");
+    // Killed, or first stopped by its closed output: SIGPIPE, or EPIPE where that is ignored.
+    assert!(
+        matches!(status.signal, Some(9 | 13)) || (status.code, status.signal) == (1, None),
+        "{status:?}"
+    );
 }
 
 /// stdout and stderr stay apart, exit codes and signals come back, the end of input reaches the
@@ -235,6 +238,43 @@ pub async fn dropping_the_handle_kills_the_program(rt: &dyn Isolator, w: &Worker
         0,
         "{pid} is gone"
     );
+}
+
+/// Commands done before their stdio is even paired (as scp and rsync send by the hundred)
+/// report their exit, many at once: none is taken for one that never started.
+pub async fn quick_commands_report_their_exits(rt: &dyn Isolator, w: &WorkerId) {
+    for round in 0..4 {
+        let runs = (0..50).map(|i| async move {
+            let (program, args): (&str, &[&str]) = if i % 2 == 0 {
+                ("true", &[])
+            } else {
+                ("test", &["-d", "/"])
+            };
+            let h = rt
+                .pipe(w, &spec(program, args))
+                .await
+                .unwrap_or_else(|e| panic!("round {round}, {program}: {e}"));
+            let PipeHandle {
+                stdin,
+                mut stdout,
+                mut stderr,
+                signals,
+                exit,
+            } = h;
+            drop(stdin);
+            read_all(&mut stdout, Duration::from_secs(30)).await;
+            read_all(&mut stderr, Duration::from_secs(30)).await;
+            let status = tokio::time::timeout(Duration::from_secs(30), exit)
+                .await
+                .expect("exits")
+                .unwrap();
+            drop(signals);
+            (status.code, status.signal)
+        });
+        for got in futures_util::future::join_all(runs).await {
+            assert_eq!(got, (0, None), "round {round}");
+        }
+    }
 }
 
 /// A port tunnel reaches only the agent's own loopback: not a server on the host's, nor one

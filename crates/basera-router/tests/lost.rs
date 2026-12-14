@@ -196,7 +196,9 @@ async fn moved_unwoken(h: &common::Harness, name: &str) -> (String, String) {
 #[tokio::test]
 async fn a_chunk_back_with_the_copy_of_an_agent_nobody_woke_gets_it_back_with_its_spec() {
     let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| {
-        c.move_after = Duration::from_millis(300)
+        c.move_after = Duration::from_millis(300);
+        // A slow runner's adopt must not look like a start whose router died.
+        c.stale_start_after = Duration::from_secs(600);
     })
     .await
     else {

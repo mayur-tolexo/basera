@@ -579,10 +579,11 @@ impl Isolator for Fake {
         })
     }
     /// `cat` copies its input to its output; `split` writes `out` and `err` and exits 3;
-    /// `sleep` runs until signalled. Each ends, killed, with its sandbox.
+    /// `sleep` runs until signalled; `flood` writes to its output for ever. Each ends, killed,
+    /// with its sandbox.
     async fn pipe(&self, w: &WorkerId, spec: &ExecSpec) -> Result<PipeHandle, PlatformError> {
         use tokio::io::AsyncWriteExt;
-        if !["cat", "split", "sleep"].contains(&spec.program.as_str()) {
+        if !["cat", "split", "sleep", "flood"].contains(&spec.program.as_str()) {
             return Err(PlatformError::NotFound(format!(
                 "{}: not found",
                 spec.program
@@ -612,6 +613,14 @@ impl Isolator for Fake {
                         let _ = prog_err.write_all(b"err").await;
                         ExitStatus {
                             code: 3,
+                            signal: None,
+                        }
+                    }
+                    "flood" => {
+                        let block = vec![b'y'; 1 << 16];
+                        while prog_out.write_all(&block).await.is_ok() {}
+                        ExitStatus {
+                            code: 1,
                             signal: None,
                         }
                     }
@@ -5331,7 +5340,10 @@ async fn a_port_tunnel_carries_bytes_both_ways_to_any_port_the_agent_listens_on(
         .await
         .unwrap();
     let data: Vec<u8> = (0..=255u8).cycle().take(200_000).collect();
-    ws.send(Message::Binary(data.clone().into())).await.unwrap();
+    // In messages of at most 64 KiB, as a stream's client sends.
+    for c in data.chunks(64 << 10) {
+        ws.send(Message::Binary(c.to_vec().into())).await.unwrap();
+    }
     // Half-closed: the server sees the end of what was sent, answers it all, then closes.
     ws.send(Message::Text(json!({"type": "eof"}).to_string().into()))
         .await
@@ -5405,9 +5417,9 @@ async fn a_tunnel_passes_half_closes_on_in_both_directions() {
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/7000/connect"))
         .await
         .unwrap();
-    ws.send(Message::Binary(vec![1u8; 70_000].into()))
-        .await
-        .unwrap();
+    for n in [64 << 10, 70_000 - (64 << 10)] {
+        ws.send(Message::Binary(vec![1u8; n].into())).await.unwrap();
+    }
     ws.send(eof()).await.unwrap();
     assert_eq!(
         next_ws(&mut ws).await,
@@ -5541,6 +5553,132 @@ async fn a_suspend_ends_pipe_attaches_and_tunnels_and_a_call_wakes_the_agent_aga
         (&b"out"[..], Some(3))
     );
     assert_eq!(phase(&e, "a").await, "Running");
+}
+
+/// A server inside on `port` that writes to each connection for ever; how many are open.
+async fn flood_port(e: &Env, port: u16) -> Arc<std::sync::atomic::AtomicUsize> {
+    use tokio::io::AsyncWriteExt;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    e.fake
+        .ports
+        .lock()
+        .unwrap()
+        .insert(port, l.local_addr().unwrap());
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = open.clone();
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            let counted = counted.clone();
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let block = vec![b'y'; 1 << 16];
+                while c.write_all(&block).await.is_ok() {}
+                counted.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    });
+    open
+}
+
+/// Reads until the server ends the stream; panics if it is still sending after `within`.
+async fn ends_within(ws: &mut Ws, within: Duration) {
+    use futures_util::StreamExt;
+    tokio::time::timeout(within, async {
+        while let Some(Ok(m)) = ws.next().await {
+            if matches!(m, tokio_tungstenite::tungstenite::Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the server ended the stream");
+}
+
+#[tokio::test]
+async fn clients_that_stop_reading_hold_up_no_suspend_or_delete() {
+    for delete in [false, true] {
+        let e = env().await;
+        agent(&e, "a", json!({"class": "default"})).await;
+        let tunnels = flood_port(&e, 9000).await;
+        let base = listen(&e).await;
+        // Both flood their clients, which read nothing: every buffer on the way fills.
+        let (mut pipe, _) =
+            tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=flood"))
+                .await
+                .unwrap();
+        let (mut tunnel, _) =
+            tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/9000/connect"))
+                .await
+                .unwrap();
+        wait_piped(&e, 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = std::time::Instant::now();
+        if delete {
+            let (code, body) = call(&e, "DELETE", &format!("{A}/a"), None).await;
+            assert!(code.is_success(), "{body}");
+            for _ in 0..200 {
+                if call(&e, "GET", &format!("{A}/a"), None).await.0 == StatusCode::NOT_FOUND {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(
+                call(&e, "GET", &format!("{A}/a"), None).await.0,
+                StatusCode::NOT_FOUND
+            );
+        } else {
+            agent(&e, "a", json!({"class": "default", "state": "Suspended"})).await;
+            wait_phase(&e, "a", "Suspended").await;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "delete={delete} took {:?}",
+            started.elapsed()
+        );
+        wait_piped(&e, 0).await;
+        // The streams' tasks are gone too: reading now reaches their end, not more output.
+        ends_within(&mut pipe, Duration::from_secs(10)).await;
+        ends_within(&mut tunnel, Duration::from_secs(10)).await;
+        for _ in 0..200 {
+            if tunnels.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            tunnels.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "delete={delete}: the connection to the agent closed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stream_message_over_64_kib_is_refused_and_ends_the_stream() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=cat"))
+            .await
+            .unwrap();
+    ws.send(Message::Binary(vec![1u8; 64 << 10].into()))
+        .await
+        .unwrap();
+    let mut back = 0;
+    while back < 64 << 10 {
+        match next_ws(&mut ws).await {
+            Message::Binary(b) => back += b.len() - 1,
+            other => panic!("{other:?}"),
+        }
+    }
+    let _ = ws
+        .send(Message::Binary(vec![1u8; (64 << 10) + 1].into()))
+        .await;
+    ends_within(&mut ws, Duration::from_secs(5)).await;
+    wait_piped(&e, 0).await;
 }
 
 #[tokio::test]

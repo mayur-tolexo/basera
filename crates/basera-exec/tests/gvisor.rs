@@ -2173,6 +2173,7 @@ async fn pipes_keep_streams_apart_report_exits_and_die_with_their_handle() {
         .unwrap();
     pipes::streams_codes_signals_and_input_end(&rt, &w).await;
     pipes::dropping_the_handle_kills_the_program(&rt, &w).await;
+    pipes::quick_commands_report_their_exits(&rt, &w).await;
     rt.stop(&w).await.unwrap();
 }
 

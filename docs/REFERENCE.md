@@ -43,9 +43,9 @@ program of `exec` and `shell`; for `logs -f` it only stops following.
 | | Client → server | Server → client |
 |---|---|---|
 | Pipe attach, `GET attach?pty=false&command=P` | binary: stdin; `{"type": "eof"}`: end of input; `{"type": "signal", "name": "INT"}` and the like | binary whose first byte is 1 (stdout) or 2 (stderr); last `{"type": "exit", "code": N}` or `{"type": "exit", "signal": "KILL"}`, then close |
-| Port tunnel, `GET ports/PORT/connect` | binary: bytes; `{"type": "eof"}`: no more bytes, the connection's write half is shut | binary: bytes; `{"type": "eof"}`: the agent's side read end of file; close 1000 once both sides sent `eof` |
+| Port tunnel, `GET ports/PORT/connect` | binary: bytes; `{"type": "eof"}`: no more bytes, the connection's write half is shut | binary: bytes; `{"type": "eof"}`: the agent's side read end of file; close 1000 once both sides sent `eof`, 1011 if the connection broke or the client's bytes didn't all reach the agent's side |
 
-Binary frames are data only. A close from either side ends both directions; a suspend, delete or
+Binary frames are data only, and any message is up to 64 KiB. A close from either side ends both directions; a suspend, delete or
 snapshot closes with 1001 and the reason. Before the upgrade: `404` (no such agent or program),
 `502 port_closed`, `429 too_many_streams`, `503 agent_lost` (cluster).
 

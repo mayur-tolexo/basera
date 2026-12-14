@@ -109,6 +109,19 @@ fn dev_null() -> std::io::Result<OwnedFd> {
     Ok(std::fs::File::open("/dev/null")?.into())
 }
 
+/// Kills a pipe command whose start was given up on.
+struct KillOnDrop(Option<(Arc<Control>, u64)>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some((control, id)) = self.0.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move { control.signal(id, libc::SIGKILL).await });
+        }
+    }
+}
+
 pub struct LightRuntime {
     cfg: LightConfig,
     cgroups: Option<Arc<Cgroups>>,
@@ -576,17 +589,30 @@ impl Isolator for LightRuntime {
             .await?;
         // pid 1 holds its own copies; ours would keep the pipes from ever reaching EOF.
         drop((in_r, out_w, err_w));
+        // A call cut short before the handle exists leaves nothing running.
+        let mut guard = KillOnDrop(Some((w.control.clone(), id)));
         crate::started(&mut events, &spec.program).await?;
+        let (stdin, stdout, stderr) = (
+            pipe::Sender::from_owned_fd(in_w)?,
+            pipe::Receiver::from_owned_fd(out_r)?,
+            pipe::Receiver::from_owned_fd(err_r)?,
+        );
+        guard.0 = None;
         let (signals, sig_rx) = tokio::sync::mpsc::channel(4);
         let control = w.control.clone();
-        let exit = crate::follow_pipe(events, sig_rx, move |sig| {
-            let control = control.clone();
-            async move { control.signal(id, sig).await }
-        });
+        let exit = crate::follow_pipe(
+            events,
+            sig_rx,
+            move |sig| {
+                let control = control.clone();
+                async move { control.signal(id, sig).await }
+            },
+            None,
+        );
         Ok(PipeHandle {
-            stdin: Box::new(pipe::Sender::from_owned_fd(in_w)?),
-            stdout: Box::new(pipe::Receiver::from_owned_fd(out_r)?),
-            stderr: Box::new(pipe::Receiver::from_owned_fd(err_r)?),
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            stderr: Box::new(stderr),
             signals,
             exit,
         })

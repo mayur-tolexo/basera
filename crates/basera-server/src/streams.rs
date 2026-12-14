@@ -1075,7 +1075,9 @@ async fn serve_attach(t: Target, live: Arc<Live>, q: AttachQuery, mut ws: WebSoc
     // Any earlier client lets go: its socket may be half open after a network change.
     session.owner.send_replace(seq);
     let mut owner = session.owner.subscribe();
-    if !send_text(&mut ws, json!({"type": "session", "id": id})).await {
+    let mut exit = session.exit.clone();
+    let hello = Message::Text(json!({"type": "session", "id": id}).to_string().into());
+    if !attach_send(&mut ws, hello, &mut exit, &mut owner, seq).await {
         detach(&t, &id, &session, seq);
         return;
     }
@@ -1086,42 +1088,52 @@ async fn serve_attach(t: Target, live: Arc<Live>, q: AttachQuery, mut ws: WebSoc
         .lock()
         .map(|r| r.iter().copied().collect())
         .unwrap_or_default();
-    if !replay.is_empty() && ws.send(Message::Binary(replay.into())).await.is_err() {
+    if !replay.is_empty()
+        && !attach_send(
+            &mut ws,
+            Message::Binary(replay.into()),
+            &mut exit,
+            &mut owner,
+            seq,
+        )
+        .await
+    {
         detach(&t, &id, &session, seq);
         return;
     }
-    let mut exit = session.exit.clone();
-    // It ended while no client was attached: `changed` would never fire for this client.
+    // It ended while no client was attached: there is nothing left to wait for.
     let ended = *exit.borrow_and_update();
     if let Some(code) = ended {
-        let _ = send_text(&mut ws, json!({"type": "exit", "code": code})).await;
-        let _ = ws.send(Message::Close(None)).await;
+        last_frames(&mut ws, Vec::new(), code).await;
         return;
     }
     loop {
         tokio::select! {
             b = out.recv() => match b {
-                Ok(b) => if ws.send(Message::Binary(b)).await.is_err() { break; },
+                // A client that stops reading lets go when the program ends or it is replaced.
+                Ok(b) => {
+                    if !attach_send(&mut ws, Message::Binary(b), &mut exit, &mut owner, seq).await {
+                        break;
+                    }
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => {}
             },
-            _ = exit.changed() => {
-                // Drain what the program wrote before it ended.
+            _ = async { let _ = exit.wait_for(Option::is_some).await; } => {
+                // What the program wrote before it ended.
+                let mut rest = Vec::new();
                 while let Ok(b) = out.try_recv() {
-                    let _ = ws.send(Message::Binary(b)).await;
+                    rest.push(b);
                 }
                 let code = (*exit.borrow()).unwrap_or(255);
-                // A client that missed this frame may reattach to read it.
+                // A client that missed the exit frame may reattach to read it.
                 session.attached.store(false, std::sync::atomic::Ordering::SeqCst);
-                let _ = send_text(&mut ws, json!({"type": "exit", "code": code})).await;
-                let _ = ws.send(Message::Close(None)).await;
+                last_frames(&mut ws, rest, code).await;
                 return;
             }
-            _ = owner.changed() => {
-                if *owner.borrow() != seq {
-                    let _ = ws.send(Message::Close(None)).await;
-                    return;
-                }
+            _ = async { let _ = owner.wait_for(|o| *o != seq).await; } => {
+                let _ = tokio::time::timeout(END_WAIT, ws.send(Message::Close(None))).await;
+                return;
             }
             m = ws.recv() => match m {
                 Some(Ok(Message::Binary(b))) => {
@@ -1134,6 +1146,39 @@ async fn serve_attach(t: Target, live: Arc<Live>, q: AttachQuery, mut ws: WebSoc
         }
     }
     detach(&t, &id, &session, seq);
+}
+
+/// Sends a terminal's frame. False when the client is gone; true, the frame perhaps unsent, once
+/// the program ended or another client took over, so one that stops reading still lets go.
+async fn attach_send(
+    ws: &mut WebSocket,
+    m: Message,
+    exit: &mut watch::Receiver<Option<i32>>,
+    owner: &mut watch::Receiver<u64>,
+    seq: u64,
+) -> bool {
+    tokio::select! {
+        // A frame the client takes now goes, even to a terminal that already ended.
+        biased;
+        r = ws.send(m) => r.is_ok(),
+        _ = async { let _ = exit.wait_for(Option::is_some).await; } => true,
+        _ = async { let _ = owner.wait_for(|o| *o != seq).await; } => true,
+    }
+}
+
+/// A terminal's remaining output, its exit frame and the close, all within [`END_WAIT`].
+async fn last_frames(ws: &mut WebSocket, rest: Vec<Bytes>, code: i32) {
+    let by = tokio::time::Instant::now() + END_WAIT;
+    let exit = Message::Text(json!({"type": "exit", "code": code}).to_string().into());
+    let frames = rest
+        .into_iter()
+        .map(Message::Binary)
+        .chain([exit, Message::Close(None)]);
+    for m in frames {
+        if !matches!(tokio::time::timeout_at(by, ws.send(m)).await, Ok(Ok(()))) {
+            return;
+        }
+    }
 }
 
 async fn control(session: &Session, text: &str) {
@@ -1282,18 +1327,22 @@ async fn attach_or_start(
 
 // ---- pipe attach and port tunnels ----
 
-/// Largest WebSocket message a pipe attach or tunnel takes. Input is a stream, so a client
-/// never needs a bigger one, and each one is held whole until it is written.
-const MAX_STREAM_MESSAGE: usize = 1 << 20;
+/// Largest WebSocket message a pipe attach or tunnel takes: input is a stream, so a client
+/// never needs a bigger one, and each is held whole until it is written.
+const MAX_STREAM_MESSAGE: usize = 64 * 1024;
 /// Bytes read at once from a program's output or a tunnelled connection.
 const STREAM_CHUNK: usize = 64 * 1024;
-/// Messages waiting between the socket and a program's input or a connection.
-const STREAM_QUEUE: usize = 8;
+/// Messages waiting each way between the socket and a program or connection: with the one the
+/// socket holds back, at most about 320 KiB of a stream's input and of its output.
+const STREAM_QUEUE: usize = 4;
 /// After the program exits, how long its output may stay silent before it counts as ended: a
 /// background child it left may hold the pipes forever.
 const PIPE_GRACE: Duration = Duration::from_millis(200);
-/// How long a program killed because its sandbox is stopping gets to report its exit.
-const PIPE_KILL_WAIT: Duration = Duration::from_secs(1);
+/// How long a stream that must end (its program killed, its client not reading) still gets
+/// for its last frames.
+const END_WAIT: Duration = Duration::from_secs(1);
+/// How long a tunnel that ended cleanly keeps writing what the client sent last to the agent.
+const TUNNEL_DRAIN: Duration = Duration::from_secs(5);
 /// Stream ids prefixing output frames.
 const STDOUT: u8 = 1;
 const STDERR: u8 = 2;
@@ -1304,6 +1353,36 @@ fn streams_unsupported(what: &'static str) -> ApiErr {
         platform: "this agent's runtime",
         hint: "use exec",
     })
+}
+
+/// How a send to a stream's client went.
+enum Sent {
+    Done,
+    /// The client is gone, or didn't take the frame by the deadline.
+    Gone,
+    /// The stream must end, for this reason; the frame may not have gone.
+    Ending(&'static str),
+}
+
+/// Sends `m` unless the stream must end first, or, with `by`, until then. A client that stops
+/// reading must not hold a stream past its agent's suspend or delete.
+async fn send_until(
+    ws: &mut WebSocket,
+    m: Message,
+    ending: &mut crate::agents::Ending,
+    by: Option<tokio::time::Instant>,
+) -> Sent {
+    match by {
+        Some(at) => match tokio::time::timeout_at(at, ws.send(m)).await {
+            Ok(Ok(())) => Sent::Done,
+            _ => Sent::Gone,
+        },
+        None => tokio::select! {
+            biased;
+            r = ws.send(m) => if r.is_ok() { Sent::Done } else { Sent::Gone },
+            why = ending.wait() => Sent::Ending(why),
+        },
+    }
 }
 
 /// `GET .../attach?pty=false&command=...`: the program's stdin, stdout and stderr as binary
@@ -1335,11 +1414,21 @@ async fn pipe_attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<
         &live.env(),
     )?;
     let slot = live.open_stream(t.mgr.max_streams())?;
-    let handle = live
-        .runtime
-        .pipe(&live.worker, &spec)
-        .await
-        .map_err(|e| tools::sandbox_err(&live, e))?;
+    let handle = match live.runtime.pipe(&live.worker, &spec).await {
+        Ok(h) => h,
+        Err(e) => {
+            if matches!(e, basera_platform::PlatformError::PolicyDenied { .. }) {
+                tools::denied("sandbox");
+                t.journal(
+                    &live,
+                    "policy_denied",
+                    json!({"tool": "attach", "program": program}),
+                )
+                .await;
+            }
+            return Err(tools::sandbox_err(&live, e));
+        }
+    };
     t.journal(
         &live,
         "pipe_open",
@@ -1386,18 +1475,19 @@ async fn read_stream(
     }
 }
 
-/// Writes what arrives to `w`; `None`, or the sender going, ends it with a half-close.
+/// Writes what arrives to `w`; `None`, or the sender going, ends it with a half-close. True
+/// when everything sent reached `w`.
 async fn write_input(
     mut w: impl tokio::io::AsyncWrite + Unpin,
     mut rx: mpsc::Receiver<Option<Bytes>>,
-) {
+) -> bool {
     use tokio::io::AsyncWriteExt;
     while let Some(Some(b)) = rx.recv().await {
         if w.write_all(&b).await.is_err() {
-            return;
+            return false;
         }
     }
-    let _ = w.shutdown().await;
+    w.shutdown().await.is_ok()
 }
 
 fn close(code: u16, reason: &str) -> Message {
@@ -1457,25 +1547,28 @@ async fn serve_pipe(
         tokio::spawn(read_stream(stderr, STDERR, out_tx, exited)),
     ];
     let (in_tx, in_rx) = mpsc::channel::<Option<Bytes>>(STREAM_QUEUE);
-    tokio::spawn(write_input(stdin, in_rx));
+    let writer = tokio::spawn(write_input(stdin, in_rx));
     // A message the program's input can't take yet: the socket isn't read until it can.
     let mut pending: Option<Option<Bytes>> = None;
     let mut status = None;
     let mut out_done = false;
     let mut gone = false;
+    // Why the stream must end, and until when its last frames may take.
     let mut ending: Option<(&'static str, tokio::time::Instant)> = None;
-    let ended = slot.ended();
-    tokio::pin!(ended);
+    let mut must_end = slot.ending();
     while !(out_done && status.is_some()) {
         let give_up = ending.map(|(_, at)| at);
+        let mut end_now = None;
         tokio::select! {
             f = out_rx.recv(), if !out_done => match f {
-                Some(b) => {
-                    if ws.send(Message::Binary(b)).await.is_err() {
+                Some(b) => match send_until(&mut ws, Message::Binary(b), &mut must_end, give_up).await {
+                    Sent::Done => {}
+                    Sent::Gone => {
                         gone = true;
                         break;
                     }
-                }
+                    Sent::Ending(why) => end_now = Some(why),
+                },
                 None => out_done = true,
             },
             s = &mut exit, if status.is_none() => {
@@ -1502,34 +1595,39 @@ async fn serve_pipe(
                     break;
                 }
             },
-            why = &mut ended, if ending.is_none() => {
-                ending = Some((why, tokio::time::Instant::now() + PIPE_KILL_WAIT));
-                let _ = signals.send(Signal::Kill).await;
-            }
+            why = must_end.wait(), if ending.is_none() => end_now = Some(why),
             _ = async { match give_up { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
                 status.get_or_insert(basera_platform::ExitStatus::killed(9));
                 break;
             }
         }
+        if let (Some(why), None) = (end_now, ending) {
+            ending = Some((why, tokio::time::Instant::now() + END_WAIT));
+            let _ = signals.send(Signal::Kill).await;
+        }
     }
     for r in &readers {
         r.abort();
     }
+    writer.abort();
     // Dropping the handle's sender kills the program if it still runs.
     drop(signals);
     let status = status.unwrap_or(basera_platform::ExitStatus::killed(9));
     if !gone {
+        let by = ending.map_or_else(|| tokio::time::Instant::now() + END_WAIT, |(_, at)| at);
         let last = match status.signal {
             Some(n) => json!({"type": "exit", "signal": signal_label(n)}),
             None => json!({"type": "exit", "code": status.code}),
         };
-        let _ = send_text(&mut ws, last).await;
-        let _ = ws
-            .send(match ending {
-                Some((why, _)) => close(1001, why),
-                None => close(1000, ""),
-            })
-            .await;
+        let bye = match ending {
+            Some((why, _)) => close(1001, why),
+            None => close(1000, ""),
+        };
+        for m in [Message::Text(last.to_string().into()), bye] {
+            if !matches!(tokio::time::timeout_at(by, ws.send(m)).await, Ok(Ok(()))) {
+                break;
+            }
+        }
     }
     let mut entry = json!({"exit_code": status.code, "ms": opened.elapsed().as_millis() as u64});
     if let Some(n) = status.signal {
@@ -1547,7 +1645,7 @@ fn signal_label(n: i32) -> String {
 /// exec, this is the owner's own access. Nothing listening is `502 port_closed` before the
 /// upgrade. `{"type": "eof"}` is a half-close either way: from the client it shuts the
 /// connection's write half, and the server sends it when the agent's side reads end of file.
-/// Once both have, the server closes.
+/// Once both have, the server closes: 1000, or 1011 if bytes for the agent were dropped.
 pub async fn tunnel(t: Target, port: u16, ws: WebSocketUpgrade) -> Result<Response, ApiErr> {
     if port == 0 {
         return Err(ApiErr::bad_request("port must be 1 to 65535"));
@@ -1588,60 +1686,79 @@ async fn serve_tunnel(
     let opened = std::time::Instant::now();
     let (mut rd, wr) = tokio::io::split(stream);
     let (in_tx, in_rx) = mpsc::channel::<Option<Bytes>>(STREAM_QUEUE);
-    let writer = tokio::spawn(write_input(wr, in_rx));
+    let mut writer = tokio::spawn(write_input(wr, in_rx));
     let mut pending: Option<Option<Bytes>> = None;
+    // Bytes from the client the agent's side would no longer take.
+    let mut dropped = false;
     let mut buf = vec![0u8; STREAM_CHUNK];
     // Each side's "no more bytes from me"; once both have said it the tunnel closes.
     let (mut agent_eof, mut client_eof) = (false, false);
-    let ended = slot.ended();
-    tokio::pin!(ended);
-    let last = loop {
+    let mut must_end = slot.ending();
+    // None: both sides are done; Some(None): the client is gone; Some(Some(close)): end so.
+    let last: Option<Option<Message>> = loop {
         if agent_eof && client_eof && pending.is_none() {
-            break Some(close(1000, ""));
+            break None;
         }
-        tokio::select! {
+        let sent = tokio::select! {
             n = rd.read(&mut buf), if !agent_eof => match n {
                 Ok(0) => {
                     agent_eof = true;
-                    if !send_text(&mut ws, json!({"type": "eof"})).await {
-                        break None;
-                    }
+                    send_until(&mut ws, Message::Text(json!({"type": "eof"}).to_string().into()), &mut must_end, None).await
                 }
-                Ok(n) => {
-                    if ws.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
-                        break None;
-                    }
-                }
-                Err(_) => break Some(close(1000, "")),
+                Ok(n) => send_until(&mut ws, Message::Binary(Bytes::copy_from_slice(&buf[..n])), &mut must_end, None).await,
+                Err(_) => break Some(Some(close(1011, "the connection to the agent broke"))),
             },
             permit = in_tx.reserve(), if pending.is_some() => {
-                if let Ok(p) = permit {
-                    p.send(pending.take().flatten());
-                } else {
-                    pending = None;
+                match permit {
+                    Ok(p) => p.send(pending.take().flatten()),
+                    Err(_) => dropped |= matches!(pending.take(), Some(Some(_))),
                 }
+                Sent::Done
             }
             m = ws.recv(), if pending.is_none() => match incoming(m) {
-                Incoming::Data(b) if !client_eof => pending = Some(Some(b)),
+                Incoming::Data(b) if !client_eof => {
+                    pending = Some(Some(b));
+                    Sent::Done
+                }
                 Incoming::Eof if !client_eof => {
                     client_eof = true;
                     pending = Some(None);
+                    Sent::Done
                 }
-                Incoming::Gone => break None,
-                _ => {}
+                Incoming::Gone => Sent::Gone,
+                _ => Sent::Done,
             },
-            why = &mut ended => break Some(close(1001, why)),
+            why = must_end.wait() => Sent::Ending(why),
+        };
+        match sent {
+            Sent::Done => {}
+            Sent::Gone => break Some(None),
+            Sent::Ending(why) => break Some(Some(close(1001, why))),
         }
     };
-    if let Some(m) = last {
-        let _ = ws.send(m).await;
-    }
-    drop(in_tx);
-    if agent_eof && client_eof {
-        // A clean end lets the last bytes queued for the agent reach it.
-        let _ = tokio::time::timeout(PIPE_KILL_WAIT, writer).await;
-    } else {
-        writer.abort();
+    let bye = match last {
+        Some(m) => {
+            writer.abort();
+            m
+        }
+        None => {
+            // The client's last bytes reach the agent, unless that takes too long.
+            drop(in_tx);
+            let drained = tokio::select! {
+                r = &mut writer => r.unwrap_or(false),
+                _ = tokio::time::sleep(TUNNEL_DRAIN) => false,
+                _ = must_end.wait() => false,
+            };
+            writer.abort();
+            Some(if drained && !dropped {
+                close(1000, "")
+            } else {
+                close(1011, "not everything the client sent reached the agent")
+            })
+        }
+    };
+    if let Some(m) = bye {
+        let _ = tokio::time::timeout(END_WAIT, ws.send(m)).await;
     }
     drop(rd);
     t.mgr
