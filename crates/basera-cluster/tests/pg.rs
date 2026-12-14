@@ -752,6 +752,43 @@ async fn moved_off(s: &PgStore, names: &[&str]) -> Vec<AgentRow> {
 }
 
 #[tokio::test]
+async fn a_renewal_during_an_adoption_leaves_the_start_to_finish() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let rows = moved_off(&s, &["a"]).await;
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = s
+        .adopt_copy("acme", "a", &rows[0].uid, "c1")
+        .await
+        .unwrap()
+        .unwrap();
+    // The chunk renews again before the adoption's PUT is answered.
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let mid = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(
+        mid.phase,
+        Phase::Starting,
+        "a start is not a lost agent coming back"
+    );
+    assert!(
+        s.finish_adopt("acme", "a", a.epoch, Phase::Suspended)
+            .await
+            .unwrap()
+    );
+    let done = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(
+        (done.phase, done.moved_from, done.lost_from),
+        (Phase::Suspended, None, None)
+    );
+}
+
+#[tokio::test]
 async fn a_chunk_holding_the_copy_of_an_agent_nobody_woke_gets_it_back_at_a_new_epoch() {
     let Some(s) = store().await else { return };
     s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
