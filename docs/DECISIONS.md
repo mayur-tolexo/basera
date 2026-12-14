@@ -1530,3 +1530,20 @@ terminal, which translates bytes and mixes stderr into stdout, or `exec`, whose 
 Not chosen: framing pipe output on the control socket (no per-command backpressure, base64 in
 JSON), tunnels limited to `spec.ports` (that list is for public URLs), and a reattachable pipe
 session (a byte stream that lost bytes in between is no use to the tools it serves).
+
+## ADR-070 Snapshots nothing refers to are swept (2026-12-14)
+
+A backup is uploaded first and recorded second. An agent deleted between the two, or a chunk that
+dies between them, left the upload in the store for ever: delete removes only the snapshot the
+agent's row names. Under create-and-delete churn this left one object per lost race.
+
+The controller now lists `tenants/` every `--snapshot-gc-every` (1 h), reads every ref the
+`agents` and `named_snapshots` tables hold (rescues included), and deletes the rest once the key's
+own time (`<epoch>-<ms>.tar`) is older than `--snapshot-gc-grace` (1 day), at most 1,000 per
+sweep. It lists before it reads the refs, so a snapshot recorded in between is kept; the grace
+covers uploads not yet recorded. Named snapshots live under their own prefix and are not swept.
+
+Not chosen: deleting the agent's whole prefix on delete (a name can be reused at once, and a
+lost chunk's copy may still be rescued under it), or a store lifecycle rule (it can't tell a
+referenced snapshot from an orphan).
+

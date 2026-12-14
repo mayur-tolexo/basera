@@ -27,6 +27,11 @@ pub struct RouterConfig {
     pub move_after: Duration,
     /// How long the snapshots of copies rescued from returning chunks are kept.
     pub rescue_retention: Duration,
+    /// How often the controller deletes snapshots nothing refers to; zero never does.
+    pub snapshot_gc_every: Duration,
+    /// How old an unreferenced snapshot must be before it is deleted: an upload is recorded
+    /// only after it lands, so a younger one may still be on its way to its agent.
+    pub snapshot_gc_grace: Duration,
     /// How often the controller looks for lost chunks.
     pub controller_every: Duration,
     /// How long an agent may stay Starting before the controller settles it.
@@ -291,6 +296,7 @@ impl Router {
     pub fn spawn_background(&self) {
         self.spawn_controller();
         self.spawn_scaler();
+        self.spawn_snapshot_gc();
         self.spawn_events();
         self.spawn_journal();
         let r = self.clone();

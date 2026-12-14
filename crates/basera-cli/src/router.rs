@@ -168,6 +168,8 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             forget_lost_after: Duration::from_secs(a.rescue_retention.max(86400)),
             move_after: Duration::from_secs(a.move_after),
             rescue_retention: Duration::from_secs(a.rescue_retention),
+            snapshot_gc_every: Duration::from_secs(a.snapshot_gc_every),
+            snapshot_gc_grace: Duration::from_secs(a.snapshot_gc_grace),
             controller_every: Duration::from_secs(2),
             stale_start_after: Duration::from_secs(600),
             event_sinks: sinks,

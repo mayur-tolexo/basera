@@ -58,6 +58,9 @@ pub fn config() -> RouterConfig {
         forget_lost_after: Duration::from_secs(3600),
         move_after: Duration::from_secs(3600),
         rescue_retention: Duration::from_secs(3600),
+        // Tests sweep by calling it.
+        snapshot_gc_every: Duration::ZERO,
+        snapshot_gc_grace: Duration::from_secs(3600),
         controller_every: Duration::from_millis(100),
         audit: false,
         cluster_name: "basera".into(),
@@ -1419,6 +1422,9 @@ impl ClusterStore for ToggleStore {
     }
     async fn expire_rescues(&self, o: Duration) -> Result<Vec<String>, StoreError> {
         fwd!(self, self.inner.expire_rescues(o))
+    }
+    async fn snapshot_refs(&self) -> Result<std::collections::HashSet<String>, StoreError> {
+        fwd!(self, self.inner.snapshot_refs())
     }
     async fn lost_agents(&self) -> Result<std::collections::HashMap<String, i64>, StoreError> {
         fwd!(self, self.inner.lost_agents())
