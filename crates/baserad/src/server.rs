@@ -209,7 +209,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
         tracing::info!(addr = %addr, tenant = %config.gateway.tenant, "serving gateway tool calls");
-        serve_network(listener, router, "gateway");
+        serve_network(listener, None, router);
     }
     let recovering = agents.clone();
     tokio::spawn(async move { recovering.recover().await });
@@ -801,48 +801,15 @@ fn spawn_remote_api(
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
     tracing::info!(addr = %addr, tls = tls.is_some(), "serving the API over TCP (bearer tokens required)");
-    let Some(acceptor) = tls else {
-        serve_network(listener, router, "api");
-        return Ok(());
-    };
-    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
-    let done = tokio::spawn(async move {
-        let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-        loop {
-            let tcp = tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((tcp, _)) => tcp,
-                    Err(_) => continue,
-                },
-                _ = &mut stopped => break,
-            };
-            let _ = tcp.set_nodelay(true);
-            let (acceptor, router, watcher) =
-                (acceptor.clone(), router.clone(), graceful.watcher());
-            tokio::spawn(async move {
-                let Ok(stream) = acceptor.accept(tcp).await else {
-                    return;
-                };
-                let svc = hyper_util::service::TowerToHyperService::new(router);
-                let conn = hyper_util::server::conn::auto::Builder::new(
-                    hyper_util::rt::TokioExecutor::new(),
-                )
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                .into_owned();
-                let _ = watcher.watch(conn).await;
-            });
-        }
-        graceful.shutdown().await;
-    });
-    if let Ok(mut n) = NETWORK.lock() {
-        n.push(Listening { stop, done });
-    }
+    serve_network(listener, tls, router);
     Ok(())
 }
 
 /// A network listener that stops taking calls when the daemon stops.
 struct Listening {
     stop: tokio::sync::oneshot::Sender<()>,
+    /// Set as it stops: each answer then closes its connection.
+    draining: Arc<std::sync::atomic::AtomicBool>,
     /// Ends once the calls it was serving have.
     done: tokio::task::JoinHandle<()>,
 }
@@ -854,22 +821,89 @@ static NETWORK: std::sync::Mutex<Vec<Listening>> = std::sync::Mutex::new(Vec::ne
 /// How long calls already under way on the network listeners get when the daemon stops.
 pub const CALLS_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn serve_network(listener: tokio::net::TcpListener, router: Router, what: &'static str) {
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+/// How long a stopping listener keeps the connections it has: longer than a router keeps an
+/// idle one (`basera_router::state::POOL_IDLE`), so one it then closes is one no router sends on.
+const KEEP_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Serves `router` on `listener`, over TLS with `tls`. Stopping refuses new connections at once
+/// and keeps the open ones for [`KEEP_DRAIN`], each closed after its next answer: a server that
+/// closes a kept connection as a call arrives on it loses the call, with nothing to say whether
+/// it ran, so a router can't send it again.
+fn serve_network(
+    listener: tokio::net::TcpListener,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    router: Router,
+) {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        draining.clone(),
+        close_when_draining,
+    ));
     let done = tokio::spawn(async move {
-        let stopped = async move {
-            let _ = stopped.await;
-        };
-        if let Err(e) = axum::serve(nodelay(listener), router)
-            .with_graceful_shutdown(stopped)
-            .await
-        {
-            tracing::warn!(error = %e, listener = what, "listener stopped");
+        let graceful = hyper_util::server::graceful::GracefulShutdown::new();
+        loop {
+            let tcp = tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok((tcp, _)) => tcp,
+                    Err(_) => continue,
+                },
+                _ = &mut stopped => break,
+            };
+            let _ = tcp.set_nodelay(true);
+            let (tls, router, watcher) = (tls.clone(), router.clone(), graceful.watcher());
+            tokio::spawn(async move {
+                let svc = hyper_util::service::TowerToHyperService::new(router);
+                let http = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                match tls {
+                    Some(acceptor) => {
+                        let Ok(stream) = acceptor.accept(tcp).await else {
+                            return;
+                        };
+                        let conn = http.serve_connection_with_upgrades(TokioIo::new(stream), svc);
+                        let _ = watcher.watch(conn.into_owned()).await;
+                    }
+                    None => {
+                        let conn = http.serve_connection_with_upgrades(TokioIo::new(tcp), svc);
+                        let _ = watcher.watch(conn.into_owned()).await;
+                    }
+                }
+            });
         }
+        drop(listener);
+        let until = tokio::time::Instant::now() + KEEP_DRAIN;
+        while graceful.count() > 0 && tokio::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        graceful.shutdown().await;
     });
     if let Ok(mut n) = NETWORK.lock() {
-        n.push(Listening { stop, done });
+        n.push(Listening {
+            stop,
+            draining,
+            done,
+        });
     }
+}
+
+/// Once the listener stops, an answer closes its connection, so the caller takes a new one,
+/// which is refused, and sends again. A protocol switch keeps its connection.
+async fn close_when_draining(
+    axum::extract::State(draining): axum::extract::State<Arc<std::sync::atomic::AtomicBool>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    if draining.load(std::sync::atomic::Ordering::SeqCst)
+        && resp.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS
+    {
+        resp.headers_mut().insert(
+            axum::http::header::CONNECTION,
+            axum::http::HeaderValue::from_static("close"),
+        );
+    }
+    resp
 }
 
 /// Stops every network listener taking new connections; the handles end once their calls have.
@@ -880,6 +914,7 @@ pub fn stop_network() -> Vec<tokio::task::JoinHandle<()>> {
         .unwrap_or_default();
     all.into_iter()
         .map(|l| {
+            l.draining.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = l.stop.send(());
             l.done
         })
@@ -942,6 +977,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopping_refuses_new_network_calls_and_finishes_those_under_way() {
+        let _one = NETWORK_TESTS.lock().await;
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let app = Router::new().route(
@@ -951,7 +987,7 @@ mod tests {
                 "done"
             }),
         );
-        serve_network(l, app, "test");
+        serve_network(l, None, app);
         let slow = tokio::spawn(async move {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
             s.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -972,6 +1008,60 @@ mod tests {
         assert!(
             slow.await.unwrap().ends_with("done"),
             "the call under way finished"
+        );
+    }
+
+    /// One test at a time stops the process's network listeners.
+    static NETWORK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stopping_listener_loses_no_call_a_router_sends_on_a_kept_connection() {
+        let _one = NETWORK_TESTS.lock().await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/call", l.local_addr().unwrap());
+        let app = Router::new().route("/call", axum::routing::post(|| async { "ok" }));
+        assert!(KEEP_DRAIN > basera_router::state::POOL_IDLE);
+        serve_network(l, None, app);
+        let http = basera_router::state::chunk_client().unwrap();
+        let stop_at = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let until = stop_at + std::time::Duration::from_secs(5);
+        let mut senders = vec![];
+        for _ in 0..32 {
+            let (http, url) = (http.clone(), url.clone());
+            senders.push(tokio::spawn(async move {
+                let (mut ok, mut refused, mut lost) = (0, 0, vec![]);
+                while std::time::Instant::now() < until {
+                    match http.post(&url).body("x").send().await {
+                        Ok(r) if r.status() == 200 => ok += 1,
+                        Ok(r) => lost.push(format!("status {}", r.status())),
+                        // A router tries a refused connection again.
+                        Err(e) if e.is_connect() => {
+                            refused += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        Err(e) => lost.push(format!("{e:?}")),
+                    }
+                }
+                (ok, refused, lost)
+            }));
+        }
+        tokio::time::sleep_until(stop_at.into()).await;
+        let handles = stop_network();
+        let (mut ok, mut refused, mut lost) = (0, 0, vec![]);
+        for s in senders {
+            let (o, r, l) = s.await.unwrap();
+            ok += o;
+            refused += r;
+            lost.extend(l);
+        }
+        calls_done(handles, CALLS_GRACE).await;
+        assert!(ok > 100 && refused > 0, "{ok} answered, {refused} refused");
+        assert!(
+            lost.is_empty(),
+            "{} of {ok} lost: {:?}",
+            lost.len(),
+            &lost[..lost.len().min(3)]
         );
     }
 
