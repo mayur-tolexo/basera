@@ -21,6 +21,33 @@ its pool's secret and nothing else of the cluster's. */}}
 {{- range $accel.claims }}{{ $claims = append $claims (dict "name" .name) }}{{ end }}
 {{- $_ := set $res "claims" $claims }}
 {{- end }}
+{{- if and $chunk .Values.chunk.stateDir (ne .Values.runtime "gvisor") }}
+initContainers:
+  # A host path is created root's, and the Light daemon runs as 1000: give it its directory.
+  - name: state-owner
+    image: {{ include "basera.image" . }}
+    imagePullPolicy: {{ .Values.image.pullPolicy }}
+    command: ["sh", "-c", 'mkdir -p "/state/$CHUNK" && chown 1000:1000 "/state/$CHUNK"']
+    env:
+      {{- if .Values.chunk.daemonSet }}
+      - name: NODE_NAME
+        valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+      - {name: CHUNK, value: "{{ include "basera.fullname" . }}-chunk-$(NODE_NAME)"}
+      {{- else }}
+      - name: CHUNK
+        valueFrom: {fieldRef: {fieldPath: metadata.name}}
+      {{- end }}
+    securityContext:
+      runAsUser: 0
+      runAsGroup: 0
+      allowPrivilegeEscalation: false
+      capabilities: {drop: [ALL], add: [CHOWN]}
+    resources:
+      requests: {cpu: 10m, memory: 16Mi}
+      limits: {cpu: 100m, memory: 32Mi}
+    volumeMounts:
+      - {name: data, mountPath: /state}
+{{- end }}
 containers:
   - name: basera
     image: {{ include "basera.image" . }}
