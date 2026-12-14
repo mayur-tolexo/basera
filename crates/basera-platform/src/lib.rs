@@ -9,6 +9,7 @@ pub mod probe;
 pub mod stub;
 
 pub use accelerator::{Accelerator, Device, Held, Inventory};
+pub use basera_policy::wire::{WatchChange, WatchEnd, WatchEvent};
 pub use driver::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, FileWriter, FsPolicy,
     FsPolicyCapabilities, INTERRUPT_GRACE, InterpreterContext, InterpreterError, InterpreterEvent,

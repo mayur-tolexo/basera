@@ -17,7 +17,7 @@ use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 /// How long a file change may go without progress. Its child runs as the agent's user, so the
 /// agent can stop it; that must not hold the call, and keep the agent awake, forever.
-pub(super) const STALL: Duration = Duration::from_secs(30);
+pub(crate) const STALL: Duration = Duration::from_secs(30);
 /// How long a checkpoint waits for changes in flight before it cuts them.
 pub(super) const CHECKPOINT_WAIT: Duration = Duration::from_secs(5);
 
@@ -55,26 +55,35 @@ impl SandboxFiles {
                 control.file(id, nonce, change).await
             })
             .await;
-        let mut stream = match dialed {
-            Ok(Dialed::Stream(s)) => s,
-            Ok(Dialed::Refused(why)) => return Err(PlatformError::Driver(why)),
-            // The control socket is gone: the sandbox was checkpointed or stopped meanwhile.
-            Ok(Dialed::Gone) | Err(PlatformError::Io(_)) => return Err(stopped()),
-            Ok(Dialed::Late) => {
-                return Err(PlatformError::Timeout(
-                    "the agent's sandbox did not take the file change".into(),
-                ));
-            }
-            Err(e) => return Err(e),
-        };
+        let mut stream = dialed_back(dialed, "file change")?;
         let reply = answer(&mut stream, self.stall).await?;
         Ok((stream, reply, hold))
     }
 }
 
+/// The connection a child of pid 1 dialled back with, for a request of `what`.
+pub(super) fn dialed_back(
+    dialed: Result<Dialed, PlatformError>,
+    what: &str,
+) -> Result<UnixStream, PlatformError> {
+    match dialed {
+        Ok(Dialed::Stream(s)) => Ok(s),
+        Ok(Dialed::Refused(why)) => Err(PlatformError::Driver(why)),
+        // The control socket is gone: the sandbox was checkpointed or stopped meanwhile.
+        Ok(Dialed::Gone) | Err(PlatformError::Io(_)) => Err(stopped()),
+        Ok(Dialed::Late) => Err(PlatformError::Timeout(format!(
+            "the agent's sandbox did not take the {what}"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
 /// One answer, its failure as the error the host's filesystem would have given. Empty lines
 /// are a long change's progress.
-async fn answer(stream: &mut UnixStream, stall: Duration) -> Result<FileReply, PlatformError> {
+pub(crate) async fn answer(
+    stream: &mut UnixStream,
+    stall: Duration,
+) -> Result<FileReply, PlatformError> {
     let line = loop {
         let line = tokio::time::timeout(stall, read_line(stream))
             .await

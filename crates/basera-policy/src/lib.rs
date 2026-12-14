@@ -7,6 +7,10 @@
 
 #[cfg(target_os = "linux")]
 pub mod fdpass;
+#[cfg(target_os = "linux")]
+pub mod fsat;
+#[cfg(target_os = "linux")]
+pub mod watch;
 pub mod wire;
 
 use basera_core::{FsAccess, FsRule, NetProto, PolicyLayer, PolicyLayers};

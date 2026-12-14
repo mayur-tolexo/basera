@@ -190,6 +190,25 @@ check   "upload resumes"        "content-length: 6" acurl -I "$ag/demo/files/raw
 acurl -X PUT "$ag/demo/files/raw?path=up/resume.txt" -H 'Content-Range: bytes 6-10/11' --data-binary 'world' >/dev/null
 check   "upload in place"       "hello world" "$basera" exec demo -- cat up/resume.txt
 check   "ranged read"           "world 206" acurl -w ' %{http_code}' -H 'Range: bytes=6-' "$ag/demo/files/raw?path=up/resume.txt"
+# A watch streams changes made in the agent and through the API, and ends at its timeout.
+"$basera" exec demo -- mkdir -p watched >/dev/null
+acurl -N -X POST "$ag/demo/files/watch" -d '{"path":"watched","recursive":true,"timeout_ms":4000}' >"$HOME/watch.out" 2>&1 &
+watcher=$!
+sleep 1
+"$basera" exec demo -- sh -c 'mkdir watched/sub && echo hi > watched/sub/a.txt' >/dev/null
+acurl -X PUT "$ag/demo/files/raw?path=watched/b.txt" --data-binary 'via the API' >/dev/null
+wait $watcher || true
+check   "watch: in the agent"   '"path":"watched/sub/a.txt"' cat "$HOME/watch.out"
+check   "watch: through the API" '"path":"watched/b.txt"' cat "$HOME/watch.out"
+check   "watch: ends at timeout" '{"type":"end","reason":"timeout"}' cat "$HOME/watch.out"
+watchers=()
+for _ in $(seq 32); do
+  acurl -N -X POST "$ag/demo/files/watch" -d '{"timeout_ms":3000}' >/dev/null 2>&1 &
+  watchers+=($!)
+done
+sleep 1
+check   "watch: 32 at most"     "429" acurl -o /dev/null -w '%{http_code}' -X POST "$ag/demo/files/watch" -d '{}'
+wait "${watchers[@]}" || true
 p=$("$basera" start demo -- sh -c 'echo first; sleep 1; echo last')
 check   "logs follow to the end" "last"     "$basera" logs -f demo "$p"
 # The example client: only the remote shell can print the computed py-42.
@@ -200,10 +219,12 @@ check   "its exit code"         "exit=4"    echo "$out"
 # Suspending stops the agent's programs: an open exec stream ends with its last event.
 "$basera" exec susp -- true >/dev/null
 acurl -N -X POST "$ag/susp/exec" -d '{"program":"sleep","args":["30"]}' >"$HOME/susp.out" 2>&1 &
+acurl -N -X POST "$ag/susp/files/watch" -d '{}' >"$HOME/susp-watch.out" 2>&1 &
 sleep 1
 "$basera" suspend susp >/dev/null
-for _ in $(seq 50); do grep -q '{"e' "$HOME/susp.out" && break; sleep 0.2; done
+for _ in $(seq 50); do grep -q '{"e' "$HOME/susp.out" && grep -q end "$HOME/susp-watch.out" && break; sleep 0.2; done
 check   "exec ends on suspend"  '{"e'       cat "$HOME/susp.out"
+check   "watch ends on suspend" '{"type":"end","reason":"suspended"}' cat "$HOME/susp-watch.out"
 
 echo "== a protocol adapter"
 ADAPTER_KEY=k ADAPTER_LISTEN=127.0.0.1:18088 python3 "$(dirname "$0")/../examples/protocol-adapter/adapter.py" &
@@ -285,6 +306,15 @@ print("CLOSE_WRITE app.js")'
   "$basera" tool gva fs_write '{"path":"hmr/app.js","content":"export default 2\n"}' >/dev/null
   for _ in $(seq 100); do grep -q CLOSE_WRITE "$HOME/watch.out" && break; sleep 0.1; done
   check   "fs_write wakes a watcher" "CLOSE_WRITE app.js" cat "$HOME/watch.out"
+  # files/watch runs in the sandbox too, so it sees both.
+  acurl -N -X POST "$ag/gva/files/watch" -d '{"path":"hmr","timeout_ms":2000}' >"$HOME/gvwatch.out" 2>&1 &
+  gvwatch=$!
+  sleep 0.5
+  "$basera" tool gva fs_write '{"path":"hmr/app.js","content":"export default 3\n"}' >/dev/null
+  "$basera" exec gva -- touch hmr/inside.js >/dev/null
+  wait $gvwatch || true
+  check   "watch in gVisor: the API"   '"path":"hmr/app.js"'    cat "$HOME/gvwatch.out"
+  check   "watch in gVisor: the agent" '"path":"hmr/inside.js"' cat "$HOME/gvwatch.out"
   check   "API files are 0644"      "1000:1000 644" "$basera" exec gva -- stat -c '%u:%g %a' hmr/app.js
   "$basera" python gva -c 'secret = "survives checkpoints"' >/dev/null
   for _ in $(seq 100); do "$basera" get agents gva -o json | grep -q '"snapshot"' && break; sleep 0.2; done

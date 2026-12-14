@@ -11,6 +11,8 @@ pub mod ingress;
 pub mod light;
 #[cfg(target_os = "linux")]
 pub mod probe;
+#[cfg(target_os = "linux")]
+mod watching;
 
 /// Terminals get a terminal type unless the caller chose one.
 #[cfg(target_os = "linux")]

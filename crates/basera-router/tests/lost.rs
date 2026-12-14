@@ -75,6 +75,17 @@ async fn a_running_agent_waits_for_its_chunk_and_carries_on_there() {
     assert_eq!(v["code"], "agent_lost");
     assert_eq!(v["details"][0]["chunk"], home.as_str());
     assert!(v["details"][0]["lost_since"].as_str().is_some(), "{v}");
+    let watch = h
+        .http
+        .post(format!("{}/files/watch", h.url("a")))
+        .bearer_auth(&h.tokens["acme"])
+        .json(&json!({"path": ""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(watch.status(), 503, "nor does a watch");
+    let v: Value = watch.json().await.unwrap();
+    assert_eq!(v["code"], "agent_lost");
     // An update can't reach it either, and says why.
     let r = h
         .put("acme", "a", json!({"spec": {"state": "Suspended"}}))

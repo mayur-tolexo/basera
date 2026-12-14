@@ -6,7 +6,8 @@
 use basera_core::{AgentName, FsAccess::*, FsRule, PolicyLayer, PolicyLayers, TenantId};
 use basera_linux::gvisor::{GvisorConfig, GvisorRuntime};
 use basera_platform::{
-    AgentRef, ExecLimits, ExecSpec, Isolator, PlatformError, SandboxSpec, WorkerId, WriteAt,
+    AgentRef, ExecLimits, ExecSpec, Isolator, PlatformError, SandboxSpec, WatchChange, WatchEnd,
+    WatchEvent, WorkerId, WriteAt,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -1893,5 +1894,225 @@ async fn a_file_change_the_agent_stops_gives_up_instead_of_hanging() {
         "MEASURE gvisor checkpoint_waited_for_stuck_change_s={:.1}",
         waited.as_secs_f64()
     );
+    rt.stop(&w).await.unwrap();
+}
+
+/// Watch events until `want` arrives, the watch ends, or ten seconds pass.
+async fn watched_until(
+    events: &mut tokio::sync::mpsc::Receiver<WatchEvent>,
+    want: &WatchEvent,
+) -> Vec<WatchEvent> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut got = vec![];
+    while !got.contains(want) {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(ev)) => got.push(ev),
+            _ => break,
+        }
+    }
+    got
+}
+
+fn changed(kind: fn(WatchChange) -> WatchEvent, path: &str, is_dir: bool) -> WatchEvent {
+    kind(WatchChange {
+        path: path.into(),
+        is_dir,
+    })
+}
+
+/// A watch runs inside, so it sees the agent's own changes and the API's, which pid 1 makes.
+#[tokio::test]
+async fn a_watch_sees_changes_from_inside_and_from_the_api() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("gvwatched");
+    let sp = spec(None);
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    sh(&rt, &w, "mkdir -p /workspace/src").await;
+    let p = std::path::Path::new;
+    let mut events = rt.watch(&w, ws.path(), p("src"), true).await.unwrap();
+
+    let out = sh(
+        &rt,
+        &w,
+        "cd /workspace/src && echo hi > a.txt && mv a.txt c.txt && chmod 600 c.txt && rm c.txt \
+         && mkdir -p new/deep && echo x > new/deep/b",
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    let got = watched_until(
+        &mut events,
+        &changed(WatchEvent::Create, "src/new/deep/b", false),
+    )
+    .await;
+    for want in [
+        changed(WatchEvent::Create, "src/a.txt", false),
+        changed(WatchEvent::Write, "src/a.txt", false),
+        changed(WatchEvent::Rename, "src/a.txt", false),
+        changed(WatchEvent::Create, "src/c.txt", false),
+        changed(WatchEvent::Chmod, "src/c.txt", false),
+        changed(WatchEvent::Remove, "src/c.txt", false),
+        changed(WatchEvent::Create, "src/new", true),
+        changed(WatchEvent::Create, "src/new/deep/b", false),
+    ] {
+        assert!(got.contains(&want), "{want:?} missing from {got:?}");
+    }
+    // The new directories are watched too.
+    sh(&rt, &w, "echo y > /workspace/src/new/deep/later").await;
+    watched_until(
+        &mut events,
+        &changed(WatchEvent::Create, "src/new/deep/later", false),
+    )
+    .await
+    .last()
+    .filter(|e| **e == changed(WatchEvent::Create, "src/new/deep/later", false))
+    .expect("a change in a directory made after the watch began");
+
+    // Through the API: fs_write and a raw PUT, a move and a removal.
+    put(&rt, &w, "src/api.txt", &[b"one ", b"two"]).await;
+    let files = rt.files(&w).unwrap();
+    files
+        .rename(p("src/api.txt"), p("src/moved.txt"))
+        .await
+        .unwrap();
+    files.remove(p("src/moved.txt"), false).await.unwrap();
+    let got = watched_until(
+        &mut events,
+        &changed(WatchEvent::Remove, "src/moved.txt", false),
+    )
+    .await;
+    for want in [
+        changed(WatchEvent::Create, "src/api.txt", false),
+        changed(WatchEvent::Write, "src/api.txt", false),
+        changed(WatchEvent::Rename, "src/api.txt", false),
+        changed(WatchEvent::Create, "src/moved.txt", false),
+        changed(WatchEvent::Remove, "src/moved.txt", false),
+    ] {
+        assert!(got.contains(&want), "{want:?} missing from {got:?}");
+    }
+
+    // Never out through a symlink, made by the agent or found on the way.
+    sh(
+        &rt,
+        &w,
+        "ln -s /etc /workspace/etc-link && ln -s ../.. /workspace/src/up",
+    )
+    .await;
+    for escape in ["etc-link", "src/up", "src/up/etc"] {
+        assert!(
+            matches!(
+                rt.watch(&w, ws.path(), p(escape), false).await,
+                Err(PlatformError::OutsideWorkspace(_))
+            ),
+            "{escape}"
+        );
+    }
+    assert!(matches!(
+        rt.watch(&w, ws.path(), p("src/new/deep/b"), false).await,
+        Err(PlatformError::Io(e)) if e.kind() == std::io::ErrorKind::NotADirectory
+    ));
+    let mut all = rt.watch(&w, ws.path(), p(""), true).await.unwrap();
+    sh(&rt, &w, "touch /tmp/outside /workspace/inside").await;
+    let got = watched_until(&mut all, &changed(WatchEvent::Create, "inside", false)).await;
+    assert!(
+        got.iter().all(|e| !format!("{e:?}").contains("outside")),
+        "{got:?}"
+    );
+
+    // A checkpoint ends every watch first and doesn't wait for them.
+    let ck = state.path().join("ck");
+    let t = Instant::now();
+    rt.checkpoint(&w, &ck).await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    for events in [&mut events, &mut all] {
+        let end = WatchEvent::End {
+            reason: WatchEnd::Suspended,
+        };
+        assert_eq!(watched_until(events, &end).await.last(), Some(&end));
+        assert_eq!(events.recv().await, None);
+    }
+    let w = rt.restore(&a, ws.path(), &sp, &ck).await.unwrap();
+    let mut events = rt.watch(&w, ws.path(), p("src"), false).await.unwrap();
+    put(&rt, &w, "src/restored.txt", &[b"r"]).await;
+    watched_until(
+        &mut events,
+        &changed(WatchEvent::Create, "src/restored.txt", false),
+    )
+    .await
+    .last()
+    .filter(|e| **e == changed(WatchEvent::Create, "src/restored.txt", false))
+    .expect("watched after a restore");
+
+    // Stopped, the watch just ends.
+    rt.stop(&w).await.unwrap();
+    let rest = watched_until(
+        &mut events,
+        &WatchEvent::End {
+            reason: WatchEnd::Overflow,
+        },
+    )
+    .await;
+    assert!(
+        !rest.iter().any(|e| matches!(e, WatchEvent::End { .. })),
+        "{rest:?}"
+    );
+}
+
+/// A watch nobody reads falls behind; it says so rather than dropping changes unannounced.
+#[tokio::test]
+async fn a_watch_that_falls_behind_ends_with_overflow() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("gvflood");
+    let sp = spec(None);
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    sh(&rt, &w, "mkdir -p /workspace/flood").await;
+    let mut events = rt
+        .watch(&w, ws.path(), std::path::Path::new("flood"), false)
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let out = sh(&rt, &w, "cd /workspace/flood && seq 30000 | xargs touch").await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    eprintln!(
+        "MEASURE gvisor touch_30000_files_s={:.1}",
+        t.elapsed().as_secs_f64()
+    );
+    let mut n = 0;
+    let mut last = None;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(10), events.recv()).await {
+        n += 1;
+        last = Some(ev);
+    }
+    assert_eq!(
+        last,
+        Some(WatchEvent::End {
+            reason: WatchEnd::Overflow
+        }),
+        "after {n} events"
+    );
+    assert!(n < 60_000, "{n}");
+
+    // A checkpoint whose pid 1 predates watches restores one that refuses them.
+    let ck = state.path().join("ck");
+    rt.checkpoint(&w, &ck).await.unwrap();
+    let parked = ck.join("parked.json");
+    let mut p: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&parked).unwrap()).unwrap();
+    p.as_object_mut().unwrap().remove("watch");
+    std::fs::write(&parked, serde_json::to_vec(&p).unwrap()).unwrap();
+    let rt = runtime(state.path()).unwrap();
+    let w = rt.restore(&a, ws.path(), &sp, &ck).await.unwrap();
+    assert!(matches!(
+        rt.watch(&w, ws.path(), std::path::Path::new("flood"), false)
+            .await,
+        Err(PlatformError::Unsupported { .. })
+    ));
     rt.stop(&w).await.unwrap();
 }

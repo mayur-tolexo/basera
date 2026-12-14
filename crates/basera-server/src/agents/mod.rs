@@ -93,7 +93,16 @@ pub struct AgentsConfig {
     pub labels: Option<std::collections::BTreeMap<String, String>>,
     /// The devices agents may ask for (RFC-0007); `None` refuses every agent that asks.
     pub accelerators: Option<Arc<basera_platform::Inventory>>,
+    /// Watches (`files/watch`) one agent may have open at once.
+    pub max_watches: usize,
+    /// The longest a watch stays open, and how long one that names no timeout does.
+    pub watch_timeout: Duration,
 }
+
+/// [`AgentsConfig::max_watches`] in the daemon unless configured.
+pub const MAX_WATCHES: usize = 32;
+/// [`AgentsConfig::watch_timeout`] in the daemon unless configured.
+pub const WATCH_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// [`AgentsConfig::root_disk`] in the daemon unless configured.
 pub const ROOT_DISK: u64 = 10 << 30;
@@ -315,6 +324,8 @@ pub struct Live {
     pub suspending: std::sync::atomic::AtomicBool,
     /// Set once the agent is being deleted, for the same reason.
     pub deleting: std::sync::atomic::AtomicBool,
+    /// Its open watches.
+    pub watches: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -1423,6 +1434,11 @@ impl AgentManager {
         self.cfg.preview_domain.as_deref()
     }
 
+    /// The watches an agent may have open, and the longest one may stay open.
+    pub fn watch_limits(&self) -> (usize, Duration) {
+        (self.cfg.max_watches, self.cfg.watch_timeout)
+    }
+
     fn get_live(&self, uid: &str) -> Option<Arc<Live>> {
         self.live.lock().ok()?.get(uid).cloned()
     }
@@ -2289,6 +2305,7 @@ impl AgentManager {
             inflight: AtomicUsize::new(0),
             suspending: Default::default(),
             deleting: Default::default(),
+            watches: AtomicUsize::new(0),
         });
         self.live
             .lock()
