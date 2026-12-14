@@ -27,6 +27,24 @@ fn memory_margin(limit: u64) -> u64 {
     (limit / 4).max(64 << 20)
 }
 
+/// What a leaf holds that reclaim can't free: `memory.current` less its page cache. A big
+/// write sits at `memory.high` while the kernel writes back and reclaims its cache, which is
+/// no reason to kill. Shared memory stays counted: it holds a gVisor agent's own memory.
+fn unreclaimable(current: u64, stat: &str) -> u64 {
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|l| {
+                l.strip_prefix(name)?
+                    .strip_prefix(' ')?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0)
+    };
+    current.saturating_sub(field("file").saturating_sub(field("shmem")))
+}
+
 /// One check of a leaf using `current` bytes against `high` and `max`, after `streak` checks
 /// over `high` in a row: the new streak, and whether to kill. Reclaim brings a leaf that only
 /// held cache back under `high`; one that stays over for half a second, or gets halfway to
@@ -253,8 +271,10 @@ impl Cgroups {
                 ) else {
                     continue;
                 };
+                let stat = std::fs::read_to_string(leaf.join("memory.stat")).unwrap_or_default();
+                let used = unreclaimable(current, &stat);
                 let streak = streaks.get(&leaf).copied().unwrap_or(0);
-                let (streak, kill) = over_limit(streak, current, high, max);
+                let (streak, kill) = over_limit(streak, used, high, max);
                 if kill && kill_largest(&leaf) {
                     tracing::warn!(cgroup = %leaf.display(), current, high, "out of memory: killed its largest process");
                     if let Ok(mut k) = self.memory_kills.lock() {
@@ -444,6 +464,43 @@ mod tests {
             over_limit(0, 1250, high, max),
             (1, true),
             "halfway to the kernel's limit"
+        );
+    }
+
+    #[test]
+    fn page_cache_is_not_held_against_a_leaf_but_shared_memory_is() {
+        let gib = 1u64 << 30;
+        let writing = format!(
+            "anon {}\nfile {}\nshmem 0\nfile_dirty {}\n",
+            200 << 20,
+            gib - (200 << 20),
+            512 << 20
+        );
+        assert_eq!(
+            unreclaimable(gib, &writing),
+            200 << 20,
+            "a big write's cache"
+        );
+        let sentry = format!(
+            "anon {}\nfile {}\nshmem {}\n",
+            64 << 20,
+            gib,
+            gib - (64 << 20)
+        );
+        assert_eq!(
+            unreclaimable(gib + (64 << 20), &sentry),
+            gib,
+            "a gVisor agent's memory is shmem"
+        );
+        assert_eq!(
+            unreclaimable(gib, ""),
+            gib,
+            "no memory.stat: all of it counts"
+        );
+        assert_eq!(
+            unreclaimable(gib, "file_mapped 5\n"),
+            gib,
+            "only the file line is the cache"
         );
     }
 
