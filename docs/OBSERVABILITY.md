@@ -249,7 +249,7 @@ Entries worth watching beyond tool calls:
 | `restored_from_backup` | Cluster: the agent woke from a lost chunk's backup or older snapshot (`snapshot`, `taken_at`, `age_seconds`): work after `taken_at` is in its `rescued-*` snapshot if the chunk came back. A backup is a fuzzy copy, read file by file while the agent ran |
 | `snapshot_created`, `snapshot_deleted`, `rolled_back`, `forked` | Named snapshots ([SNAPSHOTS.md](SNAPSHOTS.md)) |
 | `policy_denied`, `net_allowed`, `net_denied` | A denial Basera observed, with its layer; an egress decision |
-| `process_start`, `process_exit`, `pty_open` | Background processes and terminals |
+| `process_start`, `process_exit`, `pty_open`, `pty_close` | Background processes and terminals |
 | `pipe_open`, `pipe_close` | A pipe attach: its program, then its `exit_code` (and `signal`) and how long it ran (`ms`) |
 | `port_opened`, `port_closed` | A connection to a shared port or a port tunnel (`tunnel: true`), and how long it lasted (`ms`) |
 | `trace_exec`, `trace_exit`, `trace_dropped` | Process trace, below; past 200 entries a second, one `trace_dropped` counts those left out |

@@ -547,6 +547,11 @@ daemon a `WorkspaceFiles` that writes, truncates, moves and removes workspace pa
 running sandbox, for a runtime whose kernel wouldn't otherwise notice changes made on the host
 (gVisor's file watchers); the default, `None`, has the daemon make them on the host.
 
+`watch` serves `files/watch`. It streams a directory's changes, whether made inside the sandbox
+or through `files`. It ends with `Overflow` if changes were lost, `Stopped` if the directory went,
+and `Suspended` before a checkpoint. The default is `Unsupported`: the API answers 501 and clients
+poll instead.
+
 Named snapshots (ADR-049) use the same methods. A snapshot of a running agent calls `checkpoint`
 and then `restore` on the same agent, which must return the same `WorkerId`; the death watcher
 ignores the stop in between. A fork calls `restore` with another agent's checkpoint, under the

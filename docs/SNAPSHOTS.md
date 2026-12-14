@@ -269,10 +269,10 @@ flowchart LR
 
 ## Storage and retention
 
-- Snapshots are stored under `named/<tenant>/<agent uid>/<snapshot>.tar` in the snapshot store,
-  apart from the copies Basera keeps of suspended agents (`tenants/<tenant>/<agent uid>/...`), so
-  a suspend never replaces one. A new agent with the same name as a deleted one never sees the old
-  one's snapshots.
+- Snapshots are stored under `named/<tenant>/<agent uid>/<snapshot>.tar` in the snapshot store.
+  Suspend copies live apart, under `tenants/<tenant>/<agent>/` (the agent's uid on a single
+  daemon, its name in a cluster), so a suspend never replaces a snapshot. A new agent with the
+  same name as a deleted one never sees the old one's snapshots.
 - They are kept until you delete them. To cap them, set `spec.snapshots.keep` on the agent: each
   new snapshot then deletes the oldest beyond that many. The snapshot a fork takes for itself
   doesn't count and never deletes one of yours.
@@ -293,6 +293,10 @@ flowchart LR
 - Deleting an agent removes its snapshots from `basera snapshots ls` at once. On a single daemon
   their files are removed by the janitor when `[janitor] prune_snapshots = true`; in a cluster
   they are deleted with the agent.
+- In a cluster, an hourly sweep deletes suspend copies and backups that nothing refers to and
+  that are over a day old, such as a backup still uploading when its agent was deleted. Named
+  snapshots are never swept. Settings: `--snapshot-gc-every`, `--snapshot-gc-grace` (Helm
+  `cluster.router.snapshotGcEvery`, `snapshotGcGrace`).
 
 ## In a cluster
 
@@ -306,8 +310,13 @@ upload (or download) exactly one snapshot, so chunks never hold store credential
 - Rolling back: the chunk downloads the snapshot and rolls the agent back.
 - Forking: the fork is placed like any new agent, on any chunk of the tenant's pool with room,
   given the snapshot, and then set to the state you asked for, so it starts at once. Like any new
-  agent, it has no saved copy of its own until it first suspends, so if its chunk is lost before
-  then it becomes `Failed`; fork it again.
+  agent, it has no copy of its own until its first backup or suspend. If its chunk is lost before
+  then, it waits for that chunk (`Lost`) instead of waking elsewhere.
+- Backups: chunks back up running agents' changed files every 15 minutes in the chart
+  (`agents.backupEvery`). If a chunk is lost, its agents wake on another chunk after `moveAfter`
+  (15 min), from their newest backup or suspend copy. If the chunk comes back with newer copies,
+  it uploads them as named snapshots `rescued-<time>`, kept 7 days (`--rescue-retention`). See
+  [RFC-0009](rfcs/0009-lost-chunks.md).
 
 ## Errors and limits
 
