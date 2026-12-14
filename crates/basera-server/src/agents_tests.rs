@@ -7149,6 +7149,41 @@ async fn a_lost_workspace_on_a_disk_comes_back_on_a_fresh_disk_of_the_spec_size(
     call(&e, "DELETE", &format!("{A}/a"), None).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_rollback_replaces_a_workspace_on_a_disk() {
+    if !crate::agents::disk_supported() {
+        return eprintln!("skipped: needs root with CAP_SYS_ADMIN, e2fsprogs and util-linux");
+    }
+    let (e, _store, _dir) = env_snapshots(Fake::default()).await;
+    let spec = json!({"class": "default", "state": "Running", "resources": {"disk": "64Mi"}});
+    agent(&e, "a", spec).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let (code, snap) = snapshot(&e, "a", "s1").await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    write(&e, "a", "notes.txt", "v2").await;
+    write(&e, "a", "later.txt", "gone after rollback").await;
+    let (code, out) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/rollback"),
+        Some(json!({"snapshot": "s1"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(read(&e, "a", "notes.txt").await, "v1");
+    let (_, out) = tool(&e, "a", "fs_exists", json!({"path": "later.txt"})).await;
+    assert_eq!(out["exists"], false, "nothing written after the snapshot");
+    let uid = uid_of(&e, "a").await;
+    let image = e.state.path().join("disks/me").join(format!("{uid}.ext4"));
+    assert_eq!(
+        std::fs::metadata(&image).unwrap().len(),
+        64 << 20,
+        "a disk of the spec size"
+    );
+    call(&e, "DELETE", &format!("{A}/a"), None).await;
+}
+
 /// A daemon over `store`, with `secret` sealing env values in records.
 async fn env_sealing(
     store: &basera_snapshot::LocalStore,

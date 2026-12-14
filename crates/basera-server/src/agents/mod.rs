@@ -3139,6 +3139,22 @@ impl AgentManager {
             let _ = (overlay, img);
         }
         let _ = std::fs::remove_dir_all(self.overlay_dir(tenant, uid).join("work"));
+        // A workspace on a disk is a mount point, which can't be replaced, and its image holds the
+        // files being replaced: the next start puts the restored files on a fresh disk.
+        if unpacked.join("workspace").exists() {
+            let (ws, img) = (
+                self.workspace_dir(tenant, uid),
+                self.disk_image(tenant, uid),
+            );
+            #[cfg(target_os = "linux")]
+            blocking(move || {
+                disk::remove(&ws, &img);
+                Ok(())
+            })
+            .await?;
+            #[cfg(not(target_os = "linux"))]
+            let _ = (ws, img);
+        }
         // The tar is tenant data: each part must be a real directory, never a link.
         for (from, _) in &parts {
             match std::fs::symlink_metadata(from) {
