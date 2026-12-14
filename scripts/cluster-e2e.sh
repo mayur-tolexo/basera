@@ -179,35 +179,47 @@ c=$(chunk_of a2)
 "${compose[@]}" exec -T router python3 /scripts/cluster-bench.py a2 "$c:7878" | tee /tmp/cluster-bench.txt
 
 echo "== a cut-off chunk's agents wait for it, then carry on there with their files and processes"
-victim=$(chunk_of a2)
+# VICTIM=shared-1 (or shared-2) picks the chunk to cut off and crash; by default a2's.
+victim=${VICTIM:-$(chunk_of a2)}
 other=$([ "$victim" = shared-1 ] && echo shared-2 || echo shared-1)
+la=""
+for i in 2 3 4 5 6 1; do
+  if [ "$(chunk_of "a$i")" = "$victim" ]; then la="a$i"; break; fi
+done
+[ -n "$la" ] || fail "no agent on $victim"
 net=basera-cluster_default
 cid=$("${compose[@]}" ps -q "$victim")
-[ "$(api POST "$agents/a2/tools/exec" -d '{"program":"sh","args":["-c","echo kept > kept.txt"]}')" = 200 ] \
-  || fail "write in a2: $(body)"
-[ "$(api POST "$agents/a2/tools/process_start" -d '{"program":"sleep","args":["600"]}')" = 200 ] \
-  || fail "start a process in a2: $(body)"
+[ "$(api POST "$agents/$la/tools/exec" -d '{"program":"sh","args":["-c","echo kept > kept.txt"]}')" = 200 ] \
+  || fail "write in $la: $(body)"
+[ "$(api POST "$agents/$la/tools/process_start" -d '{"program":"sleep","args":["600"]}')" = 200 ] \
+  || fail "start a process in $la: $(body)"
 proc=$(body | jq -r .process_id)
 phase_of() { api GET "$agents" >/dev/null; body | jq -r --arg n "$1" '.items[] | select(.metadata.name == $n) | .status.phase'; }
 docker network disconnect "$net" "$cid"
 # Lease (10 s) plus --lost-after (4 s), then the controller's next pass.
-for _ in $(seq 1 40); do [ "$(phase_of a2)" = Lost ] && break; sleep 1; done
-[ "$(phase_of a2)" = Lost ] || fail "a2 is $(phase_of a2), not Lost, with its chunk cut off"
-code=$(api POST "$agents/a2/tools/exec" -d '{"program":"true"}')
+for _ in $(seq 1 40); do [ "$(phase_of "$la")" = Lost ] && break; sleep 1; done
+[ "$(phase_of "$la")" = Lost ] || fail "$la is $(phase_of "$la"), not Lost, with its chunk cut off"
+code=$(api POST "$agents/$la/tools/exec" -d '{"program":"true"}')
 [ "$code" = 503 ] && body | jq -e '.code == "agent_lost"' >/dev/null || fail "a call to a Lost agent: $code $(body)"
 docker network connect --alias "$victim" "$net" "$cid"
 for _ in $(seq 1 30); do
-  code=$(api POST "$agents/a2/tools/exec" -d '{"program":"cat","args":["kept.txt"]}')
+  code=$(api POST "$agents/$la/tools/exec" -d '{"program":"cat","args":["kept.txt"]}')
   [ "$code" = 200 ] && break
   sleep 1
 done
-[ "$code" = 200 ] && body | jq -e '.stdout == "kept\n"' >/dev/null || fail "a2 after its chunk came back: $code $(body)"
-[ "$(chunk_of a2)" = "$victim" ] || fail "a2 moved to $(chunk_of a2)"
-[ "$(api POST "$agents/a2/processes/logs" -d "{\"process_id\": \"$proc\"}")" = 200 ] || fail "a2's process: $(body)"
-body | tail -1 | jq -e '.state == "running"' >/dev/null || fail "a2's process did not survive: $(body)"
-echo "a2 waited for $victim and kept its files and its process"
+[ "$code" = 200 ] && body | jq -e '.stdout == "kept\n"' >/dev/null || fail "$la after its chunk came back: $code $(body)"
+[ "$(chunk_of "$la")" = "$victim" ] || fail "$la moved to $(chunk_of "$la")"
+[ "$(api POST "$agents/$la/processes/logs" -d "{\"process_id\": \"$proc\"}")" = 200 ] || fail "$la's process: $(body)"
+body | tail -1 | jq -e '.state == "running"' >/dev/null || fail "$la's process did not survive: $(body)"
+echo "$la waited for $victim and kept its files and its process"
 
 echo "== a lost chunk: a current snapshot wakes at once, a backup after --move-after, nothing fails"
+# Room on the victim for the three agents placed on it below: only $la stays of the earlier ones.
+api GET "$agents" >/dev/null
+for a in $(body | jq -r --arg c "$victim" --arg keep "$la" \
+             '.items[] | select(.status.chunk == $c and .metadata.name != $keep) | .metadata.name'); do
+  [ "$(api DELETE "$agents/$a")" = 200 ] || fail "delete $a from $victim: $(body)"
+done
 # An agent with a file, suspended so its snapshot is uploaded and current.
 saved=""
 for i in 1 2 3 4 5 6 7 8; do
@@ -241,6 +253,18 @@ for a in "$backed" "$quiet"; do
   [ "$(api POST "$agents/$a/tools/exec" -d '{"program":"sh","args":["-c","echo v1 > note.txt"]}')" = 200 ] \
     || fail "write in $a: $(body)"
 done
+# The survivor must hold every agent that lands or wakes there below: one new agent, then the
+# saved and the backed-up one. Clear what earlier steps left on it, so either chunk can go.
+api GET "$agents" >/dev/null
+for a in $(body | jq -r --arg c "$other" \
+             '.items[] | select(.status.chunk == $c) | .metadata.name'); do
+  [ "$(api DELETE "$agents/$a")" = 200 ] || fail "delete $a from $other: $(body)"
+done
+free_on() { api GET /capacity >/dev/null; body | jq --arg c "$1" '.chunks[] | select(.id == $c)
+  | .capacity.memoryBytes - .reserved.memoryBytes - .pending.memoryBytes'; }
+for _ in $(seq 1 10); do [ "$(free_on "$other")" -ge $((3 << 28)) ] && break; sleep 1; done
+[ "$(free_on "$other")" -ge $((3 << 28)) ] \
+  || fail "$other has $(free_on "$other") bytes free, not room for the 3 agents the loss puts there"
 sleep 16 # one backup round, uploaded
 # Written after the backup, then the chunk crashes: only the chunk holds v2.
 for a in "$backed" "$quiet"; do
@@ -251,14 +275,12 @@ done
 "${compose[@]}" kill "$victim" >/dev/null
 sleep 12
 start=$(date +%s%N)
-code=$(api POST "$agents/a2/tools/exec" -d '{"program":"true"}')
+code=$(api POST "$agents/$la/tools/exec" -d '{"program":"true"}')
 ms=$(( ($(date +%s%N) - start) / 1000000 ))
 [ "$code" = 503 ] || fail "call to an agent on a stopped chunk: $code $(body)"
 [ "$ms" -lt 1000 ] || fail "took ${ms} ms to fail"
-for i in 1 2; do
-  [ "$(api PUT "$agents/n$i" -d "$(agent "n$i" Running)")" = 201 ] || fail "create after loss: $(body)"
-  [ "$(chunk_of "n$i")" = "$other" ] || fail "n$i landed on $(chunk_of "n$i"), not $other"
-done
+[ "$(api PUT "$agents/n1" -d "$(agent n1 Running)")" = 201 ] || fail "create after loss: $(body)"
+[ "$(chunk_of n1)" = "$other" ] || fail "n1 landed on $(chunk_of n1), not $other"
 for _ in $(seq 1 30); do [ "$(phase_of "$backed")" = Lost ] && break; sleep 1; done
 [ "$(phase_of "$backed")" = Lost ] || fail "$backed is $(phase_of "$backed"), not Lost"
 start=$(date +%s%N)
@@ -268,7 +290,7 @@ wake_ms=$(( ($(date +%s%N) - start) / 1000000 ))
   || fail "$saved did not wake with its file: $code $(body)"
 [ "$(chunk_of "$saved")" = "$other" ] || fail "$saved woke on the wrong chunk"
 echo "woke $saved on $other with its files in ${wake_ms} ms"
-# --move-after (90 s): the backed-up agent wakes elsewhere from its backup; a2, with none, fails.
+# --move-after (90 s): the backed-up agent wakes elsewhere from its backup; $la, with none, fails.
 for _ in $(seq 1 150); do
   code=$(api POST "$agents/$backed/tools/exec" -d '{"program":"cat","args":["note.txt"]}')
   [ "$code" = 200 ] && break
@@ -278,21 +300,21 @@ done
   || fail "$backed did not wake from its backup: $code $(body)"
 [ "$(chunk_of "$backed")" = "$other" ] || fail "$backed woke on $(chunk_of "$backed")"
 for _ in $(seq 1 30); do
-  code=$(api POST "$agents/a2/tools/exec" -d '{"program":"true"}')
+  code=$(api POST "$agents/$la/tools/exec" -d '{"program":"true"}')
   [ "$code" = 409 ] && break
   sleep 1
 done
 [ "$code" = 409 ] && body | jq -e '.code == "agent_failed"' >/dev/null \
   || fail "an agent with no backup should fail visibly: $code $(body)"
 
-echo "== the chunk comes back: a2 is its own again, and the newer copy is kept as a snapshot"
+echo "== the chunk comes back: $la is its own again, and the newer copy is kept as a snapshot"
 "${compose[@]}" start "$victim" >/dev/null
 for _ in $(seq 1 60); do
-  code=$(api POST "$agents/a2/tools/exec" -d '{"program":"cat","args":["kept.txt"]}')
+  code=$(api POST "$agents/$la/tools/exec" -d '{"program":"cat","args":["kept.txt"]}')
   [ "$code" = 200 ] && break
   sleep 1
 done
-[ "$code" = 200 ] && body | jq -e '.stdout == "kept\n"' >/dev/null || fail "a2 after its chunk returned: $code $(body)"
+[ "$code" = 200 ] && body | jq -e '.stdout == "kept\n"' >/dev/null || fail "$la after its chunk returned: $code $(body)"
 # Moved to its backup but never woken: back on its chunk with the newer file, not the backup.
 for _ in $(seq 1 60); do [ "$(chunk_of "$quiet")" = "$victim" ] && break; sleep 1; done
 [ "$(chunk_of "$quiet")" = "$victim" ] || fail "$quiet is on $(chunk_of "$quiet"), not back on $victim"
@@ -309,6 +331,6 @@ done
 [ "$(api POST "$agents/$backed/rollback" -d "{\"snapshot\": \"$rescued\"}")" = 200 ] || fail "rollback to $rescued: $(body)"
 code=$(api POST "$agents/$backed/tools/exec" -d '{"program":"cat","args":["note.txt"]}')
 [ "$code" = 200 ] && body | jq -e '.stdout == "v2\n"' >/dev/null || fail "$rescued lacks the newer file: $code $(body)"
-echo "$victim returned: a2 and $quiet back, $backed's newer copy kept as $rescued"
+echo "$victim returned: $la and $quiet back, $backed's newer copy kept as $rescued"
 
 echo "PASS"
