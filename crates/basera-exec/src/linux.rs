@@ -1095,7 +1095,8 @@ fn build_ruleset(
     }
     for g in layer.net.iter().flatten() {
         // UDP rules need ABI 10; until then the network namespace has no route out anyway.
-        if g.proto == basera_core::NetProto::Tcp {
+        // A grant of every port of one host is the gateway's to enforce, not the kernel's.
+        if g.proto == basera_core::NetProto::Tcp && g.port != basera_policy::ANY_PORT {
             created = created
                 .add_rule(ll::NetPort::new(g.port, ll::AccessNet::ConnectTcp))
                 .map_err(lerr)?;

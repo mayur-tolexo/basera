@@ -176,6 +176,64 @@ fn ports_and_hosts_intersect() {
     );
 }
 
+#[test]
+fn a_host_without_a_port_is_every_port_of_that_host() {
+    let rule = |port: Option<u16>, host: Option<&str>| NetRule {
+        proto: NetProto::Tcp,
+        port,
+        host: host.map(Into::into),
+        preset: None,
+    };
+    let agent = |net| PolicyLayers {
+        platform: PolicyLayer {
+            fs: None,
+            net: Some(vec![rule(Some(443), None), rule(Some(8080), None)]),
+        },
+        tenant: PolicyLayer::default(),
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(net),
+        },
+    };
+    let eff = effective(&validate(&agent(vec![rule(None, Some("example.com"))])).unwrap());
+    let net = eff.net;
+    assert!(egress_allowed(&net, "example.com", 443));
+    assert!(egress_allowed(&net, "example.com", 8080));
+    assert!(
+        !egress_allowed(&net, "example.com", 22),
+        "the platform grants no 22"
+    );
+    assert!(!egress_allowed(&net, "other.com", 443));
+
+    // Alone, it reaches every port of the host and nothing else.
+    let only = validate(&PolicyLayers {
+        platform: PolicyLayer::default(),
+        tenant: PolicyLayer::default(),
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(vec![rule(None, Some("example.com"))]),
+        },
+    })
+    .unwrap();
+    let net = effective(&only).net;
+    assert!(egress_allowed(&net, "example.com", 22));
+    assert!(!egress_allowed(&net, "other.com", 22));
+
+    for bad in [
+        rule(None, None),
+        rule(Some(0), None),
+        rule(Some(0), Some("example.com")),
+    ] {
+        assert!(
+            matches!(
+                validate(&agent(vec![bad.clone()])),
+                Err(PolicyError::NoPort { .. })
+            ),
+            "{bad:?} names no port and no host"
+        );
+    }
+}
+
 /// Property: for many generated layer sets, every effective grant is allowed by each layer.
 #[test]
 fn effective_is_never_wider_than_any_layer() {
