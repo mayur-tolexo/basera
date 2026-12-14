@@ -23,7 +23,7 @@ pub enum PolicyError {
     BadPath { layer: &'static str, path: PathBuf },
     #[error("{layer} layer: rule for {path:?} grants no access")]
     NoAccess { layer: &'static str, path: PathBuf },
-    #[error("{layer} layer: tcp/udp rules need a port")]
+    #[error("{layer} layer: tcp/udp rules need a port (1-65535) or a host")]
     NoPort { layer: &'static str },
     #[error("{layer} layer: no preset {preset:?}; known: {known}")]
     UnknownPreset {
@@ -149,6 +149,7 @@ pub struct Grant {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PortGrant {
     pub proto: NetProto,
+    /// [`ANY_PORT`] on a host grant: every port of that host.
     pub port: u16,
     pub host: Option<String>,
 }
@@ -263,7 +264,15 @@ fn layer(name: &'static str, l: &PolicyLayer, presets: &Presets) -> Result<Layer
                             host,
                         }));
                     }
-                    (None, None) => return Err(PolicyError::NoPort { layer: name }),
+                    // A host without a port is every port of that host; the gateway enforces it.
+                    (None, None) if r.host.is_some() => grants.push(PortGrant {
+                        proto: r.proto,
+                        port: ANY_PORT,
+                        host: r.host.clone(),
+                    }),
+                    (None, None) | (None, Some(ANY_PORT)) => {
+                        return Err(PolicyError::NoPort { layer: name });
+                    }
                     (None, Some(port)) => grants.push(PortGrant {
                         proto: r.proto,
                         port,
@@ -346,7 +355,13 @@ fn intersect_ports(a: &[PortGrant], b: &[PortGrant]) -> Vec<PortGrant> {
     let mut out = vec![];
     for x in a {
         for y in b {
-            if x.proto != y.proto || x.port != y.port {
+            let port = match (x.port, y.port) {
+                (p, q) if p == q => p,
+                (ANY_PORT, q) => q,
+                (p, ANY_PORT) => p,
+                _ => continue,
+            };
+            if x.proto != y.proto {
                 continue;
             }
             let host = match (&x.host, &y.host) {
@@ -360,7 +375,7 @@ fn intersect_ports(a: &[PortGrant], b: &[PortGrant]) -> Vec<PortGrant> {
             };
             let g = PortGrant {
                 proto: x.proto,
-                port: x.port,
+                port,
                 host,
             };
             if !out.contains(&g) {
@@ -445,6 +460,9 @@ pub fn platform_default() -> PolicyLayer {
     }
 }
 
+/// The port of a host grant that covers every port of its host. Never a real destination.
+pub const ANY_PORT: u16 = 0;
+
 /// Whether `pattern` covers `host`: an exact name, or `*.example.com` for any subdomain (not
 /// `example.com` itself). Case-insensitive; a trailing dot is ignored.
 pub fn host_matches(pattern: &str, host: &str) -> bool {
@@ -466,7 +484,7 @@ pub fn egress_allowed(net: &Option<Vec<PortGrant>>, host: &str, port: u16) -> bo
     let Some(grants) = net else { return false };
     grants.iter().any(|g| {
         g.proto == NetProto::Tcp
-            && g.port == port
+            && (g.port == port || g.port == ANY_PORT)
             && g.host.as_deref().is_none_or(|p| host_matches(p, host))
     })
 }
