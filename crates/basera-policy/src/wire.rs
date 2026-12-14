@@ -114,6 +114,49 @@ pub enum ToInit {
         nonce: String,
         change: FileChange,
     },
+    /// Watch the workspace directory `path` as the agent's user: a child dials the ports socket
+    /// with an [`IngressHello`] line, answers with one [`FileReply`] line, then writes a
+    /// [`WatchEvent`] line per change until the daemon hangs up.
+    Watch {
+        id: u64,
+        nonce: String,
+        path: PathBuf,
+        recursive: bool,
+        /// How deep under `path` a recursive watch follows directories.
+        max_depth: usize,
+    },
+}
+
+/// One line of a watch: a change, with its path relative to `/workspace`, or why it ended. The
+/// API's `files/watch` stream is these lines as they are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum WatchEvent {
+    Create(WatchChange),
+    Write(WatchChange),
+    Remove(WatchChange),
+    /// The old name went away; the new one arrives as a `Create`.
+    Rename(WatchChange),
+    Chmod(WatchChange),
+    End {
+        reason: WatchEnd,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchChange {
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WatchEnd {
+    Timeout,
+    Suspended,
+    Stopped,
+    /// Changes were lost (the kernel's queue or the watch's own filled up): rescan.
+    Overflow,
 }
 
 /// A workspace change pid 1 makes for the daemon, so the agent's own kernel sees it. Paths

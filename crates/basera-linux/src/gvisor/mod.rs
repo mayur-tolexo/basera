@@ -4,7 +4,7 @@
 
 mod control;
 mod cpu;
-mod files;
+pub(crate) mod files;
 pub mod nvidia;
 mod spec;
 mod stamp;
@@ -79,8 +79,12 @@ struct Worker {
     ports: std::sync::atomic::AtomicBool,
     /// False when restored from a checkpoint whose pid 1 predates workspace changes.
     files: std::sync::atomic::AtomicBool,
-    /// Read-held by workspace changes in flight, which a checkpoint waits for.
+    /// False when restored from a checkpoint whose pid 1 predates watches.
+    watch: std::sync::atomic::AtomicBool,
+    /// Read-held by workspace changes in flight and open watches, which a checkpoint waits for.
     changes: Arc<tokio::sync::RwLock<()>>,
+    /// Set by a checkpoint: open watches end first.
+    checkpointing: tokio::sync::watch::Sender<bool>,
     kernels: crate::contexts::Contexts<Kernel>,
     /// Commands from `exec` that haven't exited: a checkpoint keeps them running.
     commands: std::sync::Mutex<std::collections::BTreeSet<u64>>,
@@ -112,6 +116,9 @@ struct Parked {
     /// connection, as with `ports`.
     #[serde(default)]
     files: bool,
+    /// Its pid 1 serves `Watch`, as with `ports`.
+    #[serde(default)]
+    watch: bool,
     /// The kernel protocol its interpreters speak; 0 before RFC-0006.
     #[serde(default)]
     kernel_protocol: u32,
@@ -882,7 +889,9 @@ impl GvisorRuntime {
             ingress,
             ports: std::sync::atomic::AtomicBool::new(true),
             files: std::sync::atomic::AtomicBool::new(true),
+            watch: std::sync::atomic::AtomicBool::new(true),
             changes: Default::default(),
+            checkpointing: tokio::sync::watch::Sender::new(false),
             kernels: Default::default(),
             commands: Default::default(),
             survivors: Default::default(),
@@ -1309,6 +1318,43 @@ impl Isolator for GvisorRuntime {
         }))
     }
 
+    async fn watch(
+        &self,
+        worker: &WorkerId,
+        _workspace: &Path,
+        path: &Path,
+        recursive: bool,
+        max_depth: usize,
+    ) -> Result<tokio::sync::mpsc::Receiver<basera_platform::WatchEvent>, PlatformError> {
+        let w = self.worker(worker)?;
+        if !w.watch.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(PlatformError::Unsupported {
+                what: "watches",
+                platform: "a sandbox restored from a checkpoint taken before watches existed",
+                hint: "suspend and resume the agent once it can restart cleanly",
+            });
+        }
+        let hold = w.changes.clone().read_owned().await;
+        let stop = w.checkpointing.subscribe();
+        let control = w.control.clone();
+        let rel = path.to_path_buf();
+        let dialed = w
+            .ingress
+            .dial(true, |id, nonce| async move {
+                control.watch(id, nonce, rel, recursive, max_depth).await
+            })
+            .await;
+        let stream = files::dialed_back(dialed, "watch")?;
+        crate::watching::follow(
+            stream,
+            path.to_path_buf(),
+            stop,
+            Some(basera_platform::WatchEnd::Suspended),
+            Some(hold),
+        )
+        .await
+    }
+
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError> {
         let w = self
             .workers
@@ -1434,13 +1480,21 @@ impl Isolator for GvisorRuntime {
             .await;
         // Not mid-change: an upload cut here would leave half a file. Briefly: a daemon stop
         // gives every checkpoint 20 s, and losing the agent's memory is worse than the upload.
+        // Watches don't wait for anything, so they are told to end.
+        w.checkpointing.send_replace(true);
         let _changes =
             tokio::time::timeout(files::CHECKPOINT_WAIT, w.changes.clone().write_owned()).await;
         // Not mid-cell: a restored interpreter would finish that cell into the next one's reply.
         let quiet = w.kernels.quiesce().await;
         let img = format!("--image-path={}", dir.display());
-        self.run_runsc_on(&w.runsc, &["checkpoint", &img, &w.cid], "checkpoint")
-            .await?;
+        let saved = self
+            .run_runsc_on(&w.runsc, &["checkpoint", &img, &w.cid], "checkpoint")
+            .await;
+        if saved.is_err() {
+            // Still running: new watches may start.
+            w.checkpointing.send_replace(false);
+        }
+        saved?;
         let snapshot = quiet.snapshot();
         drop(quiet);
         let kernels = snapshot
@@ -1463,6 +1517,7 @@ impl Isolator for GvisorRuntime {
             next_id: w.control.next_id(),
             ports: w.ports.load(std::sync::atomic::Ordering::Relaxed),
             files: w.files.load(std::sync::atomic::Ordering::Relaxed),
+            watch: w.watch.load(std::sync::atomic::Ordering::Relaxed),
             kernel_protocol: kernel::PROTOCOL,
             commands,
         };
@@ -1543,6 +1598,10 @@ impl Isolator for GvisorRuntime {
             parked.as_ref().is_some_and(|p| p.files),
             std::sync::atomic::Ordering::Relaxed,
         );
+        w.watch.store(
+            parked.as_ref().is_some_and(|p| p.watch),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let (Some(p), Ok(mut s)) = (&parked, w.survivors.lock()) {
             s.extend(p.commands.iter().copied());
         }
@@ -1607,13 +1666,14 @@ mod tests {
             next_id: 4,
             ports: true,
             files: true,
+            watch: true,
             kernel_protocol: kernel::PROTOCOL,
             commands: vec![7],
         };
         let round: Parked = serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
         assert!(round.reattachable());
         assert_eq!(round.commands, [7], "running commands are kept to reattach");
-        assert!(round.files);
+        assert!(round.files && round.watch);
         assert!(
             old.commands.is_empty(),
             "a checkpoint from before kept none"
@@ -1622,6 +1682,7 @@ mod tests {
             !old.files,
             "its pid 1 doesn't make workspace changes: the daemon makes them on the host"
         );
+        assert!(!old.watch, "nor serve watches, which are refused");
     }
 
     #[test]

@@ -50,7 +50,13 @@ pub struct LightConfig {
     /// Host paths no sandbox may see, even under `ro_binds`: the daemon's own config and
     /// secrets. Each one inside a bind is covered by an empty one.
     pub hidden: Vec<PathBuf>,
+    /// Watches open at once across every agent. Each is an inotify instance of the daemon's
+    /// user, whose own tools share the kernel's limit on those (often 128).
+    pub max_watches: usize,
 }
+
+/// [`LightConfig::max_watches`] unless configured.
+pub const MAX_WATCHES: usize = 64;
 
 impl LightConfig {
     pub fn new(exec_path: PathBuf) -> Self {
@@ -62,6 +68,7 @@ impl LightConfig {
             allow_root: false,
             trace: false,
             hidden: Vec::new(),
+            max_watches: MAX_WATCHES,
         }
     }
 }
@@ -107,6 +114,17 @@ pub struct LightRuntime {
     cgroups: Option<Arc<Cgroups>>,
     unavailable: Option<String>,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
+    /// Watches open now, across agents.
+    watching: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A watch's place in [`LightRuntime::watching`], given back when its thread ends.
+struct WatchSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for WatchSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for LightRuntime {
@@ -163,6 +181,7 @@ impl LightRuntime {
             cgroups,
             unavailable,
             workers: Mutex::default(),
+            watching: Arc::default(),
         }
     }
 
@@ -730,6 +749,46 @@ impl Isolator for LightRuntime {
             })
             .await?;
         Ok(Box::new(stream))
+    }
+
+    /// Watched by the daemon: the agent shares the host's kernel, so its changes and the API's
+    /// both show here. Ends when its pid 1 does.
+    async fn watch(
+        &self,
+        worker: &WorkerId,
+        workspace: &Path,
+        path: &Path,
+        recursive: bool,
+        max_depth: usize,
+    ) -> Result<tokio::sync::mpsc::Receiver<basera_platform::WatchEvent>, PlatformError> {
+        let w = self.worker(worker)?;
+        let slot = WatchSlot(self.watching.clone());
+        let max = self.cfg.max_watches;
+        if self
+            .watching
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            >= max
+        {
+            return Err(PlatformError::Exhausted(format!(
+                "this host's Light agents already have {max} watches open"
+            )));
+        }
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair()?;
+        let (ws, rel) = (workspace.to_path_buf(), path.to_path_buf());
+        std::thread::Builder::new()
+            .name("basera-watch".into())
+            .spawn(move || {
+                use basera_policy::watch::{Via, refuse, serve};
+                let _slot = slot;
+                match std::fs::File::open(&ws).map(OwnedFd::from) {
+                    Ok(root) => serve(&mut theirs, &root, &rel, recursive, max_depth, Via::Proc),
+                    Err(e) => refuse(&mut theirs, &e),
+                }
+            })
+            .map_err(driver)?;
+        ours.set_nonblocking(true)?;
+        let stream = tokio::net::UnixStream::from_std(ours)?;
+        crate::watching::follow(stream, path.to_path_buf(), w.control.closed(), None, None).await
     }
 
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError> {

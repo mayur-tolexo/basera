@@ -93,7 +93,20 @@ pub struct AgentsConfig {
     pub labels: Option<std::collections::BTreeMap<String, String>>,
     /// The devices agents may ask for (RFC-0007); `None` refuses every agent that asks.
     pub accelerators: Option<Arc<basera_platform::Inventory>>,
+    /// Watches (`files/watch`) one agent may have open at once.
+    pub max_watches: usize,
+    /// The longest a watch stays open, and how long one that names no timeout does.
+    pub watch_timeout: Duration,
+    /// How deep under its directory a recursive watch follows directories.
+    pub watch_max_depth: usize,
 }
+
+/// [`AgentsConfig::max_watches`] in the daemon unless configured.
+pub const MAX_WATCHES: usize = 32;
+/// [`AgentsConfig::watch_timeout`] in the daemon unless configured.
+pub const WATCH_TIMEOUT: Duration = Duration::from_secs(3600);
+/// [`AgentsConfig::watch_max_depth`] in the daemon unless configured.
+pub const WATCH_MAX_DEPTH: usize = 256;
 
 /// [`AgentsConfig::root_disk`] in the daemon unless configured.
 pub const ROOT_DISK: u64 = 10 << 30;
@@ -315,6 +328,8 @@ pub struct Live {
     pub suspending: std::sync::atomic::AtomicBool,
     /// Set once the agent is being deleted, for the same reason.
     pub deleting: std::sync::atomic::AtomicBool,
+    /// Its open watches.
+    pub watches: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -1423,6 +1438,16 @@ impl AgentManager {
         self.cfg.preview_domain.as_deref()
     }
 
+    /// The watches an agent may have open, the longest one may stay open, and how deep one
+    /// goes.
+    pub fn watch_limits(&self) -> (usize, Duration, usize) {
+        (
+            self.cfg.max_watches,
+            self.cfg.watch_timeout,
+            self.cfg.watch_max_depth,
+        )
+    }
+
     fn get_live(&self, uid: &str) -> Option<Arc<Live>> {
         self.live.lock().ok()?.get(uid).cloned()
     }
@@ -2289,6 +2314,7 @@ impl AgentManager {
             inflight: AtomicUsize::new(0),
             suspending: Default::default(),
             deleting: Default::default(),
+            watches: AtomicUsize::new(0),
         });
         self.live
             .lock()

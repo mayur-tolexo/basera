@@ -80,7 +80,7 @@ fn parse<T: for<'de> Deserialize<'de>>(what: &str, v: Value) -> Result<T, ApiErr
 }
 
 /// A stream of JSON lines. Ends when the sender drops.
-fn ndjson(rx: mpsc::Receiver<Value>) -> Response {
+fn ndjson<T: serde::Serialize + Send + 'static>(rx: mpsc::Receiver<T>) -> Response {
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(|v| {
         let mut line = serde_json::to_vec(&v).unwrap_or_default();
         line.push(b'\n');
@@ -768,6 +768,140 @@ pub async fn raw_write(
     )
     .await;
     Ok(axum::Json(json!({"path": files::slash_path(&rel), "size": size})).into_response())
+}
+
+// ---- watches ----
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchReq {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    recursive: bool,
+    /// 0 or absent: the server's longest.
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+/// Gives back an agent's watch slot when its stream ends.
+struct WatchSlot(Arc<Live>);
+
+impl Drop for WatchSlot {
+    fn drop(&mut self) {
+        self.0
+            .watches
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The contract answers a path that leaves the workspace with 400, as a bad request.
+fn outside_is_bad(e: ApiErr) -> ApiErr {
+    if e.1.code == "outside_workspace" {
+        return ApiErr::new(StatusCode::BAD_REQUEST, "outside_workspace", e.1.message);
+    }
+    e
+}
+
+fn not_a_directory(path: &str) -> ApiErr {
+    ApiErr::bad_request(format!("{path} is not a directory"))
+}
+
+/// `POST .../files/watch`: changes under a workspace directory as NDJSON, one [`WatchEvent`]
+/// a line, until the client goes, the timeout passes or the agent stops; the last line is then
+/// `{"type": "end", "reason"}`.
+pub async fn watch(t: Target, body: Bytes) -> Result<Response, ApiErr> {
+    use basera_platform::{PlatformError, WatchEnd, WatchEvent};
+    use std::sync::atomic::Ordering;
+    let req: WatchReq = parse("watch", body_json(&body)?)?;
+    let rel = files::resolve(&req.path, None)
+        .map_err(tools::fs_err)
+        .map_err(outside_is_bad)?;
+    let live = t.live().await?;
+    tools::check_fs(&t.mgr, &live, &t.principal, "fs_watch", &rel, Access::READ).await?;
+    let r2 = rel.clone();
+    let is_dir = tools::fs_blocking(&live, move |dir| {
+        let at = if r2.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            &r2
+        };
+        Ok(dir.metadata(at)?.is_dir())
+    })
+    .await
+    .map_err(outside_is_bad)?;
+    if !is_dir {
+        return Err(not_a_directory(&req.path));
+    }
+    let (max, longest, max_depth) = t.mgr.watch_limits();
+    let slot = WatchSlot(live.clone());
+    if live.watches.fetch_add(1, Ordering::SeqCst) >= max {
+        return Err(ApiErr::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_watches",
+            format!("the agent already has {max} open watches"),
+        ));
+    }
+    let mut events = live
+        .runtime
+        .watch(
+            &live.worker,
+            &live.workspace,
+            &rel,
+            req.recursive,
+            max_depth,
+        )
+        .await
+        .map_err(|e| match e {
+            PlatformError::OutsideWorkspace(m) => {
+                ApiErr::new(StatusCode::BAD_REQUEST, "outside_workspace", m)
+            }
+            PlatformError::Exhausted(m) => {
+                ApiErr::new(StatusCode::TOO_MANY_REQUESTS, "too_many_watches", m)
+            }
+            PlatformError::Io(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                not_a_directory(&req.path)
+            }
+            e => tools::file_err(&live, e),
+        })?;
+    t.journal(
+        &live,
+        "tool_call",
+        json!({"tool": "fs_watch", "input": {"path": req.path, "recursive": req.recursive}}),
+    )
+    .await;
+    let timeout = match req.timeout_ms {
+        None | Some(0) => longest,
+        Some(ms) => Duration::from_millis(ms).min(longest),
+    };
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        let reason = loop {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Some(WatchEvent::End { reason }) => break reason,
+                    // A client that stops reading still ends at its deadline.
+                    Some(ev) => tokio::select! {
+                        sent = tx.send(ev) => if sent.is_err() { return },
+                        _ = &mut deadline => break WatchEnd::Timeout,
+                    },
+                    // The sandbox went: suspended, deleted or dead.
+                    None if live.suspending.load(Ordering::SeqCst)
+                        && !live.deleting.load(Ordering::SeqCst) => break WatchEnd::Suspended,
+                    None => break WatchEnd::Stopped,
+                },
+                _ = &mut deadline => break WatchEnd::Timeout,
+                _ = tx.closed() => return,
+            }
+        };
+        // Ended: its place and the runtime's watch go now, not once a slow client reads.
+        drop(events);
+        drop(slot);
+        let _ = tx.send(WatchEvent::End { reason }).await;
+    });
+    Ok(ndjson(rx))
 }
 
 // ---- terminals ----

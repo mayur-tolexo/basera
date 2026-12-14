@@ -196,6 +196,10 @@ fn api(
                 .put(handlers::stream_raw_write),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/files/watch",
+            axum::routing::post(handlers::stream_watch),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/attach",
             get(handlers::stream_attach),
         )

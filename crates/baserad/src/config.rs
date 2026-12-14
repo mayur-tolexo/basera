@@ -433,6 +433,14 @@ pub struct LightSection {
     /// (`trace_exec`, `trace_exit`). Programs those commands start themselves aren't seen.
     #[serde(default)]
     pub trace: bool,
+    /// Watches (`files/watch`) open at once across all Light agents, each an inotify instance
+    /// of the daemon's user; more answer 429, so the owner's own tools keep some.
+    #[serde(default = "default_light_max_watches")]
+    pub max_watches: usize,
+}
+
+fn default_light_max_watches() -> usize {
+    64
 }
 
 impl Default for LightSection {
@@ -443,6 +451,7 @@ impl Default for LightSection {
             allow_without_cgroup: false,
             allow_root: false,
             trace: false,
+            max_watches: default_light_max_watches(),
         }
     }
 }
@@ -779,6 +788,27 @@ pub struct AgentsSection {
     /// snapshot store when its class doesn't say (`durability.backupEvery`); `off` takes none.
     #[serde(default = "default_backup_every")]
     pub backup_every: String,
+    /// Watches (`files/watch`) one agent may have open at once; more answer 429.
+    #[serde(default = "default_max_watches")]
+    pub max_watches: usize,
+    /// The longest a watch stays open, and how long one that names no timeout does.
+    #[serde(default = "default_watch_timeout")]
+    pub watch_timeout: String,
+    /// How deep under its directory a recursive watch follows; deeper ends it with `overflow`.
+    #[serde(default = "default_watch_max_depth")]
+    pub watch_max_depth: usize,
+}
+
+fn default_watch_max_depth() -> usize {
+    basera_server::agents::WATCH_MAX_DEPTH
+}
+
+fn default_max_watches() -> usize {
+    basera_server::agents::MAX_WATCHES
+}
+
+fn default_watch_timeout() -> String {
+    "1h".into()
 }
 
 fn default_backup_every() -> String {
@@ -816,6 +846,9 @@ impl Default for AgentsSection {
             warm_concurrency: default_warm_concurrency(),
             root_disk: default_root_disk(),
             backup_every: default_backup_every(),
+            max_watches: default_max_watches(),
+            watch_timeout: default_watch_timeout(),
+            watch_max_depth: default_watch_max_depth(),
         }
     }
 }

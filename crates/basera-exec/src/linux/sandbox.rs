@@ -362,6 +362,27 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                     super::files::start(hello, change, ports, (spec.uid, spec.gid), &seccomp);
                 }
             }
+            // Watched in here, the agent's own changes and the API's (made by `File`) both show.
+            ToInit::Watch {
+                id,
+                nonce,
+                path,
+                recursive,
+                max_depth,
+            } => {
+                if let Some(ports) = &spec.ports {
+                    let hello = wire::IngressHello {
+                        id,
+                        nonce,
+                        error: None,
+                    };
+                    let ids = (spec.uid, spec.gid);
+                    super::files::child(hello, ports, ids, &seccomp, |daemon, root| {
+                        use basera_policy::watch::{Via, serve};
+                        serve(daemon, &root, &path, recursive, max_depth, Via::Cwd)
+                    });
+                }
+            }
         }
     }
 }

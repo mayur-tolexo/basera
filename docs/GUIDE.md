@@ -496,17 +496,18 @@ elsewhere), upgrade, and restart the daemon: devices are found again at start.
 
 ## Working with a running agent
 
-Once an agent is running you can do four things with it besides calling its tools:
+Once an agent is running you can do five things with it besides calling its tools:
 
 - **Run a command and watch its output as it is written** (like `kubectl exec`).
 - **Open a terminal** in it, with your keys going to the program (like `kubectl attach`).
 - **Follow the logs** of a program running in the background.
 - **Move files in and out**, and pick up a large transfer where it stopped (like `kubectl cp`).
+- **Watch its files** for changes as they happen.
 
-Each section shows the `basera` command first and then the raw HTTP call. The protocol is
-specified exactly in the [reference](#protocol-reference) at the end. If your platform already
-has its own sandbox SDK or API, [protocol adapters](#protocol-adapters) show how to serve it on
-top of these calls.
+Each section shows the `basera` command, where there is one, and then the raw HTTP call. The
+protocol is specified exactly in the [reference](#protocol-reference) at the end. If your platform
+already has its own sandbox SDK or API, [protocol adapters](#protocol-adapters) show how to serve
+it on top of these calls.
 
 The HTTP examples talk to a daemon started with `basera up`:
 
@@ -756,6 +757,39 @@ The rules, so nothing is ever silently corrupted:
   path. If that matters, upload to a temporary name and rename it with the `fs_move` tool.
 - One request carries at most 4 GiB. Bigger files go up in pieces.
 
+### Watch files for changes
+
+`files/watch` streams what changes under a directory of the workspace, one JSON line per change,
+so a client can mirror the agent's files or react to a build's output without polling:
+
+```sh
+curl -sN --unix-socket $S -X POST "$A/demo/files/watch" -d '{"path": "src", "recursive": true}'
+# {"type":"create","path":"src/app.py","is_dir":false}
+# {"type":"write","path":"src/app.py","is_dir":false}
+# {"type":"rename","path":"src/app.py","is_dir":false}
+# {"type":"create","path":"src/main.py","is_dir":false}
+# ...
+# {"type":"end","reason":"timeout"}
+```
+
+A watch sees every change, whoever makes it: the agent's programs, the file tools and
+`files/raw`. On gVisor it runs inside the sandbox as the agent's user, where the API's changes are
+made too; on Light the daemon watches the workspace on the host's kernel, which the agent shares.
+A rename is the old name going (`rename`) and the new one arriving (`create`). Repeated writes to
+a file come as one while the first waits to be sent. With `recursive`, directories made later are
+watched as they appear, and what was put in one before its watch began is reported as created.
+Symlinks are never followed: a link is a name, and a watch whose path leads out of `/workspace`
+is refused.
+
+The stream ends with `{"type": "end", "reason"}`: `timeout` (the call's `timeout_ms`, at most an
+hour by default), `suspended` (also when a snapshot with memory checkpoints a running agent),
+`stopped` (deleted, its sandbox died, or the watched directory itself was removed or moved away,
+which comes as a `remove` of it first), or `overflow`, when changes were lost: the client fell
+behind, the tree has over 8192 directories or is more than 256 deep, or a path is longer than
+4096 bytes. Rescan and watch again. A watch doesn't keep its agent awake, and a call on a
+suspended agent wakes it, as any call does. An agent has at most 32 open at once, and a Light
+host 64 across its agents, since each is an inotify instance of the daemon's user.
+
 ### Suspend, resume and idle agents
 
 - An exec in progress and an open terminal count as activity, so an idle timer doesn't freeze
@@ -839,6 +873,7 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 416 | `range_not_satisfiable` | A download range starts past the end of the file |
 | 422 | `validation_failed` | An unknown or mistyped field, a path that is not a regular file, `stdin` over 512 KiB, or program, args and env over 192 KiB |
 | 429 | `too_many_contexts` | The agent has 16 interpreter contexts |
+| 429 | `too_many_watches` | The agent has as many open watches as it may (32 by default), or a Light host has (64) |
 | 500 | `sandbox_error` | The sandbox stopped under the call; the message ends `out of memory (OOMKilled)` when memory was why |
 | 501 | `unsupported` | The agent's runtime has no terminals |
 | 504 | `deadline_exceeded` | A file change on a gVisor agent made no progress for 30 s |
@@ -864,6 +899,29 @@ Answer: `200`, `Content-Type: application/x-ndjson`, one event per line:
 | `{"stdout": BASE64}`, `{"stderr": BASE64}` | Output, in the order it was written |
 | `{"exit": CODE}` | The last line: the program ended with CODE |
 | `{"error": {"code", "message"}}` | The last line: it could not run to the end. `exec_failed` (not found or not executable), `deadline_exceeded` (`timeout_ms` passed), `policy_denied`, `validation_failed` (`stdin` or the command over its limit), `agent_suspended` or `not_found` (the agent was suspended or deleted while it ran), `sandbox_error` (the sandbox stopped, out of memory for one), `unsupported` (no exec on this runtime) |
+
+#### `POST files/watch`
+
+Request body:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `path` | string | The directory to watch, relative to `/workspace` (or absolute under it); the workspace when absent |
+| `recursive` | boolean | Watch everything under it, directories made later included; default false |
+| `timeout_ms` | integer | End after this long; 0 or absent is the daemon's longest (`[agents] watch_timeout`, 1 h), which also caps it |
+
+Errors before the stream starts: `404 not_found` (no such path), `400 invalid_request` (not a
+directory), `400 outside_workspace` (the path, or a symlink on it, leads out of `/workspace`),
+`403 policy_denied`, `429 too_many_watches`.
+
+Answer: `200`, `Content-Type: application/x-ndjson`, one event per line, each as it happens:
+
+| Event | Meaning |
+|---|---|
+| `{"type": "create" \| "write" \| "remove" \| "rename" \| "chmod", "path": PATH, "is_dir": BOOL}` | PATH, relative to `/workspace`, was made, written, removed, renamed away from (its new name comes as `create`), or had its mode, owner or times changed |
+| `{"type": "end", "reason": "timeout" \| "suspended" \| "stopped" \| "overflow"}` | The last line. `overflow`: changes were lost, so rescan. `stopped` after a `remove` of the watched directory: it went |
+
+A client that disconnects ends the watch.
 
 #### `GET attach`
 
@@ -936,6 +994,10 @@ process does.
 | Terminal output replayed on reattach | 256 KiB |
 | Terminal reattach window | 5 min, 30 min with `persistent=true` |
 | One `files/raw` request body | 4 GiB |
+| Open watches per agent | 32 (`[agents] max_watches`) |
+| A watch's longest life | 1 h (`[agents] watch_timeout`) |
+| Directories one recursive watch follows | 8192, at most 256 deep (`[agents] watch_max_depth`) |
+| Open watches on a Light host, across agents | 64 (`[light] max_watches`) |
 
 ### Protocol adapters
 

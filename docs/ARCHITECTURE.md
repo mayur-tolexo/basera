@@ -346,7 +346,8 @@ flowchart LR
 
 Beside the tools, a running agent serves exec, attach and file transfer (ADR-045, and
 [GUIDE.md](GUIDE.md#working-with-a-running-agent)): `exec` and process logs streamed as NDJSON, `attach` (a terminal over a
-WebSocket), and `files/raw` (bytes with `Range`, `Content-Range` and `HEAD`, so transfers resume).
+WebSocket), `files/raw` (bytes with `Range`, `Content-Range` and `HEAD`, so transfers resume), and
+`files/watch` (a directory's changes as NDJSON, section 7b).
 Exec and logs go through the same journal and policy as the tools; `files/raw` uses the same
 policy check and the same two paths as the `fs_*` tools, streaming an upload either way; a terminal is a program started with a pty (the daemon's on
 Light, the sandbox's devpts on gVisor). A platform's own SDK protocol is an adapter over these
@@ -487,6 +488,23 @@ that makes no progress for 30 s (the agent can stop its child) gives up, and a c
 to 5 s for changes in flight. Reads stay on the host, where gVisor's writes have already
 landed. A sandbox restored from a checkpoint whose pid 1 predates `File` leaves changes to the
 daemon, as does an agent with no sandbox.
+
+**Watches** (ADR-069). `files/watch` on a gVisor agent sends `Watch{id, nonce, path, recursive}`
+the same way; its child takes the agent's identity and restrictions, opens the directory beneath
+`/workspace` and runs inotify there, so it sees the agent's changes and the API's (made by `File`
+in the same kernel). Each directory is opened a component at a time with `O_NOFOLLOW` and watched
+through that descriptor (`fchdir` and `.`), never by path; directories that appear are added as
+they do, walked with a list rather than a call per level, and kept as their parent and name. The
+child writes one JSON line per change on its dial-back connection and holds at most 16384
+unsent; past that, a kernel queue overflow, 8192 directories, 256 levels or a path over 4096
+bytes, it ends with `overflow`. Once the watched directory is no longer at its path (checked
+when the watch is quiet, as its own delete event waits for the descriptors the watch holds), it
+reports its removal and ends `stopped`. A checkpoint first tells every watch to end, hangs up and waits (within the 5 s it
+gives changes) for each child to close, so no connection is open in the checkpointed sandbox, and
+the stream ends `suspended`. On Light the daemon runs the same code on the host (through
+`/proc/self/fd`), a thread per watch, ending when the agent's pid 1 does; a host has at most 64,
+each an inotify instance of the daemon's user. The daemon caps watches per agent (32) and their
+life (1 h).
 
 ## 7c. Images, root agents and sandbox death
 

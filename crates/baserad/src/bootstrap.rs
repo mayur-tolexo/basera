@@ -171,6 +171,7 @@ pub fn runtimes(
     cfg.allow_without_cgroup = config.light.allow_without_cgroup;
     cfg.allow_root = config.light.allow_root;
     cfg.trace = config.light.trace;
+    cfg.max_watches = config.light.max_watches;
     cfg.hidden = config.hidden_paths();
     let light = LightRuntime::new(cfg);
     if let Some(why) = basera_platform::Isolator::capabilities(&light).unavailable {

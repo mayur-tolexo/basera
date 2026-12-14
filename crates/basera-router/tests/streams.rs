@@ -47,6 +47,31 @@ async fn streams_pass_through_unbuffered() {
 }
 
 #[tokio::test]
+async fn a_watch_streams_through_unbuffered() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    running(&h).await;
+    let resp = h
+        .http
+        .post(format!("{}{A}/a/files/watch", h.base))
+        .bearer_auth(&h.tokens["acme"])
+        .json(&json!({"path": "src", "recursive": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "application/x-ndjson");
+    let mut body = resp.bytes_stream();
+    let first = tokio::time::timeout(Duration::from_millis(700), body.next())
+        .await
+        .expect("each line arrives as the chunk sends it")
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first[..], b"{\"chunk\":\"c1\"}\n");
+}
+
+#[tokio::test]
 async fn interpreter_context_calls_reach_the_agents_chunk() {
     let Some(h) = common::harness(&[("c1", 8)]).await else {
         return;

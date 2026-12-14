@@ -1247,6 +1247,15 @@ pub async fn stream_raw_write(
     crate::streams::raw_write(stream_target(&s, &p, &o).await?, q, &headers, body).await
 }
 
+pub async fn stream_watch(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    crate::streams::watch(stream_target(&s, &p, &o).await?, body).await
+}
+
 pub async fn stream_attach(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

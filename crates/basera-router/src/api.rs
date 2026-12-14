@@ -90,6 +90,7 @@ pub fn api(r: Router) -> axum::Router {
             &format!("{AGENTS}/{{name}}/files/raw"),
             get(agent_call).put(agent_call),
         )
+        .route(&format!("{AGENTS}/{{name}}/files/watch"), post(agent_call))
         .route(&format!("{AGENTS}/{{name}}/attach"), get(agent_call))
         .route(&format!("{AGENTS}/{{name}}/ports"), get(crate::ports::list))
         .route(

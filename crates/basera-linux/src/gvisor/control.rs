@@ -195,6 +195,25 @@ impl FramedControl {
         self.send(&ToInit::File { id, nonce, change }).await
     }
 
+    /// Asks the zygote to watch `path` in the workspace and dial the ports socket back.
+    pub async fn watch(
+        &self,
+        id: u64,
+        nonce: String,
+        path: std::path::PathBuf,
+        recursive: bool,
+        max_depth: usize,
+    ) -> io::Result<()> {
+        self.send(&ToInit::Watch {
+            id,
+            nonce,
+            path,
+            recursive,
+            max_depth,
+        })
+        .await
+    }
+
     pub async fn signal(&self, id: u64, signal: i32) {
         let _ = self.send(&ToInit::Signal { id, signal }).await;
     }

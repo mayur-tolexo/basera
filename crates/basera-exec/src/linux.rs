@@ -801,8 +801,9 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
             // Framed mode only (gVisor); this mode passes stdio as descriptors, and the daemon
             // resizes a terminal through the master end it holds.
             ToInit::Input { .. } | ToInit::CloseInput { .. } | ToInit::Resize { .. } => {}
-            // On the host's kernel the daemon's own changes wake the agent's watchers.
-            ToInit::File { .. } => {}
+            // On the host's kernel the daemon's own changes wake the agent's watchers, and the
+            // daemon watches the workspace itself.
+            ToInit::File { .. } | ToInit::Watch { .. } => {}
             ToInit::Connect { id, port, nonce } => {
                 if ports {
                     start_ingress(id, port, Path::new(wire::PORTS_SOCKET), nonce);
