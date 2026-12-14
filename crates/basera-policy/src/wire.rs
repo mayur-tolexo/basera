@@ -131,6 +131,8 @@ pub enum ToInit {
         nonce: String,
         path: PathBuf,
         recursive: bool,
+        /// How deep under `path` a recursive watch follows directories.
+        max_depth: usize,
     },
 }
 

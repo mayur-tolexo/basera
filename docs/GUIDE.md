@@ -824,10 +824,13 @@ Symlinks are never followed: a link is a name, and a watch whose path leads out 
 is refused.
 
 The stream ends with `{"type": "end", "reason"}`: `timeout` (the call's `timeout_ms`, at most an
-hour by default), `suspended`, `stopped` (deleted, or its sandbox died), or `overflow`, when
-changes were lost (the client fell behind, or the tree has over 8192 directories): rescan and
-watch again. A watch doesn't keep its agent awake, and a call on a suspended agent wakes it, as
-any call does. An agent has at most 32 open at once.
+hour by default), `suspended` (also when a snapshot with memory checkpoints a running agent),
+`stopped` (deleted, its sandbox died, or the watched directory itself was removed or moved away,
+which comes as a `remove` of it first), or `overflow`, when changes were lost: the client fell
+behind, the tree has over 8192 directories or is more than 256 deep, or a path is longer than
+4096 bytes. Rescan and watch again. A watch doesn't keep its agent awake, and a call on a
+suspended agent wakes it, as any call does. An agent has at most 32 open at once, and a Light
+host 64 across its agents, since each is an inotify instance of the daemon's user.
 
 ### Suspend, resume and idle agents
 
@@ -918,7 +921,7 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 416 | `range_not_satisfiable` | A download range starts past the end of the file |
 | 422 | `validation_failed` | An unknown or mistyped field, a path that is not a regular file, `stdin` over 512 KiB, or program, args and env over 192 KiB |
 | 429 | `too_many_contexts` | The agent has 16 interpreter contexts |
-| 429 | `too_many_watches` | The agent has as many open watches as it may (32 by default) |
+| 429 | `too_many_watches` | The agent has as many open watches as it may (32 by default), or a Light host has (64) |
 | 429 | `too_many_streams` | The agent has `agents.max_streams` (64) pipe attaches and port tunnels open |
 | 502 | `port_closed` | A port tunnel: nothing listens on the port in the agent |
 | 500 | `sandbox_error` | The sandbox stopped under the call; the message ends `out of memory (OOMKilled)` when memory was why |
@@ -966,7 +969,7 @@ Answer: `200`, `Content-Type: application/x-ndjson`, one event per line, each as
 | Event | Meaning |
 |---|---|
 | `{"type": "create" \| "write" \| "remove" \| "rename" \| "chmod", "path": PATH, "is_dir": BOOL}` | PATH, relative to `/workspace`, was made, written, removed, renamed away from (its new name comes as `create`), or had its mode, owner or times changed |
-| `{"type": "end", "reason": "timeout" \| "suspended" \| "stopped" \| "overflow"}` | The last line. `overflow`: changes were lost, so rescan |
+| `{"type": "end", "reason": "timeout" \| "suspended" \| "stopped" \| "overflow"}` | The last line. `overflow`: changes were lost, so rescan. `stopped` after a `remove` of the watched directory: it went |
 
 A client that disconnects ends the watch.
 
@@ -1092,7 +1095,8 @@ process does.
 | One `files/raw` request body | 4 GiB |
 | Open watches per agent | 32 (`[agents] max_watches`) |
 | A watch's longest life | 1 h (`[agents] watch_timeout`) |
-| Directories one recursive watch follows | 8192 |
+| Directories one recursive watch follows | 8192, at most 256 deep (`[agents] watch_max_depth`) |
+| Open watches on a Light host, across agents | 64 (`[light] max_watches`) |
 
 ### Protocol adapters
 

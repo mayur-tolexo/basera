@@ -381,6 +381,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 nonce,
                 path,
                 recursive,
+                max_depth,
             } => {
                 if let Some(ports) = &spec.ports {
                     let hello = wire::IngressHello {
@@ -391,7 +392,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                     let ids = (spec.uid, spec.gid);
                     super::files::child(hello, ports, ids, &seccomp, |daemon, root| {
                         use basera_policy::watch::{Via, serve};
-                        serve(daemon, &root, &path, recursive, Via::Cwd)
+                        serve(daemon, &root, &path, recursive, max_depth, Via::Cwd, || {})
                     });
                 }
             }

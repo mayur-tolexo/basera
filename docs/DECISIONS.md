@@ -1459,14 +1459,26 @@ paths relative to `/workspace`, then `{"type": "end", "reason"}`: `timeout`, `su
   `O_NOFOLLOW` and watched through its descriptor: `.` after `fchdir` in the child, which isn't
   dumpable and so has no `/proc/self/fd`; `/proc/self/fd/N` in the daemon, whose threads share a
   working directory. Recursive watches add directories as they appear and report what they
-  already hold as created. The daemon passes on only changes under the watched path and
-  overflows, since a root agent can reach its watch child.
+  already hold as created. The daemon passes on only changes under the watched path, overflows
+  and the watched directory going, since a root agent can reach its watch child.
+- **Deep trees can't hurt the daemon.** On Light the watch runs in the daemon, so a tree the
+  agent makes must not exhaust its stack or memory: directories are walked with a list, not a
+  call per level, and kept as parent and name, not a path each; a watch follows at most 256
+  levels (`[agents] watch_max_depth`).
 - **Lost changes are said.** The child keeps at most 16384 lines the daemon hasn't read and
-  follows at most 8192 directories; past either, or when the kernel's queue overflows, the watch
-  ends with `overflow` and the client rescans. Repeated writes to a file not yet sent are one.
+  follows at most 8192 directories; past either, deeper than the limit, with a path over 4096
+  bytes, or when the kernel's queue overflows, the watch ends with `overflow` and the client
+  rescans. Repeated writes to a file not yet sent are one.
+- **A watch whose directory goes stops.** Its delete event waits until nothing holds the
+  directory open, and the watch does, so a quiet watch checks each second that its path still
+  leads to it; when not, it reports a `remove` of it and ends `stopped`.
 - **Bounded.** 32 watches per agent (`[agents] max_watches`, then `429 too_many_watches`) and an
-  hour each (`[agents] watch_timeout`, which also caps `timeout_ms`). A watch doesn't keep its
-  agent awake: an idle agent is frozen and suspended as usual.
+  hour each (`[agents] watch_timeout`, which also caps `timeout_ms`); a client that stops
+  reading is still ended then, and gives its place back. A Light host has at most 64 across its
+  agents (`[light] max_watches`), each an inotify instance of the daemon's user, which the
+  owner's own tools share. A watch doesn't keep its agent awake: an idle agent is frozen and
+  suspended as usual. A snapshot with memory of a running agent checkpoints it, so it ends the
+  agent's watches with `suspended` too.
 - **Checkpoints don't wait.** A checkpoint tells every watch to end, hangs up and waits, within
   the 5 s it gives changes in flight, for each child to close its connection, so none is open in
   the checkpointed sandbox; the stream ends `suspended`. A sandbox restored from a checkpoint

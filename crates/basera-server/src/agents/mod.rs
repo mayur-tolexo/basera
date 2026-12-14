@@ -99,12 +99,16 @@ pub struct AgentsConfig {
     pub watch_timeout: Duration,
     /// The most pipe attaches and port tunnels one agent may have open at once.
     pub max_streams: usize,
+    /// How deep under its directory a recursive watch follows directories.
+    pub watch_max_depth: usize,
 }
 
 /// [`AgentsConfig::max_watches`] in the daemon unless configured.
 pub const MAX_WATCHES: usize = 32;
 /// [`AgentsConfig::watch_timeout`] in the daemon unless configured.
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(3600);
+/// [`AgentsConfig::watch_max_depth`] in the daemon unless configured.
+pub const WATCH_MAX_DEPTH: usize = 256;
 
 /// [`AgentsConfig::max_streams`] in the daemon unless configured.
 pub const MAX_STREAMS: usize = 64;
@@ -1544,9 +1548,14 @@ impl AgentManager {
         self.cfg.preview_domain.as_deref()
     }
 
-    /// The watches an agent may have open, and the longest one may stay open.
-    pub fn watch_limits(&self) -> (usize, Duration) {
-        (self.cfg.max_watches, self.cfg.watch_timeout)
+    /// The watches an agent may have open, the longest one may stay open, and how deep one
+    /// goes.
+    pub fn watch_limits(&self) -> (usize, Duration, usize) {
+        (
+            self.cfg.max_watches,
+            self.cfg.watch_timeout,
+            self.cfg.watch_max_depth,
+        )
     }
 
     pub fn max_streams(&self) -> usize {

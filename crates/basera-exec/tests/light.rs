@@ -1159,6 +1159,9 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
     a.stop().await;
 }
 
+/// How deep a recursive watch goes, as the daemon's default has it.
+const DEPTH: usize = 256;
+
 /// Watch events until `want` arrives, the watch ends, or ten seconds pass.
 async fn watched_until(
     events: &mut tokio::sync::mpsc::Receiver<WatchEvent>,
@@ -1190,7 +1193,10 @@ async fn a_watch_sees_the_agents_changes_and_the_daemons_and_ends_with_the_sandb
     let a = Agent::start(&rt, "watched", None, None, None).await;
     let ws = a.workspace.path().to_path_buf();
     std::fs::create_dir(ws.join("src")).unwrap();
-    let mut events = rt.watch(&a.id, &ws, Path::new("src"), true).await.unwrap();
+    let mut events = rt
+        .watch(&a.id, &ws, Path::new("src"), true, DEPTH)
+        .await
+        .unwrap();
     let out = a
         .sh("cd /workspace/src && echo hi > a.txt && mv a.txt c.txt && rm c.txt && mkdir -p new/deep && echo x > new/deep/b")
         .await;
@@ -1217,7 +1223,7 @@ async fn a_watch_sees_the_agents_changes_and_the_daemons_and_ends_with_the_sandb
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), ws.join("out")).unwrap();
     assert!(matches!(
-        rt.watch(&a.id, &ws, Path::new("out"), false).await,
+        rt.watch(&a.id, &ws, Path::new("out"), false, DEPTH).await,
         Err(basera_platform::PlatformError::OutsideWorkspace(_))
     ));
     std::fs::write(outside.path().join("secret"), "s").unwrap();
@@ -1235,7 +1241,76 @@ async fn a_watch_sees_the_agents_changes_and_the_daemons_and_ends_with_the_sandb
         !rest.iter().any(|e| matches!(e, WatchEvent::End { .. })),
         "{rest:?}"
     );
-    assert!(rt.watch(&id, &ws, Path::new("src"), false).await.is_err());
+    assert!(
+        rt.watch(&id, &ws, Path::new("src"), false, DEPTH)
+            .await
+            .is_err()
+    );
+}
+
+/// A Light watch runs in the daemon: a tree an agent makes deeper than any watch follows ends
+/// the watch with `overflow` instead of taking the daemon down, and the daemon keeps inotify
+/// instances for its owner's own tools.
+#[tokio::test]
+async fn a_deep_tree_overflows_a_watch_and_the_host_caps_how_many_are_open() {
+    let mut cfg = LightConfig::new(PathBuf::from(env!("CARGO_BIN_EXE_basera-exec")));
+    cfg.cgroups = false;
+    cfg.allow_without_cgroup = true;
+    cfg.allow_root = true;
+    cfg.max_watches = 2;
+    let rt = LightRuntime::new(cfg);
+    if let Some(why) = rt.capabilities().unavailable {
+        return eprintln!("SKIP: Light tier unavailable on this host: {why}");
+    }
+    let rt = Arc::new(rt);
+    let a = Agent::start(&rt, "deepwatch", None, None, None).await;
+    let ws = a.workspace.path().to_path_buf();
+    let deep = "import os\nfor _ in range(10000):\n    os.mkdir('d'); os.chdir('d')";
+    let out = a
+        .sh(&format!("cd /workspace && python3 -c \"{deep}\""))
+        .await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    let mut events = rt
+        .watch(&a.id, &ws, Path::new(""), true, DEPTH)
+        .await
+        .unwrap();
+    let overflow = WatchEvent::End {
+        reason: WatchEnd::Overflow,
+    };
+    assert_eq!(
+        watched_until(&mut events, &overflow).await.last(),
+        Some(&overflow)
+    );
+
+    // Watching again on reading `overflow`, as a client should, finds its place free at once.
+    let held = [
+        rt.watch(&a.id, &ws, Path::new(""), false, DEPTH)
+            .await
+            .unwrap(),
+        rt.watch(&a.id, &ws, Path::new(""), false, DEPTH)
+            .await
+            .unwrap(),
+    ];
+    assert!(matches!(
+        rt.watch(&a.id, &ws, Path::new(""), false, DEPTH).await,
+        Err(basera_platform::PlatformError::Exhausted(_))
+    ));
+    assert_eq!(events.recv().await, None);
+    drop(held);
+    let mut again = Err(basera_platform::PlatformError::Exhausted(String::new()));
+    for _ in 0..100 {
+        again = rt.watch(&a.id, &ws, Path::new(""), false, DEPTH).await;
+        if again.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(again.is_ok(), "a watch that ends gives its place back");
+    drop(again);
+    let up = "import os\nfor _ in range(10000): os.chdir('d')\nfor _ in range(10000):\n    os.chdir('..'); os.rmdir('d')";
+    let out = a.sh(&format!("cd /workspace && python3 -c \"{up}\"")).await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    a.stop().await;
 }
 
 #[tokio::test]

@@ -219,12 +219,14 @@ impl FramedControl {
         nonce: String,
         path: std::path::PathBuf,
         recursive: bool,
+        max_depth: usize,
     ) -> io::Result<()> {
         self.send(&ToInit::Watch {
             id,
             nonce,
             path,
             recursive,
+            max_depth,
         })
         .await
     }
