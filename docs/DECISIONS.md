@@ -1404,3 +1404,19 @@ away.
 
 Not chosen: retrying any idempotent-looking call after a send failure (an exec is not
 idempotent, and a request cut mid-body can't be resent), and a preStop `sleep`.
+
+## ADR-067 A daemon that is pid 1 is its own init (2026-12-14)
+The Helm chart's pods run `basera up` as their command, which replaces the image's entrypoint
+(tini), so the daemon was pid 1. Every process orphaned in the pod goes to pid 1, among them the
+helpers an agent's sandbox leaves when it stops, and the daemon never reaped them: a chunk under
+steady create, exec and delete load held thousands of zombies within two minutes, until forks
+failed with `Resource temporarily unavailable`.
+
+- `basera up` and `baserad` check at start whether they are pid 1. If so they fork before any
+  thread starts: the child runs the daemon, and pid 1 reaps every child and passes SIGTERM,
+  SIGINT, SIGHUP, SIGQUIT and SIGUSR1/2 on, exiting as the daemon does.
+- The chart's chunk pods now pass `args`, not `command`, so the image's tini stays pid 1; the
+  daemon's own init covers every other deployment that makes it pid 1. `scripts/k8s-ha.sh`
+  checks that no chunk holds zombies after its load.
+
+Not chosen: only one of the two, since either alone leaves some deployments exposed.

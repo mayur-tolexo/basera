@@ -19,7 +19,8 @@ KEEP=${KEEP:-0}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUNTIME=${RUNTIME:-light}
 IMAGE=${IMAGE:-basera:k8s}
-# The chart names the gVisor variant by suffix.
+# Chunks on gVisor run the image's -gvisor variant; routers run the plain name, which the
+# gVisor image serves as well.
 POD_IMAGE=$IMAGE
 [ "$RUNTIME" = gvisor ] && POD_IMAGE=$IMAGE-gvisor
 SETTLE=${SETTLE:-10}
@@ -53,7 +54,8 @@ cleanup() {
 }
 trap cleanup EXIT
 kubectl config use-context "kind-$CLUSTER" >/dev/null
-kind load docker-image "$POD_IMAGE" --name "$CLUSTER" >/dev/null
+docker image inspect "$IMAGE" >/dev/null 2>&1 || docker tag "$POD_IMAGE" "$IMAGE"
+kind load docker-image "$POD_IMAGE" "$IMAGE" --name "$CLUSTER" >/dev/null
 
 # The chunks' state directory, owned by the Light chunk's user (a hostPath is root's).
 state=/var/lib/basera-ha
@@ -236,4 +238,15 @@ kubectl logs ha-load | grep '^failed ' | head -20 || true
 python3 -c "import json, sys; r = json.loads(sys.argv[1]); print('MEASURE k8s-ha calls=%d failed=%d' % (r['calls'], r['failed']))" "$result"
 [ "$(python3 -c "import json, sys; print(json.loads(sys.argv[1])['failed'])" "$result")" = 0 ] \
   || fail "calls failed while a router and a chunk restarted"
+
+# Thousands of execs and agents later, a chunk's processes are its daemon and its agents: none
+# left over (an orphan pid 1 never reaps is a zombie, and zombies end in forks failing).
+for pod in $(kubectl get pods -l app.kubernetes.io/component=chunk -o name); do
+  # shellcheck disable=SC2016 # expanded in the pod
+  counts=$(kubectl exec "${pod#pod/}" -- sh -c 'z=0; n=0; for s in /proc/[0-9]*/status; do
+      n=$((n + 1)); grep -q "^State:.*Z" "$s" 2>/dev/null && z=$((z + 1)); done; echo "$n $z"')
+  read -r procs zombies <<<"$counts"
+  echo "MEASURE k8s-ha ${pod#pod/} processes=$procs zombies=$zombies"
+  [ "$zombies" -le 5 ] || fail "${pod#pod/} holds $zombies zombie processes"
+done
 echo "k8s ha: passed"
