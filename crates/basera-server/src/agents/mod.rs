@@ -13,6 +13,7 @@ mod housekeeping;
 pub mod interpreters;
 mod named;
 pub mod procs;
+mod recovery;
 pub mod sealed;
 pub mod tools;
 pub mod usage;
@@ -54,6 +55,9 @@ pub struct AgentsConfig {
     pub default_idle: Duration,
     /// How long a frozen agent keeps its memory before a full suspend.
     pub default_suspend_after: Duration,
+    /// How often a running agent's files are backed up when its class doesn't say; `None`
+    /// takes none. Only a cluster chunk (with a `snapshot_sink`) takes backups.
+    pub default_backup_every: Option<Duration>,
     pub journal_sync: JournalSync,
     /// Where `spec.image` may come from, and how big it may be.
     pub images: basera_image::ImagePolicy,
@@ -102,8 +106,10 @@ pub use housekeeping::{
     snapshot_key,
 };
 pub use named::{ForkSource, check_snapshot_name, fork_snapshot_name};
+pub use recovery::Unassigned;
 
-/// A suspended agent's state on this node, for whoever keeps snapshots.
+/// A suspended agent's state on this node, for whoever keeps snapshots; for a backup, a
+/// running one's files.
 #[derive(Debug, Clone)]
 pub struct SuspendedAgent {
     pub tenant: String,
@@ -122,6 +128,26 @@ pub struct SuspendedAgent {
 /// Receives suspends. Must not block: the suspend has already happened and won't wait.
 pub trait SnapshotSink: Send + Sync + std::fmt::Debug {
     fn suspended(&self, agent: SuspendedAgent);
+    /// Uploads a backup of a running agent's files (RFC-0009), ranked as taken at `taken_ms`
+    /// (Unix milliseconds), before its files were read. Without an override none is kept.
+    fn backup(
+        &self,
+        agent: SuspendedAgent,
+        taken_ms: i64,
+    ) -> futures_util::future::BoxFuture<'static, BackupOutcome> {
+        let _ = (agent, taken_ms);
+        Box::pin(async { BackupOutcome::Failed("this node keeps no backups".into()) })
+    }
+}
+
+/// How a backup upload ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupOutcome {
+    /// Recorded: it is the agent's durable copy now.
+    Recorded,
+    /// Not wanted: the agent moved or was deleted, or a newer snapshot was recorded.
+    Skipped,
+    Failed(String),
 }
 
 /// A node's share of the machine for agents, and how its agents count against it.
@@ -680,6 +706,8 @@ pub struct AgentManager {
     named: named::Named,
     /// Booted sandboxes waiting for agents of their class (RFC-0005).
     warm: warm::Pools,
+    /// Backups of running agents (RFC-0009).
+    backups: recovery::Backups,
 }
 
 /// Runs a task the daemon can't work without. If it ever panics the process exits, so the
@@ -1068,6 +1096,7 @@ impl AgentManager {
             usage: usage::Usage::default(),
             named: named::Named::default(),
             warm: warm::Pools::default(),
+            backups: recovery::Backups::default(),
         })
     }
 
@@ -2621,65 +2650,6 @@ impl AgentManager {
         )
     }
 
-    /// Deletes local agents a cluster router placed here that the cluster no longer assigns to
-    /// this node (moved away, or deleted and maybe recreated, while it was cut off), given as
-    /// (tenant, name, cluster uid). Agents younger than `grace` stay: a create's cluster row
-    /// exists before its copy here. Returns how many were dropped.
-    pub async fn reconcile_cluster(
-        &self,
-        assigned: &[(String, String, String)],
-        grace: Duration,
-    ) -> usize {
-        let store = self.store.clone();
-        let Ok(Ok(agents)) =
-            tokio::task::spawn_blocking(move || store.list_kind(GROUP, AGENT)).await
-        else {
-            return 0;
-        };
-        let now = chrono::Utc::now();
-        let mut dropped = 0;
-        for a in agents {
-            if !a.metadata.labels.contains_key(EPOCH_LABEL) {
-                continue;
-            }
-            let tenant = a.metadata.tenant.clone().unwrap_or_default();
-            let name = a.metadata.name.clone();
-            let local_uid = a.metadata.labels.get(UID_LABEL).cloned();
-            let held = assigned.iter().any(|(t, n, u)| {
-                *t == tenant && *n == name && local_uid.as_ref().is_none_or(|l| l == u)
-            });
-            if held {
-                continue;
-            }
-            let young = a
-                .metadata
-                .created_at
-                .is_some_and(|c| (now - c).to_std().unwrap_or_default() < grace);
-            if young {
-                continue;
-            }
-            tracing::info!(agent = %name, tenant = %tenant, "dropping an agent the cluster moved away");
-            let store = self.store.clone();
-            let deleted = tokio::task::spawn_blocking(move || {
-                store.delete(
-                    Key {
-                        tenant: &tenant,
-                        group: GROUP,
-                        kind: AGENT,
-                        name: &name,
-                    },
-                    None,
-                    CONTROLLER,
-                )
-            })
-            .await;
-            if matches!(deleted, Ok(Ok(_))) {
-                dropped += 1;
-            }
-        }
-        dropped
-    }
-
     fn disk_image(&self, tenant: &str, uid: &str) -> PathBuf {
         self.cfg
             .state_dir
@@ -3245,6 +3215,18 @@ impl AgentManager {
                 me.fill_warm().await;
             }
         });
+        if self.cfg.snapshot_sink.is_some() {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(recovery::BACKUP_TICK);
+                loop {
+                    tick.tick().await;
+                    // A long upload never holds up the next round's other agents.
+                    let me = me.clone();
+                    tokio::spawn(async move { me.backup_pass().await });
+                }
+            });
+        }
         let me = self.clone();
         spawn_critical("usage", async move {
             let mut tick = tokio::time::interval(me.usage.config().sample_every);

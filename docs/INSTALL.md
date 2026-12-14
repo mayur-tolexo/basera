@@ -408,6 +408,10 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `cluster.reservedMemory` | `512Mi` | Kept back from each chunk's memory limit for the daemon and the kernel |
 | `cluster.cpuOvercommit` | `"1"` | CPU handed out may exceed a chunk's CPU by this factor; memory never does |
 | `cluster.router.lostAfter` | `10` | Seconds after a chunk's lease ends before it is declared lost |
+| `cluster.router.moveAfter` | `900` | Seconds an agent waits for its lost chunk before it wakes elsewhere from its last backup or snapshot |
+| `cluster.router.rescueRetention` | `604800` | Seconds the `rescued-*` snapshots of returning chunks are kept |
+| `cluster.recovery.suspendWhenCutOff` | `true` | Chunks that can't renew suspend their agents shortly before they could be woken elsewhere, and start them again on renewal; see [When a node goes away](#when-a-node-goes-away) |
+| `agents.backupEvery` | `15m` | Chunks: back up running agents' changed files this often, without pausing them; `off` for none. A class's `durability.backupEvery` overrides it |
 | `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers, the bundled Postgres and the pool-secret job |
 | `cluster.router.resources` | 100m request, 2 CPU limit | Keep a CPU limit: without one, the router's runtime starts a worker per node CPU and idle workers spin under load. Scale with `cluster.router.replicas` |
 
@@ -543,24 +547,22 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   download URL; a fork is placed on any chunk with room like a new agent, created asleep, given
   the snapshot and woken. Like any new agent, a fork has no durable copy until it first
   suspends. Deleting an agent deletes its named snapshots.
-- **What survives a lost chunk.** Agents with a snapshot become suspended and wake on another
-  chunk of their pool at their next call, with their files (and memory, on gVisor) as of their
-  last snapshot; work since then is lost. Agents with no snapshot become `Failed`, with the
-  reason in their status, and answer 409 `agent_failed`: delete and recreate them. A chunk that
-  comes back drops its copies of agents that moved.
+- **What survives a lost chunk.** Agents suspended with a current snapshot wake on another
+  chunk at their next call. The rest wait for the chunk (`Lost`), then wake from their last
+  backup: see [When a node goes away](#when-a-node-goes-away).
 - **Moving.** Resuming an agent whose chunk is full or gone moves it to a chunk with room, using
   its snapshot. A class with `wakeOnCall: false` keeps its lost agents asleep until resumed.
 - **State.** Workspaces live on the chunk's disk (`chunk.stateDir` for a node directory, else an
   `emptyDir`); snapshots are what outlives the chunk. With `chunk.daemonSet` and
   `chunk.stateDir`, a chunk is named after its release and node: one that restarts within
   `cluster.router.lostAfter` (raise it above a restart, which takes tens of seconds) keeps its
-  agents and their files.
+  agents and their files; one back within `cluster.router.moveAfter` gets them back too.
 - **Shared kinds and tokens.** AgentClasses, policies and quotas are stored once and pushed to
   the chunks whose pool holds their tenant, including chunks that join later. Tokens live in
   Postgres, so every router accepts them; `basera token create` works through the router.
 
 - **Lifecycle events** (`cluster.events.webhooks`). Every lifecycle change (created, starting,
-  running, paused, suspended, failed, moved, deleted) is written in the same transaction as the
+  running, paused, suspended, failed, lost, moved, deleted) is written in the same transaction as the
   change, then POSTed to each webhook as a batch of CloudEvents
   (`application/cloudevents-batch+json`) in order, at least once; drop duplicates by event `id`.
   With `cluster.events.secretName` each request is signed the Standard Webhooks way
@@ -647,6 +649,50 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   The routers place an agent asking for GPUs only on a chunk with that many free, and older
   chunks, which report none, never get one. `Quota.spec.maxAccelerators` caps the devices of
   each class a tenant's agents hold at once.
+
+### When a node goes away
+
+What happens to a chunk's agents when its node reboots, its network drops, or it is gone for
+good ([RFC-0009](rfcs/0009-lost-chunks.md)), with the chart's timings:
+
+| After the chunk's last lease renewal | What happens |
+|---|---|
+| 6 s | The chunk stops serving routed calls (`503 lease_lost`); its sandboxes keep running |
+| 10 s | Routers place nothing new there; calls answer `503 chunk_unavailable` |
+| 20 s (`lostAfter`) | The chunk is lost. Agents suspended with a current snapshot wake elsewhere at their next call; every other agent is `Lost` and answers `503 agent_lost` |
+| chunk back before `moveAfter` | Each agent continues where it was. If only the network dropped, its processes are still running |
+| 15 min (`moveAfter`) | A Lost agent with a backup (`agents.backupEvery`) or an older snapshot wakes elsewhere from it at its next call; its journal says `restored_from_backup` and how old the copy was. One with neither becomes `Failed` (`409 agent_failed`) |
+| about 14 min 45 s, still cut off | The chunk suspends every agent that might wake elsewhere, before any could (files kept, and memory on gVisor; a GPU agent keeps only its files, so its processes are lost and its jobs start over). Agents the cluster last said have no backup or snapshot can't move, so they keep running. Once it renews again it starts those it suspended that are still its own |
+| chunk back after that | Failed agents, and moved agents nobody woke (if it still holds their copy), are its own again. Each agent that did wake elsewhere gets the chunk's newer copy as its named snapshot `rescued-<time>` (kept 7 days) before the chunk deletes it |
+
+What to do:
+
+- **A node reboots or is drained.** Nothing, if its chunk comes back with its disk
+  (`chunk.daemonSet` with `chunk.stateDir`) within `moveAfter`. Raise `moveAfter` above your
+  longest maintenance window.
+- **A node is gone for good.** Its agents with a copy wake elsewhere after `moveAfter`. To move
+  them sooner, lower `cluster.router.moveAfter`; to give up on a Failed agent, delete it.
+- **A chunk came back after its agents moved.** Compare the agent with its `rescued-*` snapshot
+  (`basera snapshots ls AGENT`), and roll back to it (`basera rollback AGENT rescued-…`) or fork
+  it to keep both.
+- **Watch** `basera_cluster_agents_lost` on routers and `basera_backup_age_seconds` on chunks
+  ([OBSERVABILITY](OBSERVABILITY.md#alerts-worth-having)).
+
+A chunk returning under the same id with an empty disk can't bring its agents back: they answer
+`404` until deleted. A cut-off chunk suspends every agent that might wake elsewhere shortly
+before any could, so they don't run twice (`cluster.recovery.suspendWhenCutOff`, on by default). A
+chunk can't tell a partition from all routers being down, so the cost is that a control-plane
+outage of about `moveAfter` suspends agents on every chunk; they start again as soon as the
+routers are back. With it off, a partitioned chunk's agents keep running, and may run in two
+places once moved.
+
+A backup is a fuzzy copy: files are read one after another while the agent runs, so a database
+file and its write-ahead log, or a git repository's objects and refs, may disagree in it.
+Databases usually recover as from a crash; suspend the agent when you need a consistent copy.
+
+**Upgrading routers** from a release before this: while old and new routers run side by side,
+an old router answers 500 for an agent of a lost chunk. Let the router rollout finish (the chart
+replaces them one at a time) before upgrading chunks, and not while a chunk is down.
 
 Outside Kubernetes, run `basera router --store-dsn-file … --cluster-secret-file … --pool …` and,
 on each machine, `baserad` with `[cluster] router`, `pool` and `secret_file` (the output of

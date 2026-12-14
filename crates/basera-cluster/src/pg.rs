@@ -106,7 +106,15 @@ fn agent_row(r: &Row) -> Result<AgentRow, StoreError> {
         snapshot_epoch: r.try_get("snapshot_epoch").map_err(db)?,
         snapshot_seq: r.try_get("snapshot_seq").map_err(db)?,
         snapshot_pending: r.try_get("snapshot_pending").map_err(db)?,
+        snapshot_current: r.try_get("snapshot_current").map_err(db)?,
         failure_reason: r.try_get("failure_reason").map_err(db)?,
+        phase_since: r.try_get("phase_since").map_err(db)?,
+        moved_from: r.try_get("moved_from").map_err(db)?,
+        lost_from: r
+            .try_get::<_, Option<String>>("lost_from")
+            .map_err(db)?
+            .map(|p| p.parse().map_err(StoreError::Other))
+            .transpose()?,
     })
 }
 
@@ -168,6 +176,10 @@ fn named_row(r: &Row) -> Result<NamedSnapshotRow, StoreError> {
         size: r.try_get("size").map_err(db)?,
         memory: r.try_get("memory").map_err(db)?,
         sealed: r.try_get("sealed").map_err(db)?,
+        rescue: r
+            .try_get::<_, Option<String>>("rescued_from")
+            .map_err(db)?
+            .is_some(),
         created_at: r.try_get("created_at").map_err(db)?,
     })
 }
@@ -386,6 +398,16 @@ impl ClusterStore for PgStore {
                 c.id
             )));
         }
+        // Back before its agents moved: each continues where it was, and holds room again below.
+        let st = tx
+            .prepare_cached(
+                "update agents set phase = lost_from, lost_from = null, failure_reason = null,
+                   version = version + 1, phase_since = now()
+                 where chunk_id = $1 and lost_from is not null",
+            )
+            .await
+            .map_err(db)?;
+        tx.execute(&st, &[&c.id]).await.map_err(db)?;
         // A statement of its own, after the row lock: it sees every reservation committed while
         // the upsert waited, which one statement's earlier snapshot would overwrite.
         let sql = format!(
@@ -403,7 +425,8 @@ impl ClusterStore for PgStore {
         tx.execute(&sql, &[&c.id]).await.map_err(db)?;
         let st = tx
             .prepare_cached(
-                "select tenant, name, uid, epoch from agents where chunk_id = $1 order by tenant, name",
+                "select tenant, name, uid, epoch, snapshot_ref is not null as durable from agents
+                 where chunk_id = $1 order by tenant, name",
             )
             .await
             .map_err(db)?;
@@ -418,6 +441,7 @@ impl ClusterStore for PgStore {
                     name: r.try_get("name").map_err(db)?,
                     uid: r.try_get("uid").map_err(db)?,
                     epoch: r.try_get("epoch").map_err(db)?,
+                    durable: r.try_get("durable").map_err(db)?,
                 })
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
@@ -470,7 +494,8 @@ impl ClusterStore for PgStore {
     async fn tenant_counts(&self, tenant: &str) -> Result<(i64, i64), StoreError> {
         let c = self.client().await?;
         let sql = format!(
-            "select count(*), count(*) filter (where phase in {HOLDING}) from agents where tenant = $1"
+            "select count(*), count(*) filter (where phase in {HOLDING} or phase = 'Lost')
+             from agents where tenant = $1"
         );
         let st = c.prepare_cached(&sql).await.map_err(db)?;
         let r = c.query_one(&st, &[&tenant]).await.map_err(db)?;
@@ -481,7 +506,7 @@ impl ClusterStore for PgStore {
         let c = self.client().await?;
         let sql = format!(
             "select k, sum((a.devices->>k)::bigint)::bigint from agents a, jsonb_object_keys(a.devices) as k
-             where a.tenant = $1 and a.phase in {HOLDING} group by k"
+             where a.tenant = $1 and (a.phase in {HOLDING} or a.phase = 'Lost') group by k"
         );
         let st = c.prepare_cached(&sql).await.map_err(db)?;
         c.query(&st, &[&tenant])
@@ -1008,6 +1033,7 @@ impl ClusterStore for PgStore {
         f: &SnapshotFence,
         pool: &str,
         snapshot: &str,
+        current: bool,
     ) -> Result<Recorded, StoreError> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
@@ -1024,18 +1050,23 @@ impl ClusterStore for PgStore {
             return Ok(Recorded::default());
         };
         let a = agent_row(&row)?;
-        if a.snapshot_epoch == Some(f.epoch) && a.snapshot_seq.is_some_and(|s| s > f.seq) {
+        let older = a.snapshot_epoch == Some(f.epoch) && a.snapshot_seq.is_some_and(|s| s > f.seq);
+        // A backup of a running agent never replaces what a suspend kept: it has no memory, and
+        // the files it read may be older.
+        let not_running = !matches!(a.phase, Phase::Starting | Phase::Running | Phase::Paused);
+        if older || (!current && (a.snapshot_current || not_running)) {
             return Ok(Recorded {
                 outdated: true,
                 ..Recorded::default()
             });
         }
+        // A backup claims nothing (see the chunk API's backups path), so it settles no claim.
         tx.execute(
             "update agents set snapshot_ref = $3, snapshot_epoch = $4, snapshot_seq = $5,
-               snapshot_current = true,
-               snapshot_pending = snapshot_pending and coalesce(snapshot_wanted, 0) > $5
+               snapshot_current = $6,
+               snapshot_pending = snapshot_pending and ($6 = false or coalesce(snapshot_wanted, 0) > $5)
              where tenant = $1 and name = $2",
-            &[&f.tenant, &f.name, &snapshot, &f.epoch, &f.seq],
+            &[&f.tenant, &f.name, &snapshot, &f.epoch, &f.seq, &current],
         )
         .await
         .map_err(db)?;
@@ -1275,7 +1306,7 @@ impl ClusterStore for PgStore {
             .query_one(
                 "update agents set phase = 'Starting', epoch = epoch + 1, chunk_id = $3,
                    version = version + 1, phase_since = now(), snapshot_wanted = null,
-                   snapshot_pending = false
+                   snapshot_pending = false, lost_from = null
                  where tenant = $1 and name = $2 returning *",
                 &[&tenant, &name, &to_chunk],
             )
@@ -1306,6 +1337,7 @@ impl ClusterStore for PgStore {
             return Ok(false);
         };
         let a = agent_row(&row)?;
+        let ran_here = row.try_get::<_, Option<i64>>("ran_epoch").map_err(db)? == Some(a.epoch);
         if let Some(chunk) = &a.chunk_id {
             tx.execute(
                 RELEASE,
@@ -1319,15 +1351,30 @@ impl ClusterStore for PgStore {
             .await
             .map_err(db)?;
         }
-        tx.execute(
-            "update agents set chunk_id = null, version = version + 1, phase_since = now(),
-               phase = case when snapshot_ref is null then 'Failed' else 'Suspended' end,
-               failure_reason = case when snapshot_ref is null then $3 end
-             where tenant = $1 and name = $2",
-            &[&tenant, &name, &reason],
-        )
-        .await
-        .map_err(db)?;
+        let (sql, params): (&str, Vec<&(dyn tokio_postgres::types::ToSql + Sync)>) =
+            match (ran_here, a.snapshot_ref.is_some()) {
+                // It ran here since its last snapshot was taken, if any: the chunk holds the
+                // newest.
+                (true, _) => (
+                    "update agents set phase = 'Suspended', version = version + 1,
+                       phase_since = now()
+                     where tenant = $1 and name = $2",
+                    vec![&tenant, &name],
+                ),
+                (false, true) => (
+                    "update agents set chunk_id = null, epoch = epoch + 1, phase = 'Suspended',
+                       version = version + 1, phase_since = now()
+                     where tenant = $1 and name = $2",
+                    vec![&tenant, &name],
+                ),
+                (false, false) => (
+                    "update agents set chunk_id = null, phase = 'Failed', failure_reason = $3,
+                       version = version + 1, phase_since = now()
+                     where tenant = $1 and name = $2",
+                    vec![&tenant, &name, &reason],
+                ),
+            };
+        tx.execute(sql, &params).await.map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(true)
     }
@@ -1355,20 +1402,21 @@ impl ClusterStore for PgStore {
         }
         let suspended = tx
             .execute(
-                "update agents set phase = 'Suspended', chunk_id = null, epoch = epoch + 1,
-                   version = version + 1, phase_since = now(), snapshot_pending = false,
-                   snapshot_wanted = null
-                 where chunk_id = $1 and snapshot_ref is not null",
+                &format!(
+                    "update agents set chunk_id = null, epoch = epoch + 1, version = version + 1,
+                       phase_since = now()
+                     where chunk_id = $1 and {RELEASABLE}"
+                ),
                 &[&chunk],
             )
             .await
             .map_err(db)?;
-        let failed = tx
+        // Any snapshot of the rest is older than what the chunk holds: they wait for it.
+        let lost = tx
             .execute(
-                "update agents set phase = 'Failed', chunk_id = null, epoch = epoch + 1,
-                   version = version + 1, phase_since = now(),
-                   failure_reason = 'chunk lost, no snapshot'
-                 where chunk_id = $1",
+                "update agents set lost_from = phase, phase = 'Lost', version = version + 1,
+                   phase_since = now()
+                 where chunk_id = $1 and lost_from is null",
                 &[&chunk],
             )
             .await
@@ -1376,16 +1424,244 @@ impl ClusterStore for PgStore {
         tx.commit().await.map_err(db)?;
         Ok(LostReport {
             suspended: suspended as usize,
+            lost: lost as usize,
+        })
+    }
+
+    async fn move_lost_agents(&self, older_than: Duration) -> Result<MoveReport, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        // An upload the lost chunk claimed can't finish without it: the recorded copy is the
+        // newest there will be.
+        let moved = tx
+            .execute(
+                "update agents set phase = 'Suspended', moved_from = chunk_id, chunk_id = null,
+                   epoch = epoch + 1, moved_at = now(),
+                   version = version + 1, phase_since = now(),
+                   snapshot_pending = false, snapshot_wanted = null,
+                   failure_reason = 'restored_from_backup: chunk ' || chunk_id
+                     || ' lost; backup taken '
+                     || to_char(to_timestamp(snapshot_seq / 1000.0) at time zone 'UTC',
+                                'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')
+                 where phase = 'Lost' and phase_since < now() - make_interval(secs => $1)
+                   and snapshot_ref is not null",
+                &[&older_than.as_secs_f64()],
+            )
+            .await
+            .map_err(db)?;
+        let failed = tx
+            .execute(
+                "update agents set phase = 'Failed', version = version + 1, phase_since = now(),
+                   failure_reason = 'chunk ' || chunk_id || ' lost, and no backup to restore'
+                 where phase = 'Lost' and phase_since < now() - make_interval(secs => $1)",
+                &[&older_than.as_secs_f64()],
+            )
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(MoveReport {
+            moved: moved as usize,
             failed: failed as usize,
         })
     }
 
+    async fn settle_rescue(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        chunk: &str,
+    ) -> Result<bool, StoreError> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "update agents set moved_from = null
+                 where tenant = $1 and name = $2 and uid = $3 and moved_from = $4",
+                &[&tenant, &name, &uid, &chunk],
+            )
+            .await
+            .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn mark_rescue(
+        &self,
+        tenant: &str,
+        uid: &str,
+        snapshot: &str,
+        chunk: &str,
+    ) -> Result<bool, StoreError> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "update named_snapshots set rescued_from = $4
+                 where tenant = $1 and agent_uid = $2 and name = $3",
+                &[&tenant, &uid, &snapshot, &chunk],
+            )
+            .await
+            .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn rescuing_from(&self, tenant: &str, uid: &str) -> Result<Option<String>, StoreError> {
+        let c = self.client().await?;
+        c.query_opt(
+            "select rescued_from from named_snapshots
+             where tenant = $1 and agent_uid = $2 and state = 'pending'
+               and rescued_from is not null",
+            &[&tenant, &uid],
+        )
+        .await
+        .map_err(db)?
+        .map(|r| r.try_get(0).map_err(db))
+        .transpose()
+    }
+
+    async fn copies_reported(
+        &self,
+        pool: &str,
+        chunk: &str,
+        uids: &[String],
+    ) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        c.execute(
+            // One being taken back by this chunk is on it, so not in its list of copies.
+            "update agents set moved_from = null, moved_at = null
+             where moved_from = $1 and pool_id = $2 and not (uid = any($3))
+               and chunk_id is distinct from $1",
+            &[&chunk, &pool, &uids],
+        )
+        .await
+        .map_err(db)
+    }
+
+    async fn forget_rescues(&self, retention: Duration) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        c.execute(
+            "update agents set moved_from = null, moved_at = null
+             where moved_from is not null and moved_at < now() - make_interval(secs => $1)",
+            &[&retention.as_secs_f64()],
+        )
+        .await
+        .map_err(db)
+    }
+
+    async fn adopt_copy(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        chunk: &str,
+    ) -> Result<Option<AgentRow>, StoreError> {
+        let mut c = self.client().await?;
+        let tx = c.transaction().await.map_err(db)?;
+        let Some(row) = tx
+            .query_opt(
+                "select * from agents where tenant = $1 and name = $2 and uid = $3
+                   and moved_from = $4 and chunk_id is null and lost_from is not null
+                   and phase = 'Suspended'
+                 for update",
+                &[&tenant, &name, &uid, &chunk],
+            )
+            .await
+            .map_err(db)?
+        else {
+            return Ok(None);
+        };
+        let a = agent_row(&row)?;
+        // As its spec now says: an owner may have put it to sleep while it waited.
+        let hold_room = a.spec["state"].as_str() != Some("Suspended");
+        if hold_room
+            && tx
+                .query_opt(
+                    RESERVE,
+                    &[
+                        &chunk,
+                        &a.need.cpu_millis,
+                        &a.need.memory_bytes,
+                        &a.pool,
+                        &devices_json(&a.need.devices),
+                    ],
+                )
+                .await
+                .map_err(db)?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        // Forward, never back: anything the chunk uploads at the copy's old epoch is refused,
+        // and its copy is newer anyway.
+        let adopted = tx
+            .query_one(
+                "update agents set phase = 'Starting', epoch = epoch + 1, chunk_id = $3,
+                   version = version + 1, phase_since = now(), snapshot_wanted = null,
+                   snapshot_pending = false
+                 where tenant = $1 and name = $2 returning *",
+                &[&tenant, &name, &chunk],
+            )
+            .await
+            .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(Some(agent_row(&adopted)?))
+    }
+
+    async fn finish_adopt(
+        &self,
+        tenant: &str,
+        name: &str,
+        epoch: i64,
+        to: Phase,
+    ) -> Result<bool, StoreError> {
+        let c = self.client().await?;
+        let n = c
+            .execute(
+                "update agents set phase = $4, lost_from = null, moved_from = null,
+                   moved_at = null, failure_reason = null, version = version + 1,
+                   phase_since = now()
+                 where tenant = $1 and name = $2 and epoch = $3 and phase = 'Starting'",
+                &[&tenant, &name, &epoch, &to.as_str()],
+            )
+            .await
+            .map_err(db)?;
+        Ok(n > 0)
+    }
+
+    async fn expire_rescues(&self, older_than: Duration) -> Result<Vec<String>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "delete from named_snapshots where state = 'ready' and rescued_from is not null
+               and created_at < now() - make_interval(secs => $1)
+             returning snapshot_ref",
+            &[&older_than.as_secs_f64()],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| r.try_get("snapshot_ref").map_err(db))
+        .collect()
+    }
+
+    async fn lost_agents(&self) -> Result<std::collections::HashMap<String, i64>, StoreError> {
+        let c = self.client().await?;
+        c.query(
+            "select pool_id, count(*) from agents where phase = 'Lost' group by pool_id",
+            &[],
+        )
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|r| Ok((r.try_get(0).map_err(db)?, r.try_get(1).map_err(db)?)))
+        .collect()
+    }
+
     async fn forget_lost_chunks(&self, older_than: Duration) -> Result<u64, StoreError> {
         let c = self.client().await?;
+        // A chunk that may hold a newer copy of a moved agent is kept for when it returns.
         c.execute(
             "delete from chunks where state = 'lost'
                and coalesce(lost_at, lease_until) < now() - make_interval(secs => $1)
-               and not exists (select 1 from agents where agents.chunk_id = chunks.id)",
+               and not exists (select 1 from agents where agents.chunk_id = chunks.id
+                                 or agents.moved_from = chunks.id)",
             &[&older_than.as_secs_f64()],
         )
         .await
@@ -1841,8 +2117,12 @@ impl ClusterStore for PgStore {
         &self,
     ) -> Result<std::collections::HashMap<String, i64>, StoreError> {
         let c = self.client().await?;
+        // A chunk named in `moved_from` may still hold a copy to rescue: never empty.
         c.query(
-            "select chunk_id, count(*) from agents where chunk_id is not null group by chunk_id",
+            "select id, count(*) from (
+               select chunk_id id from agents where chunk_id is not null
+               union all select moved_from from agents where moved_from is not null) h
+             group by id",
             &[],
         )
         .await
@@ -1870,7 +2150,7 @@ impl ClusterStore for PgStore {
         }
         let busy: bool = tx
             .query_one(
-                "select exists (select 1 from agents where chunk_id = $1)",
+                "select exists (select 1 from agents where chunk_id = $1 or moved_from = $1)",
                 &[&id],
             )
             .await
@@ -1896,6 +2176,7 @@ impl ClusterStore for PgStore {
         c.query(
             &format!(
                 "select chunk_id, count(*) from agents where chunk_id is not null
+                   and chunk_id not in (select moved_from from agents where moved_from is not null)
                  group by chunk_id having bool_and({RELEASABLE})"
             ),
             &[],
@@ -1935,7 +2216,15 @@ impl ClusterStore for PgStore {
             )
             .await
             .map_err(db)?;
-        if locked.len() as i64 != total || locked.iter().any(|r| !r.get::<_, bool>(0)) {
+        let rescuing: bool = tx
+            .query_one(
+                "select exists (select 1 from agents where moved_from = $1)",
+                &[&id],
+            )
+            .await
+            .map_err(db)?
+            .get(0);
+        if rescuing || locked.len() as i64 != total || locked.iter().any(|r| !r.get::<_, bool>(0)) {
             return Ok(false);
         }
         tx.execute(

@@ -827,6 +827,7 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 403 | `outside_workspace`, `policy_denied` | The path (or a symlink on it) leads out of `/workspace`, or the agent's policy forbids it |
 | 404 | `not_found` | No such agent, process or file, or the agent was deleted while the call ran |
 | 409 | `agent_suspended`, `agent_failed` | The agent is suspended by its owner (or was suspended while the call ran), or its sandbox died and won't restart |
+| 503 | `agent_lost` | Cluster: the agent's chunk can't be reached; retry later ([REFERENCE](REFERENCE.md#when-a-chunk-is-lost)) |
 | 409 | `offset_mismatch` | An upload piece starts past what has arrived |
 | 409 | `conflict` | An interpreter context of that name exists |
 | 413 | `too_large` | A request body over 1 MiB (`files/raw` and ports stream instead), or a raw file upload over 4 GiB |

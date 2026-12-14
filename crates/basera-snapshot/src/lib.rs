@@ -9,7 +9,9 @@ mod s3;
 pub mod seal;
 
 pub use local::{BLOB_PATH, BlobMethod, LocalStore};
-pub use pack::{LAYER, pack, pack_sealed, read_file, read_file_sealed, unpack, unpack_sealed};
+pub use pack::{
+    LAYER, pack, pack_sealed, pack_sealed_live, read_file, read_file_sealed, unpack, unpack_sealed,
+};
 pub use s3::{S3Config, S3Store};
 pub use seal::{Key, Keyring};
 

@@ -1,9 +1,10 @@
 //! A chunk's snapshot uploader: after every suspend, the agent's workspace and checkpoint go to
 //! object storage through a URL its router presigns for exactly that snapshot, and the router
-//! records it if it still counts. The suspend never waits for any of it.
+//! records it if it still counts. The suspend never waits for any of it. Backups of running
+//! agents' files (RFC-0009) go the same way and are recorded as not current.
 
 use basera_cluster::{RouterClient, SnapshotFence};
-use basera_server::agents::{SnapshotSink, SuspendedAgent};
+use basera_server::agents::{BackupOutcome, SnapshotSink, SuspendedAgent};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +15,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const PARALLEL: usize = 2;
 /// Attempts before an upload is given up (about half an hour with the backoff).
 const ATTEMPTS: u32 = 40;
+/// A backup is retried briefly: the next round takes a fresh one anyway.
+const BACKUP_ATTEMPTS: u32 = 3;
+/// Backups pack and upload one at a time, on permits of their own, so they never delay a
+/// suspend's upload.
+const BACKUP_PARALLEL: usize = 1;
 
 /// Uploads not yet finished, in this process: a stopping chunk waits for them.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -53,6 +59,18 @@ impl Drop for Flight {
 #[derive(Debug, Clone)]
 pub struct Uploader(Arc<Inner>);
 
+/// Told (tenant, name) whenever an agent's snapshot or backup is recorded.
+pub type OnRecorded = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+#[derive(Default)]
+struct Hook(Mutex<Option<OnRecorded>>);
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
     router: RouterClient,
@@ -62,8 +80,18 @@ struct Inner {
     keys: Option<basera_snapshot::Keyring>,
     backoff: Duration,
     permits: tokio::sync::Semaphore,
+    backup_permits: tokio::sync::Semaphore,
     /// The newest snapshot sequence per agent: an older upload stops retrying.
     latest: Mutex<HashMap<(String, String), i64>>,
+    recorded: Hook,
+}
+
+/// A suspend's snapshot, which a move waits for, or a running agent's backup, which nothing
+/// waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Suspend,
+    Backup,
 }
 
 /// How an attempt ended.
@@ -104,8 +132,17 @@ impl Uploader {
             keys,
             backoff: Duration::from_secs(1),
             permits: tokio::sync::Semaphore::new(PARALLEL),
+            backup_permits: tokio::sync::Semaphore::new(BACKUP_PARALLEL),
             latest: Mutex::default(),
+            recorded: Hook::default(),
         }))
+    }
+
+    /// Calls `on` with each agent whose snapshot or backup is recorded from now on.
+    pub fn on_recorded(&self, on: OnRecorded) {
+        if let Ok(mut h) = self.0.recorded.0.lock() {
+            *h = Some(on);
+        }
     }
 
     /// The first retry delay; it doubles up to a minute.
@@ -144,12 +181,55 @@ impl Uploader {
 
 impl SnapshotSink for Uploader {
     fn suspended(&self, a: SuspendedAgent) {
-        // Only agents a router placed have a cluster to keep their snapshots.
-        let (Some(epoch), Some(uid)) = (a.epoch, a.cluster_uid.clone()) else {
+        let Some((fence, key)) = self.fence(&a, None) else {
             return;
         };
+        let up = self.clone();
+        let flight = Flight::start();
+        tokio::spawn(async move {
+            up.upload(a, fence, key, Kind::Suspend).await;
+            drop(flight);
+        });
+    }
+
+    fn backup(
+        &self,
+        a: SuspendedAgent,
+        taken_ms: i64,
+    ) -> futures_util::future::BoxFuture<'static, BackupOutcome> {
+        let up = self.clone();
+        Box::pin(async move {
+            let Some((fence, key)) = up.fence(&a, Some(taken_ms)) else {
+                return BackupOutcome::Skipped;
+            };
+            let _flight = Flight::start();
+            up.upload(a, fence, key, Kind::Backup).await
+        })
+    }
+}
+
+impl Uploader {
+    /// The fence for a new snapshot of `a`; `None` for an agent no router placed, which has no
+    /// cluster to keep its snapshots. A backup is ranked at `taken_ms`, and none is taken while
+    /// a snapshot from then or later is still uploading: that one holds more.
+    fn fence(
+        &self,
+        a: &SuspendedAgent,
+        taken_ms: Option<i64>,
+    ) -> Option<(SnapshotFence, (String, String))> {
+        let (epoch, uid) = (a.epoch?, a.cluster_uid.clone()?);
         let key = (a.tenant.clone(), a.name.clone());
-        let seq = self.next_seq(&key);
+        let seq = match taken_ms {
+            Some(t) => {
+                let mut m = self.0.latest.lock().ok()?;
+                if m.get(&key).is_some_and(|last| *last >= t) {
+                    return None;
+                }
+                m.insert(key.clone(), t);
+                t
+            }
+            None => self.next_seq(&key),
+        };
         let fence = SnapshotFence {
             tenant: a.tenant.clone(),
             name: a.name.clone(),
@@ -157,25 +237,40 @@ impl SnapshotSink for Uploader {
             epoch,
             seq,
         };
-        let up = self.clone();
-        let flight = Flight::start();
-        tokio::spawn(async move {
-            up.upload(a, fence, key).await;
-            drop(flight);
-        });
+        Some((fence, key))
     }
-}
 
-impl Uploader {
-    async fn upload(&self, a: SuspendedAgent, f: SnapshotFence, key: (String, String)) {
+    async fn upload(
+        &self,
+        a: SuspendedAgent,
+        f: SnapshotFence,
+        key: (String, String),
+        kind: Kind,
+    ) -> BackupOutcome {
+        let permits = match kind {
+            Kind::Suspend => &self.0.permits,
+            Kind::Backup => &self.0.backup_permits,
+        };
         // Claim the snapshot before packing: from now on a move waits for it.
-        match self.0.router.upload_url(&f).await {
+        let claimed = match kind {
+            Kind::Suspend => self.0.router.upload_url(&f).await,
+            Kind::Backup => self.0.router.backup_url(&f).await,
+        };
+        match claimed {
             Ok(Some(_)) => {}
-            Ok(None) => return self.forget(&key, f.seq),
+            Ok(None) => {
+                self.forget(&key, f.seq);
+                return BackupOutcome::Skipped;
+            }
             Err(e) => match store_failure(e) {
                 Failed::Permanent(why) => {
                     tracing::info!(agent = %a.name, reason = %why, "snapshot not kept");
-                    return self.forget(&key, f.seq);
+                    self.forget(&key, f.seq);
+                    // Routers without a snapshot store keep no copies at all: nothing failed.
+                    if why.contains("no_snapshot_store") {
+                        return BackupOutcome::Skipped;
+                    }
+                    return BackupOutcome::Failed(why);
                 }
                 // Claimed again by the first attempt that reaches the router.
                 Failed::Retry(_) => {}
@@ -183,8 +278,8 @@ impl Uploader {
         }
         let tar = self.0.exports.join(format!("{}-{}.tar", a.uid, f.seq));
         let packed = {
-            let Ok(_permit) = self.0.permits.acquire().await else {
-                return;
+            let Ok(_permit) = permits.acquire().await else {
+                return BackupOutcome::Failed("uploader closed".into());
             };
             let (ws, ck, layer, out) = (
                 a.workspace.clone(),
@@ -206,25 +301,43 @@ impl Uploader {
                     parts.push((basera_snapshot::LAYER, l.as_path()));
                 }
                 let seal = keys.as_ref().map(|k| (k, bound_to.as_str()));
-                basera_snapshot::pack_sealed(&parts, &out, seal).map_err(std::io::Error::other)
+                // A running agent's files change as they are read: one that shrinks fails this
+                // backup, and the next round tries again.
+                match kind {
+                    Kind::Suspend => basera_snapshot::pack_sealed(&parts, &out, seal),
+                    Kind::Backup => basera_snapshot::pack_sealed_live(&parts, &out, seal),
+                }
+                .map_err(std::io::Error::other)
             })
             .await
         };
         let mut give_up = None;
+        let mut outcome = BackupOutcome::Skipped;
         if !matches!(packed, Ok(Ok(_))) {
             give_up = Some(format!("could not pack: {packed:?}"));
         } else {
             let mut delay = self.0.backoff;
             let mut attempt = 0;
+            let attempts = match kind {
+                Kind::Suspend => ATTEMPTS,
+                Kind::Backup => BACKUP_ATTEMPTS,
+            };
             while self.is_latest(&key, f.seq) {
                 attempt += 1;
                 // The permit is held for one attempt only, so a stuck upload never blocks others.
-                let result = match self.0.permits.acquire().await {
-                    Ok(_permit) => self.try_once(&f, &tar).await,
-                    Err(_) => return,
+                let result = match permits.acquire().await {
+                    Ok(_permit) => self.try_once(&f, &tar, kind).await,
+                    Err(_) => return BackupOutcome::Failed("uploader closed".into()),
                 };
                 match result {
-                    Ok(Done::Recorded) => break,
+                    Ok(Done::Recorded) => {
+                        outcome = BackupOutcome::Recorded;
+                        let on = self.0.recorded.0.lock().ok().and_then(|h| h.clone());
+                        if let Some(on) = on {
+                            on(&f.tenant, &f.name);
+                        }
+                        break;
+                    }
                     Ok(Done::Dropped) => {
                         tracing::info!(agent = %a.name, "snapshot no longer needed");
                         break;
@@ -233,7 +346,7 @@ impl Uploader {
                         give_up = Some(why);
                         break;
                     }
-                    Err(Failed::Retry(why)) if attempt >= ATTEMPTS => {
+                    Err(Failed::Retry(why)) if attempt >= attempts => {
                         give_up = Some(why);
                         break;
                     }
@@ -247,13 +360,18 @@ impl Uploader {
         }
         let _ = std::fs::remove_file(&tar);
         if let Some(why) = give_up {
-            tracing::error!(agent = %a.name, error = %why, "gave up on a snapshot; the agent can move only with an older one");
-            // Stop the cluster waiting for it, or the agent could never move again.
-            if let Err(e) = self.0.router.abandon(&f).await {
-                tracing::warn!(agent = %a.name, error = %e, "could not give the snapshot up");
+            // Stop the cluster waiting for it, or the agent could never move again. A backup
+            // claimed nothing.
+            if kind == Kind::Suspend {
+                tracing::error!(agent = %a.name, error = %why, "gave up on a snapshot; the agent can move only with an older one");
+                if let Err(e) = self.0.router.abandon(&f).await {
+                    tracing::warn!(agent = %a.name, error = %e, "could not give the snapshot up");
+                }
             }
+            outcome = BackupOutcome::Failed(why);
         }
         self.forget(&key, f.seq);
+        outcome
     }
 
     fn forget(&self, key: &(String, String), seq: i64) {
@@ -264,8 +382,12 @@ impl Uploader {
         }
     }
 
-    async fn try_once(&self, f: &SnapshotFence, tar: &Path) -> Result<Done, Failed> {
-        let Some(up) = self.0.router.upload_url(f).await.map_err(store_failure)? else {
+    async fn try_once(&self, f: &SnapshotFence, tar: &Path, kind: Kind) -> Result<Done, Failed> {
+        let up = match kind {
+            Kind::Suspend => self.0.router.upload_url(f).await,
+            Kind::Backup => self.0.router.backup_url(f).await,
+        };
+        let Some(up) = up.map_err(store_failure)? else {
             return Ok(Done::Dropped);
         };
         let url = basera_snapshot::presigned::resolve(self.0.router.base(), &up.url);
@@ -276,7 +398,11 @@ impl Uploader {
             }
             Err(e) => return Err(Failed::Retry(e.to_string())),
         }
-        match self.0.router.record(f).await.map_err(store_failure)? {
+        let recorded = match kind {
+            Kind::Suspend => self.0.router.record(f).await,
+            Kind::Backup => self.0.router.record_backup(f).await,
+        };
+        match recorded.map_err(store_failure)? {
             true => Ok(Done::Recorded),
             false => Ok(Done::Dropped),
         }

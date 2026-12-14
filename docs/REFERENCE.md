@@ -91,6 +91,8 @@ where noted); the Helm chart's `mode=cluster` sets them from `cluster.*` values.
 | `--scale-webhook-secret-file F` | | Signs scale requests |
 | `--capacity-wait S` | `20` | How long a placement with no room waits for a scaled pool below its max; `0` answers 507 at once |
 | `--lost-after S` | `10` | Seconds after a chunk's lease ends before it is declared lost (no variable) |
+| `--move-after S` | `900` | Seconds a Lost agent waits for its chunk before it wakes elsewhere from its last backup or snapshot, or, with none, fails (no variable) |
+| `--rescue-retention S` | `604800` | Seconds the `rescued-*` named snapshots that returning chunks upload are kept (no variable) |
 | `--snapshots-kind KIND` | | `local` (with `--snapshots-dir`) or `s3` (with `--s3-endpoint`, `--s3-bucket`, `--s3-region` `us-east-1`, `--s3-prefix`, `--s3-credentials-file`, `--s3-path-style`) |
 | `--event-webhook NAME=URL` | | Lifecycle events; the name keeps the delivery cursor; repeatable (`BASERA_ROUTER_EVENT_WEBHOOKS`) |
 | `--event-webhook-secret-file F` | | Signs event and audit deliveries |
@@ -104,6 +106,27 @@ where noted); the Helm chart's `mode=cluster` sets them from `cluster.*` values.
 | `--admin-token-file F`, `--admin-tenant T` | none, `admin` | A token registered as a platform admin at start (no variable for the tenant) |
 | `--default-cpu`, `--default-memory` | `250m`, `256Mi` | What an agent without resources is placed as (no variables) |
 | `--refresh S` | `2` | Seconds between reads of the chunk list (no variable) |
+
+### When a chunk is lost
+
+[RFC-0009](rfcs/0009-lost-chunks.md). What an agent on a chunk declared lost becomes, and what
+calls to it answer:
+
+| Agent | Phase | Calls answer | Then |
+|---|---|---|---|
+| Suspended, snapshot current | `Suspended`, no chunk | wake it elsewhere | |
+| Any other | `Lost`, reason `chunk <id> lost since <time>` | `503 agent_lost`, `Retry-After: 30`, details `{chunk, lost_since}` | Its earlier phase back if the chunk renews |
+| Lost for `--move-after`, with a backup or snapshot | `Suspended`, no chunk, reason `restored_from_backup: …` | wake it elsewhere; its journal says `restored_from_backup` with the copy's age | |
+| Lost for `--move-after`, no copy | `Failed`, still on the chunk | `409 agent_failed` | Its earlier phase back if the chunk renews |
+
+A chunk back with the copy of an agent moved at `--move-after` that nobody woke gets the agent
+back. A returning chunk deletes a copy only when the agent was deleted or moved on; a copy newer than the backup an
+agent woke from becomes its named snapshot `rescued-<time>` first, flagged so it expires after
+`--rescue-retention` and doesn't count toward `snapshots.keep`. A chunk cut off for nearly
+`--lost-after` plus `--move-after` suspends every agent that might wake elsewhere, and starts
+them again when it is back
+(`[cluster] suspend_when_cut_off`, on by default).
+A lost chunk is kept at least `--rescue-retention`. Lifecycle events add the kind `lost`.
 
 ## Configuration
 
@@ -151,6 +174,7 @@ journal_interval = "5ms"      # with interval: how much journal a crash can lose
 warm_concurrency = 0          # warm sandboxes booted at once refilling warm pools; 0: one per CPU
 root_image = "ghcr.io/mayur-tolexo/basera:<release>"   # root agents without an image; "" refuses them
 root_disk = "10Gi"            # what a root agent may write outside its workspace; spec.resources.rootDisk overrides; "0": no limit
+backup_every = "off"          # cluster chunks: back up running agents' changed files this often; a class's durability.backupEvery overrides
 
 [policy.presets]              # your own policy.net presets, beside the built-in ones
 # artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # host:port; "*:443" is any host
@@ -196,6 +220,7 @@ pool = "default"
                               # chunks add basera.dev/virtualized = "true"/"false" on x86 (yours win)
 # tenant = "org-a"            # a dedicated pool's tenant; others are refused
 # secret_file = "/etc/basera/pool-secret"   # from basera pool-secret
+# suspend_when_cut_off = true  # if the lease can't be renewed, suspend agents before they could be moved
 # capacity_dir = "/etc/basera/capacity"     # downward API: cpu_millicores, memory_bytes
 # cpu = "4"                   # what agents may hold; unset admits every agent
 # memory = "16Gi"

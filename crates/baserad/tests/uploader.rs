@@ -80,6 +80,8 @@ async fn router_with(
             token_cache_ttl: Duration::from_secs(1),
             lost_after: Duration::from_secs(60),
             forget_lost_after: Duration::from_secs(3600),
+            move_after: Duration::from_secs(3600),
+            rescue_retention: Duration::from_secs(3600),
             controller_every: Duration::from_secs(60),
             stale_start_after: Duration::from_secs(600),
             event_sinks: vec![],
@@ -327,4 +329,48 @@ async fn drain_waits_for_uploads() {
             .snapshot_ref
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn a_backup_is_recorded_as_the_durable_copy_but_not_the_latest_state() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = placed(&store).await;
+    store
+        .set_phase("acme", "a", &[Phase::Starting], Phase::Running, false)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("notes.txt"), "running").unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router(store.clone(), &dir.path().join("snaps"), l).await;
+    let up = Uploader::new(client(&base), dir.path().join("exports"), None);
+    let got = up.backup(suspended(&ws, &row, &row.uid), now_ms()).await;
+    assert_eq!(got, basera_server::agents::BackupOutcome::Recorded);
+    assert!(wait_for_ref(&store).await.is_some());
+    // Suspended now, but its copy is from before: a scale-down must not release it from that.
+    store
+        .set_phase("acme", "a", &[Phase::Running], Phase::Suspended, true)
+        .await
+        .unwrap();
+    assert!(store.releasable_chunks().await.unwrap().is_empty());
+    // An agent the cluster moved on from takes no backup.
+    let stale = SuspendedAgent {
+        epoch: Some(row.epoch - 1),
+        ..suspended(&ws, &row, &row.uid)
+    };
+    assert_eq!(
+        up.backup(stale, now_ms()).await,
+        basera_server::agents::BackupOutcome::Skipped
+    );
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }

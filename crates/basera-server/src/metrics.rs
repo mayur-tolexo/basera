@@ -72,6 +72,12 @@ pub struct OutcomeLabel {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct ResultLabel {
+    /// `uploaded`, `unchanged`, `skipped` or `failed`.
+    pub result: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct KindLabel {
     /// `orphan`, `checkpoint`, `image` or `snapshot`.
     pub kind: String,
@@ -136,6 +142,8 @@ pub struct Metrics {
     pub http_duration: Hist<RuntimeLabel>,
     pub process_rss: Gauge,
     pub snapshot_uploads: Family<OutcomeLabel, Counter>,
+    pub backups: Family<ResultLabel, Counter>,
+    pub backup_age: FloatGauge,
     pub janitor_removed: Family<KindLabel, Counter>,
     pub janitor_bytes: Family<KindLabel, Counter>,
     pub agent_last_activity: Family<AgentLabels, FloatGauge>,
@@ -169,6 +177,8 @@ impl Metrics {
             http_duration: Family::new_with_constructor(latency),
             process_rss: Gauge::default(),
             snapshot_uploads: Family::default(),
+            backups: Family::default(),
+            backup_age: FloatGauge::default(),
             janitor_removed: Family::default(),
             janitor_bytes: Family::default(),
             agent_last_activity: Family::default(),
@@ -269,6 +279,16 @@ impl Metrics {
             "process_resident_memory_bytes",
             "Daemon resident memory",
             m.process_rss.clone(),
+        );
+        r.register(
+            "backups",
+            "Backup rounds of running agents by result",
+            m.backups.clone(),
+        );
+        r.register(
+            "backup_age_seconds",
+            "Age of the oldest running agent's durable copy among those taking backups",
+            m.backup_age.clone(),
         );
         r.register(
             "snapshot_uploads",

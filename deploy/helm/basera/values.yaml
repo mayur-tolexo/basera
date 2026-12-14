@@ -30,9 +30,22 @@ cluster:
     # Seconds a create or wake with no room waits for a scaled pool below its max to add a chunk,
     # instead of answering 507 at once. 0 turns it off.
     capacityWait: 20
-    # Seconds after a chunk's lease ends before it is declared lost: its agents then move, or fail
-    # without a snapshot. Above a chunk's restart time, a node's chunk keeps its agents across it.
+    # Seconds after a chunk's lease ends before it is declared lost. Agents suspended with a
+    # current snapshot then wake elsewhere; the rest are Lost and wait for the chunk (RFC-0009).
     lostAfter: 10
+    # Seconds a Lost agent waits for its chunk before it wakes elsewhere from its last backup or
+    # snapshot (or, with none, fails until the chunk returns).
+    moveAfter: 900
+    # Seconds the named snapshots `rescued-*` that returning chunks upload are kept.
+    rescueRetention: 604800
+  recovery:
+    # Chunks that can't renew their lease suspend every agent that might wake elsewhere shortly
+    # before the routers could, and start them again on renewal, so no agent runs twice. A GPU
+    # agent keeps only its files over such a suspend: its jobs start over. A chunk can't tell a
+    # partition from all routers being down: a control-plane outage of about moveAfter suspends
+    # agents on every chunk until the routers are back. false: a cut-off chunk's agents keep
+    # running, and may run in two places once moved.
+    suspendWhenCutOff: true
   # Pools the routers create at start: "shared:<id>[:<tier>,...]" or "dedicated:<id>:<tenant>".
   # Pools can also be managed at runtime through /cluster/v1/pools.
   pools: []
@@ -175,6 +188,10 @@ agents:
   # Warm sandboxes booted at once while filling AgentClass warmPool pools (RFC-0005).
   # 0: as many as the node (or chunk) has CPUs.
   warmConcurrency: 0
+  # Chunks only: how often a running agent's changed files are backed up to the snapshot store
+  # without pausing it, so a lost chunk's agents can wake elsewhere from them (RFC-0009). A class's
+  # durability.backupEvery overrides it; "off" takes none.
+  backupEvery: 15m
 
 # Reclaims disk on every daemon pod: files of agents that no longer exist, checkpoints running
 # agents no longer need, and least recently used images beyond imageCacheMax (never one an agent

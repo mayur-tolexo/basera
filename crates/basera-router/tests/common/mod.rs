@@ -56,6 +56,8 @@ pub fn config() -> RouterConfig {
         token_cache_ttl: Duration::from_millis(50),
         lost_after: Duration::from_millis(300),
         forget_lost_after: Duration::from_secs(3600),
+        move_after: Duration::from_secs(3600),
+        rescue_retention: Duration::from_secs(3600),
         controller_every: Duration::from_millis(100),
         audit: false,
         cluster_name: "basera".into(),
@@ -181,7 +183,7 @@ pub async fn record(store: &PgStore, tenant: &str, name: &str, seq: i64) -> Stri
     store.want_snapshot(&f, &row.pool).await.unwrap().unwrap();
     assert!(
         store
-            .record_snapshot(&f, &row.pool, &r)
+            .record_snapshot(&f, &row.pool, &r, true)
             .await
             .unwrap()
             .recorded
@@ -259,6 +261,8 @@ pub struct Fake {
     pub restores: Mutex<Vec<(String, String, String)>>,
     /// The download URL of each restore.
     pub restore_urls: Mutex<Vec<String>>,
+    /// The query string of each restore.
+    pub restore_queries: Mutex<Vec<Option<String>>>,
     /// The `forked_from_uid` of each restore, `None` where the body had no such field.
     pub restore_sources: Mutex<Vec<Option<serde_json::Value>>>,
     /// The uid label of the last PUT per agent.
@@ -702,6 +706,7 @@ async fn port_proxy(
 async fn restore(
     State(f): State<Arc<Fake>>,
     Path(name): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     h: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -733,6 +738,7 @@ async fn restore(
     let url = v["url"].as_str().unwrap_or_default().to_owned();
     f.restores.lock().unwrap().push((tenant, name, snap));
     f.restore_urls.lock().unwrap().push(url);
+    f.restore_queries.lock().unwrap().push(query);
     f.restore_sources
         .lock()
         .unwrap()
@@ -1192,8 +1198,9 @@ impl ClusterStore for ToggleStore {
         f: &SnapshotFence,
         p: &str,
         r: &str,
+        current: bool,
     ) -> Result<Recorded, StoreError> {
-        fwd!(self, self.inner.record_snapshot(f, p, r))
+        fwd!(self, self.inner.record_snapshot(f, p, r, current))
     }
     async fn abandon_start(&self, t: &str, n: &str, e: i64, why: &str) -> Result<bool, StoreError> {
         fwd!(self, self.inner.abandon_start(t, n, e, why))
@@ -1230,6 +1237,42 @@ impl ClusterStore for ToggleStore {
     }
     async fn mark_chunk_lost(&self, c: &str, g: Duration) -> Result<LostReport, StoreError> {
         fwd!(self, self.inner.mark_chunk_lost(c, g))
+    }
+    async fn move_lost_agents(&self, o: Duration) -> Result<MoveReport, StoreError> {
+        fwd!(self, self.inner.move_lost_agents(o))
+    }
+    async fn settle_rescue(&self, t: &str, n: &str, u: &str, c: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.settle_rescue(t, n, u, c))
+    }
+    async fn mark_rescue(&self, t: &str, u: &str, s: &str, c: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.mark_rescue(t, u, s, c))
+    }
+    async fn rescuing_from(&self, t: &str, u: &str) -> Result<Option<String>, StoreError> {
+        fwd!(self, self.inner.rescuing_from(t, u))
+    }
+    async fn copies_reported(&self, p: &str, c: &str, u: &[String]) -> Result<u64, StoreError> {
+        fwd!(self, self.inner.copies_reported(p, c, u))
+    }
+    async fn forget_rescues(&self, r: Duration) -> Result<u64, StoreError> {
+        fwd!(self, self.inner.forget_rescues(r))
+    }
+    async fn adopt_copy(
+        &self,
+        t: &str,
+        n: &str,
+        u: &str,
+        c: &str,
+    ) -> Result<Option<AgentRow>, StoreError> {
+        fwd!(self, self.inner.adopt_copy(t, n, u, c))
+    }
+    async fn finish_adopt(&self, t: &str, n: &str, e: i64, to: Phase) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.finish_adopt(t, n, e, to))
+    }
+    async fn expire_rescues(&self, o: Duration) -> Result<Vec<String>, StoreError> {
+        fwd!(self, self.inner.expire_rescues(o))
+    }
+    async fn lost_agents(&self) -> Result<std::collections::HashMap<String, i64>, StoreError> {
+        fwd!(self, self.inner.lost_agents())
     }
     async fn forget_lost_chunks(&self, older_than: Duration) -> Result<u64, StoreError> {
         fwd!(self, self.inner.forget_lost_chunks(older_than))
@@ -1370,7 +1413,8 @@ pub async fn serve(router: Router) -> String {
 const G: &str = "/apis/basera.dev/v1alpha1/agents";
 
 impl Harness {
-    /// The chunk dies and the controller's verdict lands at once: its lease ended a minute ago.
+    /// The chunk dies for good and the controller's verdicts land at once: its lease ended a
+    /// minute ago, and its agents' wait for it (`move_after`) is over.
     pub async fn lose(&self, chunk: &str) {
         self.chunk(chunk).stopped().await;
         self.store
@@ -1384,6 +1428,7 @@ impl Harness {
             .mark_chunk_lost(chunk, Duration::ZERO)
             .await
             .unwrap();
+        self.store.move_lost_agents(Duration::ZERO).await.unwrap();
     }
     pub fn url(&self, name: &str) -> String {
         format!("{}{G}/{name}", self.base)

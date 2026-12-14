@@ -382,11 +382,19 @@ pub fn metrics(r: Router) -> axum::Router {
     )
 }
 
+/// A label value as the text format quotes it.
+fn escape(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
 impl Router {
     async fn render_metrics(&self) -> String {
         use std::collections::BTreeMap;
         use std::fmt::Write;
         let held = self.store().chunk_agent_counts().await.unwrap_or_default();
+        let lost = self.store().lost_agents().await.unwrap_or_default();
         let now = chrono::Utc::now();
         #[derive(Default)]
         struct P {
@@ -433,12 +441,20 @@ impl Router {
             let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge");
             for (pool, p) in &pools {
                 let v = [p.chunks, p.empty, p.free_cpu, p.free_mem][i];
-                let pool = pool
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('\n', "\\n");
-                let _ = writeln!(out, "{name}{{pool=\"{pool}\"}} {v}");
+                let _ = writeln!(out, "{name}{{pool=\"{}\"}} {v}", escape(pool));
             }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP basera_cluster_agents_lost Agents waiting for a lost chunk.\n# TYPE basera_cluster_agents_lost gauge"
+        );
+        let lost: BTreeMap<String, i64> = lost.into_iter().collect();
+        for (pool, n) in &lost {
+            let _ = writeln!(
+                out,
+                "basera_cluster_agents_lost{{pool=\"{}\"}} {n}",
+                escape(pool)
+            );
         }
         let _ = writeln!(
             out,

@@ -69,13 +69,27 @@ pub(crate) async fn move_and_start(
     };
     // A scaled pool below its max is growing: wait a little for its next chunk.
     let deadline = std::time::Instant::now() + r.config().capacity_wait;
+    // A lost chunk back before it uploaded its newer copy would have that copy overwritten: the
+    // one the agent was moved off, and one uploading its copy after the agent stopped waiting.
+    let mut avoid: Vec<String> = row.moved_from.iter().cloned().collect();
+    if row.lost_from.is_some() {
+        match r.store().rescuing_from(&row.tenant, &row.uid).await {
+            Ok(c) => avoid.extend(c),
+            Err(e) => return Err(store_error(e)),
+        }
+    }
     let mut row = row;
     let mut checked = false;
     loop {
+        let chunks: Vec<ChunkView> = r
+            .chunks()
+            .into_iter()
+            .filter(|c| !avoid.contains(&c.id))
+            .collect();
         let list = crate::place::place(
             &|p: &str| r.strategy_for(p),
             &placement,
-            &r.chunks(),
+            &chunks,
             chrono::Utc::now(),
             &mut |n| crate::api::next(&mut seed) % n,
         );
@@ -102,7 +116,9 @@ pub(crate) async fn move_and_start(
                 Err(e) => return Err(store_error(e)),
                 Ok(Some(moved)) => {
                     r.add_pending(&chunk_id, need);
-                    return start_on(r, p, &chunk, moved, desired, headers).await;
+                    // Moved off a lost chunk and not woken since: it wakes from a backup.
+                    let from_backup = row.lost_from.is_some() && row.chunk_id.is_none();
+                    return start_on(r, p, &chunk, moved, from_backup, desired, headers).await;
                 }
                 Ok(None) => {
                     // Another router won, or this chunk had no room after all.
@@ -135,6 +151,7 @@ async fn start_on(
     p: &Principal,
     chunk: &ChunkView,
     moved: AgentRow,
+    from_backup: bool,
     desired: Option<&Value>,
     headers: &HeaderMap,
 ) -> Result<(AgentRoute, Response), Response> {
@@ -167,16 +184,20 @@ async fn start_on(
     let mut asleep = with_placement(&base, &moved);
     asleep["spec"]["state"] = json!("Suspended");
     let restore = json!({"snapshot": snapshot, "url": url});
+    // Woken from a lost chunk's backup: its journal says how old the backup is. A query
+    // parameter, which chunks older than this ignore.
+    let restore_path = match moved.snapshot_seq {
+        Some(seq) if from_backup => {
+            format!("/cluster/v1/agents/{name}/restore?backup_taken_ms={seq}")
+        }
+        _ => format!("/cluster/v1/agents/{name}/restore"),
+    };
     let mut running = with_placement(desired.unwrap_or(&base), &moved);
     running["spec"]["state"] = json!("Running");
 
     let steps: [(Method, String, &Value); 3] = [
         (Method::PUT, path.clone(), &asleep),
-        (
-            Method::POST,
-            format!("/cluster/v1/agents/{name}/restore"),
-            &restore,
-        ),
+        (Method::POST, restore_path, &restore),
         (Method::PUT, path.clone(), &running),
     ];
     // Every step sends JSON, whatever the original request carried.
@@ -224,6 +245,83 @@ async fn start_on(
     };
     r.remember(&p.tenant, &name, route.clone());
     Ok((route, last.unwrap_or_else(|| unavailable("no answer"))))
+}
+
+/// Gives `row`, moved off chunk `chunk_id` and not woken since, back to that chunk, which
+/// reported holding its newer copy: claimed at a new epoch, then sent its current spec with the
+/// new placement, so the chunk takes its own copy at that epoch. Nothing is restored. If the
+/// chunk refuses, the agent is unlinked again, still waiting for that copy.
+pub(crate) async fn adopt(r: &Router, row: AgentRow, chunk_id: &str) {
+    if r.chunk(chunk_id).is_none() {
+        let _ = r.refresh_chunks().await;
+    }
+    let Some(chunk) = r.chunk(chunk_id) else {
+        return;
+    };
+    let adopted = match r
+        .store()
+        .adopt_copy(&row.tenant, &row.name, &row.uid, chunk_id)
+        .await
+    {
+        Ok(Some(a)) => a,
+        Ok(None) => return,
+        Err(e) => {
+            return tracing::warn!(agent = %row.name, error = %e, "could not adopt a chunk's copy");
+        }
+    };
+    // The spec as the claim found it, never the one read before it.
+    let base = json!({
+        "apiVersion": "basera.dev/v1alpha1",
+        "kind": "Agent",
+        "metadata": {"name": adopted.name},
+        "spec": adopted.spec,
+    });
+    let to = crate::api::phase_after(&base);
+    let held = to.holds_room().then(|| adopted.need.clone());
+    if let Some(need) = &held {
+        r.add_pending(chunk_id, need.clone());
+    }
+    let p = Principal {
+        name: "controller".into(),
+        tenant: row.tenant.clone(),
+        platform_admin: true,
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    let path = format!("{AGENTS}/{}", row.name);
+    let sent = forward::send(
+        r,
+        (&chunk).into(),
+        &p,
+        Method::PUT,
+        &path,
+        &headers,
+        body(&with_placement(&base, &adopted)),
+    )
+    .await;
+    let finished = match sent {
+        Ok(resp) if resp.status().is_success() => r
+            .store()
+            .finish_adopt(&row.tenant, &row.name, adopted.epoch, to)
+            .await
+            .unwrap_or(false),
+        _ => false,
+    };
+    if finished {
+        tracing::info!(agent = %row.name, chunk = %chunk_id, "its chunk came back with its newest copy: the agent is there again");
+    } else {
+        let _ = r
+            .store()
+            .abandon_start(&row.tenant, &row.name, adopted.epoch, "adopt failed")
+            .await;
+        if let Some(need) = held {
+            r.add_pending(chunk_id, need.negated());
+        }
+    }
+    r.forget(&row.tenant, &row.name);
 }
 
 /// A failed wake: Suspended with no chunk and its room released, keeping its snapshot, so the

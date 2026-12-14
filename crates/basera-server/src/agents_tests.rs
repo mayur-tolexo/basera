@@ -751,6 +751,7 @@ async fn env_build(
             reap_every: Duration::from_millis(50),
             default_idle: idle,
             default_suspend_after: Duration::from_secs(3600),
+            default_backup_every: None,
             journal_sync: sync,
             images: Default::default(),
             capacity,
@@ -2031,6 +2032,7 @@ async fn restart_marks_running_agents_suspended() {
             reap_every: Duration::from_secs(60),
             default_idle: Duration::from_secs(60),
             default_suspend_after: Duration::from_secs(3600),
+            default_backup_every: None,
             journal_sync: JournalSync::Always,
             images: Default::default(),
             capacity: None,
@@ -2144,6 +2146,7 @@ async fn restart_marks_frozen_agents_suspended() {
             reap_every: Duration::from_secs(60),
             default_idle: Duration::from_secs(60),
             default_suspend_after: Duration::from_secs(3600),
+            default_backup_every: None,
             journal_sync: JournalSync::Always,
             images: Default::default(),
             capacity: None,
@@ -2418,6 +2421,41 @@ async fn restore_creates_a_suspended_agent_with_its_files() {
 }
 
 #[tokio::test]
+async fn a_restore_from_a_lost_chunks_backup_says_how_old_it_was() {
+    let e = env_cluster(None, None).await;
+    let src = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(src.path().join("ws")).unwrap();
+    let tar = src.path().join("snap.tar");
+    basera_snapshot::pack(&[("workspace", &src.path().join("ws"))], &tar).unwrap();
+    let url = serve_snapshot(std::fs::read(&tar).unwrap()).await;
+    agent(&e, "b", json!({"class": "default", "state": "Suspended"})).await;
+    let secret = "k".repeat(40);
+    let taken = chrono::Utc::now().timestamp_millis() - 600_000;
+    let mut req = restore_req(
+        Some(&secret),
+        "me",
+        json!({"snapshot": "s3://b/tenants/me/b/1-7.tar", "url": url}),
+    );
+    *req.uri_mut() = format!("/cluster/v1/agents/b/restore?backup_taken_ms={taken}")
+        .parse()
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(cluster_app(&e, &secret, None), req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (_, evs) = call(&e, "GET", &format!("{A}/b/events?limit=1000"), None).await;
+    let entry = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["type"] == "restored_from_backup")
+        .cloned()
+        .unwrap_or_else(|| panic!("no restored_from_backup in {evs}"));
+    let age = entry["payload"]["age_seconds"].as_i64().unwrap();
+    assert!((600..700).contains(&age), "{entry}");
+}
+
+#[tokio::test]
 async fn restore_refuses_a_workspace_that_is_a_symlink() {
     let e = env_cluster(None, None).await;
     let mut b = tar::Builder::new(Vec::new());
@@ -2482,24 +2520,41 @@ async fn restore_requires_the_cluster_principal() {
 }
 
 #[tokio::test]
-async fn a_returning_chunk_drops_agents_it_no_longer_holds() {
+async fn a_returning_chunk_lists_copies_it_no_longer_holds_and_drops_only_when_told() {
     let e = env_cluster(None, None).await;
-    let placed = |name: &str| {
+    let placed = |name: &str, epoch: &str| {
         json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent",
-        "metadata": {"name": name, "labels": {"basera.dev/epoch": "1", "basera.dev/uid": format!("u-{name}")}},
+        "metadata": {"name": name, "labels": {"basera.dev/epoch": epoch, "basera.dev/uid": format!("u-{name}")}},
         "spec": {"class": "default"}})
     };
-    put(&e, &format!("{A}/kept"), placed("kept")).await;
-    put(&e, &format!("{A}/moved"), placed("moved")).await;
+    put(&e, &format!("{A}/kept"), placed("kept", "1")).await;
+    put(&e, &format!("{A}/moved"), placed("moved", "4")).await;
     agent(&e, "local", json!({"class": "default"})).await; // not placed by a router
-    let dropped = e
-        .mgr
-        .reconcile_cluster(
-            &[("me".to_string(), "kept".to_string(), "u-kept".to_string())],
-            Duration::ZERO,
-        )
-        .await;
-    assert_eq!(dropped, 1);
+    let assigned = [("me".to_string(), "kept".to_string(), "u-kept".to_string())];
+    let got = e.mgr.unassigned(&assigned, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        got,
+        [crate::agents::Unassigned {
+            tenant: "me".into(),
+            name: "moved".into(),
+            uid: "u-moved".into(),
+            epoch: 4,
+        }]
+    );
+    // Listing deletes nothing: only the router's verdict does.
+    assert_eq!(
+        call(&e, "GET", &format!("{A}/moved"), None).await.0,
+        StatusCode::OK
+    );
+    let moved = |epoch| crate::agents::Unassigned {
+        tenant: "me".into(),
+        name: "moved".into(),
+        uid: "u-moved".into(),
+        epoch,
+    };
+    // Placed here again at a newer epoch since the router judged the old copy: kept.
+    assert!(!e.mgr.drop_local(&moved(3)).await);
+    assert!(e.mgr.drop_local(&moved(4)).await);
     let mut gone = false;
     for _ in 0..40 {
         if call(&e, "GET", &format!("{A}/moved"), None).await.0 == StatusCode::NOT_FOUND {
@@ -2508,38 +2563,176 @@ async fn a_returning_chunk_drops_agents_it_no_longer_holds() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(gone, "the moved agent is gone from this chunk");
-    assert_eq!(
-        call(&e, "GET", &format!("{A}/kept"), None).await.0,
-        StatusCode::OK
-    );
+    assert!(gone, "the dropped copy is gone from this chunk");
     assert_eq!(
         call(&e, "GET", &format!("{A}/local"), None).await.0,
         StatusCode::OK
     );
-    // Same name, another agent (deleted and recreated while this chunk was cut off): dropped.
-    let dropped = e
+    // Same name, another agent (deleted and recreated while this chunk was cut off).
+    let assigned = [(
+        "me".to_string(),
+        "kept".to_string(),
+        "u-recreated".to_string(),
+    )];
+    let got = e.mgr.unassigned(&assigned, Duration::ZERO).await.unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].name.as_str(), got[0].epoch), ("kept", 1));
+    // Within the grace period nothing is listed: a create's row precedes the chunk's copy.
+    put(&e, &format!("{A}/fresh"), placed("fresh", "1")).await;
+    let assigned = [("me".to_string(), "kept".to_string(), "u-kept".to_string())];
+    assert!(
+        e.mgr
+            .unassigned(&assigned, Duration::from_secs(10))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_rescue_stops_a_copy_still_running_and_uploads_it() {
+    let (url, held) = serve_bucket().await;
+    let e = env_cluster(None, None).await;
+    let body = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent",
+        "metadata": {"name": "a", "labels": {"basera.dev/epoch": "1", "basera.dev/uid": "u-a"}},
+        "spec": {"class": "default", "state": "Running"}});
+    put(&e, &format!("{A}/a"), body).await;
+    tool(
+        &e,
+        "a",
+        "fs_write",
+        json!({"path": "work.txt", "content": "newer"}),
+    )
+    .await;
+    let copy = |epoch| crate::agents::Unassigned {
+        tenant: "me".into(),
+        name: "a".into(),
+        uid: "u-a".into(),
+        epoch,
+    };
+    assert!(
+        e.mgr.rescue_to(&copy(2), &url).await.is_err(),
+        "not that copy"
+    );
+    let out = e.mgr.rescue_to(&copy(1), &url).await.unwrap();
+    assert!(out["size"].as_u64().unwrap() > 0, "{out}");
+    wait_phase(&e, "a", "Suspended").await;
+    let tar = held.lock().unwrap().clone();
+    assert!(
+        tar.windows(b"newer".len()).any(|w| w == b"newer"),
+        "the upload holds the copy's files"
+    );
+}
+
+#[derive(Debug, Default)]
+struct BackupSink {
+    backups: std::sync::Mutex<Vec<crate::agents::SuspendedAgent>>,
+}
+
+impl crate::agents::SnapshotSink for BackupSink {
+    fn suspended(&self, _: crate::agents::SuspendedAgent) {}
+    fn backup(
+        &self,
+        a: crate::agents::SuspendedAgent,
+        taken_ms: i64,
+    ) -> futures_util::future::BoxFuture<'static, crate::agents::BackupOutcome> {
+        assert!(taken_ms <= chrono::Utc::now().timestamp_millis());
+        self.backups.lock().unwrap().push(a);
+        Box::pin(async { crate::agents::BackupOutcome::Recorded })
+    }
+}
+
+#[tokio::test]
+async fn running_agents_are_backed_up_when_their_files_change_and_never_paused() {
+    let sink = Arc::new(BackupSink::default());
+    let e = env_cluster(Some(sink.clone()), None).await;
+    let class = |every: &str| json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": "backed"}, "spec": {"runtimeClass": "fake", "durability": {"backupEvery": every}}});
+    let (code, out) = put(
+        &e,
+        "/apis/basera.dev/v1alpha1/agentclasses/backed",
+        class("15min"),
+    )
+    .await;
+    assert_eq!(
+        code,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "not a duration: {out}"
+    );
+    put(
+        &e,
+        "/apis/basera.dev/v1alpha1/agentclasses/backed",
+        class("1s"),
+    )
+    .await;
+    let body = |name: &str, class: &str| {
+        json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent",
+        "metadata": {"name": name, "labels": {"basera.dev/epoch": "2", "basera.dev/uid": format!("u-{name}")}},
+        "spec": {"class": class, "state": "Running"}})
+    };
+    put(&e, &format!("{A}/a"), body("a", "backed")).await;
+    put(&e, &format!("{A}/plain"), body("plain", "default")).await;
+    tool(&e, "a", "fs_write", json!({"path": "x", "content": "1"})).await;
+    tool(
+        &e,
+        "plain",
+        "fs_write",
+        json!({"path": "x", "content": "1"}),
+    )
+    .await;
+    let count = || sink.backups.lock().unwrap().len();
+    e.mgr.backup_pass().await;
+    assert_eq!(
+        count(),
+        1,
+        "the first round backs up; a class without durability never"
+    );
+    {
+        let got = sink.backups.lock().unwrap();
+        assert_eq!(
+            (
+                got[0].name.as_str(),
+                got[0].epoch,
+                got[0].cluster_uid.as_deref()
+            ),
+            ("a", Some(2), Some("u-a"))
+        );
+        assert!(got[0].checkpoint.is_none(), "files only");
+    }
+    e.mgr.backup_pass().await;
+    assert_eq!(count(), 1, "not due before its interval");
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    e.mgr.backup_pass().await;
+    assert_eq!(count(), 1, "due, but nothing changed");
+    tool(&e, "a", "fs_write", json!({"path": "y", "content": "2"})).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    e.mgr.backup_pass().await;
+    assert_eq!(count(), 2, "changed files are backed up");
+    assert!(e.fake.frozen.lock().unwrap().is_empty());
+    assert!(e.fake.stopped.lock().unwrap().is_empty());
+    assert_eq!(phase(&e, "a").await, "Running");
+}
+
+#[tokio::test]
+async fn a_chunk_cut_off_too_long_suspends_its_agents_and_keeps_their_files() {
+    let e = env_cluster(None, None).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    agent(&e, "b", json!({"class": "default", "state": "Running"})).await;
+    tool(&e, "a", "fs_write", json!({"path": "x", "content": "kept"})).await;
+    tool(&e, "b", "fs_write", json!({"path": "x", "content": "kept"})).await;
+    // `b` is known to have no durable copy, so it can't wake elsewhere: it keeps running.
+    let keep = [("me".to_string(), "b".to_string())];
+    let stopped = e
         .mgr
-        .reconcile_cluster(
-            &[(
-                "me".to_string(),
-                "kept".to_string(),
-                "u-recreated".to_string(),
-            )],
-            Duration::ZERO,
-        )
+        .suspend_except("cut off from the cluster", &keep)
         .await;
-    assert_eq!(dropped, 1);
-    // Within the grace period nothing is dropped: a create's row precedes the chunk's copy.
-    put(&e, &format!("{A}/fresh"), placed("fresh")).await;
-    let dropped = e
-        .mgr
-        .reconcile_cluster(
-            &[("me".to_string(), "kept".to_string(), "u-kept".to_string())],
-            Duration::from_secs(10),
-        )
-        .await;
-    assert_eq!(dropped, 0);
+    assert_eq!(stopped, [("me".to_string(), "a".to_string())]);
+    assert_eq!(phase(&e, "b").await, "Running");
+    wait_phase(&e, "a", "Suspended").await;
+    // Back in touch: it runs again, with its files, without waiting for a call.
+    e.mgr.resume_local("me", "a").await;
+    wait_phase(&e, "a", "Running").await;
+    let (code, out) = tool(&e, "a", "fs_read", json!({"path": "x"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
 }
 
 #[tokio::test]

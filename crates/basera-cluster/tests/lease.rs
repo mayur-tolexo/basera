@@ -158,7 +158,119 @@ async fn renewals_report_the_chunks_assignments() {
             tenant: "acme".into(),
             name: "a".into(),
             uid: "u".into(),
-            epoch: 1
+            epoch: 1,
+            durable: false,
         }]
     );
+}
+
+/// Renews once, then can't reach the cluster; says how long the cluster waits.
+#[derive(Debug, Default)]
+struct CutOff {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Renew for CutOff {
+    async fn renew(
+        &self,
+        _: &ChunkRegistration,
+        _: Duration,
+    ) -> Result<Vec<Assignment>, StoreError> {
+        match self.calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Ok(vec![]),
+            _ => Err(StoreError::Unavailable("cut off".into())),
+        }
+    }
+
+    fn give_up_after(&self) -> Option<Duration> {
+        Some(Duration::from_millis(1000))
+    }
+}
+
+#[tokio::test]
+async fn a_chunk_cut_off_past_the_clusters_patience_stops_its_agents_once_and_early() {
+    let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = fired.clone();
+    let hooks = LeaseHooks {
+        on_cut_off: Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })),
+        ..Default::default()
+    };
+    let _lease = ChunkLease::start_hooked(
+        Arc::new(CutOff::default()),
+        reg("cut-off"),
+        Duration::from_millis(50),
+        Duration::from_millis(200),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hooks,
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fired.load(Ordering::SeqCst), 0, "not yet");
+    // Before the cluster's 1 s, with time left to checkpoint.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "once");
+}
+
+/// Can't reach the cluster on renewals 2 to 30, then can again.
+#[derive(Debug, Default)]
+struct Outage {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Renew for Outage {
+    async fn renew(
+        &self,
+        _: &ChunkRegistration,
+        _: Duration,
+    ) -> Result<Vec<Assignment>, StoreError> {
+        match self.calls.fetch_add(1, Ordering::SeqCst) {
+            1..=30 => Err(StoreError::Unavailable("cut off".into())),
+            _ => Ok(vec![Assignment {
+                tenant: "t".into(),
+                name: "a".into(),
+                uid: "u".into(),
+                epoch: 1,
+                durable: false,
+            }]),
+        }
+    }
+
+    fn give_up_after(&self) -> Option<Duration> {
+        Some(Duration::from_millis(600))
+    }
+}
+
+#[tokio::test]
+async fn a_chunk_back_after_a_cut_off_hears_what_it_still_holds() {
+    let back = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (cut, sink) = (
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        back.clone(),
+    );
+    let count = cut.clone();
+    let hooks = LeaseHooks {
+        on_cut_off: Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })),
+        on_back: Some(Arc::new(move |a: Vec<Assignment>| {
+            sink.lock().unwrap().push(a)
+        })),
+        ..Default::default()
+    };
+    let _lease = ChunkLease::start_hooked(
+        Arc::new(Outage::default()),
+        reg("outage"),
+        Duration::from_millis(30),
+        Duration::from_millis(200),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hooks,
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(cut.load(Ordering::SeqCst), 1);
+    let back = back.lock().unwrap();
+    assert_eq!(back.len(), 1, "once, on the first renewal back");
+    assert_eq!(back[0][0].name, "a");
 }

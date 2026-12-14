@@ -63,6 +63,8 @@ containers:
       {{- if and (eq .Values.mode "pool") .Values.pool.tenant }}
       - {name: BASERA_CLUSTER__TENANT, value: {{ .Values.pool.tenant | quote }}}
       {{- end }}
+      - {name: BASERA_AGENTS__BACKUP_EVERY, value: {{ .Values.agents.backupEvery | default "off" | quote }}}
+      - {name: BASERA_CLUSTER__SUSPEND_WHEN_CUT_OFF, value: {{ ne (toString (dig "recovery" "suspendWhenCutOff" true .Values.cluster)) "false" | quote }}}
       {{- end }}
       - {name: BASERA_AGENTS__IDLE_TIMEOUT, value: {{ .Values.agents.idleTimeout | quote }}}
       - {name: BASERA_AGENTS__SUSPEND_AFTER, value: {{ .Values.agents.suspendAfter | quote }}}

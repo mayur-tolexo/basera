@@ -220,14 +220,14 @@ async fn stats_come_from_the_chunk_and_never_wake_an_agent() {
     );
     assert_eq!(stats("nope").await.status(), 404);
 
-    // Its chunk is lost: the agent has no chunk now, and stats don't wake it.
+    // Its chunk is lost for good: nothing runs it, and stats don't wake it.
     let at = h.where_is("acme", "a").await;
     h.lose(&at).await;
     h.router.refresh_chunks().await.unwrap();
     let v: Value = stats("a").await.json().await.unwrap();
     assert_eq!(v["running"], false, "{v}");
     let row = h.store.agent("acme", "a").await.unwrap().unwrap();
-    assert!(row.chunk_id.is_none(), "not woken");
+    assert_eq!(row.chunk_id.as_deref(), Some(at.as_str()), "not woken");
 }
 
 #[tokio::test]

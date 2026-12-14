@@ -3,6 +3,8 @@
 pub mod audit;
 pub mod bootstrap;
 pub mod config;
+pub mod copies;
+pub mod cutoff;
 pub mod host;
 pub mod logging;
 pub mod server;

@@ -20,7 +20,7 @@ async fn a_lost_chunks_agents_wake_elsewhere() {
         return;
     };
     assert_eq!(
-        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        h.put("acme", "a", json!({"spec": {"state": "Suspended"}}))
             .await
             .status(),
         201
@@ -28,7 +28,21 @@ async fn a_lost_chunks_agents_wake_elsewhere() {
     common::record(&h.store, "acme", "a", 1).await;
     let lost = h.where_is("acme", "a").await;
     end_lease(&h, &lost).await;
-    // No one marks it by hand: the controller notices the lapsed lease.
+    // No one marks it by hand: the controller notices the lapsed lease, and the agent's
+    // snapshot holds all of it, so it need not wait for the chunk.
+    for _ in 0..60 {
+        if h.store
+            .agent("acme", "a")
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk_id
+            .is_none()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     wait_phase(&h, "a", Phase::Suspended).await;
     h.router.refresh_chunks().await.unwrap();
     let resp = h.call("acme", "a", "exec").await;
@@ -71,8 +85,12 @@ async fn the_controller_forgets_chunks_lost_long_enough() {
 }
 
 #[tokio::test]
-async fn agents_without_a_snapshot_fail_visibly() {
-    let Some(h) = common::harness(&[("c1", 4), ("c2", 4)]).await else {
+async fn agents_without_a_backup_fail_visibly_after_move_after() {
+    let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| {
+        c.move_after = Duration::from_millis(300)
+    })
+    .await
+    else {
         return;
     };
     assert_eq!(
@@ -84,11 +102,17 @@ async fn agents_without_a_snapshot_fail_visibly() {
     let lost = h.where_is("acme", "a").await;
     end_lease(&h, &lost).await;
     wait_phase(&h, "a", Phase::Failed).await;
+    h.router.refresh_chunks().await.unwrap();
     let resp = h.call("acme", "a", "exec").await;
     assert_eq!(resp.status(), 409);
-    assert_eq!(
-        resp.json::<serde_json::Value>().await.unwrap()["code"],
-        "agent_failed"
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["code"], "agent_failed");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("comes back if chunk {lost} does")),
+        "{v}"
     );
     assert_eq!(
         h.delete("acme", "a").await.status(),
@@ -119,7 +143,8 @@ async fn stale_starts_are_settled() {
     let Some(h) = common::harness(&[("c1", 4)]).await else {
         return;
     };
-    // One the chunk really runs, one it never got (its router died before forwarding).
+    // One the chunk really runs, one it never got (its router died before forwarding, so it
+    // never ran).
     assert_eq!(
         h.put("acme", "running", json!({"spec": {"state": "Running"}}))
             .await
@@ -130,7 +155,8 @@ async fn stale_starts_are_settled() {
     for n in ["running", "ghost"] {
         h.store
             .exec_for_tests(
-                "update agents set phase = 'Starting', phase_since = now() - interval '1 hour'
+                "update agents set phase = 'Starting', phase_since = now() - interval '1 hour',
+                   ran_epoch = case when name = 'ghost' then null else ran_epoch end
                  where tenant = 'acme' and name = $1",
                 &[&n],
             )

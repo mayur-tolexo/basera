@@ -164,7 +164,10 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             default_need: need,
             token_cache_ttl: Duration::from_secs(30),
             lost_after: Duration::from_secs(a.lost_after),
-            forget_lost_after: Duration::from_secs(86400),
+            // Never before an agent moved off it stops waiting for its copy.
+            forget_lost_after: Duration::from_secs(a.rescue_retention.max(86400)),
+            move_after: Duration::from_secs(a.move_after),
+            rescue_retention: Duration::from_secs(a.rescue_retention),
             controller_every: Duration::from_secs(2),
             stale_start_after: Duration::from_secs(600),
             event_sinks: sinks,
