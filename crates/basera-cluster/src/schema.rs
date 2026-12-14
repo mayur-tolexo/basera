@@ -277,4 +277,7 @@ begin
   return new;
 end $$;
 "#,
+    // Suspended agents still on a chunk, oldest first, for releasing them to the store.
+    "create index agents_suspended_on_chunk on agents (phase_since)
+       where phase = 'Suspended' and chunk_id is not null;",
 ];

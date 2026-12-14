@@ -244,6 +244,10 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     ) -> Result<bool, StoreError>;
     /// Removes rescued snapshots recorded more than `older_than` ago; returns their refs.
     async fn expire_rescues(&self, older_than: Duration) -> Result<Vec<String>, StoreError>;
+    /// Unlinks up to `limit` agents suspended for longer than `older_than` from their chunk, each
+    /// with its latest state stored, so the chunk drops its copy and the agent wakes from the
+    /// store on any chunk. Returns how many.
+    async fn release_suspended(&self, older_than: Duration, limit: i64) -> Result<u64, StoreError>;
     /// Every snapshot ref an agent or a named snapshot (rescues included) holds: what a sweep
     /// of the snapshot store must keep.
     async fn snapshot_refs(&self) -> Result<std::collections::HashSet<String>, StoreError>;

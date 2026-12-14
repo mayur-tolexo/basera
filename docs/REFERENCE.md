@@ -107,6 +107,7 @@ where noted); the Helm chart's `mode=cluster` sets them from `cluster.*` values.
 | `--lost-after S` | `10` | Seconds after a chunk's lease ends before it is declared lost (no variable) |
 | `--move-after S` | `900` | Seconds a Lost agent waits for its chunk before it wakes elsewhere from its last backup or snapshot, or, with none, fails (no variable) |
 | `--rescue-retention S` | `604800` | Seconds the `rescued-*` named snapshots that returning chunks upload are kept (no variable) |
+| `--release-suspended-after S` | `86400` | Seconds an agent stays suspended on its chunk before it is released to the snapshot store; it then wakes from the store on any chunk. `0` keeps every copy (no variable) |
 | `--snapshot-gc-every S` | `3600` | Seconds between sweeps that delete agent snapshots no agent or named snapshot refers to; `0` turns them off (no variable) |
 | `--snapshot-gc-grace S` | `86400` | Seconds an unreferenced snapshot must be old before a sweep deletes it (no variable) |
 | `--snapshots-kind KIND` | | `local` (with `--snapshots-dir`) or `s3` (with `--s3-endpoint`, `--s3-bucket`, `--s3-region` `us-east-1`, `--s3-prefix`, `--s3-credentials-file`, `--s3-path-style`) |

@@ -58,7 +58,8 @@ pub fn config() -> RouterConfig {
         forget_lost_after: Duration::from_secs(3600),
         move_after: Duration::from_secs(3600),
         rescue_retention: Duration::from_secs(3600),
-        // Tests sweep by calling it.
+        // Tests release and sweep by calling them.
+        release_suspended_after: Duration::ZERO,
         snapshot_gc_every: Duration::ZERO,
         snapshot_gc_grace: Duration::from_secs(3600),
         controller_every: Duration::from_millis(100),
@@ -1428,6 +1429,9 @@ impl ClusterStore for ToggleStore {
     }
     async fn snapshot_refs(&self) -> Result<std::collections::HashSet<String>, StoreError> {
         fwd!(self, self.inner.snapshot_refs())
+    }
+    async fn release_suspended(&self, o: Duration, l: i64) -> Result<u64, StoreError> {
+        fwd!(self, self.inner.release_suspended(o, l))
     }
     async fn lost_agents(&self) -> Result<std::collections::HashMap<String, i64>, StoreError> {
         fwd!(self, self.inner.lost_agents())

@@ -293,6 +293,9 @@ flowchart LR
 - Deleting an agent removes its snapshots from `basera snapshots ls` at once. On a single daemon
   their files are removed by the janitor when `[janitor] prune_snapshots = true`; in a cluster
   they are deleted with the agent.
+- In a cluster, an agent suspended for a day is released from its chunk, which frees its copy
+  there. It wakes from the store on any chunk, memory included. Setting:
+  `--release-suspended-after` (Helm `cluster.router.releaseSuspendedAfter`).
 - In a cluster, an hourly sweep deletes suspend copies and backups that nothing refers to and
   that are over a day old, such as a backup still uploading when its agent was deleted. Named
   snapshots are never swept. Settings: `--snapshot-gc-every`, `--snapshot-gc-grace` (Helm

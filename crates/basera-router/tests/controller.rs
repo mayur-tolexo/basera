@@ -298,3 +298,98 @@ async fn a_sweep_deletes_only_old_snapshots_nothing_refers_to() {
         "nothing more to delete"
     );
 }
+
+/// `name` suspended with its latest state recorded in the store, as a suspend upload leaves it.
+async fn suspended_with_snapshot(h: &common::Harness, name: &str) {
+    h.put("acme", name, json!({"spec": {"state": "Running"}}))
+        .await;
+    h.put("acme", name, json!({"spec": {"state": "Suspended"}}))
+        .await;
+    wait_phase(h, name, Phase::Suspended).await;
+    let row = h.store.agent("acme", name).await.unwrap().unwrap();
+    let f = basera_cluster::SnapshotFence {
+        tenant: "acme".into(),
+        name: name.into(),
+        uid: row.uid,
+        epoch: row.epoch,
+        seq: 1,
+    };
+    h.store.want_snapshot(&f, "default").await.unwrap();
+    let r = h
+        .store
+        .record_snapshot(&f, "default", &format!("local:{name}/1"), true)
+        .await
+        .unwrap();
+    assert!(r.recorded);
+}
+
+#[tokio::test]
+async fn long_suspended_agents_are_released_to_the_store() {
+    let Some(h) = common::harness_cfg(&[("c1", 4)], |c| {
+        c.release_suspended_after = Duration::from_secs(3600)
+    })
+    .await
+    else {
+        return;
+    };
+    suspended_with_snapshot(&h, "old").await;
+    suspended_with_snapshot(&h, "new").await;
+    h.put("acme", "running", json!({"spec": {"state": "Running"}}))
+        .await;
+    h.store
+        .exec_for_tests(
+            "update agents set phase_since = now() - interval '2 hours' where name = 'old'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let before = h.store.agent("acme", "old").await.unwrap().unwrap();
+
+    assert_eq!(h.router.release_suspended().await, 1);
+    let old = h.store.agent("acme", "old").await.unwrap().unwrap();
+    assert_eq!(
+        (old.chunk_id.as_deref(), old.epoch),
+        (None, before.epoch + 1)
+    );
+    assert_eq!(
+        old.phase,
+        Phase::Suspended,
+        "still suspended, just off its chunk"
+    );
+    // The chunk's copy, made at the old placement, is dropped, not rescued.
+    let copy = basera_cluster::LocalCopy {
+        tenant: "acme".into(),
+        name: "old".into(),
+        uid: old.uid.clone(),
+        epoch: before.epoch,
+    };
+    assert_eq!(
+        basera_cluster::verdict(Some(&old), "c1", &copy),
+        basera_cluster::Verdict::Drop
+    );
+    for name in ["new", "running"] {
+        let row = h.store.agent("acme", name).await.unwrap().unwrap();
+        assert_eq!(
+            row.chunk_id.as_deref(),
+            Some("c1"),
+            "{name} keeps its chunk"
+        );
+    }
+    assert_eq!(
+        h.router.release_suspended().await,
+        0,
+        "nothing left to release"
+    );
+
+    // A call wakes it from the store.
+    assert_eq!(h.call("acme", "old", "exec").await.status(), 200);
+    assert!(
+        h.store
+            .agent("acme", "old")
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk_id
+            .is_some()
+    );
+}

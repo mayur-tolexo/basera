@@ -1641,6 +1641,24 @@ impl ClusterStore for PgStore {
         .collect()
     }
 
+    async fn release_suspended(&self, older_than: Duration, limit: i64) -> Result<u64, StoreError> {
+        let c = self.client().await?;
+        // A wake locks its agent first: skip it rather than wait.
+        c.execute(
+            &format!(
+                "update agents set chunk_id = null, epoch = epoch + 1, version = version + 1
+                 where (tenant, name) in (
+                   select tenant, name from agents
+                   where chunk_id is not null and moved_from is null and {RELEASABLE}
+                     and phase_since < now() - make_interval(secs => $1)
+                   order by phase_since limit $2 for update skip locked)"
+            ),
+            &[&older_than.as_secs_f64(), &limit],
+        )
+        .await
+        .map_err(db)
+    }
+
     async fn snapshot_refs(&self) -> Result<std::collections::HashSet<String>, StoreError> {
         let c = self.client().await?;
         c.query(

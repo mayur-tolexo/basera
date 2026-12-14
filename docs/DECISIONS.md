@@ -1549,3 +1549,17 @@ Not chosen: deleting the agent's whole prefix on delete (a name can be reused at
 lost chunk's copy may still be rescued under it), or a store lifecycle rule (it can't tell a
 referenced snapshot from an orphan).
 
+## ADR-071 Long-suspended agents are released to the store (2026-12-15)
+
+A suspended agent's chunk keeps its copy on the node's disk, beside the copy in the snapshot
+store. With long retention, those copies fill chunk disks with agents nobody is using.
+
+The controller now releases an agent suspended longer than `--release-suspended-after` (1 day).
+It must have its latest state in the store (the same rule a scale-down uses, ADR-043). Releasing
+unlinks it from its chunk at a new epoch. The router's verdict on the chunk's copy is then
+`drop`, so the chunk frees it without a rescue. The next call wakes the agent from the store on
+any chunk. At most 500 agents are released a minute, and a wake in progress is skipped.
+
+Not chosen: dropping copies on the chunk by age (only the cluster knows the store copy is
+current), or releasing at suspend (a quick resume would then always pay the download).
+

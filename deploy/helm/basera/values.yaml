@@ -40,6 +40,9 @@ cluster:
     rescueRetention: 604800
     # Every snapshotGcEvery seconds the controller deletes agent snapshots that no agent or named
     # snapshot refers to and that are older than snapshotGcGrace seconds (0 turns it off).
+    # Seconds an agent stays suspended on its chunk before it is released to the snapshot store:
+    # the chunk frees its copy, and the agent wakes from the store on any chunk (0 keeps every copy).
+    releaseSuspendedAfter: 86400
     snapshotGcEvery: 3600
     snapshotGcGrace: 86400
     # Stopping (an upgrade, a node drain, a deleted pod): the router fails /readyz at once and
