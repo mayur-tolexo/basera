@@ -83,8 +83,11 @@ else
 fi
 code=$(curl -s -o /dev/null -w '%{http_code}' localhost:7878/apis)
 [ "$code" = 401 ] || fail "no token: expected 401, got $code"
-curl -s localhost:9464/metrics | grep -q '^basera_tool_calls_total{tool="exec",outcome="ok"}' \
-  || fail "metrics missing tool calls"
+# The port-forward may still be starting, so give the series a few seconds to show.
+metric='^basera_tool_calls_total{tool="exec",outcome="ok"}'
+for _ in $(seq 50); do curl -s localhost:9464/metrics | grep -q "$metric" && break; sleep 0.2; done
+curl -s localhost:9464/metrics | grep -q "$metric" \
+  || fail "metrics missing tool calls: $(curl -s localhost:9464/metrics | grep -c '^basera_') basera_ series"
 pkill -f "port-forward svc/basera" || true
 
 step "workspace survives a pod restart"

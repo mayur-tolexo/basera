@@ -1918,6 +1918,24 @@ async fn watched_until(
     got
 }
 
+/// Watch events until every one of `want` has come, in any order, or ten seconds pass: a
+/// directory found by a scan reports its entries in the scan's order, not the order they were
+/// made in.
+async fn watched_all(
+    events: &mut tokio::sync::mpsc::Receiver<WatchEvent>,
+    want: &[WatchEvent],
+) -> Vec<WatchEvent> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut got = vec![];
+    while !want.iter().all(|w| got.contains(w)) {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(ev)) => got.push(ev),
+            _ => break,
+        }
+    }
+    got
+}
+
 fn changed(kind: fn(WatchChange) -> WatchEvent, path: &str, is_dir: bool) -> WatchEvent {
     kind(WatchChange {
         path: path.into(),
@@ -1951,12 +1969,7 @@ async fn a_watch_sees_changes_from_inside_and_from_the_api() {
     )
     .await;
     assert_eq!(out.exit_code, 0, "{out:?}");
-    let got = watched_until(
-        &mut events,
-        &changed(WatchEvent::Create, "src/new/deep/b", false),
-    )
-    .await;
-    for want in [
+    let wants = [
         changed(WatchEvent::Create, "src/a.txt", false),
         changed(WatchEvent::Write, "src/a.txt", false),
         changed(WatchEvent::Rename, "src/a.txt", false),
@@ -1965,7 +1978,9 @@ async fn a_watch_sees_changes_from_inside_and_from_the_api() {
         changed(WatchEvent::Remove, "src/c.txt", false),
         changed(WatchEvent::Create, "src/new", true),
         changed(WatchEvent::Create, "src/new/deep/b", false),
-    ] {
+    ];
+    let got = watched_all(&mut events, &wants).await;
+    for want in wants {
         assert!(got.contains(&want), "{want:?} missing from {got:?}");
     }
     // The new directories are watched too.
