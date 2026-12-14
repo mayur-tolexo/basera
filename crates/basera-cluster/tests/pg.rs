@@ -2232,6 +2232,23 @@ fn jentry(tenant: &str, agent: &str, uid: &str, seq: i64) -> JournalEntry {
 }
 
 #[tokio::test]
+async fn an_entry_with_a_nul_is_kept_and_does_not_hold_up_the_batch() {
+    let Some(s) = store().await else {
+        return;
+    };
+    let mut nul = jentry("acme", "n", "u-nul", 1);
+    nul.detail = serde_json::json!({"tool": "fs_write", "path": "a\u{0}b"});
+    let batch = vec![nul, jentry("acme", "n", "u-nul", 2)];
+    assert_eq!(s.insert_journal(&batch, "default").await.unwrap(), 2);
+    let kept = s.journal_after(0, Some("acme"), 100).await.unwrap();
+    let e = kept
+        .iter()
+        .find(|e| e.uid == "u-nul" && e.seq == 1)
+        .unwrap();
+    assert_eq!(e.detail["path"], "a\u{FFFD}b");
+}
+
+#[tokio::test]
 async fn journal_entries_are_kept_once_in_order_and_pruned_after_delivery() {
     let Some(s) = store().await else {
         return;
