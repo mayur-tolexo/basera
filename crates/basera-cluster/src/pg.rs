@@ -399,11 +399,12 @@ impl ClusterStore for PgStore {
             )));
         }
         // Back before its agents moved: each continues where it was, and holds room again below.
+        // Only those it lost (Lost, or Failed with no backup): an adoption keeps `lost_from` too.
         let st = tx
             .prepare_cached(
                 "update agents set phase = lost_from, lost_from = null, failure_reason = null,
                    version = version + 1, phase_since = now()
-                 where chunk_id = $1 and lost_from is not null",
+                 where chunk_id = $1 and lost_from is not null and phase in ('Lost', 'Failed')",
             )
             .await
             .map_err(db)?;
