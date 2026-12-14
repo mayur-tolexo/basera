@@ -821,6 +821,10 @@ static NETWORK: std::sync::Mutex<Vec<Listening>> = std::sync::Mutex::new(Vec::ne
 /// How long calls already under way on the network listeners get when the daemon stops.
 pub const CALLS_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Most queued connections a stopping listener serves before it closes: a client still dialling
+/// can't keep it open.
+const QUEUED_MAX: usize = 1024;
+
 /// How long a stopping listener keeps the connections it has: longer than a router keeps an
 /// idle one (`basera_router::state::POOL_IDLE`), so one it then closes is one no router sends on.
 const KEEP_DRAIN: std::time::Duration = std::time::Duration::from_secs(3);
@@ -843,14 +847,7 @@ fn serve_network(
     ));
     let done = tokio::spawn(async move {
         let graceful = hyper_util::server::graceful::GracefulShutdown::new();
-        loop {
-            let tcp = tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok((tcp, _)) => tcp,
-                    Err(_) => continue,
-                },
-                _ = &mut stopped => break,
-            };
+        let serve = |tcp: tokio::net::TcpStream| {
             let _ = tcp.set_nodelay(true);
             let (tls, router, watcher) = (tls.clone(), router.clone(), graceful.watcher());
             tokio::spawn(async move {
@@ -870,8 +867,28 @@ fn serve_network(
                     }
                 }
             });
+        };
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => if let Ok((tcp, _)) = accepted {
+                    serve(tcp);
+                },
+                _ = &mut stopped => break,
+            }
         }
-        drop(listener);
+        // Connections the kernel completed before the stop wait in its queue, and closing the
+        // listener would reset them mid-request: serve them first, each closed after its answer.
+        if let Ok(queued) = listener.into_std() {
+            for _ in 0..QUEUED_MAX {
+                let Ok((tcp, _)) = queued.accept() else { break };
+                if let Ok(tcp) = tcp
+                    .set_nonblocking(true)
+                    .and_then(|()| tokio::net::TcpStream::from_std(tcp))
+                {
+                    serve(tcp);
+                }
+            }
+        }
         let until = tokio::time::Instant::now() + KEEP_DRAIN;
         while graceful.count() > 0 && tokio::time::Instant::now() < until {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
