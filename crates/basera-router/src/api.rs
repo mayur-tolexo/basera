@@ -564,6 +564,8 @@ async fn place_new(
     };
     // A scaled pool below its max is growing: wait a little for its next chunk.
     let deadline = std::time::Instant::now() + r.config().capacity_wait;
+    // A chunk still fenced after the wait: if none takes the agent, its answer says why, not 507.
+    let mut fenced: Option<Response> = None;
     loop {
         let list = crate::place::place(
             &|p: &str| r.strategy_for(p),
@@ -595,9 +597,13 @@ async fn place_new(
                     if fork.is_some() {
                         first["spec"]["state"] = json!("Suspended");
                     }
+                    // A chunk fenced until its next renewal (the store was away) ran nothing: wait
+                    // for that renewal rather than fail the create.
+                    let mut to: forward::Dest<'_> = (&chunk).into();
+                    to.resend_fenced = true;
                     let resp = match forward::send(
                         r,
-                        (&chunk).into(),
+                        to,
                         p,
                         Method::PUT,
                         path,
@@ -663,6 +669,13 @@ async fn place_new(
                     if status == StatusCode::INSUFFICIENT_STORAGE {
                         continue;
                     }
+                    // Still fenced once the wait is up: another chunk may serve it.
+                    if status == StatusCode::SERVICE_UNAVAILABLE
+                        && resp.headers().contains_key(basera_core::cluster::FENCED)
+                    {
+                        fenced = Some(resp);
+                        continue;
+                    }
                     // Its devices went to another agent since the chunk last renewed.
                     if status == StatusCode::CONFLICT && !need.devices.is_empty() {
                         let (parts, body) = resp.into_parts();
@@ -685,7 +698,7 @@ async fn place_new(
             break;
         }
     }
-    no_room(&need)
+    fenced.unwrap_or_else(|| no_room(&need))
 }
 
 /// The answer when no chunk has room: 409 when it is devices that no chunk has free (the API's
@@ -1249,9 +1262,9 @@ pub(crate) async fn agent_call(
         (forward::Payload::stream(body), None)
     };
     let mut to = forward::Dest::from(&route);
-    // A read the store can answer doesn't wait for a restarting chunk.
+    // A read the store can answer doesn't wait for a restarting chunk, fenced or not.
     to.retry = !reads_agent;
-    to.resend_fenced = !port_call;
+    to.resend_fenced = !port_call && !reads_agent;
     let resp =
         match forward::send(&r, to, &p, parts.method.clone(), &pq, &parts.headers, first).await {
             // Up but not serving yet (a fenced chunk, a runtime still starting).

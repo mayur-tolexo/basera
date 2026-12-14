@@ -297,8 +297,8 @@ pub struct Fake {
     /// Devices it says are free, whatever the cluster thinks: below what it offers, another
     /// agent took them since the last renewal.
     pub free_devices: Mutex<Option<i64>>,
-    /// Answer this many agent reads and tool calls with 503 `lease_lost`, like a chunk back from
-    /// a restart whose first renewal hasn't returned.
+    /// Answer this many agent creates, reads and tool calls with 503 `lease_lost`, like a chunk
+    /// back from a restart, or out of touch with the store, whose renewal hasn't returned.
     pub fenced: AtomicUsize,
     /// Requests that reached the agent's server behind a port.
     pub port_hits: AtomicUsize,
@@ -443,6 +443,9 @@ async fn put_agent(
         Ok(t) => t,
         Err(r) => return r,
     };
+    if let Some(r) = fenced(&f) {
+        return r;
+    }
     if f.refuse_all.load(Ordering::SeqCst) {
         return (
             StatusCode::INSUFFICIENT_STORAGE,

@@ -570,3 +570,62 @@ async fn a_misdirected_call_wakes_an_agent_its_chunk_let_go() {
     let r = h.call("acme", "a", "exec").await;
     assert_eq!(r.status(), 200, "woken, not 404");
 }
+
+#[tokio::test]
+async fn a_create_on_a_chunk_not_yet_renewed_waits_for_it() {
+    let Some(h) = harness(&[("c1", 8)], Duration::from_secs(5)).await else {
+        return;
+    };
+    let c1 = h.chunk("c1");
+    // Every chunk fenced at once, as after the store was away: the create waits, then lands.
+    c1.fake.fenced.store(3, Ordering::SeqCst);
+    let r = h
+        .put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    assert_eq!(r.status(), 201);
+    assert_eq!(
+        c1.fake.fenced.load(Ordering::SeqCst),
+        0,
+        "refused three times first"
+    );
+    assert_eq!(h.call("acme", "a", "exec").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_create_whose_chunk_stays_fenced_goes_to_another() {
+    let Some(h) = harness(&[("c1", 8), ("c2", 8)], Duration::from_secs(1)).await else {
+        return;
+    };
+    h.chunk("c1")
+        .fake
+        .fenced
+        .store(usize::MAX, Ordering::SeqCst);
+    for i in 0..4 {
+        let name = format!("a{i}");
+        let r = h
+            .put("acme", &name, json!({"spec": {"state": "Running"}}))
+            .await;
+        assert_eq!(r.status(), 201, "{name}");
+        assert_eq!(h.where_is("acme", &name).await, "c2", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_create_no_chunk_will_take_while_fenced_says_so() {
+    let Some(h) = harness(&[("c1", 8)], Duration::from_millis(300)).await else {
+        return;
+    };
+    h.chunk("c1")
+        .fake
+        .fenced
+        .store(usize::MAX, Ordering::SeqCst);
+    let r = h
+        .put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    assert_eq!(r.status(), 503, "a fenced chunk, not a full one");
+    assert!(r.headers().contains_key(basera_core::cluster::FENCED));
+    assert!(
+        h.store.agent("acme", "a").await.unwrap().is_none(),
+        "nothing left placed"
+    );
+}
