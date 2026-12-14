@@ -323,9 +323,12 @@ flowchart LR
     CAP -->|"yes"| J1[("journal tool_call")]:::store
     J1 --> K{"which tool"}:::cp
     K -->|"exec · process_* · interpreter_run"| SB["runtime<br/>inside the sandbox"]:::dp
-    K -->|"fs_*"| FS["policy check<br/>then cap-std on the workspace"]:::cp
+    K -->|"fs_*"| FS["policy check"]:::cp
+    FS -->|"reads · Light · no sandbox"| HOST["cap-std on the workspace"]:::cp
+    FS -->|"changes on running gVisor"| P1["pid 1 inside<br/>as the agent's user"]:::dp
     SB --> J2[("journal tool_result<br/>or policy_denied")]:::store
-    FS --> J2
+    HOST --> J2
+    P1 --> J2
     J2 -->|"JSON or SSE"| C
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
@@ -339,13 +342,13 @@ flowchart LR
 | `exec` | In the sandbox | Waits for the program. A non-zero exit is a result, not an error. Default timeout 300 s, after which the whole process group is killed. Output capped at 1 MiB. `stdin` up to 512 KiB, and program, arguments and environment up to 192 KiB together, since the sandbox's pid 1 reads them in one message; more is refused up front (`422`). |
 | `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process keeps its agent from being parked, and survives a suspend on gVisor (section 5c). |
 | `interpreter_run` | In the sandbox | A persistent `python3` per `context_id` running Basera's kernel (RFC-0006): results as MIME bundles, output from any process on fd 1 and 2, frames on the kernel's own stdout. Contexts run side by side, at most 16, each with its own directory; they can be listed, restarted and deleted. A timeout interrupts the cell and keeps the context; one that doesn't stop 5 s later is killed, which changes its `generation`. |
-| `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`, `fs_remove`, `fs_move` | In the daemon | Through a `cap-std` handle on the workspace, so `..`, absolute paths and symlinks can't leave it. Checked against the agent's effective policy first. |
+| `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`, `fs_remove`, `fs_move` | In the daemon; changes on running gVisor in the sandbox | Checked against the agent's effective policy first. On the host through a `cap-std` handle on the workspace, so `..`, absolute paths and symlinks can't leave it. A running gVisor agent's writes, moves and removals are made by its pid 1 (section 7b), so its file watchers see them. What a change creates is the workspace owner's, 0644 or 0755. |
 
 Beside the tools, a running agent serves exec, attach and file transfer (ADR-045, and
 [GUIDE.md](GUIDE.md#working-with-a-running-agent)): `exec` and process logs streamed as NDJSON, `attach` (a terminal over a
 WebSocket), and `files/raw` (bytes with `Range`, `Content-Range` and `HEAD`, so transfers resume).
 Exec and logs go through the same journal and policy as the tools; `files/raw` uses the same
-`cap-std` handle and policy check; a terminal is a program started with a pty (the daemon's on
+policy check and the same two paths as the `fs_*` tools, streaming an upload either way; a terminal is a program started with a pty (the daemon's on
 Light, the sandbox's devpts on gVisor). A platform's own SDK protocol is an adapter over these
 and the tools, outside Basera.
 
@@ -432,8 +435,10 @@ flowchart LR
         R["egress relay"]:::dp
     end
     G --- sb
-    D <-->|"host Unix socket<br/>framed Spawn · Output · Exited"| Z
+    D <-->|"host Unix socket<br/>framed Spawn · Output · Exited · File"| Z
     Z -->|"fork + exec"| P
+    Z -->|"fork: a file change<br/>as the agent's user"| FC["file child"]:::dp
+    FC -->|"dial back ports.sock<br/>answers · upload bytes"| D
     R -->|"host Unix socket"| GW["egress gateway"]:::cp
     D -->|"suspend"| CK[("checkpoint<br/>processes · memory<br/>procs.json · runtime.json")]:::store
     CK -->|"resume · restore<br/>or boot over files"| G
@@ -458,6 +463,7 @@ as Light. The differences:
 | Resume | New sandbox, about 5 to 8 ms | Restore, about 36 ms, memory intact |
 | Warm pools | No | Yes (section 5b) |
 | Accelerators | No | Whole devices by class (RFC-0007), below |
+| API file changes | Made by the daemon on the host; the agent's watchers see them | Made by pid 1 inside, since gVisor's inotify lives in its Sentry and never sees a host write |
 
 **Accelerators.** At start the daemon asks each vendor's `Accelerator` driver for the devices the
 host gave it (CDI specs, limited to what the pod or config allows) and which runsc drives them
@@ -467,6 +473,20 @@ and the gVisor runtime applies the driver's CDI edits and proxy flags (`--nvprox
 sandbox's spec and runsc, on the previous runsc when only it supports the driver. The ids are
 released once the sandbox is gone: stop, suspend (files only for now), death or delete. Holds are
 kept in `accelerators.json`, so a sandbox a restart couldn't remove keeps its devices.
+
+**Workspace changes from the API** (ADR-064). For an `fs_write`, `fs_move`, `fs_remove` or a
+`files/raw` upload to a running agent, the daemon sends `File{id, nonce, change}` on the control
+socket. pid 1 forks a child, which dials the agent's ports socket while still root (the socket is
+the daemon's) and sends `{id, nonce}`, then takes the agent's user, group, no_new_privs, seccomp
+and a 022 umask and makes the change under `/workspace` with `openat2(RESOLVE_BENEATH)`: a
+symlink can't lead it out, and a read-only mount refuses it as it would refuse a command. It
+answers in JSON lines. A write first answers with the file's length once it is open, takes the
+bytes the daemon streams until it half-closes, then answers with the count written; a failure
+carries its errno, which the daemon turns into the error a host write would have given. A change
+that makes no progress for 30 s (the agent can stop its child) gives up, and a checkpoint waits up
+to 5 s for changes in flight. Reads stay on the host, where gVisor's writes have already
+landed. A sandbox restored from a checkpoint whose pid 1 predates `File` leaves changes to the
+daemon, as does an agent with no sandbox.
 
 ## 7c. Images, root agents and sandbox death
 
@@ -632,6 +652,8 @@ flowchart LR
   and hands the daemon the stream over the agent's ports socket (Light: bind-mounted next to the
   egress socket; gVisor: a host UDS in the run directory). The socket is recreated on every start
   and restore, so a moved or restored agent is reachable again at once (ADR-048).
+- **File changes ride the same socket.** A gVisor agent's pid 1 dials it back to answer a
+  workspace change and take an upload's bytes (section 7b).
 - **Slugs in the store.** `spec.ports` holds the ports; SQLite and Postgres index them by slug in
   the agent's own write, so a slug names one port per daemon or cluster.
 - **One path for every caller.** Slug hosts and the API's `.../ports/{port}/proxy/...` end in

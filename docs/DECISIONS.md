@@ -1282,3 +1282,35 @@ RFC-0007's first part: agents ask for devices by class and get whole ones, NVIDI
 Not chosen: one chunk per GPU through Kubernetes (RFC-0004's model has none per agent), device
 time-slicing (no memory isolation), and discovery on SIGHUP for now: a pod's devices are fixed
 for its life, and a restart finds them again.
+
+## ADR-064 API file changes are made inside a running gVisor sandbox (2026-12-13)
+`fs_write`, `files/raw` uploads, `fs_move` and `fs_remove` wrote to the workspace on the host,
+behind gVisor's back. gVisor implements inotify in its Sentry, so no watcher inside saw them: dev
+servers (Vite, webpack), `nodemon`, `uvicorn --reload`, `jest --watch` and `tsc -w` kept the old
+code. Files the API created were also 0600 and directories 0700 (the daemon's umask 077), so an
+agent's service users (`www-data`) couldn't read them.
+
+- **The change is made by pid 1.** The daemon sends `File{id, nonce, change}` on the control
+  socket; pid 1 forks a child that dials the ports socket back as root with the id and the
+  random nonce, then becomes the agent's user under the commands' no_new_privs and seccomp,
+  sets umask 022 and makes the change beneath `/workspace` with `openat2(RESOLVE_BENEATH)`. A
+  write's bytes stream over that connection, never through control frames, so a 4 GiB upload
+  isn't held in memory. Errors come back as errnos and read as the host's would. Port
+  connections now carry a nonce too, required from a pid 1 that knows it.
+- **Bounded.** The agent can stop its own child, so a change that makes no progress for 30 s
+  gives up (`504 deadline_exceeded`); a long recursive removal reports progress. A checkpoint
+  (owner suspend, daemon stop, idle suspend, snapshot) waits up to 5 s for changes in flight
+  before it cuts them, so a short upload isn't left half written; no longer, since a daemon stop
+  gives each checkpoint 20 s and losing the agent's memory is worse than a cut upload.
+- **A runtime capability.** `Isolator::files` returns a `WorkspaceFiles` for a sandbox that makes
+  its own changes; `None`, the default, keeps the host path. Light (the host's kernel already
+  sees the daemon's writes), an agent with no sandbox and a sandbox restored from a checkpoint
+  whose pid 1 predates `File` use it. Reads stay on the host.
+- **Modes.** What the API creates is 0644, or 0755 for a directory, on either path; existing
+  files keep their mode (ADR-062).
+- **Cost.** A 1 KiB `fs_write` takes about 1.5 ms instead of 0.06 ms: a fork in the sandbox, its
+  seccomp filters and a dial-back. A 200 MiB upload streams at about 1 GB/s.
+
+Not chosen: replaying events with a watcher inside the sandbox (it can't fake another process's
+write to a file a program holds open), and writing through the host and then touching the file
+inside (two writes, and still the wrong owner and mode).

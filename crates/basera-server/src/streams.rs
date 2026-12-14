@@ -15,7 +15,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
-use basera_platform::{Chunk, ExecSpec, PtyInput, PtySize, Signal};
+use basera_platform::{Chunk, ExecSpec, FileWriter, PtyInput, PtySize, Signal, WriteAt};
 use basera_policy::Access;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -582,6 +582,58 @@ async fn copy_body(body: Body, file: std::fs::File, limit: u64, sync: bool) -> R
     }
 }
 
+/// [`copy_body`] into a file the runtime opened inside the sandbox.
+async fn copy_body_into(
+    body: Body,
+    mut file: Box<dyn FileWriter>,
+    limit: u64,
+    live: &Live,
+) -> Result<u64, ApiErr> {
+    let mut stream = body.into_data_stream();
+    let mut total = 0u64;
+    let mut failure = None;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(b) => {
+                total += b.len() as u64;
+                if total > limit {
+                    failure = Some(ApiErr::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "too_large",
+                        format!("more than {limit} bytes"),
+                    ));
+                    break;
+                }
+                // A failed write is explained by `finish`.
+                if file.write(&b).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                failure = Some(ApiErr::bad_request(format!("body cut short: {e}")));
+                break;
+            }
+        }
+    }
+    let written = file.finish().await.map_err(|e| tools::file_err(live, e))?;
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(written),
+    }
+}
+
+/// A gap would leave bytes nobody sent; the client resumes from what HEAD reports.
+fn check_offset(start: u64, had: u64) -> Result<(), ApiErr> {
+    if start > had {
+        return Err(ApiErr::new(
+            StatusCode::CONFLICT,
+            "offset_mismatch",
+            format!("the file has {had} bytes; resume at or before {had}"),
+        ));
+    }
+    Ok(())
+}
+
 /// `PUT .../files/raw?path=`: the body becomes the file; parents are created. With
 /// `Content-Range: bytes START-END/TOTAL` the body is written at START instead, which may not
 /// pass the file's end; a range from 0 starts the file afresh and the one ending at TOTAL ends
@@ -610,47 +662,64 @@ pub async fn raw_write(
         ));
     }
     let live = t.live().await?;
+    // In the sandbox an upload is the agent's own write, which a freeze would stall.
+    let _busy = live.busy();
     let rel = files::resolve(&q.path, q.cwd.as_deref()).map_err(tools::fs_err)?;
     tools::check_fs(&t.mgr, &live, &t.principal, "fs_write", &rel, Access::WRITE).await?;
-    let r2 = rel.clone();
     let start = range.map_or(0, |(a, _, _)| a);
-    let (file, had) = tools::fs_blocking(&live, move |dir| {
-        files::make_parents(dir, &r2)?;
-        regular(dir, &r2)?;
-        let mut opts = cap_std::fs::OpenOptions::new();
-        // Resuming needs the file to exist; a range from 0 starts it.
-        opts.write(true).create(start == 0).truncate(start == 0);
-        #[cfg(unix)]
-        cap_std::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
-        let f = files::open_for_write(dir, &r2, &opts, start == 0)?;
-        let m = f.metadata()?;
-        if !m.is_file() {
-            return Err(FsError::Invalid(format!(
-                "{} is not a regular file",
-                files::slash_path(&r2)
-            )));
-        }
-        let had = m.len();
-        Ok((f.into_std(), had))
-    })
-    .await?;
-    // A gap would leave bytes nobody sent; the client resumes from what HEAD reports.
-    if start > had {
-        return Err(ApiErr::new(
-            StatusCode::CONFLICT,
-            "offset_mismatch",
-            format!("the file has {had} bytes; resume at or before {had}"),
-        ));
-    }
     let want = piece;
-    let file = {
-        use std::io::{Seek, SeekFrom};
-        let mut f = file;
-        f.seek(SeekFrom::Start(start))
-            .map_err(|e| ApiErr::new(StatusCode::BAD_REQUEST, "io_error", e.to_string()))?;
-        f
+    let limit = want.unwrap_or(MAX_RAW_WRITE);
+    let sandbox = live.runtime.files(&live.worker);
+    let wrote = match &sandbox {
+        None => {
+            let r2 = rel.clone();
+            let (file, had) = tools::fs_blocking(&live, move |dir| {
+                files::make_parents(dir, &r2)?;
+                regular(dir, &r2)?;
+                let mut opts = cap_std::fs::OpenOptions::new();
+                // Resuming needs the file to exist; a range from 0 starts it.
+                opts.write(true).create(start == 0).truncate(start == 0);
+                #[cfg(unix)]
+                cap_std::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NONBLOCK);
+                let f = files::open_for_write(dir, &r2, &opts, start == 0)?;
+                let m = f.metadata()?;
+                if !m.is_file() {
+                    return Err(FsError::Invalid(format!(
+                        "{} is not a regular file",
+                        files::slash_path(&r2)
+                    )));
+                }
+                let had = m.len();
+                Ok((f.into_std(), had))
+            })
+            .await?;
+            check_offset(start, had)?;
+            let file = {
+                use std::io::{Seek, SeekFrom};
+                let mut f = file;
+                f.seek(SeekFrom::Start(start))
+                    .map_err(|e| ApiErr::new(StatusCode::BAD_REQUEST, "io_error", e.to_string()))?;
+                f
+            };
+            copy_body(body, file, limit, synced(range)).await
+        }
+        Some(sandbox) => {
+            let r2 = rel.clone();
+            tools::fs_blocking(&live, move |dir| regular(dir, &r2)).await?;
+            let at = WriteAt {
+                offset: start,
+                create: start == 0,
+                truncate: start == 0,
+                sync: synced(range),
+            };
+            let w = sandbox
+                .write(&rel, at)
+                .await
+                .map_err(|e| tools::file_err(&live, e))?;
+            check_offset(start, w.size())?;
+            copy_body_into(body, w, limit, &live).await
+        }
     };
-    let wrote = copy_body(body, file, want.unwrap_or(MAX_RAW_WRITE), synced(range)).await;
     // The last piece ends the file: bytes past TOTAL (an older, longer file) go.
     let last = match (range, &wrote) {
         // Only a complete piece: set_len on a short one would pad the file with zeros.
@@ -659,9 +728,15 @@ pub async fn raw_write(
         }
         _ => None,
     };
-    let r3 = rel.clone();
+    if let (Some(sandbox), Some(total)) = (&sandbox, last) {
+        sandbox
+            .set_len(&rel, total)
+            .await
+            .map_err(|e| tools::file_err(&live, e))?;
+    }
+    let (r3, on_host) = (rel.clone(), sandbox.is_none());
     let size = tools::fs_blocking(&live, move |dir| {
-        if let Some(total) = last {
+        if let Some(total) = last.filter(|_| on_host) {
             let mut opts = cap_std::fs::OpenOptions::new();
             opts.write(true);
             dir.open_with(&r3, &opts)?.set_len(total)?;

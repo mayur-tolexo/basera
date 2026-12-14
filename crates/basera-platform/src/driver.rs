@@ -38,6 +38,9 @@ pub enum PlatformError {
     /// A limit was reached: the interpreter contexts an agent may have.
     #[error("{0}")]
     Exhausted(String),
+    /// A workspace path resolved out of the workspace (a symlink, say).
+    #[error("{0}")]
+    OutsideWorkspace(String),
 }
 
 /// The agent a call acts on. `uid` separates an agent from a deleted one that had the same name.
@@ -425,6 +428,42 @@ pub struct FsPolicyCapabilities {
 pub trait PortStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> PortStream for T {}
 
+/// How [`WorkspaceFiles::write`] opens its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteAt {
+    pub offset: u64,
+    /// Create the file and its missing parents.
+    pub create: bool,
+    pub truncate: bool,
+    /// The bytes are on disk before [`FileWriter::finish`] answers.
+    pub sync: bool,
+}
+
+/// Workspace changes a runtime makes from inside a running sandbox, so the agent sees them as
+/// its own: its file watchers wake, and what they create belongs to the user it runs as. Paths
+/// are relative to the workspace and resolve beneath it; errors from the filesystem come back
+/// as [`PlatformError::Io`], a path that leaves it as [`PlatformError::OutsideWorkspace`].
+#[async_trait]
+pub trait WorkspaceFiles: Send + Sync {
+    async fn write(&self, path: &Path, at: WriteAt) -> Result<Box<dyn FileWriter>, PlatformError>;
+    async fn set_len(&self, path: &Path, len: u64) -> Result<(), PlatformError>;
+    /// False when there was nothing at `path`.
+    async fn remove(&self, path: &Path, recursive: bool) -> Result<bool, PlatformError>;
+    /// Creates the destination's missing parents.
+    async fn rename(&self, from: &Path, to: &Path) -> Result<(), PlatformError>;
+}
+
+/// A file [`WorkspaceFiles::write`] opened.
+#[async_trait]
+pub trait FileWriter: Send {
+    /// The file's length when it was opened.
+    fn size(&self) -> u64;
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), PlatformError>;
+    /// Ends the write: the bytes that reached the file, or why they didn't, which is the
+    /// filesystem's reason even after a failed [`Self::write`].
+    async fn finish(self: Box<Self>) -> Result<u64, PlatformError>;
+}
+
 /// Runs sandboxes for one tier. A worker is created already running; `stop` ends every
 /// process in it and leaves the agent's workspace alone.
 #[async_trait]
@@ -521,6 +560,12 @@ pub trait Isolator: Send + Sync {
             platform: "this runtime",
             hint: "run the server elsewhere, or call it from inside with exec",
         })
+    }
+    /// Where `worker`'s workspace changes are made, when this runtime makes them inside the
+    /// sandbox. `None` leaves them to the daemon, on the host: a sandbox on the host's kernel
+    /// sees those as its own, and a stopped one has nothing to see.
+    fn files(&self, _worker: &WorkerId) -> Option<std::sync::Arc<dyn WorkspaceFiles>> {
+        None
     }
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError>;
     async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError>;

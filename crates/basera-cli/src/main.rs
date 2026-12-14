@@ -865,6 +865,17 @@ pub fn user_dir() -> PathBuf {
         .join(".basera")
 }
 
+/// For the commands that serve. main gives the CLI's commands SIGPIPE back, but a server must
+/// outlive a peer that goes away while it writes: a sandbox mid-upload, a client mid-answer
+/// (sockets written with writev raise it).
+pub fn serving() {
+    #[cfg(unix)]
+    // SAFETY: changes one signal's disposition; nothing in a server relies on SIGPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     // Rust ignores SIGPIPE, which turns `basera events | head` into a panic; a CLI should just
     // stop when its reader goes away.

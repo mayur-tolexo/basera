@@ -74,6 +74,109 @@ struct Fake {
     /// Stops fail, as when runsc can't delete a sandbox; creates fail.
     fail_stop: std::sync::atomic::AtomicBool,
     fail_create: std::sync::atomic::AtomicBool,
+    /// Makes workspace changes itself, as gVisor does inside its sandbox.
+    sandbox_files: bool,
+    /// Each sandbox's workspace, by worker.
+    workspaces: Mutex<HashMap<String, std::path::PathBuf>>,
+    /// The workspace changes it made, as `op path`.
+    changes: Arc<Mutex<Vec<String>>>,
+}
+
+/// [`Fake`]'s workspace changes: plain host writes, recorded. A path under `out` leads out of
+/// the workspace, as a symlink would.
+struct FakeFiles {
+    ws: std::path::PathBuf,
+    changes: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeFiles {
+    fn note(&self, op: &str, path: &std::path::Path) -> Result<std::path::PathBuf, PlatformError> {
+        self.changes
+            .lock()
+            .unwrap()
+            .push(format!("{op} {}", path.display()));
+        if path.starts_with("out") {
+            return Err(PlatformError::OutsideWorkspace(
+                "the path leads out of /workspace".into(),
+            ));
+        }
+        Ok(self.ws.join(path))
+    }
+}
+
+#[async_trait]
+impl WorkspaceFiles for FakeFiles {
+    async fn write(
+        &self,
+        path: &std::path::Path,
+        at: WriteAt,
+    ) -> Result<Box<dyn FileWriter>, PlatformError> {
+        use std::io::Seek;
+        let p = self.note("write", path)?;
+        if at.create {
+            std::fs::create_dir_all(p.parent().unwrap())?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(at.create)
+            .truncate(at.truncate)
+            .open(&p)?;
+        let size = f.metadata()?.len();
+        f.seek(std::io::SeekFrom::Start(at.offset))?;
+        Ok(Box::new(FakeWriter {
+            f,
+            size,
+            written: 0,
+        }))
+    }
+    async fn set_len(&self, path: &std::path::Path, len: u64) -> Result<(), PlatformError> {
+        let p = self.note("set_len", path)?;
+        Ok(std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)?
+            .set_len(len)?)
+    }
+    async fn remove(&self, path: &std::path::Path, recursive: bool) -> Result<bool, PlatformError> {
+        let p = self.note("remove", path)?;
+        match std::fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Ok(m) if m.is_dir() && recursive => std::fs::remove_dir_all(&p)?,
+            Ok(m) if m.is_dir() => std::fs::remove_dir(&p)?,
+            _ => std::fs::remove_file(&p)?,
+        }
+        Ok(true)
+    }
+    async fn rename(
+        &self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> Result<(), PlatformError> {
+        let (src, dst) = (self.note("rename", from)?, self.note("to", to)?);
+        std::fs::create_dir_all(dst.parent().unwrap())?;
+        Ok(std::fs::rename(src, dst)?)
+    }
+}
+
+struct FakeWriter {
+    f: std::fs::File,
+    size: u64,
+    written: u64,
+}
+
+#[async_trait]
+impl FileWriter for FakeWriter {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    async fn write(&mut self, bytes: &[u8]) -> Result<(), PlatformError> {
+        use std::io::Write;
+        self.f.write_all(bytes)?;
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+    async fn finish(self: Box<Self>) -> Result<u64, PlatformError> {
+        Ok(self.written)
+    }
 }
 
 impl Fake {
@@ -173,6 +276,10 @@ impl Isolator for Fake {
         if self.fail_create.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(PlatformError::Driver("runsc run failed".into()));
         }
+        self.workspaces
+            .lock()
+            .unwrap()
+            .insert(agent.uid.clone(), workspace.to_path_buf());
         self.created.lock().unwrap().push(agent.name.to_string());
         self.specs
             .lock()
@@ -188,6 +295,16 @@ impl Isolator for Fake {
             .unwrap()
             .insert(agent.uid.clone(), tokio::sync::watch::channel(false).0);
         Ok(WorkerId(agent.uid.clone()))
+    }
+    fn files(&self, worker: &WorkerId) -> Option<Arc<dyn WorkspaceFiles>> {
+        if !self.sandbox_files {
+            return None;
+        }
+        let ws = self.workspaces.lock().unwrap().get(&worker.0)?.clone();
+        Some(Arc::new(FakeFiles {
+            ws,
+            changes: self.changes.clone(),
+        }))
     }
     fn exited(&self, worker: &WorkerId) -> Option<tokio::sync::watch::Receiver<bool>> {
         self.deaths
@@ -496,6 +613,10 @@ impl Isolator for Fake {
     ) -> Result<WorkerId, PlatformError> {
         self.restored_specs.lock().unwrap().push(spec.clone());
         assert!(workspace.is_dir());
+        self.workspaces
+            .lock()
+            .unwrap()
+            .insert(agent.uid.clone(), workspace.to_path_buf());
         assert!(dir.join("memory").exists(), "a checkpoint to restore");
         if self.fail_restore.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(PlatformError::Driver(
@@ -3609,42 +3730,140 @@ async fn process_logs_stream_and_follow_to_the_end() {
     assert_eq!(events.last().unwrap()["state"], "killed");
 }
 
+/// The same calls against a runtime that leaves workspace changes to the daemon and one that
+/// makes them inside the sandbox.
+async fn both() -> [Env; 2] {
+    let inside = Fake {
+        sandbox_files: true,
+        ..Default::default()
+    };
+    [
+        env().await,
+        env_with(inside, owner("me"), Duration::from_secs(600)).await,
+    ]
+}
+
+/// Every change went where the runtime said: inside the sandbox when it makes them there.
+fn changed_where_said(e: &Env) {
+    let made = e.fake.changes.lock().unwrap();
+    assert_eq!(!made.is_empty(), e.fake.sandbox_files, "{made:?}");
+}
+
+#[tokio::test]
+async fn file_tools_make_their_changes_where_the_runtime_says() {
+    for e in both().await {
+        agent(&e, "a", json!({"class": "default"})).await;
+        let (s, v) = tool(
+            &e,
+            "a",
+            "fs_write",
+            json!({"path": "d/f.txt", "content": "hello"}),
+        )
+        .await;
+        assert_eq!((s, &v["bytes_written"]), (StatusCode::OK, &json!(5)), "{v}");
+        let (s, v) = tool(
+            &e,
+            "a",
+            "fs_write",
+            json!({"path": "d/f.txt", "content": "Sg==", "encoding": "base64", "offset": 0}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (_, v) = tool(&e, "a", "fs_read", json!({"path": "d/f.txt"})).await;
+        assert_eq!(v["content"], "Jello", "read on the host right after");
+        let (s, v) = tool(
+            &e,
+            "a",
+            "fs_move",
+            json!({"source": "d/f.txt", "destination": "e/g.txt"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(
+            (&v["entry"]["path"], &v["entry"]["size"]),
+            (&json!("e/g.txt"), &json!(5))
+        );
+        let (s, v) = tool(
+            &e,
+            "a",
+            "fs_remove",
+            json!({"path": "e", "recursive": true}),
+        )
+        .await;
+        assert_eq!((s, &v["removed"]), (StatusCode::OK, &json!(true)), "{v}");
+        let (_, v) = tool(&e, "a", "fs_remove", json!({"path": "e"})).await;
+        assert_eq!(v["removed"], false);
+        let (s, _) = tool(&e, "a", "fs_remove", json!({"path": "/workspace"})).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "the root stays");
+        let (s, _) = tool(
+            &e,
+            "a",
+            "fs_move",
+            json!({"source": ".", "destination": "x"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+        changed_where_said(&e);
+    }
+    let [_, e] = both().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (s, v) = tool(
+        &e,
+        "a",
+        "fs_write",
+        json!({"path": "out/x", "content": "x"}),
+    )
+    .await;
+    assert_eq!(
+        (s, &v["code"]),
+        (StatusCode::FORBIDDEN, &json!("outside_workspace")),
+        "{v}"
+    );
+    assert!(
+        journal_types(&e, "a")
+            .await
+            .contains(&"policy_denied".to_string())
+    );
+}
+
 #[tokio::test]
 async fn raw_files_stream_both_ways() {
-    let e = env().await;
-    agent(&e, "a", json!({"class": "default"})).await;
-    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-    let (s, _, body) = raw(
-        &e,
-        "PUT",
-        &format!("{A}/a/files/raw?path=bin/blob"),
-        &[],
-        data.clone(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let v: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(v["size"], data.len());
-    let (s, h, back) = raw(
-        &e,
-        "GET",
-        &format!("{A}/a/files/raw?path=bin/blob"),
-        &[],
-        vec![],
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(h["content-length"], data.len().to_string());
-    assert_eq!(back, data);
-    let (s, _, _) = raw(
-        &e,
-        "GET",
-        &format!("{A}/a/files/raw?path=missing"),
-        &[],
-        vec![],
-    )
-    .await;
-    assert_eq!(s, StatusCode::NOT_FOUND);
+    for e in both().await {
+        agent(&e, "a", json!({"class": "default"})).await;
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let (s, _, body) = raw(
+            &e,
+            "PUT",
+            &format!("{A}/a/files/raw?path=bin/blob"),
+            &[],
+            data.clone(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["size"], data.len());
+        let (s, h, back) = raw(
+            &e,
+            "GET",
+            &format!("{A}/a/files/raw?path=bin/blob"),
+            &[],
+            vec![],
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h["content-length"], data.len().to_string());
+        assert_eq!(back, data);
+        let (s, _, _) = raw(
+            &e,
+            "GET",
+            &format!("{A}/a/files/raw?path=missing"),
+            &[],
+            vec![],
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        changed_where_said(&e);
+    }
 }
 
 /// The app on a real listener, for clients that need a socket (WebSockets).
@@ -3684,164 +3903,170 @@ async fn read_until(ws: &mut Ws, want: &str) -> String {
 
 #[tokio::test]
 async fn raw_reads_honour_a_range() {
-    let e = env().await;
-    agent(&e, "a", json!({"class": "default"})).await;
-    let u = format!("{A}/a/files/raw?path=r.txt");
-    raw(&e, "PUT", &u, &[], b"0123456789".to_vec()).await;
-    let (s, h, body) = raw(&e, "GET", &u, &[("range", "bytes=2-5")], vec![]).await;
-    assert_eq!(s, StatusCode::PARTIAL_CONTENT);
-    assert_eq!(h["content-range"], "bytes 2-5/10");
-    assert_eq!(h["content-length"], "4");
-    assert_eq!(body, b"2345");
-    let (s, _, body) = raw(&e, "GET", &u, &[("range", "bytes=-3")], vec![]).await;
-    assert_eq!(s, StatusCode::PARTIAL_CONTENT);
-    assert_eq!(body, b"789");
-    let (s, h, _) = raw(&e, "GET", &u, &[("range", "bytes=10-")], vec![]).await;
-    assert_eq!(s, StatusCode::RANGE_NOT_SATISFIABLE);
-    assert_eq!(h["content-range"], "bytes */10");
-    let (s, h, body) = raw(&e, "GET", &u, &[("range", "bytes=0-1,3-4")], vec![]).await;
-    assert_eq!(s, StatusCode::OK, "several ranges get the whole file");
-    assert_eq!(h["accept-ranges"], "bytes");
-    assert_eq!(body, b"0123456789");
+    for e in both().await {
+        agent(&e, "a", json!({"class": "default"})).await;
+        let u = format!("{A}/a/files/raw?path=r.txt");
+        raw(&e, "PUT", &u, &[], b"0123456789".to_vec()).await;
+        let (s, h, body) = raw(&e, "GET", &u, &[("range", "bytes=2-5")], vec![]).await;
+        assert_eq!(s, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(h["content-range"], "bytes 2-5/10");
+        assert_eq!(h["content-length"], "4");
+        assert_eq!(body, b"2345");
+        let (s, _, body) = raw(&e, "GET", &u, &[("range", "bytes=-3")], vec![]).await;
+        assert_eq!(s, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body, b"789");
+        let (s, h, _) = raw(&e, "GET", &u, &[("range", "bytes=10-")], vec![]).await;
+        assert_eq!(s, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(h["content-range"], "bytes */10");
+        let (s, h, body) = raw(&e, "GET", &u, &[("range", "bytes=0-1,3-4")], vec![]).await;
+        assert_eq!(s, StatusCode::OK, "several ranges get the whole file");
+        assert_eq!(h["accept-ranges"], "bytes");
+        assert_eq!(body, b"0123456789");
+        changed_where_said(&e);
+    }
 }
 
 #[tokio::test]
 async fn an_interrupted_raw_upload_resumes_with_content_range() {
-    let e = env().await;
-    agent(&e, "a", json!({"class": "default"})).await;
-    let u = format!("{A}/a/files/raw?path=up/big.bin");
-    // An older, longer file at the path: a range from 0 starts afresh.
-    raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
-    let (s, _, body) = raw(
-        &e,
-        "PUT",
-        &u,
-        &[("content-range", "bytes 0-3/10")],
-        b"abcd".to_vec(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["size"], 4);
-    // The client lost its connection and asks how much arrived.
-    let (s, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(h["content-length"], "4");
-    assert!(h.contains_key("last-modified"));
-    let (s, _, body) = raw(
-        &e,
-        "PUT",
-        &u,
-        &[("content-range", "bytes 6-9/10")],
-        b"ghij".to_vec(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::CONFLICT, "a gap is refused");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["code"],
-        "offset_mismatch"
-    );
-    let (s, _, _) = raw(
-        &e,
-        "PUT",
-        &u,
-        &[("content-range", "bytes 4-9/10")],
-        b"ef".to_vec(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "a short body is refused");
-    let (_, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
-    assert_eq!(h["content-length"], "6", "what did arrive is kept");
-    let (s, _, body) = raw(
-        &e,
-        "PUT",
-        &u,
-        &[("content-range", "bytes 6-9/10")],
-        b"ghij".to_vec(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["size"], 10);
-    let (_, _, back) = raw(&e, "GET", &u, &[], vec![]).await;
-    assert_eq!(back, b"abcdefghij");
-    let (s, _, _) = raw(
-        &e,
-        "PUT",
-        &format!("{A}/a/files/raw?path=new"),
-        &[("content-range", "bytes 5-9/10")],
-        b"12345".to_vec(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::NOT_FOUND, "nothing to resume");
-    let (s, _, _) = raw(&e, "PUT", &u, &[("content-range", "bytes 9-3/10")], vec![]).await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (s, _, _) = raw(&e, "HEAD", &format!("{A}/a/files/raw?path=up"), &[], vec![]).await;
-    assert_eq!(
-        s,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "a directory has no bytes"
-    );
-    let (s, _, _) = raw(
-        &e,
-        "PUT",
-        &format!("{A}/a/files/raw?path=../x"),
-        &[],
-        vec![],
-    )
-    .await;
-    assert_eq!(s, StatusCode::FORBIDDEN, "paths stay in the workspace");
+    for e in both().await {
+        agent(&e, "a", json!({"class": "default"})).await;
+        let u = format!("{A}/a/files/raw?path=up/big.bin");
+        // An older, longer file at the path: a range from 0 starts afresh.
+        raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
+        let (s, _, body) = raw(
+            &e,
+            "PUT",
+            &u,
+            &[("content-range", "bytes 0-3/10")],
+            b"abcd".to_vec(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["size"], 4);
+        // The client lost its connection and asks how much arrived.
+        let (s, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h["content-length"], "4");
+        assert!(h.contains_key("last-modified"));
+        let (s, _, body) = raw(
+            &e,
+            "PUT",
+            &u,
+            &[("content-range", "bytes 6-9/10")],
+            b"ghij".to_vec(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "a gap is refused");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["code"],
+            "offset_mismatch"
+        );
+        let (s, _, _) = raw(
+            &e,
+            "PUT",
+            &u,
+            &[("content-range", "bytes 4-9/10")],
+            b"ef".to_vec(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "a short body is refused");
+        let (_, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
+        assert_eq!(h["content-length"], "6", "what did arrive is kept");
+        let (s, _, body) = raw(
+            &e,
+            "PUT",
+            &u,
+            &[("content-range", "bytes 6-9/10")],
+            b"ghij".to_vec(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["size"], 10);
+        let (_, _, back) = raw(&e, "GET", &u, &[], vec![]).await;
+        assert_eq!(back, b"abcdefghij");
+        let (s, _, _) = raw(
+            &e,
+            "PUT",
+            &format!("{A}/a/files/raw?path=new"),
+            &[("content-range", "bytes 5-9/10")],
+            b"12345".to_vec(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "nothing to resume");
+        let (s, _, _) = raw(&e, "PUT", &u, &[("content-range", "bytes 9-3/10")], vec![]).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _, _) = raw(&e, "HEAD", &format!("{A}/a/files/raw?path=up"), &[], vec![]).await;
+        assert_eq!(
+            s,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a directory has no bytes"
+        );
+        let (s, _, _) = raw(
+            &e,
+            "PUT",
+            &format!("{A}/a/files/raw?path=../x"),
+            &[],
+            vec![],
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "paths stay in the workspace");
+        changed_where_said(&e);
+    }
 }
 
 #[tokio::test]
 async fn raw_writes_refuse_what_cannot_fit_and_end_at_the_total() {
-    let e = env().await;
-    agent(&e, "a", json!({"class": "default"})).await;
-    let u = format!("{A}/a/files/raw?path=t.bin");
-    raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
-    let (s, _, _) = raw(&e, "PUT", &u, &[("content-length", "5000000000")], vec![]).await;
-    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
-    let (_, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
-    assert_eq!(
-        h["content-length"], "64",
-        "refused before the file was touched"
-    );
-    let (s, _, _) = raw(
-        &e,
-        "PUT",
-        &u,
-        &[("content-range", "bytes 0-1/4")],
-        b"abcd".to_vec(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST, "a body longer than its range");
-    raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
-    // A resume into a longer file: the last piece ends it at TOTAL.
-    let (s, _, body) = raw(
-        &e,
-        "PUT",
-        &u,
-        &[("content-range", "bytes 2-3/4")],
-        b"cd".to_vec(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["size"], 4);
-    let (_, _, back) = raw(&e, "GET", &u, &[], vec![]).await;
-    assert_eq!(back, b"xxcd");
-    raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
-    let (s, _, _) = raw(
-        &e,
-        "PUT",
-        &u,
-        &[("content-range", "bytes 2-3/4")],
-        b"c".to_vec(),
-    )
-    .await;
-    assert_eq!(s, StatusCode::BAD_REQUEST);
-    let (_, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
-    assert_eq!(
-        h["content-length"], "64",
-        "a short last piece doesn't end the file"
-    );
+    for e in both().await {
+        agent(&e, "a", json!({"class": "default"})).await;
+        let u = format!("{A}/a/files/raw?path=t.bin");
+        raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
+        let (s, _, _) = raw(&e, "PUT", &u, &[("content-length", "5000000000")], vec![]).await;
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
+        let (_, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
+        assert_eq!(
+            h["content-length"], "64",
+            "refused before the file was touched"
+        );
+        let (s, _, _) = raw(
+            &e,
+            "PUT",
+            &u,
+            &[("content-range", "bytes 0-1/4")],
+            b"abcd".to_vec(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "a body longer than its range");
+        raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
+        // A resume into a longer file: the last piece ends it at TOTAL.
+        let (s, _, body) = raw(
+            &e,
+            "PUT",
+            &u,
+            &[("content-range", "bytes 2-3/4")],
+            b"cd".to_vec(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["size"], 4);
+        let (_, _, back) = raw(&e, "GET", &u, &[], vec![]).await;
+        assert_eq!(back, b"xxcd");
+        raw(&e, "PUT", &u, &[], vec![b'x'; 64]).await;
+        let (s, _, _) = raw(
+            &e,
+            "PUT",
+            &u,
+            &[("content-range", "bytes 2-3/4")],
+            b"c".to_vec(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (_, h, _) = raw(&e, "HEAD", &u, &[], vec![]).await;
+        assert_eq!(
+            h["content-length"], "64",
+            "a short last piece doesn't end the file"
+        );
+        changed_where_said(&e);
+    }
 }
 
 #[cfg(unix)]

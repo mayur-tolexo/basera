@@ -16,10 +16,28 @@ use tokio::sync::oneshot;
 
 /// How long a request waits for the sandbox to dial back.
 const DIAL_BACK: Duration = Duration::from_secs(5);
-/// A hello is one short JSON line.
+/// A hello, or a file change's answer, is one short JSON line.
 const MAX_HELLO: usize = 512;
 
-type Waiting = Mutex<HashMap<u64, oneshot::Sender<Result<UnixStream, String>>>>;
+/// A request waiting for its dial-back.
+struct Pending {
+    nonce: String,
+    /// A hello without the nonce is refused; off for a restored pid 1 that predates nonces.
+    strict: bool,
+    tx: oneshot::Sender<Result<UnixStream, String>>,
+}
+
+type Waiting = Mutex<HashMap<u64, Pending>>;
+
+/// 128 random bits, hex: the ids are sequential, so they alone would let a guess answer.
+fn nonce() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    // SAFETY: getrandom fills our buffer of the length passed.
+    if unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) } != b.len() as isize {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
 
 pub struct Ingress {
     path: PathBuf,
@@ -69,37 +87,75 @@ impl Ingress {
         &self.path
     }
 
-    /// Asks for a connection to `port`: `send` delivers the `Connect` carrying the id it is
-    /// given, then this waits for the sandbox to dial back.
-    pub async fn connect<F, Fut>(&self, port: u16, send: F) -> Result<UnixStream, PlatformError>
+    /// Asks for a connection to `port`: `send` delivers the `Connect` carrying the id and nonce
+    /// it is given, then this waits for the sandbox to dial back.
+    pub async fn connect<F, Fut>(
+        &self,
+        port: u16,
+        strict: bool,
+        send: F,
+    ) -> Result<UnixStream, PlatformError>
     where
-        F: FnOnce(u64) -> Fut,
+        F: FnOnce(u64, String) -> Fut,
         Fut: std::future::Future<Output = io::Result<()>>,
     {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.waiting
-            .lock()
-            .map_err(|_| PlatformError::Driver("ingress table poisoned".into()))?
-            .insert(id, tx);
-        // However this ends (an answer, a timeout, a caller that went away), the id is dropped.
-        let _forget = Forget(&self.waiting, id);
-        send(id).await.map_err(PlatformError::Io)?;
-        match tokio::time::timeout(DIAL_BACK, rx).await {
-            Ok(Ok(Ok(stream))) => Ok(stream),
-            Ok(Ok(Err(why))) => Err(PlatformError::Refused(format!(
+        match self.dial(strict, send).await? {
+            Dialed::Stream(stream) => Ok(stream),
+            Dialed::Refused(why) => Err(PlatformError::Refused(format!(
                 "nothing accepted a connection on port {port}: {why}"
             ))),
-            // The sender went away without an answer: the agent's pid 1 is gone.
-            Ok(Err(_)) => Err(PlatformError::Driver(format!(
+            Dialed::Gone => Err(PlatformError::Driver(format!(
                 "the agent stopped before port {port} answered"
             ))),
-            Err(_) => Err(PlatformError::Timeout(format!(
+            Dialed::Late => Err(PlatformError::Timeout(format!(
                 "the agent did not reach port {port} within {}s",
                 DIAL_BACK.as_secs()
             ))),
         }
     }
+
+    /// `send` delivers a request carrying the id and nonce it is given; this waits for the
+    /// sandbox to dial back with them. Unless `strict`, a hello without a nonce is taken too.
+    pub async fn dial<F, Fut>(&self, strict: bool, send: F) -> Result<Dialed, PlatformError>
+    where
+        F: FnOnce(u64, String) -> Fut,
+        Fut: std::future::Future<Output = io::Result<()>>,
+    {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let nonce = nonce()?;
+        let (tx, rx) = oneshot::channel();
+        let pending = Pending {
+            nonce: nonce.clone(),
+            strict,
+            tx,
+        };
+        self.waiting
+            .lock()
+            .map_err(|_| PlatformError::Driver("ingress table poisoned".into()))?
+            .insert(id, pending);
+        // However this ends (an answer, a timeout, a caller that went away), the id is dropped.
+        let _forget = Forget(&self.waiting, id);
+        send(id, nonce).await.map_err(PlatformError::Io)?;
+        Ok(match tokio::time::timeout(DIAL_BACK, rx).await {
+            Ok(Ok(Ok(stream))) => Dialed::Stream(stream),
+            Ok(Ok(Err(why))) => Dialed::Refused(why),
+            // The sender went away without an answer: the agent's pid 1 is gone.
+            Ok(Err(_)) => Dialed::Gone,
+            Err(_) => Dialed::Late,
+        })
+    }
+}
+
+/// How a [`Ingress::dial`] ended.
+#[derive(Debug)]
+pub enum Dialed {
+    Stream(UnixStream),
+    /// The hello named an error.
+    Refused(String),
+    /// The agent's pid 1 went away first.
+    Gone,
+    /// Nothing dialled back within [`DIAL_BACK`].
+    Late,
 }
 
 struct Forget<'a>(&'a Waiting, u64);
@@ -112,12 +168,18 @@ impl Drop for Forget<'_> {
     }
 }
 
-/// Reads one hello and hands the stream to the request it names.
+/// Reads one hello and hands the stream to the request it names, if it carries its nonce; a
+/// wrong one leaves the request waiting for the right one.
 async fn pair(mut stream: UnixStream, routes: &Waiting) {
     let Ok(Ok(hello)) = tokio::time::timeout(DIAL_BACK, read_hello(&mut stream)).await else {
         return;
     };
-    let Some(tx) = routes.lock().ok().and_then(|mut w| w.remove(&hello.id)) else {
+    let tx = routes.lock().ok().and_then(|mut w| {
+        let p = w.get(&hello.id)?;
+        let unsigned = hello.nonce.is_empty() && !p.strict;
+        (unsigned || hello.nonce == p.nonce).then(|| w.remove(&hello.id))?
+    });
+    let Some(Pending { tx, .. }) = tx else {
         return;
     };
     let _ = tx.send(match hello.error {
@@ -126,20 +188,24 @@ async fn pair(mut stream: UnixStream, routes: &Waiting) {
     });
 }
 
-/// Byte by byte, so nothing after the newline (the relayed data) is consumed.
 async fn read_hello(stream: &mut UnixStream) -> io::Result<IngressHello> {
+    let line = read_line(stream).await?;
+    serde_json::from_slice(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// One short line, byte by byte, so nothing after the newline (relayed data) is consumed.
+pub(crate) async fn read_line(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     let mut line = Vec::with_capacity(64);
     loop {
         let b = stream.read_u8().await?;
         if b == b'\n' {
-            break;
+            return Ok(line);
         }
         if line.len() >= MAX_HELLO {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "hello too long"));
         }
         line.push(b);
     }
-    serde_json::from_slice(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(test)]
@@ -149,11 +215,12 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     /// Plays the sandbox: dials back with a hello, then echoes, or reports `error`.
-    fn dial_back(path: PathBuf, id: u64, error: Option<&'static str>) {
+    fn dial_back(path: PathBuf, id: u64, nonce: String, error: Option<&'static str>) {
         tokio::spawn(async move {
             let mut s = UnixStream::connect(&path).await.unwrap();
             let hello = IngressHello {
                 id,
+                nonce,
                 error: error.map(str::to_owned),
             };
             let mut line = serde_json::to_vec(&hello).unwrap();
@@ -161,9 +228,9 @@ mod tests {
             // The hello and the first relayed bytes may arrive together.
             line.extend_from_slice(b"greeting;");
             s.write_all(&line).await.unwrap();
-            if error.is_none() {
-                let mut buf = [0u8; 5];
-                s.read_exact(&mut buf).await.unwrap();
+            // A hello that wasn't paired finds the stream closed.
+            let mut buf = [0u8; 5];
+            if error.is_none() && s.read_exact(&mut buf).await.is_ok() {
                 s.write_all(&buf).await.unwrap();
             }
         });
@@ -175,8 +242,8 @@ mod tests {
         let ing = Ingress::bind(&dir.path().join("ports.sock")).unwrap();
         let path = ing.path().to_path_buf();
         let mut s = ing
-            .connect(8000, |id| {
-                dial_back(path, id, None);
+            .connect(8000, true, |id, nonce| {
+                dial_back(path, id, nonce, None);
                 async { Ok(()) }
             })
             .await
@@ -196,8 +263,8 @@ mod tests {
         let ing = Ingress::bind(&dir.path().join("ports.sock")).unwrap();
         let path = ing.path().to_path_buf();
         let err = ing
-            .connect(9, |id| {
-                dial_back(path, id, Some("Connection refused (os error 111)"));
+            .connect(9, true, |id, nonce| {
+                dial_back(path, id, nonce, Some("Connection refused (os error 111)"));
                 async { Ok(()) }
             })
             .await
@@ -210,7 +277,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ing = Ingress::bind(&dir.path().join("ports.sock")).unwrap();
         let err = ing
-            .connect(80, |_| async { Err(io::Error::other("pid 1 is gone")) })
+            .connect(80, true, |_, _| async {
+                Err(io::Error::other("pid 1 is gone"))
+            })
             .await
             .unwrap_err();
         assert!(matches!(err, PlatformError::Io(_)), "{err}");
@@ -220,5 +289,39 @@ mod tests {
         s.write_all(b"{\"id\":424242}\n").await.unwrap();
         let mut buf = [0u8; 1];
         assert_eq!(s.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn only_the_requests_nonce_answers_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ing = Ingress::bind(&dir.path().join("ports.sock")).unwrap();
+        let path = ing.path().to_path_buf();
+        let mut s = ing
+            .connect(8000, true, |id, nonce| {
+                // A guess at the id comes first and is dropped; the request still pairs.
+                dial_back(path.clone(), id, "0".repeat(32), None);
+                dial_back(path.clone(), id, String::new(), None);
+                let path = path.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    dial_back(path, id, nonce, None);
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        let mut first = [0u8; 9];
+        s.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"greeting;");
+        // A pid 1 restored from before nonces answers without one.
+        let path = ing.path().to_path_buf();
+        ing.connect(8000, false, |id, _| {
+            dial_back(path, id, String::new(), None);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_ne!(nonce().unwrap(), nonce().unwrap());
+        assert_eq!(nonce().unwrap().len(), 32);
     }
 }

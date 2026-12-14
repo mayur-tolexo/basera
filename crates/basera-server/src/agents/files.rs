@@ -194,20 +194,17 @@ pub fn read(
     Ok(ReadOut { content, size, eof })
 }
 
-pub fn write(
-    dir: &Dir,
-    rel: &Path,
-    content: &str,
-    offset: Option<u64>,
-    base64: bool,
-) -> Result<u64> {
-    let bytes = if base64 {
-        base64::engine::general_purpose::STANDARD
-            .decode(content)
-            .map_err(|e| FsError::Invalid(format!("content is not base64: {e}")))?
-    } else {
-        content.as_bytes().to_vec()
-    };
+/// A tool's `content`: text, or base64 when the caller says so.
+pub fn decode(content: &str, base64: bool) -> Result<Vec<u8>> {
+    if !base64 {
+        return Ok(content.as_bytes().to_vec());
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(content)
+        .map_err(|e| FsError::Invalid(format!("content is not base64: {e}")))
+}
+
+pub fn write(dir: &Dir, rel: &Path, bytes: &[u8], offset: Option<u64>) -> Result<u64> {
     make_parents(dir, rel)?;
     let mut opts = cap_std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(offset.is_none());
@@ -215,13 +212,13 @@ pub fn write(
     if let Some(off) = offset {
         f.seek(SeekFrom::Start(off))?;
     }
-    f.write_all(&bytes)?;
+    f.write_all(bytes)?;
     Ok(bytes.len() as u64)
 }
 
-/// Creates the missing parents of `rel`, each with the workspace's owner. Existing ones are
-/// left as they are: re-owning an agent's directories breaks it (git refuses a repository whose
-/// owner isn't the user running it).
+/// Creates the missing parents of `rel`, each with the workspace's owner and mode 0755. Existing
+/// ones are left as they are: re-owning an agent's directories breaks it (git refuses a
+/// repository whose owner isn't the user running it).
 pub fn make_parents(dir: &Dir, rel: &Path) -> Result<()> {
     let Some(parent) = rel.parent() else {
         return Ok(());
@@ -233,7 +230,7 @@ pub fn make_parents(dir: &Dir, rel: &Path) -> Result<()> {
             // A read-only open, not open_dir: its O_PATH descriptor can't be chowned. Windows
             // can't open a directory as a file, and has no owners to give.
             #[cfg(unix)]
-            Ok(()) => own(dir, &dir.open(&path)?)?,
+            Ok(()) => own(dir, &dir.open(&path)?, 0o755)?,
             #[cfg(not(unix))]
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -243,8 +240,8 @@ pub fn make_parents(dir: &Dir, rel: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Opens `rel` with `opts`. When `create`, a file this call creates gets the workspace's owner;
-/// an existing one keeps its owner and mode.
+/// Opens `rel` with `opts`. When `create`, a file this call creates gets the workspace's owner
+/// and mode 0644; an existing one keeps its owner and mode.
 pub fn open_for_write(
     dir: &Dir,
     rel: &Path,
@@ -254,7 +251,7 @@ pub fn open_for_write(
     if create {
         match dir.open_with(rel, opts.clone().create_new(true)) {
             Ok(f) => {
-                own(dir, &f)?;
+                own(dir, &f, 0o644)?;
                 return Ok(f);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -264,21 +261,25 @@ pub fn open_for_write(
     Ok(dir.open_with(rel, opts)?)
 }
 
-/// Gives `f`, which this call created, the workspace's owner. A root daemon (the gVisor tier)
-/// would otherwise leave it root's, and an unprivileged agent couldn't change it.
+/// Gives `f`, which this call created, the workspace's owner and `mode`. A root daemon (the
+/// gVisor tier) would otherwise leave it root's, and an unprivileged agent couldn't change it;
+/// the daemon's umask 077 would leave it unreadable to the agent's other users.
 #[cfg(unix)]
-fn own(dir: &Dir, f: &cap_std::fs::File) -> Result<()> {
-    use cap_std::fs::MetadataExt;
+fn own(dir: &Dir, f: &cap_std::fs::File, mode: u32) -> Result<()> {
+    use cap_std::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::fs::fchown;
     let (root, m) = (dir.dir_metadata()?, f.metadata()?);
     if (m.uid(), m.gid()) != (root.uid(), root.gid()) {
         fchown(f, Some(root.uid()), Some(root.gid()))?;
     }
+    if m.mode() & 0o7777 != mode {
+        f.set_permissions(cap_std::fs::Permissions::from_mode(mode))?;
+    }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn own(_: &Dir, _: &cap_std::fs::File) -> Result<()> {
+fn own(_: &Dir, _: &cap_std::fs::File, _: u32) -> Result<()> {
     Ok(())
 }
 
@@ -376,26 +377,28 @@ mod tests {
         std::fs::write(outside.path().join("secret"), "s3cr3t").unwrap();
         let dir = open(ws.path()).unwrap();
         assert_eq!(
-            write(&dir, Path::new("d/f.txt"), "hello", None, false).unwrap(),
+            write(&dir, Path::new("d/f.txt"), b"hello", None).unwrap(),
             5
         );
         let r = read(&dir, Path::new("d/f.txt"), 1, Some(3), false).unwrap();
         assert_eq!((r.content.as_str(), r.size, r.eof), ("ell", 5, false));
-        write(&dir, Path::new("d/f.txt"), "J", Some(0), false).unwrap();
+        write(&dir, Path::new("d/f.txt"), b"J", Some(0)).unwrap();
         assert_eq!(
             read(&dir, Path::new("d/f.txt"), 0, None, false)
                 .unwrap()
                 .content,
             "Jello"
         );
-        let b = write(
-            &dir,
-            Path::new("bin"),
+        let bytes = decode(
             &base64::engine::general_purpose::STANDARD.encode([0u8, 255]),
-            None,
             true,
         )
         .unwrap();
+        let b = write(&dir, Path::new("bin"), &bytes, None).unwrap();
+        assert!(matches!(
+            decode("not base64!", true),
+            Err(FsError::Invalid(_))
+        ));
         assert_eq!(b, 2);
         assert!(matches!(
             read(&dir, Path::new("bin"), 0, None, false),
@@ -445,15 +448,42 @@ mod tests {
         let ws = tempfile::tempdir().unwrap();
         let dir = open(ws.path()).unwrap();
         let p = ws.path().join("run.sh");
-        write(&dir, Path::new("run.sh"), "#!/bin/sh\n", None, false).unwrap();
+        write(&dir, Path::new("run.sh"), b"#!/bin/sh\n", None).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o750)).unwrap();
-        write(&dir, Path::new("run.sh"), "#!/bin/sh\ntrue\n", None, false).unwrap();
-        write(&dir, Path::new("run.sh"), "#", Some(0), false).unwrap();
+        write(&dir, Path::new("run.sh"), b"#!/bin/sh\ntrue\n", None).unwrap();
+        write(&dir, Path::new("run.sh"), b"#", Some(0)).unwrap();
         assert_eq!(
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o750
         );
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "#!/bin/sh\ntrue\n");
+    }
+
+    /// Under the daemon's umask 077 they came out 0600 and 0700, which the agent's service
+    /// users (www-data) couldn't read.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_call_creates_is_0644_or_0755_under_the_daemons_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = tempfile::tempdir().unwrap();
+        let dir = open(ws.path()).unwrap();
+        // SAFETY: umask has no preconditions; the old one is put back before any assertion.
+        let old = unsafe { libc::umask(0o077) };
+        let made = write(&dir, Path::new("a/b/f"), b"x", None);
+        // SAFETY: as above.
+        unsafe { libc::umask(old) };
+        made.unwrap();
+        let mode = |rel: &str| {
+            std::fs::metadata(ws.path().join(rel))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(
+            (mode("a"), mode("a/b"), mode("a/b/f")),
+            (0o755, 0o755, 0o644)
+        );
     }
 
     /// The bug this guards: an fs_write in a root agent handed the agent's own repository to
@@ -477,12 +507,12 @@ mod tests {
             (m.uid(), m.gid())
         };
 
-        write(&dir, Path::new("r/f"), "b\n", None, false).unwrap();
-        write(&dir, Path::new("r/f"), "c", Some(0), false).unwrap();
+        write(&dir, Path::new("r/f"), b"b\n", None).unwrap();
+        write(&dir, Path::new("r/f"), b"c", Some(0)).unwrap();
         assert_eq!((owner("r"), owner("r/f")), ((0, 0), (0, 0)), "existing");
         assert_eq!(std::fs::read_to_string(p.join("r/f")).unwrap(), "c\n");
 
-        write(&dir, Path::new("r/new/deeper/g"), "g", None, false).unwrap();
+        write(&dir, Path::new("r/new/deeper/g"), b"g", None).unwrap();
         assert_eq!(owner("r"), (0, 0), "an existing parent keeps its owner");
         for rel in ["r/new", "r/new/deeper", "r/new/deeper/g"] {
             assert_eq!(owner(rel), (1000, 1000), "{rel} was created by the call");

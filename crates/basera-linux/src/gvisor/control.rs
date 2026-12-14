@@ -186,8 +186,13 @@ impl FramedControl {
     }
 
     /// Asks the zygote to connect to `port` inside the sandbox and dial the ports socket back.
-    pub async fn connect(&self, id: u64, port: u16) -> io::Result<()> {
-        self.send(&ToInit::Connect { id, port }).await
+    pub async fn connect(&self, id: u64, port: u16, nonce: String) -> io::Result<()> {
+        self.send(&ToInit::Connect { id, port, nonce }).await
+    }
+
+    /// Asks the zygote to make `change` in the workspace and dial the ports socket back.
+    pub async fn file(&self, id: u64, nonce: String, change: wire::FileChange) -> io::Result<()> {
+        self.send(&ToInit::File { id, nonce, change }).await
     }
 
     pub async fn signal(&self, id: u64, signal: i32) {

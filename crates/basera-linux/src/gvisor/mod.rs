@@ -4,6 +4,7 @@
 
 mod control;
 mod cpu;
+mod files;
 pub mod nvidia;
 mod spec;
 mod stamp;
@@ -72,6 +73,10 @@ struct Worker {
     ingress: Arc<crate::ingress::Ingress>,
     /// False when restored from a checkpoint whose pid 1 predates ports.
     ports: std::sync::atomic::AtomicBool,
+    /// False when restored from a checkpoint whose pid 1 predates workspace changes.
+    files: std::sync::atomic::AtomicBool,
+    /// Read-held by workspace changes in flight, which a checkpoint waits for.
+    changes: Arc<tokio::sync::RwLock<()>>,
     kernels: crate::contexts::Contexts<Kernel>,
     /// Commands from `exec` that haven't exited: a checkpoint keeps them running.
     commands: std::sync::Mutex<std::collections::BTreeSet<u64>>,
@@ -95,6 +100,10 @@ struct Parked {
     /// would take the frame for a broken connection and drop its control socket.
     #[serde(default)]
     ports: bool,
+    /// Its pid 1 makes workspace changes (`File`), which an older one would take for a broken
+    /// connection, as with `ports`.
+    #[serde(default)]
+    files: bool,
     /// The kernel protocol its interpreters speak; 0 before RFC-0006.
     #[serde(default)]
     kernel_protocol: u32,
@@ -743,6 +752,8 @@ impl GvisorRuntime {
             control,
             ingress,
             ports: std::sync::atomic::AtomicBool::new(true),
+            files: std::sync::atomic::AtomicBool::new(true),
+            changes: Default::default(),
             kernels: Default::default(),
             commands: Default::default(),
             survivors: Default::default(),
@@ -1143,11 +1154,28 @@ impl Isolator for GvisorRuntime {
             });
         }
         let control = w.control.clone();
+        // A pid 1 that makes file changes echoes the nonce; an older one doesn't know it.
+        let strict = w.files.load(std::sync::atomic::Ordering::Relaxed);
         let stream = w
             .ingress
-            .connect(port, |id| async move { control.connect(id, port).await })
+            .connect(port, strict, |id, nonce| async move {
+                control.connect(id, port, nonce).await
+            })
             .await?;
         Ok(Box::new(stream))
+    }
+
+    fn files(&self, worker: &WorkerId) -> Option<Arc<dyn basera_platform::WorkspaceFiles>> {
+        let w = self.worker(worker).ok()?;
+        if !w.files.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        Some(Arc::new(files::SandboxFiles {
+            control: w.control.clone(),
+            ingress: w.ingress.clone(),
+            changes: w.changes.clone(),
+            stall: files::STALL,
+        }))
     }
 
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError> {
@@ -1273,6 +1301,10 @@ impl Isolator for GvisorRuntime {
         let _ = self
             .run_runsc_on(&w.runsc, &["resume", &w.cid], "resume")
             .await;
+        // Not mid-change: an upload cut here would leave half a file. Briefly: a daemon stop
+        // gives every checkpoint 20 s, and losing the agent's memory is worse than the upload.
+        let _changes =
+            tokio::time::timeout(files::CHECKPOINT_WAIT, w.changes.clone().write_owned()).await;
         // Not mid-cell: a restored interpreter would finish that cell into the next one's reply.
         let quiet = w.kernels.quiesce().await;
         let img = format!("--image-path={}", dir.display());
@@ -1299,6 +1331,7 @@ impl Isolator for GvisorRuntime {
             contexts,
             next_id: w.control.next_id(),
             ports: w.ports.load(std::sync::atomic::Ordering::Relaxed),
+            files: w.files.load(std::sync::atomic::Ordering::Relaxed),
             kernel_protocol: kernel::PROTOCOL,
             commands,
         };
@@ -1360,6 +1393,10 @@ impl Isolator for GvisorRuntime {
             .and_then(|mut p| p.remove(&agent.uid));
         w.ports.store(
             parked.as_ref().is_some_and(|p| p.ports),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        w.files.store(
+            parked.as_ref().is_some_and(|p| p.files),
             std::sync::atomic::Ordering::Relaxed,
         );
         if let (Some(p), Ok(mut s)) = (&parked, w.survivors.lock()) {
@@ -1425,15 +1462,21 @@ mod tests {
             contexts: HashMap::new(),
             next_id: 4,
             ports: true,
+            files: true,
             kernel_protocol: kernel::PROTOCOL,
             commands: vec![7],
         };
         let round: Parked = serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
         assert!(round.reattachable());
         assert_eq!(round.commands, [7], "running commands are kept to reattach");
+        assert!(round.files);
         assert!(
             old.commands.is_empty(),
             "a checkpoint from before kept none"
+        );
+        assert!(
+            !old.files,
+            "its pid 1 doesn't make workspace changes: the daemon makes them on the host"
         );
     }
 

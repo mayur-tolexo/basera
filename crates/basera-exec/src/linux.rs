@@ -576,6 +576,21 @@ fn splice(tcp: std::net::TcpStream, unix: std::os::unix::net::UnixStream) {
     let _ = up.join();
 }
 
+/// In a child pid 1 forked to help the daemon. pid 1's descriptors (control socket, signalfd,
+/// commands' pipes) must not live on in it: a held stdin pipe would keep a command from ever
+/// seeing end of input.
+pub(crate) fn detach_helper() {
+    // SAFETY: closing inherited descriptors in the child; it opens what it needs afterwards.
+    unsafe {
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
+            for fd in 3..4096 {
+                libc::close(fd);
+            }
+        }
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+    }
+}
+
 /// How long a [`start_ingress`] child tries to reach the agent's port.
 const INGRESS_CONNECT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -595,23 +610,13 @@ fn dial_local(port: u16) -> std::io::Result<std::net::TcpStream> {
 /// Reaches 127.0.0.1:`port` (or ::1) inside the sandbox for the daemon: a forked child connects, dials
 /// the ports socket, says which request it answers ([`wire::IngressHello`]) and relays bytes.
 /// Forking keeps pid 1 single-threaded; the child dies with it.
-pub(crate) fn start_ingress(id: u64, port: u16, socket: &Path) {
+pub(crate) fn start_ingress(id: u64, port: u16, socket: &Path, nonce: String) {
     // SAFETY: called from pid 1, which is single-threaded; the child becomes the relay.
     let pid = unsafe { libc::fork() };
     if pid != 0 {
         return;
     }
-    // pid 1's descriptors (control socket, signalfd, commands' pipes) must not live on in a
-    // relay: a held stdin pipe would keep a command from ever seeing end of input.
-    // SAFETY: closing inherited descriptors in the child; it opens what it needs afterwards.
-    unsafe {
-        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
-            for fd in 3..4096 {
-                libc::close(fd);
-            }
-        }
-        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-    }
+    detach_helper();
     let tcp = dial_local(port);
     if let Ok(t) = &tcp {
         let _ = t.set_nodelay(true);
@@ -621,6 +626,7 @@ pub(crate) fn start_ingress(id: u64, port: u16, socket: &Path) {
     };
     let hello = wire::IngressHello {
         id,
+        nonce,
         error: tcp.as_ref().err().map(|e| e.to_string()),
     };
     let mut line = serde_json::to_vec(&hello).unwrap_or_default();
@@ -795,9 +801,11 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
             // Framed mode only (gVisor); this mode passes stdio as descriptors, and the daemon
             // resizes a terminal through the master end it holds.
             ToInit::Input { .. } | ToInit::CloseInput { .. } | ToInit::Resize { .. } => {}
-            ToInit::Connect { id, port } => {
+            // On the host's kernel the daemon's own changes wake the agent's watchers.
+            ToInit::File { .. } => {}
+            ToInit::Connect { id, port, nonce } => {
                 if ports {
-                    start_ingress(id, port, Path::new(wire::PORTS_SOCKET));
+                    start_ingress(id, port, Path::new(wire::PORTS_SOCKET), nonce);
                 }
             }
             ToInit::Freeze { frozen } => {
@@ -1098,6 +1106,7 @@ fn enforce(rs: landlock::RulesetCreated) -> Result<()> {
     Ok(())
 }
 
+mod files;
 mod sandbox;
 mod seccomp;
 

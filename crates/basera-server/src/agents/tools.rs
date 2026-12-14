@@ -9,12 +9,12 @@ use crate::error::ApiErr;
 use axum::http::StatusCode;
 use basera_api::tools::{self as catalog, Needs};
 use basera_platform::{
-    Chunk, ExecIo, ExecLimits, ExecSpec, PlatformError, RuntimeCapabilities, Signal,
+    Chunk, ExecIo, ExecLimits, ExecSpec, PlatformError, RuntimeCapabilities, Signal, WriteAt,
 };
 use basera_policy::Access;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -54,6 +54,7 @@ pub(crate) fn platform_err(e: PlatformError) -> ApiErr {
         PlatformError::Exhausted(m) => {
             ApiErr::new(StatusCode::TOO_MANY_REQUESTS, "too_many_contexts", m)
         }
+        PlatformError::OutsideWorkspace(m) => ApiErr::forbidden("outside_workspace", m),
         other => ApiErr::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "sandbox_error",
@@ -89,6 +90,15 @@ fn sandbox_err(live: &Live, e: PlatformError) -> ApiErr {
         err.1.message = format!("{}: out of memory (OOMKilled)", err.1.message);
     }
     err
+}
+
+/// [`sandbox_err`] for a workspace change the runtime made inside the sandbox: a failure of its
+/// filesystem reads as the same failure on the host would.
+pub(crate) fn file_err(live: &Live, e: PlatformError) -> ApiErr {
+    match e {
+        PlatformError::Io(e) => fs_err(e.into()),
+        e => sandbox_err(live, e),
+    }
 }
 
 pub(crate) fn fs_err(e: FsError) -> ApiErr {
@@ -579,6 +589,57 @@ pub(crate) async fn fs_blocking<T: Send + 'static>(
     .map_err(fs_err)
 }
 
+/// Writes `bytes` at `offset`, or as the whole file when `None`: inside the sandbox when its
+/// runtime makes workspace changes there (see [`basera_platform::Isolator::files`]), else here.
+async fn write_file(
+    live: &Live,
+    rel: PathBuf,
+    bytes: Vec<u8>,
+    offset: Option<u64>,
+) -> Result<u64, ApiErr> {
+    let Some(sandbox) = live.runtime.files(&live.worker) else {
+        return fs_blocking(live, move |d| files::write(d, &rel, &bytes, offset)).await;
+    };
+    let at = WriteAt {
+        offset: offset.unwrap_or(0),
+        create: true,
+        truncate: offset.is_none(),
+        sync: false,
+    };
+    let mut w = sandbox
+        .write(&rel, at)
+        .await
+        .map_err(|e| file_err(live, e))?;
+    // A failed write is explained by `finish`.
+    let _ = w.write(&bytes).await;
+    w.finish().await.map_err(|e| file_err(live, e))
+}
+
+/// Like [`write_file`], for `fs_remove`. The workspace root takes the host path, which refuses it.
+async fn remove_path(live: &Live, rel: PathBuf, recursive: bool) -> Result<bool, ApiErr> {
+    match live.runtime.files(&live.worker) {
+        Some(sandbox) if !rel.as_os_str().is_empty() => sandbox
+            .remove(&rel, recursive)
+            .await
+            .map_err(|e| file_err(live, e)),
+        _ => fs_blocking(live, move |d| files::remove(d, &rel, recursive)).await,
+    }
+}
+
+/// Like [`write_file`], for `fs_move`; the moved entry is read here either way.
+async fn move_path(live: &Live, from: PathBuf, to: PathBuf) -> Result<files::Entry, ApiErr> {
+    match live.runtime.files(&live.worker) {
+        Some(sandbox) if !from.as_os_str().is_empty() && !to.as_os_str().is_empty() => {
+            sandbox
+                .rename(&from, &to)
+                .await
+                .map_err(|e| file_err(live, e))?;
+            fs_blocking(live, move |d| files::entry(d, &to)).await
+        }
+        _ => fs_blocking(live, move |d| files::rename(d, &from, &to)).await,
+    }
+}
+
 async fn dispatch(
     mgr: &Arc<AgentManager>,
     live: &Arc<Live>,
@@ -666,15 +727,13 @@ async fn dispatch(
             let content = i
                 .content
                 .ok_or_else(|| ApiErr::invalid("content is required", vec![]))?;
-            let offset = i.offset;
-            let rel2 = rel.clone();
-            let n =
-                fs_blocking(live, move |d| files::write(d, &rel2, &content, offset, b64)).await?;
+            let bytes = files::decode(&content, b64).map_err(fs_err)?;
+            let n = write_file(live, rel.clone(), bytes, i.offset).await?;
             mgr.journal(
                 live,
                 "fs_write",
                 principal,
-                json!({"path": files::in_sandbox(&rel), "bytes": n, "offset": offset}),
+                json!({"path": files::in_sandbox(&rel), "bytes": n, "offset": i.offset}),
             )
             .await;
             Ok(json!({"bytes_written": n}))
@@ -721,8 +780,7 @@ async fn dispatch(
             let rel = files::resolve(&i.path, i.cwd.as_deref()).map_err(fs_err)?;
             check_fs(mgr, live, principal, tool, &rel, Access::WRITE).await?;
             let rec = i.recursive.unwrap_or(false);
-            let rel2 = rel.clone();
-            let removed = fs_blocking(live, move |d| files::remove(d, &rel2, rec)).await?;
+            let removed = remove_path(live, rel.clone(), rec).await?;
             if removed {
                 mgr.journal(
                     live,
@@ -748,8 +806,7 @@ async fn dispatch(
             let to = files::resolve(&i.destination, i.cwd.as_deref()).map_err(fs_err)?;
             check_fs(mgr, live, principal, tool, &from, Access::WRITE).await?;
             check_fs(mgr, live, principal, tool, &to, Access::WRITE).await?;
-            let (f2, t2) = (from.clone(), to.clone());
-            let e = fs_blocking(live, move |d| files::rename(d, &f2, &t2)).await?;
+            let e = move_path(live, from.clone(), to.clone()).await?;
             mgr.journal(
                 live,
                 "fs_move",

@@ -266,6 +266,22 @@ YAML
   fi
   "$basera" cp "$HOME/gv.yaml" gva:sub/dir/f.yaml >/dev/null
   check   "edits files the API wrote" "edited"    "$basera" exec gva -- sh -c 'echo edited >> sub/dir/f.yaml && tail -1 sub/dir/f.yaml'
+  # gVisor's inotify is its own: a write made on the host would wake no dev server's watcher.
+  watcher='import ctypes, os
+libc = ctypes.CDLL(None)
+fd = libc.inotify_init()
+libc.inotify_add_watch(fd, b"/workspace/hmr", 0x8)
+print("ready", flush=True)
+while b"app.js" not in os.read(fd, 4096):
+    pass
+print("CLOSE_WRITE app.js")'
+  "$basera" exec gva -- mkdir -p hmr >/dev/null
+  ("$basera" exec gva --timeout 30 -- python3 -c "$watcher" >"$HOME/watch.out" 2>&1 &)
+  for _ in $(seq 100); do grep -q ready "$HOME/watch.out" 2>/dev/null && break; sleep 0.1; done
+  "$basera" tool gva fs_write '{"path":"hmr/app.js","content":"export default 2\n"}' >/dev/null
+  for _ in $(seq 100); do grep -q CLOSE_WRITE "$HOME/watch.out" && break; sleep 0.1; done
+  check   "fs_write wakes a watcher" "CLOSE_WRITE app.js" cat "$HOME/watch.out"
+  check   "API files are 0644"      "1000:1000 644" "$basera" exec gva -- stat -c '%u:%g %a' hmr/app.js
   "$basera" python gva -c 'secret = "survives checkpoints"' >/dev/null
   for _ in $(seq 100); do "$basera" get agents gva -o json | grep -q '"snapshot"' && break; sleep 0.2; done
   check   "suspended to a checkpoint" '"snapshot"' "$basera" get agents gva -o json
