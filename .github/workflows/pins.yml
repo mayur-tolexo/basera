@@ -1,0 +1,28 @@
+name: pins
+
+# The image pins its Debian packages and runsc, so security updates arrive only with a bump: a
+# failing run here says one is due.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths: [Dockerfile, scripts/install.sh, scripts/linux-test.sh, scripts/pin-age.sh]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  age:
+    name: pin age (Debian snapshot, runsc)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # On a pull request only the copies have to agree: a stale pin is the schedule's to report.
+      - run: scripts/pin-age.sh | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          MAX_AGE_DAYS: ${{ github.event_name == 'pull_request' && '100000' || '30' }}

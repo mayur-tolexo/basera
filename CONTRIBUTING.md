@@ -51,6 +51,18 @@ router and real chunks in Docker Compose), `scripts/k8s-upgrade.sh` (the previou
 upgraded to this checkout, agents keeping their files and memory) and `scripts/k8s-ha.sh` (cluster
 mode on three kind nodes: a router pod and a chunk pod deleted under load, with no call failing).
 
+The image pins what sandboxes run: its Debian base and packages (`DEBIAN_DIGEST`,
+`DEBIAN_SNAPSHOT`) and runsc (`GVISOR_RELEASE`, also in `scripts/install.sh` and
+`scripts/linux-test.sh`). Security updates arrive only with a bump, so bump each at least every 30
+days; the weekly `pins` workflow ([pins.yml](.github/workflows/pins.yml), `scripts/pin-age.sh`)
+fails once one is older. Each bump is a release note:
+
+- **Debian:** `DEBIAN_SNAPSHOT` to a recent snapshot.debian.org timestamp, `DEBIAN_DIGEST` to
+  `docker buildx imagetools inspect debian:trixie-slim`'s digest. Suspended agents without an
+  image, and root agents on the default root image, come back from their files once (ADR-053).
+- **runsc:** `GVISOR_RELEASE` in all three places, and `GVISOR_PREVIOUS` to the release it
+  replaces, for one release, so checkpoints restore with the runsc that wrote them.
+
 To try a change on real work, `scripts/workloads.py` runs everyday agent workloads (a build, an
 install, running out of memory, filling a disk, suspending mid-work) against a running Basera and
 prints one JSON line per workload:
