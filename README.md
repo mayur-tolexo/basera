@@ -118,6 +118,11 @@ flowchart LR
   agents are kept in object storage and running ones back up their files; if a chunk dies, its
   sleeping agents wake on another one at the next call, in under 100 ms, and the rest wait for
   it before waking from their backup.
+- **Restarts fail no call.** Restart a router or a chunk and calls wait, then go through. CI does
+  this under load and counts zero failures.
+- **Partitions lose no agents.** A chunk cut off from the routers keeps its agents running. If it
+  stays away past `moveAfter` (15 min), agents with a backup wake on another chunk, and its newer
+  copies are kept as snapshots when it returns.
 - **Warm headroom.** With pool scaling on (`scaling.enabled`), each pool keeps spare empty
   chunks, so new agents land on a warm one, and empty chunks are given back. Inside a chunk, a
   class's `warmPool` keeps sandboxes booted (root and disk agents too), so a create claims one.
@@ -173,6 +178,16 @@ Every agent has 14 tools: `exec`, `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `
 `fs_remove`, `fs_move`, `process_start`, `process_get`, `process_list`, `process_logs`,
 `process_kill` and `interpreter_run`. [examples/](examples) has dependency-free Python and Node
 clients.
+
+For long-lived work, an agent also offers streams:
+
+- `exec` streams a command's output as it runs.
+- `attach` opens a terminal.
+- `attach?pty=false` carries a program's binary stdin and stdout, which scp and rsync need.
+- `ports/{port}/connect` tunnels TCP to any port in the agent (`basera port-forward`).
+- `files/watch` streams changes to the agent's files.
+
+See [working with a running agent](docs/GUIDE.md#working-with-a-running-agent).
 
 ## Safe by default
 
@@ -263,7 +278,7 @@ API: [RFC-0001](docs/rfcs/0001-core-model.md), [Architecture](docs/ARCHITECTURE.
 | Document | For |
 |---|---|
 | [Installing](docs/INSTALL.md) | The install script, container image, Kubernetes (single daemon and cluster), AppArmor, cgroups |
-| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing, memory, warm pools), [let agents install packages](docs/GUIDE.md#let-agents-install-packages), work with a running one (streamed commands, terminals, binary pipes, port forwarding, logs, resumable file transfer, the exact protocol, protocol adapters), where to start extending Basera, [share a port from an agent](docs/GUIDE.md#share-a-port-from-an-agent), [see what an agent is using](docs/GUIDE.md#see-what-an-agent-is-using), [send the audit trail to your system](docs/GUIDE.md#send-the-audit-trail-to-your-system), [add your own identity details to audit](docs/GUIDE.md#add-your-own-identity-details-to-audit) and [trace the commands an agent runs](docs/GUIDE.md#trace-the-commands-an-agent-runs) |
+| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing, memory, warm pools), [let agents install packages](docs/GUIDE.md#let-agents-install-packages), work with a running one (streamed commands, terminals, binary pipes, port forwarding, file watches, logs, resumable file transfer, the exact protocol, protocol adapters), where to start extending Basera, [share a port from an agent](docs/GUIDE.md#share-a-port-from-an-agent), [see what an agent is using](docs/GUIDE.md#see-what-an-agent-is-using), [send the audit trail to your system](docs/GUIDE.md#send-the-audit-trail-to-your-system), [add your own identity details to audit](docs/GUIDE.md#add-your-own-identity-details-to-audit) and [trace the commands an agent runs](docs/GUIDE.md#trace-the-commands-an-agent-runs) |
 | [Reference](docs/REFERENCE.md) | Every CLI command and configuration option |
 | [Snapshots, rollback and fork](docs/SNAPSHOTS.md) | Save an agent, roll it back, fork copies of it: a guide and the API |
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
@@ -282,6 +297,7 @@ cargo test --workspace
 scripts/e2e.sh target/debug      # a real daemon and CLI: languages, isolation, egress, MCP
 scripts/cluster-e2e.sh           # cluster mode in Docker Compose: pools, events, loss and restore
 scripts/k8s-smoke.sh             # the Helm chart on kind
+scripts/k8s-ha.sh                # cluster mode on kind: a router and a chunk restarted under load
 BASERA_URL=... BASERA_TOKEN=... python3 scripts/workloads.py   # real workloads on a running Basera
 ```
 

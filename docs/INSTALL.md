@@ -768,10 +768,17 @@ One-time losses of memory, each agent coming back from its files once:
 | 0.3.18 or earlier, on Kubernetes | Every gVisor agent with a checkpoint | Those checkpoints don't restore after the pod restarts (an upgrade, an eviction) |
 | 0.4.0 or earlier | Root agents suspended by it | Their `/tmp` moved from memory to their root disk |
 
-Later releases keep memory across pod restarts. CI runs `scripts/k8s-upgrade.sh`, which upgrades
-a kind install from the previous release (or `FROM=<version>`) and checks that suspended gVisor
-agents (on the host's directories, on an image, and root) keep their files and memory, or come
-back from their files where the table says so.
+Later releases keep memory across pod restarts.
+
+A gVisor agent restored from a checkpoint taken before 0.5.1 keeps its memory but still runs the
+old pid 1, so `files/watch` and pipe attach answer `501`. To move such agents to the new pid 1, set
+`gvisor.minExecVersion: "0.5.1"` (`[gvisor] min_exec_version`). They then restore from their
+files once, losing their memory.
+
+CI runs `scripts/k8s-upgrade.sh`. It upgrades a kind install from the previous release (or
+`FROM=<version>`) and checks that suspended gVisor agents keep their files and memory, or come
+back from their files where the table says so. It covers agents on the host's directories, on an
+image, and root.
 
 Uninstalling removes Basera; the last command of each block also deletes the agents.
 
