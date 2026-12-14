@@ -66,11 +66,13 @@ pub(crate) async fn started(
 
 /// Follows a started pipe command until it exits: `signals` reach its process group, and
 /// their sender going away kills it, so a caller that drops its handle leaves nothing running.
+/// `done` is an exit that came before the handle existed.
 #[cfg(target_os = "linux")]
 pub(crate) fn follow_pipe<S, Fut>(
     mut events: tokio::sync::mpsc::UnboundedReceiver<basera_policy::wire::FromInit>,
     mut signals: tokio::sync::mpsc::Receiver<basera_platform::Signal>,
     signal: S,
+    done: Option<basera_platform::ExitStatus>,
 ) -> tokio::sync::oneshot::Receiver<basera_platform::ExitStatus>
 where
     S: Fn(i32) -> Fut + Send + 'static,
@@ -79,6 +81,10 @@ where
     use basera_platform::ExitStatus;
     use basera_policy::wire::FromInit;
     let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Some(status) = done {
+        let _ = tx.send(status);
+        return rx;
+    }
     tokio::spawn(async move {
         let mut held = true;
         let status = loop {

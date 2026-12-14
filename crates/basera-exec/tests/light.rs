@@ -1328,6 +1328,7 @@ async fn pipes_keep_streams_apart_report_exits_and_die_with_their_handle() {
     let a = Agent::start(&rt, "pipe-codes", None, None, None).await;
     pipes::streams_codes_signals_and_input_end(rt.as_ref(), &a.id).await;
     pipes::dropping_the_handle_kills_the_program(rt.as_ref(), &a.id).await;
+    pipes::quick_commands_report_their_exits(rt.as_ref(), &a.id).await;
     a.stop().await;
 }
 

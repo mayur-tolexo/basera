@@ -367,11 +367,28 @@ pub struct StreamSlot {
 }
 
 impl StreamSlot {
-    /// Resolves, with the reason, once the sandbox is about to be checkpointed or stopped.
-    pub async fn ended(&self) -> &'static str {
-        let mut end = self.live.streams.end.subscribe();
+    /// Tells when the sandbox is about to be checkpointed or stopped.
+    pub fn ending(&self) -> Ending {
+        Ending {
+            end: self.live.streams.end.subscribe(),
+            seq: self.seq,
+        }
+    }
+}
+
+/// When a stream must end ([`StreamSlot::ending`]).
+#[derive(Debug)]
+pub struct Ending {
+    end: tokio::sync::watch::Receiver<(u64, &'static str)>,
+    seq: u64,
+}
+
+impl Ending {
+    /// Resolves, with the reason, once the stream must end; at once if it already must, so it
+    /// can be raced against every wait, again and again.
+    pub async fn wait(&mut self) -> &'static str {
         let seq = self.seq;
-        let why = end.wait_for(|(n, _)| *n != seq).await.map(|v| v.1);
+        let why = self.end.wait_for(|(n, _)| *n != seq).await.map(|v| v.1);
         match why {
             Ok(why) => why,
             Err(_) => std::future::pending().await,
@@ -439,19 +456,7 @@ impl Drop for OwnedBusy {
 impl Live {
     /// A slot for a new pipe attach or port tunnel, or `429 too_many_streams` past `max`.
     pub fn open_stream(self: &Arc<Self>, max: usize) -> Result<StreamSlot, ApiErr> {
-        if self.deleting.load(Ordering::SeqCst) {
-            return Err(ApiErr::not_found(format!(
-                "agent {} was deleted",
-                self.name
-            )));
-        }
-        if self.suspending.load(Ordering::SeqCst) {
-            return Err(ApiErr::new(
-                StatusCode::CONFLICT,
-                "agent_suspended",
-                format!("agent {} is being suspended", self.name),
-            ));
-        }
+        self.stopping()?;
         let mut taken = false;
         self.streams.open.send_if_modified(|n| {
             taken = *n < max;
@@ -470,19 +475,38 @@ impl Live {
                 ),
             ));
         }
-        Ok(StreamSlot {
+        let slot = StreamSlot {
             _busy: self.busy_owned(),
             live: self.clone(),
             seq: self.streams.end.borrow().0,
-        })
+        };
+        // Again once counted: a stop that began meanwhile may have ended streams before this one.
+        self.stopping()?;
+        Ok(slot)
+    }
+
+    /// Refuses a new stream on an agent being suspended or deleted.
+    fn stopping(&self) -> Result<(), ApiErr> {
+        if self.deleting.load(Ordering::SeqCst) {
+            return Err(ApiErr::not_found(format!(
+                "agent {} was deleted",
+                self.name
+            )));
+        }
+        if self.suspending.load(Ordering::SeqCst) {
+            return Err(ApiErr::new(
+                StatusCode::CONFLICT,
+                "agent_suspended",
+                format!("agent {} is being suspended", self.name),
+            ));
+        }
+        Ok(())
     }
 
     /// Ends the open pipe attaches and port tunnels, saying `why`, and waits a little for them
     /// to close: their programs and connections can't outlive the sandbox they reach into.
     pub(crate) async fn end_streams(&self, why: &'static str) {
-        if *self.streams.open.borrow() == 0 {
-            return;
-        }
+        // Always, so a stream counted just after this reads its end too.
         self.streams.end.send_modify(|(n, w)| {
             *n += 1;
             *w = why;

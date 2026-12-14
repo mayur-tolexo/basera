@@ -238,7 +238,7 @@ fn outcome(r: &Result<Value, ApiErr>) -> &str {
     }
 }
 
-fn denied(layer: &str) {
+pub(crate) fn denied(layer: &str) {
     crate::metrics::get()
         .policy_denials
         .get_or_create(&crate::metrics::LayerLabels {

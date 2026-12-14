@@ -1191,22 +1191,28 @@ impl Isolator for GvisorRuntime {
             .map_err(driver)?;
         // A call cut short before the handle exists leaves nothing running.
         let mut guard = KillOnDrop(Some((w.control.clone(), id)));
-        // A child that can't dial or exec says so on the control socket, not by dialling.
-        let mut early = Vec::new();
+        // A child that can't dial or exec says so on the control socket, not by dialling. One
+        // that ran may also be done before its dial-backs are paired: its exit is kept.
+        let mut started = false;
+        let mut exited = None;
         let dialed = {
             let wait = expected.wait();
             tokio::pin!(wait);
             loop {
                 tokio::select! {
                     d = &mut wait => break d,
-                    ev = events.recv() => match ev {
+                    ev = events.recv(), if exited.is_none() => match ev {
                         Some(FromInit::Failed { failure, .. }) => {
                             return Err(crate::setup_error(&spec.program, failure));
+                        }
+                        Some(FromInit::Started { .. }) => started = true,
+                        Some(FromInit::Exited { code, signal, .. }) if started => {
+                            exited = Some(basera_platform::ExitStatus { code, signal });
                         }
                         Some(FromInit::Exited { .. }) | None => {
                             return Err(driver(format!("{} did not start", spec.program)));
                         }
-                        Some(ev) => early.push(ev),
+                        Some(FromInit::Output { .. }) => {}
                     },
                 }
             }
@@ -1226,7 +1232,7 @@ impl Isolator for GvisorRuntime {
         if let Ok(mut p) = w.piped.lock() {
             p.insert(id);
         }
-        let started = if early.iter().any(|e| matches!(e, FromInit::Started { .. })) {
+        let started = if started {
             Ok(())
         } else {
             crate::started(&mut events, &spec.program).await
@@ -1241,10 +1247,15 @@ impl Isolator for GvisorRuntime {
         let (signals, sig_rx) = tokio::sync::mpsc::channel(4);
         let control = w.control.clone();
         let piped = w.piped.clone();
-        let exit = crate::follow_pipe(events, sig_rx, move |sig| {
-            let control = control.clone();
-            async move { control.signal(id, sig).await }
-        });
+        let exit = crate::follow_pipe(
+            events,
+            sig_rx,
+            move |sig| {
+                let control = control.clone();
+                async move { control.signal(id, sig).await }
+            },
+            exited,
+        );
         let (tx, exit_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let status = exit
@@ -1825,7 +1836,17 @@ mod tests {
         let round: Parked = serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
         assert!(round.reattachable());
         assert_eq!(round.commands, [7], "running commands are kept to reattach");
-        assert!(round.files && round.watch);
+        assert!(round.files && round.watch && round.streams);
+        // Each is its own pid 1 feature: one never implies another.
+        for (watch, streams) in [(true, false), (false, true)] {
+            let one = Parked {
+                watch,
+                streams,
+                ..serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap()
+            };
+            let round: Parked = serde_json::from_slice(&serde_json::to_vec(&one).unwrap()).unwrap();
+            assert_eq!((round.watch, round.streams), (watch, streams));
+        }
         assert!(
             old.commands.is_empty(),
             "a checkpoint from before kept none"
@@ -1835,6 +1856,7 @@ mod tests {
             "its pid 1 doesn't make workspace changes: the daemon makes them on the host"
         );
         assert!(!old.watch, "nor serve watches, which are refused");
+        assert!(!old.streams, "nor dial pipe commands' stdio back");
     }
 
     #[test]
