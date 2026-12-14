@@ -58,6 +58,7 @@ spec:
             - --lost-after={{ .Values.cluster.router.lostAfter }}
             - --move-after={{ .Values.cluster.router.moveAfter | default 900 | int }}
             - --rescue-retention={{ .Values.cluster.router.rescueRetention | default 604800 | int }}
+            - --release-suspended-after={{ if hasKey .Values.cluster.router "releaseSuspendedAfter" }}{{ .Values.cluster.router.releaseSuspendedAfter | int }}{{ else }}86400{{ end }}
             - --snapshot-gc-every={{ if hasKey .Values.cluster.router "snapshotGcEvery" }}{{ .Values.cluster.router.snapshotGcEvery | int }}{{ else }}3600{{ end }}
             - --snapshot-gc-grace={{ .Values.cluster.router.snapshotGcGrace | default 86400 | int }}
             - --drain-delay={{ .Values.cluster.router.drainDelay }}

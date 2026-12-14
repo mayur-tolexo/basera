@@ -806,6 +806,10 @@ pub struct RouterArgs {
     /// Seconds the snapshots of copies rescued from returning chunks are kept.
     #[arg(long, default_value_t = 7 * 86400)]
     pub rescue_retention: u64,
+    /// Seconds an agent stays suspended on its chunk before it is released to the snapshot store,
+    /// freeing the chunk's disk; it then wakes from the store on any chunk. 0 keeps every copy.
+    #[arg(long, default_value_t = 86400)]
+    pub release_suspended_after: u64,
     /// Seconds between sweeps that delete snapshots no agent or named snapshot refers to; 0
     /// turns them off.
     #[arg(long, default_value_t = 3600)]

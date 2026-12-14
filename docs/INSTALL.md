@@ -411,6 +411,7 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `cluster.router.lostAfter` | `10` | Seconds after a chunk's lease ends before it is declared lost |
 | `cluster.router.moveAfter` | `900` | Seconds an agent waits for its lost chunk before it wakes elsewhere from its last backup or snapshot |
 | `cluster.router.rescueRetention` | `604800` | Seconds the `rescued-*` snapshots of returning chunks are kept |
+| `cluster.router.releaseSuspendedAfter` | `86400` | Seconds an agent stays suspended on its chunk before its copy there is freed; it then wakes from the snapshot store. `0` keeps every copy |
 | `cluster.router.snapshotGcEvery` | `3600` | Seconds between sweeps that delete agent snapshots nothing refers to; `0` turns them off |
 | `cluster.router.snapshotGcGrace` | `86400` | Seconds an unreferenced snapshot must be old before a sweep deletes it |
 | `cluster.recovery.suspendWhenCutOff` | `true` | Chunks that can't renew suspend their agents shortly before they could be woken elsewhere, and start them again on renewal; see [When a node goes away](#when-a-node-goes-away) |

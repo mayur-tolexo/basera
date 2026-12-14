@@ -7,6 +7,9 @@ use std::sync::atomic::Ordering;
 
 /// Most snapshots one sweep deletes, so a large backlog drains over several sweeps.
 const SWEEP_MAX: usize = 1000;
+/// How often long-suspended agents are released, and the most at a time.
+const RELEASE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const RELEASE_MAX: i64 = 500;
 
 impl Router {
     /// Whether this router is the controller right now.
@@ -27,6 +30,46 @@ impl Router {
                 }
             }
         });
+    }
+
+    /// Releases long-suspended agents to the snapshot store, on the controller only.
+    pub(crate) fn spawn_releaser(&self) {
+        if self.config().release_suspended_after.is_zero() || self.config().snapshots.is_none() {
+            return;
+        }
+        let r = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(RELEASE_EVERY).await;
+                if r.leading() {
+                    r.release_suspended().await;
+                }
+            }
+        });
+    }
+
+    /// Unlinks agents suspended longer than `--release-suspended-after` from their chunks: each
+    /// has its latest state in the store, so its chunk drops the copy (the router's verdict is
+    /// `drop`) and it wakes from the store on any chunk. Returns how many.
+    pub async fn release_suspended(&self) -> u64 {
+        let after = self.config().release_suspended_after;
+        if after.is_zero() {
+            return 0;
+        }
+        match self.store().release_suspended(after, RELEASE_MAX).await {
+            Ok(0) => 0,
+            Ok(n) => {
+                tracing::info!(
+                    agents = n,
+                    "released long-suspended agents to the snapshot store"
+                );
+                n
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "controller: could not release suspended agents");
+                0
+            }
+        }
     }
 
     /// Deletes snapshots nothing refers to, on the controller only.
