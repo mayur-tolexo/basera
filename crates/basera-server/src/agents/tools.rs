@@ -65,7 +65,7 @@ pub(crate) fn platform_err(e: PlatformError) -> ApiErr {
 
 /// [`platform_err`] for a call to `live`'s sandbox, naming the cause when the sandbox stopped
 /// because it ran out of memory.
-fn sandbox_err(live: &Live, e: PlatformError) -> ApiErr {
+pub(crate) fn sandbox_err(live: &Live, e: PlatformError) -> ApiErr {
     if matches!(e, PlatformError::Driver(_))
         && live.deleting.load(std::sync::atomic::Ordering::SeqCst)
     {
@@ -171,7 +171,7 @@ fn is_base64(enc: &Option<String>) -> Result<bool, ApiErr> {
     }
 }
 
-fn exec_spec(
+pub(crate) fn exec_spec(
     program: String,
     args: Option<Vec<String>>,
     env: Option<Vec<String>>,

@@ -109,6 +109,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             presets: config.policy.presets()?,
             warm_concurrency: config.agents.warm_concurrency,
             warm_quiet: basera_server::agents::WARM_QUIET,
+            max_streams: config.agents.max_streams.max(1),
             root_disk: basera_server::agents::parse_memory(&config.agents.root_disk).ok_or_else(
                 || anyhow::anyhow!("agents.root_disk {:?}: not a size", config.agents.root_disk),
             )?,

@@ -348,6 +348,8 @@ Beside the tools, a running agent serves exec, attach and file transfer (ADR-045
 [GUIDE.md](GUIDE.md#working-with-a-running-agent)): `exec` and process logs streamed as NDJSON, `attach` (a terminal over a
 WebSocket), `files/raw` (bytes with `Range`, `Content-Range` and `HEAD`, so transfers resume), and
 `files/watch` (a directory's changes as NDJSON, section 7b).
+WebSocket, or with `pty=false` the program's stdio as binary frames, ADR-069), `ports/{port}/connect` (a TCP tunnel to the
+agent's loopback through the ports relay), and `files/raw` (bytes with `Range`, `Content-Range` and `HEAD`, so transfers resume).
 Exec and logs go through the same journal and policy as the tools; `files/raw` uses the same
 policy check and the same two paths as the `fs_*` tools, streaming an upload either way; a terminal is a program started with a pty (the daemon's on
 Light, the sandbox's devpts on gVisor). A platform's own SDK protocol is an adapter over these

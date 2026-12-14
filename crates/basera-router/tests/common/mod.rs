@@ -700,6 +700,7 @@ async fn stream_attach(
     State(f): State<Arc<Fake>>,
     Path(name): Path<String>,
     h: HeaderMap,
+    query: axum::extract::RawQuery,
     ws: axum::extract::ws::WebSocketUpgrade,
 ) -> Response {
     let tenant = match who_at(&f, &h) {
@@ -709,10 +710,48 @@ async fn stream_attach(
     if !f.agents.lock().unwrap().contains_key(&(tenant, name)) {
         return StatusCode::MISDIRECTED_REQUEST.into_response();
     }
-    let id = f.id.clone();
+    // A pipe attach's first frame shows the query reached the chunk as sent.
+    let id = match query.0 {
+        Some(q) if q.contains("pty=false") => format!("{} {q}", f.id),
+        _ => f.id.clone(),
+    };
     ws.on_upgrade(move |mut s| async move {
         use axum::extract::ws::Message;
         let _ = s.send(Message::Text(id.into())).await;
+        while let Some(Ok(m)) = s.recv().await {
+            if let Message::Binary(b) = m
+                && s.send(Message::Binary(b)).await.is_err()
+            {
+                return;
+            }
+        }
+    })
+}
+
+/// A tunnel to a port: says which chunk it reached, the port and the agent it was told it is
+/// for, then echoes binary frames.
+async fn port_connect(
+    State(f): State<Arc<Fake>>,
+    Path((name, port)): Path<(String, u16)>,
+    h: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Response {
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if !f.agents.lock().unwrap().contains_key(&(tenant, name)) {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    let hello = serde_json::json!({
+        "chunk": f.id,
+        "port": port,
+        "uid": h.get(basera_core::cluster::AGENT_UID).and_then(|v| v.to_str().ok()),
+        "epoch": h.get(basera_core::cluster::AGENT_EPOCH).and_then(|v| v.to_str().ok()),
+    });
+    ws.on_upgrade(move |mut s| async move {
+        use axum::extract::ws::Message;
+        let _ = s.send(Message::Text(hello.to_string().into())).await;
         while let Some(Ok(m)) = s.recv().await {
             if let Message::Binary(b) = m
                 && s.send(Message::Binary(b)).await.is_err()
@@ -985,6 +1024,10 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
             get(stream_raw).put(stream_raw),
         )
         .route(&format!("{g}/{{name}}/attach"), get(stream_attach))
+        .route(
+            &format!("{g}/{{name}}/ports/{{port}}/connect"),
+            get(port_connect),
+        )
         .route(
             &format!("{g}/{{name}}/ports/{{port}}/proxy"),
             axum::routing::any(port_proxy),

@@ -208,6 +208,10 @@ fn api(
             get(handlers::ports_list),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/ports/{port}/connect",
+            get(handlers::port_connect),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/ports/{port}/proxy",
             axum::routing::any(handlers::port_proxy),
         )

@@ -785,6 +785,10 @@ pub struct AgentsSection {
     /// The longest a watch stays open, and how long one that names no timeout does.
     #[serde(default = "default_watch_timeout")]
     pub watch_timeout: String,
+    /// The most pipe attaches and port tunnels one agent may have open at once; more answer
+    /// `429 too_many_streams`.
+    #[serde(default = "default_max_streams")]
+    pub max_streams: usize,
 }
 
 fn default_max_watches() -> usize {
@@ -793,6 +797,10 @@ fn default_max_watches() -> usize {
 
 fn default_watch_timeout() -> String {
     "1h".into()
+}
+
+fn default_max_streams() -> usize {
+    basera_server::agents::MAX_STREAMS
 }
 
 fn default_backup_every() -> String {
@@ -832,6 +840,7 @@ impl Default for AgentsSection {
             backup_every: default_backup_every(),
             max_watches: default_max_watches(),
             watch_timeout: default_watch_timeout(),
+            max_streams: default_max_streams(),
         }
     }
 }

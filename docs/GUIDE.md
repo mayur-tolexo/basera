@@ -496,10 +496,12 @@ elsewhere), upgrade, and restart the daemon: devices are found again at start.
 
 ## Working with a running agent
 
-Once an agent is running you can do five things with it besides calling its tools:
+Once an agent is running you can do these things with it besides calling its tools:
 
 - **Run a command and watch its output as it is written** (like `kubectl exec`).
 - **Open a terminal** in it, with your keys going to the program (like `kubectl attach`).
+- **Pipe bytes through a program**: your stdin, stdout and stderr as its own, binary-safe.
+- **Reach a port inside it** from your machine (like `kubectl port-forward`).
 - **Follow the logs** of a program running in the background.
 - **Move files in and out**, and pick up a large transfer where it stopped (like `kubectl cp`).
 - **Watch its files** for changes as they happen.
@@ -585,9 +587,8 @@ basera exec -it -e DEBUG=1 demo -- python3
 basera exec -t demo -- top -b -n 1         # a terminal for output only; your keyboard isn't sent
 ```
 
-`-i` needs `-t`: interactive input reaches a command only through a terminal. Without `-t` a
-command's input is the call's `stdin` field (at most 512 KiB, then end of input), which the API
-takes but `basera exec` doesn't send yet. `--timeout` applies only without `-t`.
+`-i` without `-t` gives the command your stdin with no terminal in between
+([below](#pipe-bytes-through-a-program)). `--timeout` applies only without `-i` and `-t`.
 
 A terminal is a **WebSocket**: one HTTP request that both sides then keep open and use to send
 messages, called frames, in either direction. Keystrokes and output travel as binary frames;
@@ -609,6 +610,47 @@ if the old connection still looks open. `basera shell` does not reconnect by its
 
 An open terminal counts as activity, so the agent is not frozen while it is open, even when
 nobody types.
+
+### Pipe bytes through a program
+
+```sh
+basera exec -i demo -- sh -c 'cat > data.tar' < data.tar          # any size, byte for byte
+basera exec -i demo -- tar czf - src > src.tgz                    # and back out
+printf 'hello' | basera exec -i demo -- wc -c                    # 5: end of input arrives
+```
+
+Without a terminal nothing is translated: your stdin reaches the program as it is, its stdout
+and stderr come back apart, and `basera` exits with its exit code (128 + the signal if it was
+killed). Tools that speak a protocol over stdio, such as `rsync` and `scp`, can run over it.
+Nothing piles up anywhere: if your side stops reading, the program blocks at its next write,
+as it would writing to a slow pipe.
+
+Over the API this is the `attach` WebSocket with `pty=false` and a `command`. Your input goes as
+binary frames and `{"type": "eof"}` ends it; output comes back as binary frames whose first byte
+says which stream (1 stdout, 2 stderr), and `{"type": "exit", ...}` comes last. There is no
+session to come back to: a client that disconnects kills the program. The frames are in the
+[reference](#get-attachptyfalse).
+
+### Forward a port
+
+```sh
+basera port-forward demo 8000              # localhost:8000 reaches port 8000 inside demo
+basera port-forward demo 15432:5432        # a database inside, on local port 15432
+```
+
+Each local connection becomes a TCP connection to the port on the agent's own loopback
+(127.0.0.1, then ::1), so a server that only listens on `localhost` is reached too. The port
+needn't be exposed with `basera ports`: like exec, this is your own access, while exposed ports
+are for sharing a URL. Only the agent's loopback is reachable this way, never the host's or
+another agent's. Tools that forward over their own connection, such as `ssh -L`, can use it too.
+
+Over the API it is `GET ports/{port}/connect`, a WebSocket whose binary frames carry the
+connection's bytes both ways; `{"type": "eof"}` from either side is a half-close. Nothing
+listening is `502 port_closed` before the upgrade.
+[Reference](#get-portsportconnect).
+
+An open pipe attach or port tunnel keeps the agent from going idle, like a terminal. An agent has
+at most 64 of them open at once (`agents.max_streams`); one more is `429 too_many_streams`.
 
 ### Follow a background process
 
@@ -803,6 +845,11 @@ any call does. An agent has at most 32 open at once.
   starts with those processes too. On Light, suspending stops the agent's programs and background
   processes end as `killed`. Either way an exec still running ends, and so does a terminal, which
   can't be reattached afterwards.
+- A suspend, a delete or a named snapshot of a running agent ends its pipe attaches and port
+  tunnels first: a pipe attach's program is killed (`{"type": "exit", "signal": "KILL"}`) and
+  both close with code 1001 and the reason (`agent suspended`, `agent deleted`, `agent
+  checkpointed for a snapshot`). Their connections lead out of the sandbox, which no checkpoint
+  can keep. The client reconnects; the call wakes the agent again.
 - Files stay, including a partly uploaded one, so an upload can be resumed after the agent
   wakes.
 
@@ -833,8 +880,9 @@ The phases an agent goes through, and when, are in
 In cluster mode the same paths work at a router's address, with a token. The router finds the
 chunk (the pod) that holds the agent, wakes the agent if it is asleep, and passes the request on.
 Streams pass through as they are written, `Range` and `Content-Range` pass through unchanged,
-bodies keep their `Content-Length` both ways, and a terminal's WebSocket is connected straight
-through to the chunk. A body over 1 MiB on any call but `files/raw` and a port is refused by the
+bodies keep their `Content-Length` both ways, and a terminal's, pipe attach's or port tunnel's
+WebSocket is connected straight through to the chunk. A router that stops closes the ones still
+open when its drain time is up. A body over 1 MiB on any call but `files/raw` and a port is refused by the
 router with `413 too_large` before it is sent on.
 
 While a chunk restarts (an upgrade, a rescheduled pod), its agents' calls wait for it, up to
@@ -871,8 +919,10 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 422 | `validation_failed` | An unknown or mistyped field, a path that is not a regular file, `stdin` over 512 KiB, or program, args and env over 192 KiB |
 | 429 | `too_many_contexts` | The agent has 16 interpreter contexts |
 | 429 | `too_many_watches` | The agent has as many open watches as it may (32 by default) |
+| 429 | `too_many_streams` | The agent has `agents.max_streams` (64) pipe attaches and port tunnels open |
+| 502 | `port_closed` | A port tunnel: nothing listens on the port in the agent |
 | 500 | `sandbox_error` | The sandbox stopped under the call; the message ends `out of memory (OOMKilled)` when memory was why |
-| 501 | `unsupported` | The agent's runtime has no terminals |
+| 501 | `unsupported` | The agent's runtime has no terminals, pipe attach or port tunnels |
 | 504 | `deadline_exceeded` | A file change on a gVisor agent made no progress for 30 s |
 
 #### `POST exec`
@@ -955,6 +1005,53 @@ first, and closes any client still attached: the session has one client, the lat
 program ended while no client was attached, a reattach within 5 minutes gets the replay and then
 the `exit` frame.
 
+#### `GET attach?pty=false`
+
+Pipe mode of the same WebSocket: the program's standard streams as bytes, no terminal. The
+program is started before the upgrade, so a missing one is `404 not_found`, a refused one `403
+policy_denied`, and a bad query `400 invalid_request`, as plain answers.
+
+| Parameter | Meaning |
+|---|---|
+| `pty` | `false` |
+| `command` | The program, required |
+| `arg` | An argument; may repeat |
+| `env` | `KEY=VALUE` added to the agent's environment; may repeat |
+| `cwd` | Working directory, relative to `/workspace` |
+
+`cols`, `rows`, `session` and `persistent` are refused: there is no terminal and no session. The
+program runs as `exec` runs it: the same user, environment and policy.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| client → server | binary | Bytes for the program's stdin |
+| client → server | text `{"type": "eof"}` | End of input: the program reads end of file |
+| client → server | text `{"type": "signal", "name": "INT"\|"TERM"\|"KILL"\|"HUP"\|"QUIT"}` | Sent to the program's process group; other names are ignored |
+| server → client | binary, first byte 1 or 2 | Output: the rest of the frame is what the program wrote to stdout (1) or stderr (2) |
+| server → client | text `{"type": "exit", "code": CODE}` or `{"type": "exit", "signal": NAME}` | The last frame: how it ended (`NAME` like `KILL`); then a normal close |
+
+Messages may be up to 1 MiB. A client must keep reading while it writes: the server stops
+taking input while the program doesn't read it, and stops reading the program while the client
+doesn't read. A client that disconnects kills the program. A suspend, delete or snapshot kills it
+too and closes with 1001 and the reason.
+
+#### `GET ports/{port}/connect`
+
+A WebSocket carrying one TCP connection to `127.0.0.1:{port}` inside the agent (`::1` when
+nothing answers there). The port needn't be in `spec.ports`.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| both | binary | The connection's bytes, nothing else |
+| client → server | text `{"type": "eof"}` | No more bytes from the client: the connection's write half is shut, so the server inside reads end of file and may still answer |
+| server → client | text `{"type": "eof"}` | No more bytes from the server inside: it closed its side; the client may still send |
+| server → client | close 1000 | Both sides have sent `eof`, or the connection broke |
+| server → client | close 1001 with a reason | The agent is being suspended, deleted or snapshotted |
+
+A WebSocket close from either side ends both directions at once.
+
+`502 port_closed` before the upgrade when nothing listens. Messages may be up to 1 MiB.
+
 #### `POST processes/logs`
 
 Request body: `{"process_id": ID, "follow": BOOL, "since": CURSOR}`. Only `process_id` is
@@ -990,6 +1087,8 @@ process does.
 | Output kept per background process | 4 MiB |
 | Terminal output replayed on reattach | 256 KiB |
 | Terminal reattach window | 5 min, 30 min with `persistent=true` |
+| Pipe attaches and port tunnels open on one agent | 64 (`agents.max_streams`) |
+| One WebSocket message of a pipe attach or port tunnel | 1 MiB |
 | One `files/raw` request body | 4 GiB |
 | Open watches per agent | 32 (`[agents] max_watches`) |
 | A watch's longest life | 1 h (`[agents] watch_timeout`) |

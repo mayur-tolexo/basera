@@ -910,6 +910,8 @@ pub struct AttachQuery {
     session: Option<String>,
     /// Wait [`REATTACH_PERSISTENT`] for a client instead of [`REATTACH`].
     persistent: bool,
+    /// `false`: no terminal; the program's stdio as binary pipes (see [`pipe_attach`]).
+    pty: Option<bool>,
 }
 
 fn url_decode(s: &str) -> Result<String, ApiErr> {
@@ -935,6 +937,14 @@ fn url_decode(s: &str) -> Result<String, ApiErr> {
     String::from_utf8(out).map_err(|_| ApiErr::bad_request("the query is not UTF-8"))
 }
 
+fn flag(name: &str, v: &str) -> Result<bool, ApiErr> {
+    match v {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ApiErr::bad_request(format!("{name} must be true or false"))),
+    }
+}
+
 /// A terminal's query: `arg` and `env` may repeat, which a plain query extractor can't hold.
 pub fn attach_query(raw: Option<&str>) -> Result<AttachQuery, ApiErr> {
     let mut q = AttachQuery::default();
@@ -953,13 +963,8 @@ pub fn attach_query(raw: Option<&str>) -> Result<AttachQuery, ApiErr> {
             "cols" => q.cols = Some(num(&v)?),
             "rows" => q.rows = Some(num(&v)?),
             "session" => q.session = Some(v),
-            "persistent" => {
-                q.persistent = match v.as_str() {
-                    "true" => true,
-                    "false" => false,
-                    _ => return Err(ApiErr::bad_request("persistent must be true or false")),
-                }
-            }
+            "persistent" => q.persistent = flag("persistent", &v)?,
+            "pty" => q.pty = Some(flag("pty", &v)?),
             other => {
                 return Err(ApiErr::bad_request(format!(
                     "unknown terminal option {other:?}"
@@ -1011,8 +1016,12 @@ fn session_id() -> Result<String, ApiErr> {
 /// `{"type": "signal", "name": "INT"|"TERM"|"KILL"}` from the client, `{"type": "session", "id"}`
 /// first and `{"type": "exit", "code"}` last from the server. A client that drops can come back
 /// with `?session=` within five minutes (thirty with `persistent=true`) and gets the recent output
-/// replayed; coming back takes the session over from a client it still has.
+/// replayed; coming back takes the session over from a client it still has. `pty=false` is
+/// [`pipe_attach`] instead.
 pub async fn attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<Response, ApiErr> {
+    if q.pty == Some(false) {
+        return pipe_attach(t, q, ws).await;
+    }
     let live = t.live().await?;
     if !live.runtime.capabilities().pty {
         return Err(ApiErr::new(
@@ -1260,6 +1269,380 @@ async fn attach_or_start(
     Ok((id, session))
 }
 
+// ---- pipe attach and port tunnels ----
+
+/// Largest WebSocket message a pipe attach or tunnel takes. Input is a stream, so a client
+/// never needs a bigger one, and each one is held whole until it is written.
+const MAX_STREAM_MESSAGE: usize = 1 << 20;
+/// Bytes read at once from a program's output or a tunnelled connection.
+const STREAM_CHUNK: usize = 64 * 1024;
+/// Messages waiting between the socket and a program's input or a connection.
+const STREAM_QUEUE: usize = 8;
+/// After the program exits, how long its output may stay silent before it counts as ended: a
+/// background child it left may hold the pipes forever.
+const PIPE_GRACE: Duration = Duration::from_millis(200);
+/// How long a program killed because its sandbox is stopping gets to report its exit.
+const PIPE_KILL_WAIT: Duration = Duration::from_secs(1);
+/// Stream ids prefixing output frames.
+const STDOUT: u8 = 1;
+const STDERR: u8 = 2;
+
+fn streams_unsupported(what: &'static str) -> ApiErr {
+    tools::platform_err(basera_platform::PlatformError::Unsupported {
+        what,
+        platform: "this agent's runtime",
+        hint: "use exec",
+    })
+}
+
+/// `GET .../attach?pty=false&command=...`: the program's stdin, stdout and stderr as binary
+/// frames, no terminal between. Client binary frames are stdin; `{"type": "eof"}` ends it and
+/// `{"type": "signal", "name"}` signals the program's group. Server binary frames start with
+/// the stream (1 stdout, 2 stderr); `{"type": "exit", "code"}` or `{"type": "exit", "signal"}`
+/// comes last. Started before the upgrade, so a missing or refused program is a plain answer;
+/// the client going away kills it.
+async fn pipe_attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<Response, ApiErr> {
+    let program = q
+        .command
+        .clone()
+        .ok_or_else(|| ApiErr::bad_request("pty=false needs a command"))?;
+    if q.cols.is_some() || q.rows.is_some() || q.session.is_some() || q.persistent {
+        return Err(ApiErr::bad_request(
+            "cols, rows, session and persistent are terminal options; pty=false has no terminal",
+        ));
+    }
+    let live = t.live().await?;
+    if !live.runtime.capabilities().pipes {
+        return Err(streams_unsupported("pipe attach"));
+    }
+    let spec = tools::exec_spec(
+        program.clone(),
+        Some(q.arg.clone()),
+        Some(q.env.clone()),
+        q.cwd.clone(),
+        None,
+        &live.env(),
+    )?;
+    let slot = live.open_stream(t.mgr.max_streams())?;
+    let handle = live
+        .runtime
+        .pipe(&live.worker, &spec)
+        .await
+        .map_err(|e| tools::sandbox_err(&live, e))?;
+    t.journal(
+        &live,
+        "pipe_open",
+        json!({"program": program, "args": q.arg}),
+    )
+    .await;
+    Ok(ws
+        .max_message_size(MAX_STREAM_MESSAGE)
+        .max_frame_size(MAX_STREAM_MESSAGE)
+        .on_upgrade(move |socket| serve_pipe(t, live, handle, slot, socket)))
+}
+
+/// Copies one output stream into frames prefixed with `id`. Once the program has exited it
+/// stops after [`PIPE_GRACE`] without output; the wait for the socket doesn't count.
+async fn read_stream(
+    mut r: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    id: u8,
+    tx: mpsc::Sender<Bytes>,
+    mut exited: watch::Receiver<bool>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; STREAM_CHUNK + 1];
+    buf[0] = id;
+    loop {
+        let read = if *exited.borrow() {
+            match tokio::time::timeout(PIPE_GRACE, r.read(&mut buf[1..])).await {
+                Ok(r) => r,
+                Err(_) => return,
+            }
+        } else {
+            tokio::select! {
+                r = r.read(&mut buf[1..]) => r,
+                _ = exited.wait_for(|e| *e) => continue,
+            }
+        };
+        match read {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if tx.send(Bytes::copy_from_slice(&buf[..=n])).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Writes what arrives to `w`; `None`, or the sender going, ends it with a half-close.
+async fn write_input(
+    mut w: impl tokio::io::AsyncWrite + Unpin,
+    mut rx: mpsc::Receiver<Option<Bytes>>,
+) {
+    use tokio::io::AsyncWriteExt;
+    while let Some(Some(b)) = rx.recv().await {
+        if w.write_all(&b).await.is_err() {
+            return;
+        }
+    }
+    let _ = w.shutdown().await;
+}
+
+fn close(code: u16, reason: &str) -> Message {
+    Message::Close(Some(axum::extract::ws::CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
+/// What a client sent on a stream socket, for its input.
+enum Incoming {
+    Data(Bytes),
+    Eof,
+    Signal(Signal),
+    Other,
+    Gone,
+}
+
+fn incoming(m: Option<Result<Message, axum::Error>>) -> Incoming {
+    match m {
+        Some(Ok(Message::Binary(b))) => Incoming::Data(b),
+        Some(Ok(Message::Text(t))) => {
+            let v: Value = serde_json::from_str(&t).unwrap_or_default();
+            match v["type"].as_str() {
+                Some("eof") => Incoming::Eof,
+                Some("signal") => v["name"]
+                    .as_str()
+                    .and_then(Signal::from_name)
+                    .map_or(Incoming::Other, Incoming::Signal),
+                _ => Incoming::Other,
+            }
+        }
+        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => Incoming::Gone,
+        Some(Ok(_)) => Incoming::Other,
+    }
+}
+
+async fn serve_pipe(
+    t: Target,
+    live: Arc<Live>,
+    h: basera_platform::PipeHandle,
+    slot: crate::agents::StreamSlot,
+    mut ws: WebSocket,
+) {
+    let opened = std::time::Instant::now();
+    let basera_platform::PipeHandle {
+        stdin,
+        stdout,
+        stderr,
+        signals,
+        mut exit,
+    } = h;
+    let (exited_tx, exited) = watch::channel(false);
+    let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(STREAM_QUEUE);
+    let readers = [
+        tokio::spawn(read_stream(stdout, STDOUT, out_tx.clone(), exited.clone())),
+        tokio::spawn(read_stream(stderr, STDERR, out_tx, exited)),
+    ];
+    let (in_tx, in_rx) = mpsc::channel::<Option<Bytes>>(STREAM_QUEUE);
+    tokio::spawn(write_input(stdin, in_rx));
+    // A message the program's input can't take yet: the socket isn't read until it can.
+    let mut pending: Option<Option<Bytes>> = None;
+    let mut status = None;
+    let mut out_done = false;
+    let mut gone = false;
+    let mut ending: Option<(&'static str, tokio::time::Instant)> = None;
+    let ended = slot.ended();
+    tokio::pin!(ended);
+    while !(out_done && status.is_some()) {
+        let give_up = ending.map(|(_, at)| at);
+        tokio::select! {
+            f = out_rx.recv(), if !out_done => match f {
+                Some(b) => {
+                    if ws.send(Message::Binary(b)).await.is_err() {
+                        gone = true;
+                        break;
+                    }
+                }
+                None => out_done = true,
+            },
+            s = &mut exit, if status.is_none() => {
+                status = Some(s.unwrap_or(basera_platform::ExitStatus::killed(9)));
+                exited_tx.send_replace(true);
+            }
+            permit = in_tx.reserve(), if pending.is_some() => {
+                // An input the program closed takes nothing more.
+                if let Ok(p) = permit {
+                    p.send(pending.take().flatten());
+                } else {
+                    pending = None;
+                }
+            }
+            m = ws.recv(), if pending.is_none() => match incoming(m) {
+                Incoming::Data(b) => pending = Some(Some(b)),
+                Incoming::Eof => pending = Some(None),
+                Incoming::Signal(sig) => {
+                    let _ = signals.send(sig).await;
+                }
+                Incoming::Other => {}
+                Incoming::Gone => {
+                    gone = true;
+                    break;
+                }
+            },
+            why = &mut ended, if ending.is_none() => {
+                ending = Some((why, tokio::time::Instant::now() + PIPE_KILL_WAIT));
+                let _ = signals.send(Signal::Kill).await;
+            }
+            _ = async { match give_up { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
+                status.get_or_insert(basera_platform::ExitStatus::killed(9));
+                break;
+            }
+        }
+    }
+    for r in &readers {
+        r.abort();
+    }
+    // Dropping the handle's sender kills the program if it still runs.
+    drop(signals);
+    let status = status.unwrap_or(basera_platform::ExitStatus::killed(9));
+    if !gone {
+        let last = match status.signal {
+            Some(n) => json!({"type": "exit", "signal": signal_label(n)}),
+            None => json!({"type": "exit", "code": status.code}),
+        };
+        let _ = send_text(&mut ws, last).await;
+        let _ = ws
+            .send(match ending {
+                Some((why, _)) => close(1001, why),
+                None => close(1000, ""),
+            })
+            .await;
+    }
+    let mut entry = json!({"exit_code": status.code, "ms": opened.elapsed().as_millis() as u64});
+    if let Some(n) = status.signal {
+        entry["signal"] = json!(signal_label(n));
+    }
+    t.journal(&live, "pipe_close", entry).await;
+}
+
+fn signal_label(n: i32) -> String {
+    basera_platform::signal_name(n).map_or_else(|| n.to_string(), str::to_owned)
+}
+
+/// `GET .../ports/{port}/connect` upgraded to a WebSocket: a TCP connection to the port on the
+/// agent's loopback, its bytes in binary frames both ways. The port needn't be exposed: like
+/// exec, this is the owner's own access. Nothing listening is `502 port_closed` before the
+/// upgrade. `{"type": "eof"}` is a half-close either way: from the client it shuts the
+/// connection's write half, and the server sends it when the agent's side reads end of file.
+/// Once both have, the server closes.
+pub async fn tunnel(t: Target, port: u16, ws: WebSocketUpgrade) -> Result<Response, ApiErr> {
+    if port == 0 {
+        return Err(ApiErr::bad_request("port must be 1 to 65535"));
+    }
+    let live = t.live().await?;
+    if !live.runtime.capabilities().ports {
+        return Err(streams_unsupported("port tunnels"));
+    }
+    let slot = live.open_stream(t.mgr.max_streams())?;
+    let stream = live
+        .runtime
+        .connect_port(&live.worker, port)
+        .await
+        .map_err(|e| crate::ports::port_err(port, e))?;
+    t.mgr
+        .journal_queued(
+            &live,
+            "port_opened",
+            &t.principal,
+            json!({"port": port, "tunnel": true}),
+        )
+        .await;
+    Ok(ws
+        .max_message_size(MAX_STREAM_MESSAGE)
+        .max_frame_size(MAX_STREAM_MESSAGE)
+        .on_upgrade(move |socket| serve_tunnel(t, live, port, stream, slot, socket)))
+}
+
+async fn serve_tunnel(
+    t: Target,
+    live: Arc<Live>,
+    port: u16,
+    stream: Box<dyn basera_platform::PortStream>,
+    slot: crate::agents::StreamSlot,
+    mut ws: WebSocket,
+) {
+    use tokio::io::AsyncReadExt;
+    let opened = std::time::Instant::now();
+    let (mut rd, wr) = tokio::io::split(stream);
+    let (in_tx, in_rx) = mpsc::channel::<Option<Bytes>>(STREAM_QUEUE);
+    let writer = tokio::spawn(write_input(wr, in_rx));
+    let mut pending: Option<Option<Bytes>> = None;
+    let mut buf = vec![0u8; STREAM_CHUNK];
+    // Each side's "no more bytes from me"; once both have said it the tunnel closes.
+    let (mut agent_eof, mut client_eof) = (false, false);
+    let ended = slot.ended();
+    tokio::pin!(ended);
+    let last = loop {
+        if agent_eof && client_eof && pending.is_none() {
+            break Some(close(1000, ""));
+        }
+        tokio::select! {
+            n = rd.read(&mut buf), if !agent_eof => match n {
+                Ok(0) => {
+                    agent_eof = true;
+                    if !send_text(&mut ws, json!({"type": "eof"})).await {
+                        break None;
+                    }
+                }
+                Ok(n) => {
+                    if ws.send(Message::Binary(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                        break None;
+                    }
+                }
+                Err(_) => break Some(close(1000, "")),
+            },
+            permit = in_tx.reserve(), if pending.is_some() => {
+                if let Ok(p) = permit {
+                    p.send(pending.take().flatten());
+                } else {
+                    pending = None;
+                }
+            }
+            m = ws.recv(), if pending.is_none() => match incoming(m) {
+                Incoming::Data(b) if !client_eof => pending = Some(Some(b)),
+                Incoming::Eof if !client_eof => {
+                    client_eof = true;
+                    pending = Some(None);
+                }
+                Incoming::Gone => break None,
+                _ => {}
+            },
+            why = &mut ended => break Some(close(1001, why)),
+        }
+    };
+    if let Some(m) = last {
+        let _ = ws.send(m).await;
+    }
+    drop(in_tx);
+    if agent_eof && client_eof {
+        // A clean end lets the last bytes queued for the agent reach it.
+        let _ = tokio::time::timeout(PIPE_KILL_WAIT, writer).await;
+    } else {
+        writer.abort();
+    }
+    drop(rd);
+    t.mgr
+        .journal_queued(
+            &live,
+            "port_closed",
+            &t.principal,
+            json!({"port": port, "tunnel": true, "ms": opened.elapsed().as_millis() as u64}),
+        )
+        .await;
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -1337,6 +1720,20 @@ mod tests {
         assert!(attach_query(Some("persistent=true")).unwrap().persistent);
         assert!(!attach_query(Some("persistent=false")).unwrap().persistent);
         assert!(attach_query(Some("persistent=yes")).is_err());
+        assert_eq!(attach_query(Some("pty=false")).unwrap().pty, Some(false));
+        assert_eq!(
+            attach_query(None).unwrap().pty,
+            None,
+            "a terminal by default"
+        );
+        assert!(attach_query(Some("pty=no")).is_err());
+    }
+
+    #[test]
+    fn signal_names_follow_linux() {
+        assert_eq!(signal_label(9), "KILL");
+        assert_eq!(signal_label(15), "TERM");
+        assert_eq!(signal_label(40), "40", "a realtime signal has no name");
     }
 
     #[test]

@@ -1475,3 +1475,40 @@ paths relative to `/workspace`, then `{"type": "end", "reason"}`: `timeout`, `su
 Not chosen: watching a gVisor agent's workspace on the host, which sees the gofer's view of the
 agent's changes rather than the agent's own, and keeping a watch open across a suspend (its child
 and its connection would be inside the checkpoint).
+## ADR-069 A running agent can be reached over a binary pipe and a TCP tunnel (2026-12-14)
+Clients that move bytes rather than run a terminal (file sync tools such as `rsync` and `scp`, a
+remote command fed from a local file, a database client, `ssh -L`-style forwarding) had only a
+terminal, which translates bytes and mixes stderr into stdout, or `exec`, whose input is one
+512 KiB field.
+
+- **Pipe attach.** `GET attach?pty=false&command=...` is the same WebSocket without a terminal:
+  binary frames in are stdin, `{"type": "eof"}` ends it, binary frames out start with the
+  stream (1 stdout, 2 stderr), and `{"type": "exit", "code"|"signal"}` comes last. The program
+  starts before the upgrade, so a missing or refused one is a plain answer. It runs as `exec`
+  runs it. There is no session: a client that goes away kills it.
+- **Port tunnel.** `GET ports/{port}/connect` carries one TCP connection to the agent's loopback
+  through the same pid 1 relay the preview proxy uses, so it reaches only that agent's
+  127.0.0.1 or ::1, never the host's or another agent's. The port needn't be exposed: exposing is
+  for sharing a URL, a tunnel is the owner's own access, like exec. A WebSocket can't
+  half-close, so either side sends `{"type": "eof"}` for "no more bytes from me": the client's
+  shuts the connection's write half, and the server sends one when the agent's side reads end of
+  file. The server closes once both have; a close from either side ends both directions.
+- **Bytes don't pile up.** On gVisor a pipe command's stdin, stdout and stderr are connections
+  its child dials back to the agent's ports socket before it execs (`Spawn.streams`), not pipes
+  pid 1 frames onto the shared control socket, where one slow reader would stall every command.
+  On Light they are host pipes passed to pid 1. Either way a reader that stops blocks the
+  program at its next write; the daemon queues a few 64 KiB frames, and messages are capped at
+  1 MiB. Exits now carry the signal (`Exited.signal`) so `exit` can say `KILL` rather than 137.
+- **Suspend ends them.** Their connections leave the sandbox, which no checkpoint can keep. A
+  suspend, delete or named snapshot ends them first (a bounded wait of 3 s), killing a pipe's
+  program and closing with 1001 and the reason; a gVisor checkpoint also kills any pipe command
+  still running. While open they count as activity, like a terminal. A sandbox restored from a
+  checkpoint whose pid 1 predates dialled stdio answers pipe attach with 501.
+- **Limits.** `agents.max_streams` (64) pipe attaches and tunnels per agent, then `429
+  too_many_streams`. Routers splice both like a terminal; the agent's uid and epoch go with them.
+- **CLI.** `basera exec -i` without `-t` is a pipe attach; `basera port-forward AGENT
+  [LOCAL:]REMOTE` listens locally and opens a tunnel per connection.
+
+Not chosen: framing pipe output on the control socket (no per-command backpressure, base64 in
+JSON), tunnels limited to `spec.ports` (that list is for public URLs), and a reattachable pipe
+session (a byte stream that lost bytes in between is no use to the tools it serves).

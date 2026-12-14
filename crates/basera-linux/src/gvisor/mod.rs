@@ -18,8 +18,9 @@ use base64::Engine;
 use basera_core::{Checkpoint, Isolation, Tier};
 use basera_platform::{
     AgentRef, Chunk, ExecIo, ExecLimits, ExecOutput, ExecSpec, InterpreterOutput,
-    InterpreterRequest, Inventory, Isolator, PlatformError, PtyHandle, PtyInput, PtySize, Resized,
-    ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure, WorkerId, kernel,
+    InterpreterRequest, Inventory, Isolator, PipeHandle, PlatformError, PtyHandle, PtyInput,
+    PtySize, Resized, ResourceLimits, RuntimeCapabilities, SandboxSpec, SandboxStats, SetupFailure,
+    WorkerId, kernel,
 };
 use basera_policy::wire::{self, FromInit, Mode, Request, SandboxInit, TtySize};
 use control::{Events, FramedControl};
@@ -81,6 +82,11 @@ struct Worker {
     files: std::sync::atomic::AtomicBool,
     /// False when restored from a checkpoint whose pid 1 predates watches.
     watch: std::sync::atomic::AtomicBool,
+    /// False when restored from a checkpoint whose pid 1 predates dialled stdio (pipe attach).
+    streams: std::sync::atomic::AtomicBool,
+    /// Pipe commands still running: their stdio are connections to the daemon, which no
+    /// checkpoint can keep, so a checkpoint ends them.
+    piped: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
     /// Read-held by workspace changes in flight and open watches, which a checkpoint waits for.
     changes: Arc<tokio::sync::RwLock<()>>,
     /// Set by a checkpoint: open watches end first.
@@ -119,6 +125,10 @@ struct Parked {
     /// Its pid 1 serves `Watch`, as with `ports`.
     #[serde(default)]
     watch: bool,
+    /// Its pid 1 dials a command's stdio back (`Spawn.streams`); an older one would run the
+    /// command without them.
+    #[serde(default)]
+    streams: bool,
     /// The kernel protocol its interpreters speak; 0 before RFC-0006.
     #[serde(default)]
     kernel_protocol: u32,
@@ -196,6 +206,37 @@ impl Parked {
     /// Its interpreters speak this release's protocol and can be talked to again.
     fn reattachable(&self) -> bool {
         self.kernel_protocol >= kernel::PROTOCOL
+    }
+}
+
+/// Kills a pipe command whose start was given up on.
+struct KillOnDrop(Option<(Arc<FramedControl>, u64)>);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some((control, id)) = self.0.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async move { control.signal(id, libc::SIGKILL).await });
+        }
+    }
+}
+
+/// How long a checkpoint waits for the pipe commands it killed to exit.
+const PIPED_WAIT: Duration = Duration::from_secs(2);
+
+async fn end_piped(w: &Worker) {
+    let ids: Vec<u64> = w
+        .piped
+        .lock()
+        .map(|p| p.iter().copied().collect())
+        .unwrap_or_default();
+    for id in &ids {
+        w.control.signal(*id, libc::SIGKILL).await;
+    }
+    let deadline = tokio::time::Instant::now() + PIPED_WAIT;
+    while w.piped.lock().is_ok_and(|p| !p.is_empty()) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -890,6 +931,8 @@ impl GvisorRuntime {
             ports: std::sync::atomic::AtomicBool::new(true),
             files: std::sync::atomic::AtomicBool::new(true),
             watch: std::sync::atomic::AtomicBool::new(true),
+            streams: std::sync::atomic::AtomicBool::new(true),
+            piped: Default::default(),
             changes: Default::default(),
             checkpointing: tokio::sync::watch::Sender::new(false),
             kernels: Default::default(),
@@ -934,6 +977,7 @@ impl Isolator for GvisorRuntime {
             freeze: true,
             images: true,
             pty: true,
+            pipes: true,
             ports: true,
             accelerators: self.cfg.accelerators.is_some(),
             checkpoint: Checkpoint::Memory,
@@ -1123,6 +1167,106 @@ impl Isolator for GvisorRuntime {
             output,
             input,
             exit,
+        })
+    }
+
+    async fn pipe(&self, worker: &WorkerId, spec: &ExecSpec) -> Result<PipeHandle, PlatformError> {
+        let w = self.worker(worker)?;
+        if !w.streams.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(PlatformError::Unsupported {
+                what: "pipe attach",
+                platform: "a sandbox restored from a checkpoint taken before pipe attach existed",
+                hint: "use exec, or stop and start the agent",
+            });
+        }
+        let cwd = resolve_cwd(spec.cwd.as_deref())?;
+        let mut argv = vec![spec.program.clone()];
+        argv.extend(spec.args.iter().cloned());
+        let expected = w.ingress.expect(3, true)?;
+        let dials: [wire::Dial; 3] = std::array::from_fn(|i| expected.dials()[i].clone());
+        let (id, mut events) = w
+            .control
+            .spawn_streams(argv, base_env(&spec.env), cwd, dials)
+            .await
+            .map_err(driver)?;
+        // A call cut short before the handle exists leaves nothing running.
+        let mut guard = KillOnDrop(Some((w.control.clone(), id)));
+        // A child that can't dial or exec says so on the control socket, not by dialling.
+        let mut early = Vec::new();
+        let dialed = {
+            let wait = expected.wait();
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    d = &mut wait => break d,
+                    ev = events.recv() => match ev {
+                        Some(FromInit::Failed { failure, .. }) => {
+                            return Err(crate::setup_error(&spec.program, failure));
+                        }
+                        Some(FromInit::Exited { .. }) | None => {
+                            return Err(driver(format!("{} did not start", spec.program)));
+                        }
+                        Some(ev) => early.push(ev),
+                    },
+                }
+            }
+        };
+        let mut streams = Vec::with_capacity(3);
+        for d in dialed {
+            match d {
+                crate::ingress::Dialed::Stream(s) => streams.push(s),
+                other => {
+                    return Err(driver(format!(
+                        "{} started without its streams: {other:?}",
+                        spec.program
+                    )));
+                }
+            }
+        }
+        if let Ok(mut p) = w.piped.lock() {
+            p.insert(id);
+        }
+        let started = if early.iter().any(|e| matches!(e, FromInit::Started { .. })) {
+            Ok(())
+        } else {
+            crate::started(&mut events, &spec.program).await
+        };
+        if let Err(e) = started {
+            if let Ok(mut p) = w.piped.lock() {
+                p.remove(&id);
+            }
+            return Err(e);
+        }
+        guard.0 = None;
+        let (signals, sig_rx) = tokio::sync::mpsc::channel(4);
+        let control = w.control.clone();
+        let piped = w.piped.clone();
+        let exit = crate::follow_pipe(events, sig_rx, move |sig| {
+            let control = control.clone();
+            async move { control.signal(id, sig).await }
+        });
+        let (tx, exit_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let status = exit
+                .await
+                .unwrap_or(basera_platform::ExitStatus::killed(libc::SIGKILL));
+            if let Ok(mut p) = piped.lock() {
+                p.remove(&id);
+            }
+            let _ = tx.send(status);
+        });
+        let stderr = streams.pop();
+        let stdout = streams.pop();
+        let stdin = streams.pop();
+        let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
+            return Err(driver("pipe streams missing"));
+        };
+        Ok(PipeHandle {
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            stderr: Box::new(stderr),
+            signals,
+            exit: exit_rx,
         })
     }
 
@@ -1485,6 +1629,8 @@ impl Isolator for GvisorRuntime {
             tokio::time::timeout(files::CHECKPOINT_WAIT, w.changes.clone().write_owned()).await;
         // Not mid-cell: a restored interpreter would finish that cell into the next one's reply.
         let quiet = w.kernels.quiesce().await;
+        // A pipe command's stdio are connections out of the sandbox: it can't be kept.
+        end_piped(&w).await;
         let img = format!("--image-path={}", dir.display());
         let saved = self
             .run_runsc_on(&w.runsc, &["checkpoint", &img, &w.cid], "checkpoint")
@@ -1517,6 +1663,7 @@ impl Isolator for GvisorRuntime {
             ports: w.ports.load(std::sync::atomic::Ordering::Relaxed),
             files: w.files.load(std::sync::atomic::Ordering::Relaxed),
             watch: w.watch.load(std::sync::atomic::Ordering::Relaxed),
+            streams: w.streams.load(std::sync::atomic::Ordering::Relaxed),
             kernel_protocol: kernel::PROTOCOL,
             commands,
         };
@@ -1601,6 +1748,10 @@ impl Isolator for GvisorRuntime {
             parked.as_ref().is_some_and(|p| p.watch),
             std::sync::atomic::Ordering::Relaxed,
         );
+        w.streams.store(
+            parked.as_ref().is_some_and(|p| p.streams),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let (Some(p), Ok(mut s)) = (&parked, w.survivors.lock()) {
             s.extend(p.commands.iter().copied());
         }
@@ -1666,6 +1817,7 @@ mod tests {
             ports: true,
             files: true,
             watch: true,
+            streams: true,
             kernel_protocol: kernel::PROTOCOL,
             commands: vec![7],
         };

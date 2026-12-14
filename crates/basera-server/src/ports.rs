@@ -157,7 +157,7 @@ pub fn rest_of(req: &Request, n: usize) -> String {
     }
 }
 
-fn port_err(port: u16, e: PlatformError) -> ApiErr {
+pub(crate) fn port_err(port: u16, e: PlatformError) -> ApiErr {
     match e {
         PlatformError::Refused(_) => ApiErr::new(
             StatusCode::BAD_GATEWAY,

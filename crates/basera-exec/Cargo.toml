@@ -20,8 +20,9 @@ serde_json.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 basera-linux.workspace = true
 basera-platform.workspace = true
+sha2 = "0.11"
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "net"] }
 
 [lints]
 workspace = true

@@ -120,7 +120,20 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         stdin: bool,
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, stdin, None).await
+        self.spawn_with(argv, env, cwd, stdin, None, None).await
+    }
+
+    /// Runs a command whose stdin, stdout and stderr are connections it dials back with
+    /// `streams`; only its start and exit come over this socket.
+    pub async fn spawn_streams(
+        &self,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: std::path::PathBuf,
+        streams: [wire::Dial; 3],
+    ) -> io::Result<(u64, Events)> {
+        self.spawn_with(argv, env, cwd, false, None, Some(streams))
+            .await
     }
 
     /// Runs a command on a terminal pid 1 opens in the sandbox; its output comes back framed
@@ -132,7 +145,8 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         size: TtySize,
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, false, Some(size)).await
+        self.spawn_with(argv, env, cwd, false, Some(size), None)
+            .await
     }
 
     pub async fn resize(&self, id: u64, size: TtySize) {
@@ -152,6 +166,7 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         stdin: bool,
         tty: Option<TtySize>,
+        streams: Option<[wire::Dial; 3]>,
     ) -> io::Result<(u64, Events)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let rx = self.subscribe(id)?;
@@ -163,6 +178,8 @@ impl FramedControl {
                 cwd,
                 stdin,
                 tty,
+                streams,
+                confirm: false,
             })
             .await
         {

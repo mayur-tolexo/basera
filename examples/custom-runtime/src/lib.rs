@@ -75,6 +75,8 @@ impl Isolator for ExampleRuntime {
             images: false,
             // false: agents get no terminal (`attach`).
             pty: false,
+            // false: `attach?pty=false` answers 501 (`pipe` is never called).
+            pipes: false,
             // false: an agent's shared ports answer 501 (`connect_port` is never called).
             ports: false,
             // false: agents asking for `resources.accelerators` are refused.
