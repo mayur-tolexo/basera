@@ -903,6 +903,9 @@ fn main() -> anyhow::Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    // `basera up` as a container's command is pid 1, which must reap orphans.
+    #[cfg(unix)]
+    baserad::init::if_pid1();
     // clap's command tree is large; Windows gives the main thread 1 MiB, so parse on a roomier one.
     std::thread::Builder::new()
         .name("basera".into())

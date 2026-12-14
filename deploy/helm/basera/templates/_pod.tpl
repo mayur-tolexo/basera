@@ -25,7 +25,8 @@ containers:
   - name: basera
     image: {{ include "basera.image" . }}
     imagePullPolicy: {{ .Values.image.pullPolicy }}
-    command: ["basera", "up", "--tenant", {{ include "basera.ownerTenant" . | quote }}, "--allow-without-cgroup"]
+    # args, not command: the image's entrypoint (tini) stays pid 1 and reaps sandbox orphans.
+    args: ["basera", "up", "--tenant", {{ include "basera.ownerTenant" . | quote }}, "--allow-without-cgroup"]
     env:
       - {name: HOME, value: /home/basera}
       {{- if $chunk }}

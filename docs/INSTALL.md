@@ -419,6 +419,11 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers, the bundled Postgres and the pool-secret job |
 | `cluster.router.resources` | 100m request, 2 CPU limit | Keep a CPU limit: without one, the router's runtime starts a worker per node CPU and idle workers spin under load. Scale with `cluster.router.replicas` |
 
+**pid 1.** Sandboxes leave orphaned processes behind, and only pid 1 reaps them. The chart keeps
+the image's entrypoint, tini, as pid 1. A daemon that finds itself pid 1 anyway (a custom
+`command:`, `docker run --entrypoint`) forks and stays behind as a minimal init that reaps
+orphans and passes stop signals on (ADR-067).
+
 **Why privileged.** Sandboxes create user namespaces, mount a root and mount a fresh `/proc`.
 Kubernetes' defaults block all three, exactly as Docker's do (see the container image section).
 - **Light:** `security=unconfined` (experimental) grants this without privileges. It sets

@@ -148,6 +148,8 @@ jobs:
           install_only: true
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: no call fails while a router and a chunk restart
+        # pipefail: the script's failure, not tee's success, decides the step.
+        shell: bash
         run: RUNTIME=${{ matrix.runtime }} scripts/k8s-ha.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
   upgrade:
