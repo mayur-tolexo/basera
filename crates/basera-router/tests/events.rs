@@ -407,7 +407,7 @@ async fn the_route_feed_resyncs_when_a_chunk_comes_back_at_a_new_address() {
         h.chunk("c1").endpoint.as_str()
     );
     // The chunk restarts under its id on a new address: no agent event, yet every edge must learn it.
-    h.chunk("c1").stop();
+    h.chunk("c1").stopped().await;
     let back = h.add_chunk("c1", 8).await;
     // Late lines of the agent's own start may come first; the resync is what must follow.
     let again = loop {

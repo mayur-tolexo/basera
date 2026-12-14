@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json};
 use basera_cluster::{AgentRow, Need, NewAgent, Phase, Placed, StoreError};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 pub(crate) const AGENTS: &str = "/apis/basera.dev/v1alpha1/agents";
@@ -204,12 +205,23 @@ pub fn api(r: Router) -> axum::Router {
             put(crate::chunk_api::put_blob).get(crate::chunk_api::get_blob),
         )
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(ready))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(r.clone())
         .layer(axum::middleware::from_fn_with_state(
             crate::ports::Hosts { r },
             crate::ports::by_host,
         ))
+}
+
+/// `GET /readyz`: fails once the router is stopping, so it is taken out of load balancing while
+/// it still serves. `/healthz` stays the liveness check.
+async fn ready(State(r): State<Router>) -> Response {
+    if r.draining() {
+        (StatusCode::SERVICE_UNAVAILABLE, "stopping").into_response()
+    } else {
+        "ok".into_response()
+    }
 }
 
 async fn authenticate(
@@ -355,6 +367,16 @@ async fn put_agent(
         Ok(v) => v,
         Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_body", e.to_string()),
     };
+    if read_while_unreachable(&v) {
+        return error(
+            StatusCode::CONFLICT,
+            "chunk_unreachable",
+            format!(
+                "agent {name} was read while its chunk was unreachable, so it lacks what only \
+                 the chunk knows; read it again once the chunk answers, then retry"
+            ),
+        );
+    }
     // Env values a write leaves out are the stored ones; the row carries them to any chunk.
     if v["spec"]["env"].is_array() {
         let mut stored = match r.store().agent(&p.tenant, &name).await {
@@ -575,7 +597,7 @@ async fn place_new(
                         Method::PUT,
                         path,
                         headers,
-                        reqwest::Body::from(serde_json::to_vec(&first).unwrap_or_default()),
+                        serde_json::to_vec(&first).unwrap_or_default(),
                     )
                     .await
                     {
@@ -625,6 +647,7 @@ async fn place_new(
                                 endpoint: chunk.endpoint.clone(),
                                 phase: to,
                                 epoch: row.epoch,
+                                uid: row.uid.clone(),
                             },
                         );
                         return with_status(resp, StatusCode::CREATED);
@@ -784,6 +807,7 @@ async fn update(
         endpoint: chunk.endpoint.clone(),
         phase: row.phase,
         epoch: row.epoch,
+        uid: row.uid.clone(),
     };
     if !resuming && to != Phase::Suspended && row.phase.holds_room() && need != row.need {
         match r
@@ -802,17 +826,7 @@ async fn update(
     let body =
         Bytes::from(serde_json::to_vec(&crate::wake::with_placement(v, &row)).unwrap_or_default());
     let path = format!("{AGENTS}/{name}");
-    let resp = match forward::send(
-        r,
-        route.into(),
-        p,
-        Method::PUT,
-        &path,
-        headers,
-        reqwest::Body::from(body),
-    )
-    .await
-    {
+    let resp = match forward::send(r, route.into(), p, Method::PUT, &path, headers, body).await {
         Ok(resp) => resp,
         Err(e) => {
             if resuming {
@@ -897,17 +911,7 @@ async fn resize_by_moving(
         serde_json::to_vec(&crate::wake::with_placement(&asleep, &row)).unwrap_or_default(),
     );
     let path = format!("{AGENTS}/{name}");
-    match forward::send(
-        r,
-        route.into(),
-        p,
-        Method::PUT,
-        &path,
-        headers,
-        reqwest::Body::from(body),
-    )
-    .await
-    {
+    match forward::send(r, route.into(), p, Method::PUT, &path, headers, body).await {
         Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => return resp,
         Err(e) => return chunk_unavailable(&route.endpoint, e),
@@ -998,7 +1002,7 @@ async fn fork_onto(
     let send = |method: Method, path: String, body: Value| {
         let headers = headers.clone();
         async move {
-            let body = reqwest::Body::from(serde_json::to_vec(&body).unwrap_or_default());
+            let body = serde_json::to_vec(&body).unwrap_or_default();
             match forward::send(r, chunk.into(), p, method, &path, &headers, body).await {
                 Ok(resp) if resp.status().is_success() => Ok(resp),
                 Ok(resp) => Err(resp),
@@ -1033,7 +1037,7 @@ async fn fork_onto(
                 Method::DELETE,
                 &format!("{AGENTS}/{name}"),
                 &HeaderMap::new(),
-                reqwest::Body::from(""),
+                "",
             )
             .await;
             resp
@@ -1170,18 +1174,38 @@ pub(crate) async fn agent_call(
             "bad agent or tool name",
         );
     }
+    // The agent itself, which the store can answer for while its chunk can't.
+    let reads_agent = req.method() == Method::GET
+        && req
+            .uri()
+            .path()
+            .strip_prefix(AGENTS)
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(name.as_str());
     let route = match live_route(&r, &p, &name).await {
         Ok(route) => route,
         Err(resp) if resp.status() == StatusCode::NOT_FOUND => {
             match wake_for_call(&r, &p, &name).await {
                 Ok(route) => route,
+                // Failed, or asleep in a class that doesn't wake on calls: still readable.
+                Err(resp) if reads_agent && resp.status() != StatusCode::NOT_FOUND => {
+                    return last_known(&r, &p, &name).await.unwrap_or(resp);
+                }
                 Err(resp) => return resp,
             }
         }
+        Err(resp) if reads_agent => {
+            return last_known(&r, &p, &name).await.unwrap_or(*resp);
+        }
         Err(resp) => return *resp,
     };
+    let port_call = params.iter().any(|(k, _)| k == "port");
     if forward::is_upgrade(req.headers()) {
-        let resp = forward::upgrade(&r, (&route).into(), &p, req).await;
+        let to = forward::Dest {
+            resend_fenced: !port_call,
+            ..(&route).into()
+        };
+        let resp = forward::upgrade(&r, to, &p, req).await;
         // An upgrade can't be resent, but the next attempt must not reuse a stale route.
         if resp.status() == StatusCode::MISDIRECTED_REQUEST {
             r.forget(&p.tenant, &name);
@@ -1213,36 +1237,55 @@ pub(crate) async fn agent_call(
     let small = length.is_some_and(|n| n <= 1 << 20);
     let (first, again) = if small {
         match axum::body::to_bytes(body, 1 << 20).await {
-            Ok(b) => (reqwest::Body::from(b.clone()), Some(b)),
+            Ok(b) => (forward::Payload::Bytes(b.clone()), Some(b)),
             Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_body", e.to_string()),
         }
     } else {
-        (reqwest::Body::wrap_stream(body.into_data_stream()), None)
+        (forward::Payload::stream(body), None)
     };
-    let resp = match forward::send(
-        &r,
-        (&route).into(),
-        &p,
-        parts.method.clone(),
-        &pq,
-        &parts.headers,
-        first,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(e) => return chunk_unavailable(&route.endpoint, e),
-    };
-    if resp.status() != StatusCode::MISDIRECTED_REQUEST {
+    let mut to = forward::Dest::from(&route);
+    // A read the store can answer doesn't wait for a restarting chunk.
+    to.retry = !reads_agent;
+    to.resend_fenced = !port_call;
+    let resp =
+        match forward::send(&r, to, &p, parts.method.clone(), &pq, &parts.headers, first).await {
+            // Up but not serving yet (a fenced chunk, a runtime still starting).
+            Ok(resp) if reads_agent && resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+                return last_known(&r, &p, &name).await.unwrap_or(resp);
+            }
+            Ok(resp) => resp,
+            Err(e) if reads_agent => {
+                return match last_known(&r, &p, &name).await {
+                    Some(resp) => resp,
+                    None => chunk_unavailable(&route.endpoint, e),
+                };
+            }
+            Err(e) => return chunk_unavailable(&route.endpoint, e),
+        };
+    let misdirected = resp.status() == StatusCode::MISDIRECTED_REQUEST;
+    // A copy asleep where a cached route points may be one the cluster has moved on from, but only
+    // a refusal before anything ran may go elsewhere. An agent's own server answers port calls.
+    let refused = resp.status() == StatusCode::CONFLICT
+        && !port_call
+        && resp.headers().contains_key(basera_core::cluster::NOT_RUN);
+    if !misdirected && !refused {
         return resp;
     }
-    // The chunk doesn't hold it: the cached route was stale. Ask the store once.
+    // The route may be stale. Ask the store once.
     r.forget(&p.tenant, &name);
     let fresh = match live_route(&r, &p, &name).await {
         Ok(f) => f,
-        Err(resp) => return *resp,
+        // Its chunk let it go (asleep with no chunk): wake it, as a first call would.
+        Err(e) if e.status() == StatusCode::NOT_FOUND => match wake_for_call(&r, &p, &name).await {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        },
+        Err(e) => return *e,
     };
-    if fresh.chunk_id == route.chunk_id {
+    if fresh.chunk_id == route.chunk_id && fresh.epoch == route.epoch && fresh.uid == route.uid {
+        if !misdirected {
+            return resp;
+        }
         return error(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -1267,7 +1310,7 @@ pub(crate) async fn agent_call(
         parts.method,
         &pq,
         &parts.headers,
-        reqwest::Body::from(body),
+        body,
     )
     .await
     {
@@ -1305,12 +1348,15 @@ async fn delete_agent(
         let path = format!("{AGENTS}/{name}");
         let resp = match forward::send(
             &r,
-            chunk.into(),
+            forward::Dest {
+                retry: true,
+                ..chunk.into()
+            },
             &p,
             Method::DELETE,
             &path,
             &headers,
-            reqwest::Body::from(""),
+            "",
         )
         .await
         {
@@ -1346,24 +1392,74 @@ async fn delete_agent(
     answer.unwrap_or_else(|| Json(json!({"deleted": true})).into_response())
 }
 
+/// An agent as the store records it. One whose chunk is out of reach says so, and since when,
+/// in a `ChunkReachable` condition: its status is the last the cluster heard.
+fn stored_agent(p: &Principal, a: AgentRow, unreachable: Option<DateTime<Utc>>) -> Value {
+    let mut status =
+        json!({"phase": a.phase.as_str(), "chunk": a.chunk_id, "reason": status_reason(&a)});
+    if let Some(since) = unreachable {
+        status["conditions"] = json!([{
+            "type": "ChunkReachable",
+            "status": "False",
+            "reason": "ChunkUnavailable",
+            "message": format!(
+                "chunk {} is not answering; this status is the cluster's last record",
+                a.chunk_id.as_deref().unwrap_or("")
+            ),
+            "lastTransitionTime": since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        }]);
+    }
+    crate::shared::reveal(
+        p,
+        json!({
+            "apiVersion": "basera.dev/v1alpha1",
+            "kind": "Agent",
+            "metadata": {"name": a.name, "uid": a.uid, "tenant": a.tenant},
+            "spec": a.spec,
+            "status": status,
+        }),
+    )
+}
+
+/// `GET agents/{name}` when its chunk can't answer: the stored agent, marked as such. One whose
+/// chunk is out of reach gets a resourceVersion that matches nothing, so writing it back as read
+/// fails instead of dropping what only the chunk knows (labels, for one).
+async fn last_known(r: &Router, p: &Principal, name: &str) -> Option<Response> {
+    let row = r.store().agent(&p.tenant, name).await.ok()??;
+    let now = Utc::now();
+    let since = row
+        .chunk_id
+        .as_deref()
+        .map(|c| r.unreachable_since(c, now).unwrap_or(now));
+    r.count_stale_read();
+    let mut v = stored_agent(p, row, since);
+    if since.is_some() {
+        v["metadata"]["resourceVersion"] = json!("0");
+    }
+    Some(Json(v).into_response())
+}
+
+/// Whether an agent written back is one read while its chunk was unreachable.
+fn read_while_unreachable(v: &Value) -> bool {
+    v["status"]["conditions"].as_array().is_some_and(|cs| {
+        cs.iter()
+            .any(|c| c["type"] == "ChunkReachable" && c["status"] == "False")
+    })
+}
+
 /// `GET agents`: this tenant's agents, from the store.
 async fn list_agents(State(r): State<Router>, Extension(p): Extension<Principal>) -> Response {
     match r.store().agents(&p.tenant).await {
         Ok(rows) => {
+            let now = Utc::now();
             let items: Vec<Value> = rows
                 .into_iter()
                 .map(|a| {
-                    crate::shared::reveal(
-                        &p,
-                        json!({
-                            "apiVersion": "basera.dev/v1alpha1",
-                            "kind": "Agent",
-                            "metadata": {"name": a.name, "uid": a.uid, "tenant": a.tenant},
-                            "spec": a.spec,
-                            "status": {"phase": a.phase.as_str(), "chunk": a.chunk_id,
-                                       "reason": status_reason(&a)},
-                        }),
-                    )
+                    let since = a
+                        .chunk_id
+                        .as_deref()
+                        .and_then(|c| r.unreachable_since(c, now));
+                    stored_agent(&p, a, since)
                 })
                 .collect();
             Json(json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentList", "items": items}))
@@ -1427,17 +1523,7 @@ async fn discovery(
             "no chunk is available",
         );
     };
-    match forward::send(
-        &r,
-        (&c).into(),
-        &p,
-        Method::GET,
-        "/apis",
-        &headers,
-        reqwest::Body::from(""),
-    )
-    .await
-    {
+    match forward::send(&r, (&c).into(), &p, Method::GET, "/apis", &headers, "").await {
         Ok(resp) => resp,
         Err(e) => chunk_unavailable(&c.endpoint, e),
     }

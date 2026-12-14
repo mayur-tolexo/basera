@@ -7,6 +7,16 @@ pub const NAME: &str = "x-basera-principal";
 pub const ADMIN: &str = "x-basera-admin";
 /// The pool a chunk speaks for when it calls a router (with its pool secret in `SECRET`).
 pub const POOL: &str = "x-basera-pool";
+/// The cluster uid and placement epoch of the agent a router means: a chunk holding another copy
+/// under that name (moved since, or recreated) answers 421.
+pub const AGENT_UID: &str = "x-basera-agent-uid";
+pub const AGENT_EPOCH: &str = "x-basera-agent-epoch";
+/// On a chunk's 503: it refused before any handler ran (its lease isn't renewed yet), so the
+/// request can be sent again. Never passed on from an agent's own server.
+pub const FENCED: &str = "x-basera-fenced";
+/// On a chunk's refusal of an agent call: nothing of it ran, so a router may look the agent up
+/// again and send it where the agent is.
+pub const NOT_RUN: &str = "x-basera-not-run";
 /// The agent's placement epoch: snapshots are fenced on it.
 pub const EPOCH_LABEL: &str = "basera.dev/epoch";
 /// The agent's cluster uid: a recreated agent of the same name never takes an old snapshot.

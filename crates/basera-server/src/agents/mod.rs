@@ -1548,7 +1548,8 @@ impl AgentManager {
                 StatusCode::CONFLICT,
                 "agent_suspended",
                 format!("agent {name} is suspended by its owner; set spec.state to Running"),
-            ));
+            )
+            .before_running());
         }
         if let Ok(mut h) = self.held.lock()
             && let Some(failed_at) = h.get(&uid).copied()

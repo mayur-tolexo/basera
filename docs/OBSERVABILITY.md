@@ -125,6 +125,8 @@ or for KEDA or an HPA if Basera doesn't size the pools itself.
 | `cluster_free_memory_bytes` | gauge | `pool` | Unreserved memory across the pool's chunks |
 | `cluster_agents_lost` | gauge | `pool` | Agents waiting for a lost chunk ([RFC-0009](rfcs/0009-lost-chunks.md)); they wake elsewhere, or fail, after `--move-after` |
 | `cluster_leader` | gauge | | 1 on the router acting as controller |
+| `cluster_chunk_retries_total` | counter | `outcome` | Calls whose chunk refused the connection, tried again until it answered (`reached`) or the retry window or its lease ran out (`gave_up`) |
+| `cluster_stale_agent_reads_total` | counter | | Agent reads answered from Postgres because the agent's chunk did not answer |
 
 From the command line:
 
@@ -191,6 +193,8 @@ groups:
       - alert: BaseraBackupsStale
         expr: max(basera_backup_age_seconds) > 2 * 15 * 60
         for: 15m
+      - alert: BaseraChunkRestartsFailingCalls
+        expr: sum(increase(basera_cluster_chunk_retries_total{outcome="gave_up"}[15m])) > 0
 ```
 
 `BaseraAgentsLost` means a chunk is gone and its agents are waiting for it; see [When a node
@@ -199,7 +203,9 @@ goes away](INSTALL.md#when-a-node-goes-away). Set `BaseraBackupsStale`'s bound t
 
 `BaseraRestoresLosingMemory` fires once after an upgrade that drops a `runsc` (see
 [INSTALL](INSTALL.md#upgrade-and-uninstall)); at any other time it usually means nodes' CPU
-features differ.
+features differ. `BaseraChunkRestartsFailingCalls` means a chunk took longer to come back than
+`cluster.router.chunkRetry`, or went for good: raise it above your chunks' restart time, or look
+for the lost chunk.
 
 A high rate of `policy_denials_total` isn't an error, but a sudden change is worth a look: an agent
 probing its boundaries, or a policy change that went too far.

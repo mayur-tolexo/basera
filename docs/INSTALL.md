@@ -412,6 +412,10 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `cluster.router.rescueRetention` | `604800` | Seconds the `rescued-*` snapshots of returning chunks are kept |
 | `cluster.recovery.suspendWhenCutOff` | `true` | Chunks that can't renew suspend their agents shortly before they could be woken elsewhere, and start them again on renewal; see [When a node goes away](#when-a-node-goes-away) |
 | `agents.backupEvery` | `15m` | Chunks: back up running agents' changed files this often, without pausing them; `off` for none. A class's `durability.backupEvery` overrides it |
+| `cluster.router.drainDelay`, `cluster.router.drainTimeout` | `5`, `35` | A stopping router serves for `drainDelay` after `/readyz` fails, then gives calls in flight `drainTimeout` (keep it above `chunkRetry`); the pod's grace period covers both |
+| `cluster.router.chunkRetry` | `30` | Seconds a call waits for its chunk to come back from a restart; keep it above the chunks' restart time |
+| `cluster.router.podDisruptionBudget` | `true` | With 2+ replicas, node drains take one router at a time |
+| `cluster.router.spreadAcrossNodes`, `cluster.router.topologySpreadConstraints` | `true`, `[]` | Prefer routers on different nodes; your own constraints (e.g. by zone) replace that |
 | `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers, the bundled Postgres and the pool-secret job |
 | `cluster.router.resources` | 100m request, 2 CPU limit | Keep a CPU limit: without one, the router's runtime starts a worker per node CPU and idle workers spin under load. Scale with `cluster.router.replicas` |
 
@@ -524,8 +528,11 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
 - **Placement.** A router places a new agent on a chunk of the tenant's pool with room (power of
   two choices), confirmed by one Postgres transaction, and the chunk's own admission is the final
   check. Every later call goes straight to that chunk; tool calls never touch Postgres.
-- **Failure.** A chunk renews its lease through a router every 2 s. One that misses it for 10 s
-  gets no new agents, and calls to its agents fail at once with 503 `chunk_unavailable`. A chunk
+- **Failure.** A chunk renews its lease through a router every 2 s. While its lease holds, a
+  call its chunk refuses (it is restarting) is tried again for up to `cluster.router.chunkRetry`
+  (30 s). One that misses its lease for 10 s gets no new agents, and calls to its agents fail at
+  once with 503 `chunk_unavailable`; reading such an agent answers from Postgres, marked with a
+  `ChunkReachable` condition. A chunk
   that can't renew stops serving routed calls itself, so it never serves an agent the cluster
   moved. 10 s later the controller (one router at a time, elected through Postgres) declares the
   chunk lost, and a day later forgets it, so a node that is gone for good no longer holds its
@@ -818,6 +825,46 @@ Upgrade, keeping your values (agents are suspended and woken as their pods are r
 
 ```sh
 helm upgrade basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --reuse-values   # add --version 0.4.7 to pin
+```
+
+#### Restarting a cluster without failing calls
+
+Routers and chunks can be upgraded, rescheduled or deleted one at a time while clients keep
+calling:
+
+- **Run two or more routers** (`cluster.router.replicas`, 2 by default). They spread across nodes
+  where they can, a PodDisruptionBudget lets node drains take one at a time, and a rollout starts
+  a new router before stopping an old one. With one router, its restart is an outage.
+- **A router stopping** (SIGTERM) fails `/readyz` at once and keeps serving for
+  `cluster.router.drainDelay` (5 s) while the Service stops sending to it, answering with
+  `Connection: close` so kept-alive clients reconnect to another router, then stops accepting
+  and gives calls in flight `cluster.router.drainTimeout` (35 s, above `chunkRetry`, so a call
+  waiting out a chunk restart while both roll isn't cut). Event, audit and route-feed
+  watches end cleanly so their clients resume on another router from their cursor; exec
+  streams, terminals and port WebSockets still open at the timeout are closed. Clients should
+  reconnect those.
+- **A chunk restarting** keeps its agents when it comes back under the same name with its state
+  (`chunk.daemonSet` with `chunk.stateDir`, inside `cluster.router.lostAfter`). It stops taking
+  calls first and lets those under way finish (5 s) before suspending its agents, and routers
+  hold its agents' calls until it is back, up to `cluster.router.chunkRetry` (30 s), or until
+  its lease ends if it is gone for good. The trade-off: a longer window holds calls longer
+  (past a client's own timeout, they fail there instead), a shorter one fails them sooner. A
+  Light chunk is back in seconds; a gVisor chunk first checkpoints its running agents (up to
+  20 s). Raise `chunkRetry` and `lostAfter` together if your chunks take longer (many agents, a
+  slow image pull). A DaemonSet rollout replaces one chunk at a time.
+- **Postgres restarting** doesn't stop calls to running agents: routers keep the routes they
+  know and the tokens they verified, and reread routes once the store is back. Creates,
+  deletes and wakes wait for it (`503 store_unavailable`).
+- **Check it.** `basera_cluster_chunk_retries_total{outcome="gave_up"}` should stay flat through
+  a rollout. `scripts/k8s-ha.sh` (and `RUNTIME=gvisor`) deletes a router pod and a chunk pod on a
+  three-node kind cluster under load (new connections, kept-alive connections and exec streams)
+  and fails on any failed call.
+
+```sh
+helm upgrade basera deploy/helm/basera -n basera --reuse-values \
+  --set cluster.router.chunkRetry=60 --set cluster.router.lostAfter=60   # slow-restarting chunks
+kubectl rollout restart deploy/basera-router -n basera                  # routers, one by one
+kubectl rollout restart ds/basera-chunk -n basera                       # chunks, one node at a time
 ```
 
 Uninstall. Helm removes the chart's objects, including the Secrets it created (the admin token,

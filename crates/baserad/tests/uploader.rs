@@ -94,6 +94,7 @@ async fn router_with(
             cluster_name: "basera".into(),
             capacity_wait: Duration::from_secs(0),
             preview_domain: None,
+            chunk_retry: Duration::ZERO,
         },
     )
     .await

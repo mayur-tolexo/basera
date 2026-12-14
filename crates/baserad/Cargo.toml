@@ -34,7 +34,7 @@ async-trait.workspace = true
 futures-util.workspace = true
 axum.workspace = true
 hyper = { workspace = true, features = ["server"] }
-hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"] }
+hyper-util = { workspace = true, features = ["server-auto", "server-graceful", "service", "tokio"] }
 rustls.workspace = true
 rustls-pemfile.workspace = true
 tokio-rustls.workspace = true

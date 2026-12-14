@@ -101,6 +101,10 @@ pub fn routes_remote(
         router
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
+                handlers::same_agent,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
                 auth::bearer,
             ))
             .with_state(state),

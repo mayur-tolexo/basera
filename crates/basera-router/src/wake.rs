@@ -36,8 +36,8 @@ pub(crate) fn with_placement(v: &Value, row: &AgentRow) -> Value {
     v
 }
 
-fn body(v: &Value) -> reqwest::Body {
-    reqwest::Body::from(serde_json::to_vec(v).unwrap_or_default())
+fn body(v: &Value) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap_or_default()
 }
 
 fn unavailable(message: impl Into<String>) -> Response {
@@ -242,6 +242,7 @@ async fn start_on(
         endpoint: chunk.endpoint.clone(),
         phase: Phase::Running,
         epoch: moved.epoch,
+        uid: moved.uid.clone(),
     };
     r.remember(&p.tenant, &name, route.clone());
     Ok((route, last.unwrap_or_else(|| unavailable("no answer"))))
@@ -343,7 +344,7 @@ async fn undo(r: &Router, p: &Principal, chunk: &ChunkView, moved: &AgentRow) {
         Method::DELETE,
         &path,
         &HeaderMap::new(),
-        reqwest::Body::from(""),
+        "",
     )
     .await;
 }
@@ -401,6 +402,7 @@ async fn wait_for_other(
                         endpoint: c.endpoint,
                         phase: row.phase,
                         epoch: row.epoch,
+                        uid: row.uid.clone(),
                     };
                     r.remember(&p.tenant, name, route.clone());
                     let Some(v) = desired else {

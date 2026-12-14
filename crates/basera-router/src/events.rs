@@ -399,7 +399,7 @@ pub async fn stream(
         return e;
     }
     let mut rx = r.frontier().subscribe();
-    let body = async_stream(move |tx| async move {
+    let body = async_stream(r.stopping().clone(), move |tx| async move {
         let mut after = q.after;
         loop {
             let frontier = *rx.borrow_and_update();
@@ -446,14 +446,21 @@ pub async fn stream(
         .into_response()
 }
 
-/// A body fed by a task through a channel; the task ends when the client goes.
-fn async_stream<F, Fut>(f: F) -> Body
+/// A body fed by a task through a channel; the task ends when the client goes, or when the
+/// router stops, so the client reconnects to another router where it left off.
+fn async_stream<F, Fut>(stop: tokio_util::sync::CancellationToken, f: F) -> Body
 where
     F: FnOnce(tokio::sync::mpsc::Sender<bytes::Bytes>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
-    tokio::spawn(f(tx));
+    let feed = f(tx);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = feed => {}
+            _ = stop.cancelled() => {}
+        }
+    });
     let s = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|b| (Ok::<_, std::io::Error>(b), rx))
     });
@@ -538,7 +545,7 @@ pub async fn routes(
     }
     let mut rx = r.frontier().subscribe();
     let mut readdressed = r.chunks_moved().subscribe();
-    let body = async_stream(move |tx| async move {
+    let body = async_stream(r.stopping().clone(), move |tx| async move {
         let mut after = match replay {
             Some(s) => s,
             None => {

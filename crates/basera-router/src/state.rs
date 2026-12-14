@@ -53,6 +53,9 @@ pub struct RouterConfig {
     pub audit: bool,
     /// Names this cluster in events' `source`.
     pub cluster_name: String,
+    /// How long a call whose chunk refused the connection, before anything was sent, is tried
+    /// again while the chunk's lease holds: a chunk restarting keeps its calls. Zero fails at once.
+    pub chunk_retry: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -85,6 +88,8 @@ pub struct AgentRoute {
     pub endpoint: String,
     pub phase: Phase,
     pub epoch: i64,
+    /// The agent's cluster uid: with the epoch, what its chunk checks the call is for.
+    pub uid: String,
 }
 
 /// Why a token was not accepted.
@@ -128,6 +133,20 @@ struct Inner {
     classes: crate::classes::ClassCache,
     /// When this router last placed an agent on a warm slot, by (chunk, warm key).
     warm_taken: std::sync::Mutex<HashMap<(String, String), Instant>>,
+    /// Set once the router is stopping: readiness fails so load balancers send nothing new.
+    draining: std::sync::atomic::AtomicBool,
+    /// Cancelled when the router stops accepting: endless streams end so clients reconnect.
+    stopping: tokio_util::sync::CancellationToken,
+    /// WebSockets spliced to chunks, which outlive their HTTP request, and what closes them.
+    splices: tokio_util::task::TaskTracker,
+    cut: tokio_util::sync::CancellationToken,
+    /// Since when each chunk has refused connections, and when it last did, until it accepts one.
+    unreachable: RwLock<HashMap<String, (DateTime<Utc>, Instant)>>,
+    /// Calls that waited out a chunk's restart, and calls that gave up waiting.
+    retried: std::sync::atomic::AtomicU64,
+    retries_gave_up: std::sync::atomic::AtomicU64,
+    /// Agent reads answered from the store because the chunk did not answer.
+    stale_reads: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -148,6 +167,8 @@ const WAIT_STEP: Duration = Duration::from_millis(250);
 
 /// Verified tokens kept at most; expired ones go first.
 const MAX_CACHED_TOKENS: usize = 50_000;
+/// How long a chunk that refused a connection counts as out of reach without another refusal.
+const REFUSALS_HOLD: Duration = Duration::from_secs(15);
 /// How long an outage of the store or an authenticator keeps serving a token verified before.
 const OUTAGE_GRACE: Duration = Duration::from_secs(600);
 
@@ -197,6 +218,14 @@ impl Router {
             frontier: tokio::sync::watch::Sender::new(-1),
             journal_frontier: tokio::sync::watch::Sender::new(-1),
             moved: tokio::sync::watch::Sender::new(0),
+            draining: Default::default(),
+            stopping: Default::default(),
+            splices: Default::default(),
+            cut: Default::default(),
+            unreachable: Default::default(),
+            retried: Default::default(),
+            retries_gave_up: Default::default(),
+            stale_reads: Default::default(),
         }));
         Ok(r)
     }
@@ -280,17 +309,27 @@ impl Router {
             loop {
                 match r.0.store.listen_agents().await {
                     Ok(mut rx) => {
+                        // Changes made while unsubscribed went unheard: reread every route. Not
+                        // when the feed drops: the store is usually down then too, and cached
+                        // routes keep calls going; a chunk answers 421 for an agent it lost.
+                        if let Ok(mut routes) = r.0.routes.write() {
+                            routes.clear();
+                        }
                         while let Some(key) = rx.recv().await {
                             if let Some((t, n)) = key.split_once('/') {
                                 r.forget(t, n);
                             }
                         }
                     }
-                    Err(e) => tracing::warn!(error = %e, "agent change feed unavailable"),
-                }
-                // A notification may have been missed: no cached route can be trusted now.
-                if let Ok(mut routes) = r.0.routes.write() {
-                    routes.clear();
+                    Err(e) => {
+                        tracing::warn!(error = %e, "agent change feed unavailable");
+                        // The store answers but the feed doesn't come back: routes can't be kept.
+                        if r.0.store.pools().await.is_ok()
+                            && let Ok(mut routes) = r.0.routes.write()
+                        {
+                            routes.clear();
+                        }
+                    }
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -349,13 +388,20 @@ impl Router {
             .collect();
         let mut view = view;
         self.keep_warm_takes(&mut view);
-        let mut moved = false;
+        let mut readdressed = Vec::new();
         if let Ok(mut chunks) = self.0.chunks.write() {
-            moved = view
+            readdressed = view
                 .iter()
-                .any(|(id, c)| chunks.get(id).is_some_and(|o| o.endpoint != c.endpoint));
+                .filter(|(id, c)| chunks.get(*id).is_some_and(|o| o.endpoint != c.endpoint))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if let Ok(mut u) = self.0.unreachable.write() {
+                // One back at a new address has restarted: its refusals are history.
+                u.retain(|id, _| view.contains_key(id) && !readdressed.contains(id));
+            }
             *chunks = view;
         }
+        let moved = !readdressed.is_empty();
         if moved {
             self.0.moved.send_modify(|n| *n += 1);
         }
@@ -460,14 +506,19 @@ impl Router {
             return false;
         }
         tokio::time::sleep(WAIT_STEP.min(deadline - now)).await;
+        self.refresh_now().await;
+        true
+    }
+
+    /// Rereads the chunks at most every `WAIT_STEP`, however many callers wait on them.
+    pub(crate) async fn refresh_now(&self) {
         let mut last = self.0.waited_refresh.lock().await;
         if last.is_none_or(|t| t.elapsed() >= WAIT_STEP) {
             if let Err(e) = self.refresh_chunks().await {
-                tracing::warn!(error = %e, "could not read chunks while waiting for room");
+                tracing::warn!(error = %e, "could not reread chunks");
             }
             *last = Some(Instant::now());
         }
-        true
     }
 
     pub fn chunk(&self, id: &str) -> Option<ChunkView> {
@@ -568,6 +619,7 @@ impl Router {
             endpoint: chunk.endpoint,
             phase: row.phase,
             epoch: row.epoch,
+            uid: row.uid,
         };
         self.remember(tenant, name, route.clone());
         Ok(Some(route))
@@ -691,6 +743,111 @@ impl Router {
             }
         }
         Err(AuthError::Invalid("unknown token"))
+    }
+
+    /// Readiness fails from now on, while calls are still served.
+    pub fn start_draining(&self) {
+        self.0
+            .draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn draining(&self) -> bool {
+        self.0.draining.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Ends the streams that never end on their own (event watches, the route feed).
+    pub fn stop_streams(&self) {
+        self.0.stopping.cancel();
+    }
+
+    pub(crate) fn stopping(&self) -> &tokio_util::sync::CancellationToken {
+        &self.0.stopping
+    }
+
+    pub fn splices(&self) -> &tokio_util::task::TaskTracker {
+        &self.0.splices
+    }
+
+    /// Closes every WebSocket still spliced to a chunk.
+    pub fn cut_splices(&self) {
+        self.0.cut.cancel();
+    }
+
+    pub(crate) fn cut(&self) -> &tokio_util::sync::CancellationToken {
+        &self.0.cut
+    }
+
+    pub(crate) fn note_unreachable(&self, chunk: &str) {
+        if let Ok(mut m) = self.0.unreachable.write() {
+            let e = m
+                .entry(chunk.to_owned())
+                .or_insert_with(|| (Utc::now(), Instant::now()));
+            // A refusal after a quiet spell starts a new outage, not the old one.
+            if e.1.elapsed() >= REFUSALS_HOLD {
+                e.0 = Utc::now();
+            }
+            e.1 = Instant::now();
+        }
+    }
+
+    pub(crate) fn note_reachable(&self, chunk: &str) {
+        let known = self
+            .0
+            .unreachable
+            .read()
+            .is_ok_and(|m| m.contains_key(chunk));
+        if known && let Ok(mut m) = self.0.unreachable.write() {
+            m.remove(chunk);
+        }
+    }
+
+    /// Since when chunk `id` has been out of reach: refusing connections lately, or its lease
+    /// ended.
+    pub fn unreachable_since(&self, id: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let refused = self
+            .0
+            .unreachable
+            .read()
+            .ok()
+            .and_then(|m| m.get(id).copied())
+            // Nothing tried it since: whether it is back is unknown, so it isn't claimed down.
+            .filter(|(_, last)| last.elapsed() < REFUSALS_HOLD)
+            .map(|(since, _)| since);
+        let lapsed = match self.chunk(id) {
+            Some(c) if c.live(now) => None,
+            Some(c) => Some(c.lease_until),
+            None => None,
+        };
+        match (refused, lapsed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub(crate) fn count_retry(&self, reached: bool) {
+        let n = if reached {
+            &self.0.retried
+        } else {
+            &self.0.retries_gave_up
+        };
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_stale_read(&self) {
+        self.0
+            .stale_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// (calls retried that reached their chunk, calls that gave up, reads answered from the store).
+    pub(crate) fn resilience_counts(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.0.retried.load(Relaxed),
+            self.0.retries_gave_up.load(Relaxed),
+            self.0.stale_reads.load(Relaxed),
+        )
     }
 
     /// Drops cached verifications, so a revoked token stops working at once on this router.

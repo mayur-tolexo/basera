@@ -5,6 +5,7 @@ pub mod audit;
 pub mod chunk_api;
 pub mod classes;
 mod controller;
+pub mod drain;
 pub mod events;
 pub mod forward;
 pub mod gateway;

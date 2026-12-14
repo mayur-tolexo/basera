@@ -794,6 +794,18 @@ pub struct RouterArgs {
     /// Serve exposed ports at `<slug>.<domain>` (point `*.<domain>` at the routers).
     #[arg(long, env = "BASERA_PREVIEW_DOMAIN")]
     pub preview_domain: Option<String>,
+    /// Seconds a stopping router (SIGTERM) keeps serving after `/readyz` fails, while load
+    /// balancers stop sending to it.
+    #[arg(long, env = "BASERA_ROUTER_DRAIN_DELAY", default_value_t = 5)]
+    pub drain_delay: u64,
+    /// Seconds calls still in flight then get to finish; streams and WebSockets still open after
+    /// that are closed. Above --chunk-retry, so a call waiting out a chunk restart isn't cut.
+    #[arg(long, env = "BASERA_ROUTER_DRAIN_TIMEOUT", default_value_t = 35)]
+    pub drain_timeout: u64,
+    /// Seconds a call is tried again while its chunk refuses connections and the chunk's lease
+    /// holds, as while it restarts; 0 fails at once.
+    #[arg(long, env = "BASERA_ROUTER_CHUNK_RETRY", default_value_t = 30)]
+    pub chunk_retry: u64,
 }
 
 #[derive(Debug, Subcommand)]

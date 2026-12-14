@@ -27,6 +27,7 @@ async fn stale_route_is_repaired_once() {
             endpoint: old,
             phase: basera_cluster::Phase::Running,
             epoch: 1,
+            uid: String::new(),
         },
     );
     let r = h.call("acme", "a", "exec").await;
@@ -131,6 +132,25 @@ async fn tool_calls_survive_a_store_outage() {
 }
 
 #[tokio::test]
+async fn calls_on_a_cached_route_survive_a_store_restart() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    h.call("acme", "a", "exec").await; // warms the route and token caches
+    h.break_store();
+    // Long enough for the change feed to end and a resubscribe to fail.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for _ in 0..5 {
+        assert_eq!(h.call("acme", "a", "exec").await.status(), 200);
+    }
+    h.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(h.call("acme", "a", "exec").await.status(), 200);
+}
+
+#[tokio::test]
 async fn suspend_releases_and_resume_reserves_again() {
     let Some(h) = common::harness(&[("c1", 2)]).await else {
         return;
@@ -199,6 +219,7 @@ async fn a_large_call_after_a_move_is_retryable() {
             endpoint: h.chunk(&from).endpoint.clone(),
             phase: basera_cluster::Phase::Running,
             epoch: 1,
+            uid: String::new(),
         },
     );
     let r = h.upload("acme", "a", vec![b'x'; 2 << 20]).await;
@@ -246,6 +267,7 @@ async fn update_and_delete_follow_the_row_not_a_stale_route() {
             endpoint: h.chunk(other).endpoint.clone(),
             phase: basera_cluster::Phase::Running,
             epoch: 1,
+            uid: String::new(),
         },
     );
     assert_eq!(

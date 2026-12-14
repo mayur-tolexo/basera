@@ -461,6 +461,15 @@ impl Router {
             "# HELP basera_cluster_leader 1 on the router acting as controller.\n# TYPE basera_cluster_leader gauge\nbasera_cluster_leader {}",
             u8::from(self.leading())
         );
+        let (reached, gave_up, stale) = self.resilience_counts();
+        let _ = writeln!(
+            out,
+            "# HELP basera_cluster_chunk_retries_total Calls whose chunk refused the connection and that were tried again until it answered (reached) or the retry window or its lease ran out (gave_up).\n# TYPE basera_cluster_chunk_retries_total counter\nbasera_cluster_chunk_retries_total{{outcome=\"reached\"}} {reached}\nbasera_cluster_chunk_retries_total{{outcome=\"gave_up\"}} {gave_up}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP basera_cluster_stale_agent_reads_total Agent reads answered from the cluster store because the agent's chunk did not answer.\n# TYPE basera_cluster_stale_agent_reads_total counter\nbasera_cluster_stale_agent_reads_total {stale}"
+        );
         out
     }
 }

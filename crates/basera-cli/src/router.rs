@@ -184,6 +184,7 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             cluster_name: a.cluster_name.clone(),
             capacity_wait: Duration::from_secs(a.capacity_wait),
             preview_domain: a.preview_domain.clone().filter(|d| !d.is_empty()),
+            chunk_retry: Duration::from_secs(a.chunk_retry),
         },
     )
     .await?;
@@ -192,6 +193,10 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&a.listen)
         .await
         .with_context(|| format!("listen on {}", a.listen))?;
+    let mut listeners = vec![(
+        baserad::server::nodelay(listener),
+        basera_router::api(router.clone()),
+    )];
     if let Some(addr) = &a.gateway_listen {
         let app = basera_router::gateway::gateway(
             router.clone(),
@@ -204,11 +209,7 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("gateway listener on {addr}"))?;
         eprintln!("basera router: serving gateway tool calls on {addr}");
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(baserad::server::nodelay(l), app).await {
-                eprintln!("basera router: gateway listener stopped: {e}");
-            }
-        });
+        listeners.push((baserad::server::nodelay(l), app));
     }
     if let Some(addr) = &a.metrics_listen {
         let app = basera_router::scale::metrics(router.clone());
@@ -223,12 +224,24 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
         });
     }
     eprintln!("basera router: serving the API on {}", a.listen);
-    axum::serve(
-        baserad::server::nodelay(listener),
-        basera_router::api(router),
-    )
-    .with_graceful_shutdown(baserad::server::shutdown_signal())
-    .await?;
+    let drain = basera_router::drain::Drain {
+        delay: Duration::from_secs(a.drain_delay),
+        timeout: Duration::from_secs(a.drain_timeout),
+    };
+    let signal = async move {
+        baserad::server::shutdown_signal().await;
+        eprintln!(
+            "basera router: stopping: not ready, serving {}s more, then {}s for calls in flight",
+            drain.delay.as_secs(),
+            drain.timeout.as_secs()
+        );
+    };
+    match basera_router::drain::serve(&router, listeners, signal, drain).await? {
+        basera_router::drain::Drained::Clean => eprintln!("basera router: stopped"),
+        basera_router::drain::Drained::Cut => {
+            eprintln!("basera router: stopped, closing calls still open")
+        }
+    }
     Ok(())
 }
 

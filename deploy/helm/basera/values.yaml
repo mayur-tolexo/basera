@@ -38,6 +38,25 @@ cluster:
     moveAfter: 900
     # Seconds the named snapshots `rescued-*` that returning chunks upload are kept.
     rescueRetention: 604800
+    # Stopping (an upgrade, a node drain, a deleted pod): the router fails /readyz at once and
+    # keeps serving for drainDelay seconds while Services and load balancers stop sending to it,
+    # then calls in flight get up to drainTimeout seconds; streams and WebSockets still open after
+    # that are closed. Keep drainTimeout above chunkRetry, so a call waiting out a chunk restart
+    # during a rollout of both isn't cut. The pod's grace period covers both, and chunkRetry.
+    drainDelay: 5
+    drainTimeout: 35
+    # Seconds a call is tried again while its chunk refuses connections and the chunk's lease
+    # holds, as while a chunk restarts; only calls nothing of which reached the chunk. A chunk
+    # stopping can take most of its 45 s grace period (calls finishing, gVisor agents
+    # checkpointing) plus its pod's start: longer holds calls longer, shorter fails them sooner.
+    # A chunk that is gone for good stops the wait once its lease ends. 0 fails such calls at once.
+    chunkRetry: 30
+    # With 2+ replicas, node drains and other voluntary disruptions take one router at a time.
+    podDisruptionBudget: true
+    # Prefer replicas on different nodes, so losing a node leaves the API up; it never blocks
+    # scheduling. topologySpreadConstraints, when set, is used instead (e.g. to spread by zone).
+    spreadAcrossNodes: true
+    topologySpreadConstraints: []
   recovery:
     # Chunks that can't renew their lease suspend every agent that might wake elsewhere shortly
     # before the routers could, and start them again on renewal, so no agent runs twice. A GPU

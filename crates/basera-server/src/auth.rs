@@ -114,12 +114,17 @@ pub async fn bearer(
         match trust.principal(req.headers()) {
             Ok(Some(_)) if trust.fenced() => {
                 use axum::response::IntoResponse;
-                return ApiErr::new(
+                let mut resp = ApiErr::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "lease_lost",
                     "this chunk's cluster lease lapsed",
                 )
                 .into_response();
+                resp.headers_mut().insert(
+                    basera_core::cluster::FENCED,
+                    axum::http::HeaderValue::from_static("true"),
+                );
+                return resp;
             }
             Ok(Some(p)) if !trust.allows(p.tenant.as_ref()) => {
                 use axum::response::IntoResponse;

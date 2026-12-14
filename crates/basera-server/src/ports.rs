@@ -120,6 +120,19 @@ const HOP: &[&str] = &[
     "upgrade",
 ];
 
+/// An agent's server can't speak for Basera: a router acts on `x-basera-*` headers (one says a
+/// refused request may be sent again).
+fn strip_ours(h: &mut axum::http::HeaderMap) {
+    let ours: Vec<_> = h
+        .keys()
+        .filter(|k| k.as_str().starts_with("x-basera-"))
+        .cloned()
+        .collect();
+    for k in ours {
+        h.remove(k);
+    }
+}
+
 /// Set by a router for a public port, whose own `Authorization` routers never forward.
 pub const FORWARDED_AUTHORIZATION: &str = "x-forwarded-authorization";
 
@@ -274,13 +287,15 @@ pub async fn proxy(
             }
             drop(conn);
         });
-        let (parts, _) = resp.into_parts();
+        let (mut parts, _) = resp.into_parts();
+        strip_ours(&mut parts.headers);
         return Ok(Response::from_parts(parts, Body::empty()));
     }
     let (mut parts, body) = resp.into_parts();
     for h in HOP {
         parts.headers.remove(*h);
     }
+    strip_ours(&mut parts.headers);
     Ok(Response::from_parts(
         parts,
         Body::new(Guarded {
@@ -454,6 +469,17 @@ async fn serve_slug(h: &Hosts, slug: &str, req: Request) -> Result<Response, Api
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn an_agents_server_cant_send_basera_headers() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-basera-fenced", "true".parse().unwrap());
+        h.insert("x-basera-agent-uid", "u".parse().unwrap());
+        h.insert("content-type", "text/plain".parse().unwrap());
+        strip_ours(&mut h);
+        assert_eq!(h.len(), 1);
+        assert!(h.contains_key("content-type"));
+    }
 
     #[test]
     fn the_rest_of_a_path_keeps_its_encoding_and_query() {
