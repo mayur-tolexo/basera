@@ -140,13 +140,17 @@ spec:
   policy:
     net:
       - {proto: tcp, port: 443, host: pypi.org}
-      - {proto: tcp, port: 443, host: "*.github.com"}
+      - {proto: tcp, port: 443, host: "*.basera.invalid"}
 YAML
 "$basera" apply -f "$HOME/net.yaml" >/dev/null
 # %{http_connect} is the gateway's answer to CONNECT: 200 means Basera opened the tunnel,
-# whatever the site behind it then says (api.github.com rate-limits shared CI addresses).
+# whatever the site behind it then says.
 check   "allowed host (curl)"   "200"     "$basera" exec net -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
-check   "allowed wildcard"      "200"     "$basera" exec net -- curl -sS -o /dev/null -w '%{http_connect}' https://api.github.com/zen
+# No network needed: .invalid never resolves, so a host the wildcard allows gets the lookup's 502
+# and one it doesn't (the bare domain) the policy's 403.
+connect() { "$basera" exec net -- sh -c "curl -s -o /dev/null -w '%{http_connect}' https://$1/; true"; }
+check   "allowed wildcard"      "502"     connect api.basera.invalid
+check   "wildcard not the apex" "403"     connect basera.invalid
 check   "allowed host (python)" "200"     "$basera" exec net -- python3 -c 'import urllib.request; print(urllib.request.urlopen("https://pypi.org/simple/pip/").status)'
 refuses "other host denied"     "$basera" exec net -- curl -sSf -o /dev/null https://example.com
 refuses "metadata denied"       "$basera" exec net -- curl -sSf -o /dev/null http://169.254.169.254/
