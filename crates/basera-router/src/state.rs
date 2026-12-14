@@ -184,20 +184,28 @@ pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// How long a router keeps an idle connection to a chunk. Shorter than a stopping chunk keeps
+/// its connections open, so a router never sends on one the chunk is closing.
+pub const POOL_IDLE: Duration = Duration::from_secs(2);
+
+/// The client a router reaches chunks with.
+pub fn chunk_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .pool_idle_timeout(POOL_IDLE)
+        .pool_max_idle_per_host(64)
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(1))
+        // Notice a partitioned chunk on pooled connections and calls in flight.
+        .tcp_keepalive(Duration::from_secs(5))
+        .tcp_keepalive_interval(Duration::from_secs(2))
+        .tcp_keepalive_retries(3u32)
+        .build()
+}
+
 impl Router {
     pub async fn new(store: Arc<dyn ClusterStore>, cfg: RouterConfig) -> Result<Self, StoreError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let http = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(64)
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(1))
-            // Notice a partitioned chunk on pooled connections and calls in flight.
-            .tcp_keepalive(Duration::from_secs(5))
-            .tcp_keepalive_interval(Duration::from_secs(2))
-            .tcp_keepalive_retries(3u32)
-            .build()
-            .map_err(|e| StoreError::Other(e.to_string()))?;
+        let http = chunk_client().map_err(|e| StoreError::Other(e.to_string()))?;
         let classes = crate::classes::ClassCache::new(cfg.refresh);
         let r = Router(Arc::new(Inner {
             classes,

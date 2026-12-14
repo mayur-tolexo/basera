@@ -1404,7 +1404,11 @@ away.
   exec runs once or fails. Placement doesn't wait: it can pick another chunk.
 - **Chunks stop taking calls first.** On SIGTERM a chunk closes its API and gateway listeners
   and lets calls under way finish (5 s) before suspending its agents, so no call starts on an
-  agent being suspended; routers retry the refused connections.
+  agent being suspended; routers retry the refused connections. Connections a router keeps
+  stay open for 3 s, each answer closing its own, and only then close: closing a kept
+  connection as a call arrives on it loses the call with nothing to say whether it ran, which
+  failed a call or two per chunk restart. Routers keep an idle connection 2 s, under those 3,
+  so the connections a chunk closes are ones no router will use.
 - **Reads answer from the store.** `GET` of an agent whose chunk refuses or has no lease answers
   from Postgres with a `ChunkReachable=False` condition (Kubernetes style), instead of 503, and
   without waiting for the retry window. The record lacks labels, which only the chunk keeps, so
