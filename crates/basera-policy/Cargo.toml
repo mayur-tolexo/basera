@@ -16,7 +16,8 @@ thiserror.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

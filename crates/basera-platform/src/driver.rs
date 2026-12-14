@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use basera_core::{AgentName, Checkpoint, Isolation, PolicyLayers, TenantId, Tier};
 use basera_policy::Layers;
+use basera_policy::wire::WatchEvent;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -566,6 +567,24 @@ pub trait Isolator: Send + Sync {
     /// sees those as its own, and a stopped one has nothing to see.
     fn files(&self, _worker: &WorkerId) -> Option<std::sync::Arc<dyn WorkspaceFiles>> {
         None
+    }
+    /// Watches the directory `path` (relative to `workspace`, and under it when `recursive`) for
+    /// changes made inside the sandbox and through [`Self::files`]. Dropping the receiver ends
+    /// the watch. The runtime ends it with `Overflow` when changes were lost and `Suspended`
+    /// before a checkpoint; the channel closes without an end when the sandbox stops. Fails as
+    /// [`WorkspaceFiles`] does for a missing path or one that leaves the workspace.
+    async fn watch(
+        &self,
+        _worker: &WorkerId,
+        _workspace: &Path,
+        _path: &Path,
+        _recursive: bool,
+    ) -> Result<tokio::sync::mpsc::Receiver<WatchEvent>, PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "watches",
+            platform: "this runtime",
+            hint: "poll with fs_list or fs_stat",
+        })
     }
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError>;
     async fn stats(&self, worker: &WorkerId) -> Result<SandboxStats, PlatformError>;

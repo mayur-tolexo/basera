@@ -1442,3 +1442,36 @@ failed with `Resource temporarily unavailable`.
   checks that no chunk holds zombies after its load.
 
 Not chosen: only one of the two, since either alone leaves some deployments exposed.
+
+## ADR-068 An agent's files can be watched (2026-12-14)
+A platform in front of Basera that mirrors an agent's files, or reacts when a build writes its
+output, had to poll `fs_list`. `POST files/watch` streams a directory's changes as NDJSON:
+`create`, `write`, `remove`, `rename` (the old name; the new one is a `create`) and `chmod`, with
+paths relative to `/workspace`, then `{"type": "end", "reason"}`: `timeout`, `suspended`,
+`stopped` or `overflow`.
+
+- **Watched where the changes are made.** gVisor's inotify lives in its Sentry, so a watch on the
+  host would miss the agent's own changes; since ADR-064 the API's changes are made inside too.
+  pid 1 forks a watch child as it does for `File`: the agent's user, no_new_privs, seccomp, the
+  directory opened beneath `/workspace`, events back on a dial-back connection. On Light the
+  daemon watches the host's workspace, which the agent shares.
+- **Never through a symlink.** Each directory is opened one component at a time with
+  `O_NOFOLLOW` and watched through its descriptor: `.` after `fchdir` in the child, which isn't
+  dumpable and so has no `/proc/self/fd`; `/proc/self/fd/N` in the daemon, whose threads share a
+  working directory. Recursive watches add directories as they appear and report what they
+  already hold as created. The daemon passes on only changes under the watched path and
+  overflows, since a root agent can reach its watch child.
+- **Lost changes are said.** The child keeps at most 16384 lines the daemon hasn't read and
+  follows at most 8192 directories; past either, or when the kernel's queue overflows, the watch
+  ends with `overflow` and the client rescans. Repeated writes to a file not yet sent are one.
+- **Bounded.** 32 watches per agent (`[agents] max_watches`, then `429 too_many_watches`) and an
+  hour each (`[agents] watch_timeout`, which also caps `timeout_ms`). A watch doesn't keep its
+  agent awake: an idle agent is frozen and suspended as usual.
+- **Checkpoints don't wait.** A checkpoint tells every watch to end, hangs up and waits, within
+  the 5 s it gives changes in flight, for each child to close its connection, so none is open in
+  the checkpointed sandbox; the stream ends `suspended`. A sandbox restored from a checkpoint
+  whose pid 1 predates `Watch` refuses watches (`501 unsupported`) until it restarts.
+
+Not chosen: watching a gVisor agent's workspace on the host, which sees the gofer's view of the
+agent's changes rather than the agent's own, and keeping a watch open across a suspend (its child
+and its connection would be inside the checkpoint).

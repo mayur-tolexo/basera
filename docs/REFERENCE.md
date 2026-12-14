@@ -201,6 +201,8 @@ warm_concurrency = 0          # warm sandboxes booted at once refilling warm poo
 root_image = "ghcr.io/mayur-tolexo/basera:<release>"   # root agents without an image; "" refuses them
 root_disk = "10Gi"            # what a root agent may write outside its workspace; spec.resources.rootDisk overrides; "0": no limit
 backup_every = "off"          # cluster chunks: back up running agents' changed files this often; a class's durability.backupEvery overrides
+max_watches = 32              # files/watch streams one agent may have open; more answer 429
+watch_timeout = "1h"          # the longest a watch stays open, and how long one without timeout_ms does
 
 [policy.presets]              # your own policy.net presets, beside the built-in ones
 # artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # host:port; "*:443" is any host

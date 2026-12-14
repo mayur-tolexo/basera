@@ -118,6 +118,14 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 .is_some()
                 .then(|| chunk_labels(&config.cluster, &accelerators)),
             accelerators: Some(accelerators.clone()),
+            max_watches: config.agents.max_watches,
+            watch_timeout: basera_server::agents::parse_duration(&config.agents.watch_timeout)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "agents.watch_timeout {:?} is not a duration like 1h",
+                        config.agents.watch_timeout
+                    )
+                })?,
         },
     );
     if let Some((every, cfg)) = janitor {

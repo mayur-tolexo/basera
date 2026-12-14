@@ -732,6 +732,33 @@ impl Isolator for LightRuntime {
         Ok(Box::new(stream))
     }
 
+    /// Watched by the daemon: the agent shares the host's kernel, so its changes and the API's
+    /// both show here. Ends when its pid 1 does.
+    async fn watch(
+        &self,
+        worker: &WorkerId,
+        workspace: &Path,
+        path: &Path,
+        recursive: bool,
+    ) -> Result<tokio::sync::mpsc::Receiver<basera_platform::WatchEvent>, PlatformError> {
+        let w = self.worker(worker)?;
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair()?;
+        let (ws, rel) = (workspace.to_path_buf(), path.to_path_buf());
+        std::thread::Builder::new()
+            .name("basera-watch".into())
+            .spawn(move || {
+                use basera_policy::watch::{Via, refuse, serve};
+                match std::fs::File::open(&ws).map(OwnedFd::from) {
+                    Ok(root) => serve(&mut theirs, &root, &rel, recursive, Via::Proc),
+                    Err(e) => refuse(&mut theirs, &e),
+                }
+            })
+            .map_err(driver)?;
+        ours.set_nonblocking(true)?;
+        let stream = tokio::net::UnixStream::from_std(ours)?;
+        crate::watching::follow(stream, path.to_path_buf(), w.control.closed(), None, None).await
+    }
+
     async fn stop(&self, worker: &WorkerId) -> Result<(), PlatformError> {
         let w = self
             .workers

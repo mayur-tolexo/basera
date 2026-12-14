@@ -979,6 +979,7 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
         )
         .route(&format!("{g}/{{name}}/tools/{{tool}}"), post(tool))
         .route(&format!("{g}/{{name}}/exec"), post(stream_exec))
+        .route(&format!("{g}/{{name}}/files/watch"), post(stream_exec))
         .route(
             &format!("{g}/{{name}}/files/raw"),
             get(stream_raw).put(stream_raw),

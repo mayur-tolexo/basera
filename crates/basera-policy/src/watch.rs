@@ -1,0 +1,742 @@
+//! A workspace directory watched with inotify (`POST files/watch`), its changes written as
+//! [`WatchEvent`] lines. A gVisor sandbox's watch child runs it inside, as the agent's user, and
+//! the daemon runs it for the Light tier, whose agents share the host's kernel. Each directory
+//! is opened a component at a time without following symlinks and watched through that
+//! descriptor ([`Via`]), never by a path, which could be swapped for a symlink in between.
+
+use crate::fsat;
+use crate::wire::{FileFailure, FileReply, WatchChange, WatchEnd, WatchEvent};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Component, Path, PathBuf};
+
+/// Directories one watch follows; a bigger tree ends it with `overflow`.
+const MAX_DIRS: usize = 8192;
+/// Events the daemon hasn't taken yet; more end the watch with `overflow`, as the kernel's own
+/// queue does at its default size.
+const MAX_PENDING: usize = 16384;
+
+const MASK: u32 = libc::IN_CREATE
+    | libc::IN_MODIFY
+    | libc::IN_ATTRIB
+    | libc::IN_DELETE
+    | libc::IN_MOVED_FROM
+    | libc::IN_MOVED_TO
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF
+    | libc::IN_ONLYDIR;
+
+/// How a directory the watch holds open is named to `inotify_add_watch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// `.` after `fchdir` to it, which moves the working directory: for a process of its own,
+    /// such as a child that took an unprivileged user and so can't use `/proc/self/fd`.
+    Cwd,
+    /// `/proc/self/fd/N`, which leads to the directory itself: for the daemon, whose threads
+    /// share one working directory.
+    Proc,
+}
+
+/// Why a watch can't start, as a file change's failure reads.
+fn failure(e: &io::Error) -> FileFailure {
+    let errno = e.raw_os_error().unwrap_or(libc::EIO);
+    let outside = errno == libc::EXDEV;
+    let message = match errno {
+        libc::EXDEV => "the path leads out of /workspace".to_owned(),
+        // Short: the daemon reads the answer as one short line, and names the path itself.
+        libc::ENOTDIR => "not a directory".to_owned(),
+        _ => e.to_string(),
+    };
+    FileFailure {
+        errno,
+        message,
+        outside,
+    }
+}
+
+/// `rel` as the API writes paths.
+fn slash(rel: &Path) -> String {
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The directories a watch follows, by inotify watch descriptor.
+#[derive(Debug)]
+struct Tree {
+    inotify: OwnedFd,
+    /// The watched directory, which subdirectories are opened from.
+    root: OwnedFd,
+    /// Its path as the caller named it, relative to the workspace: every event's prefix.
+    prefix: PathBuf,
+    recursive: bool,
+    via: Via,
+    max_dirs: usize,
+    /// Each watched directory's path relative to `root`, and back.
+    dirs: HashMap<i32, PathBuf>,
+    wds: HashMap<PathBuf, i32>,
+    /// Changes were lost: the kernel's queue overflowed, or the tree outgrew `max_dirs`.
+    lost: bool,
+    buf: Vec<u8>,
+}
+
+impl Tree {
+    /// Watches `rel` beneath `workspace`, and every directory under it when `recursive`.
+    fn new(workspace: &OwnedFd, rel: &Path, recursive: bool, via: Via) -> io::Result<Self> {
+        Self::with_limit(workspace, rel, recursive, via, MAX_DIRS)
+    }
+
+    fn with_limit(
+        workspace: &OwnedFd,
+        rel: &Path,
+        recursive: bool,
+        via: Via,
+        max_dirs: usize,
+    ) -> io::Result<Self> {
+        let root = fsat::beneath(workspace, rel, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        // SAFETY: inotify_init1 with valid flags.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut t = Self {
+            // SAFETY: just created, owned by nobody else.
+            inotify: unsafe { OwnedFd::from_raw_fd(fd) },
+            root,
+            prefix: rel.to_path_buf(),
+            recursive,
+            via,
+            max_dirs,
+            dirs: HashMap::new(),
+            wds: HashMap::new(),
+            lost: false,
+            buf: vec![0u8; 64 << 10],
+        };
+        let root = t.reopen(Path::new(""))?;
+        t.add(&root, PathBuf::new())?;
+        if recursive {
+            t.walk(&root, Path::new(""), None);
+        }
+        Ok(t)
+    }
+
+    /// The inotify descriptor, to poll.
+    fn fd(&self) -> i32 {
+        self.inotify.as_raw_fd()
+    }
+
+    /// Opens `rel` from the watched directory a component at a time, never through a symlink.
+    fn reopen(&self, rel: &Path) -> io::Result<OwnedFd> {
+        // SAFETY: duplicates a descriptor we hold.
+        let fd = unsafe { libc::fcntl(self.root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: just duplicated, owned by nobody else.
+        let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        for c in rel.components() {
+            let Component::Normal(name) = c else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            dir = fsat::subdir(&dir, &fsat::cstr(Path::new(name))?)?;
+        }
+        Ok(dir)
+    }
+
+    /// Watches `dir`; false once the tree has as many directories as it may.
+    fn add(&mut self, dir: &OwnedFd, rel: PathBuf) -> io::Result<bool> {
+        if self.dirs.len() >= self.max_dirs {
+            self.lost = true;
+            return Ok(false);
+        }
+        let wd = match self.via {
+            Via::Cwd => {
+                // SAFETY: changes this process's working directory to a directory we hold.
+                if unsafe { libc::fchdir(dir.as_raw_fd()) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: inotify_add_watch on our descriptor with a NUL-terminated path.
+                unsafe { libc::inotify_add_watch(self.fd(), c".".as_ptr(), MASK) }
+            }
+            Via::Proc => {
+                let path = fsat::cstr(Path::new(&format!("/proc/self/fd/{}", dir.as_raw_fd())))?;
+                // SAFETY: inotify_add_watch on our descriptor with a NUL-terminated path.
+                unsafe { libc::inotify_add_watch(self.fd(), path.as_ptr(), MASK) }
+            }
+        };
+        if wd < 0 {
+            let e = io::Error::last_os_error();
+            // The user's inotify watches ran out.
+            if e.raw_os_error() == Some(libc::ENOSPC) {
+                self.lost = true;
+                return Ok(false);
+            }
+            return Err(e);
+        }
+        if let Some(old) = self.dirs.insert(wd, rel.clone()) {
+            self.wds.remove(&old);
+        }
+        self.wds.insert(rel, wd);
+        Ok(true)
+    }
+
+    /// Watches the directories under `dir` (at `rel`); with `out`, reports what is there as
+    /// created, for a directory that appeared after its parent was read. A directory that
+    /// vanishes or can't be read meanwhile is skipped.
+    fn walk(&mut self, dir: &OwnedFd, rel: &Path, mut out: Option<&mut Vec<WatchEvent>>) {
+        let Ok(names) = fsat::entries(dir) else {
+            return;
+        };
+        for name in names {
+            let sub_rel = rel.join(OsStr::from_bytes(name.to_bytes()));
+            let Ok(is_dir) = fsat::is_dir(dir, &name) else {
+                continue;
+            };
+            if let Some(out) = out.as_deref_mut() {
+                out.push(WatchEvent::Create(self.change(&sub_rel, is_dir)));
+            }
+            if !is_dir {
+                continue;
+            }
+            let Ok(sub) = fsat::subdir(dir, &name) else {
+                continue;
+            };
+            match self.add(&sub, sub_rel.clone()) {
+                Ok(true) => self.walk(&sub, &sub_rel, out.as_deref_mut()),
+                Ok(false) => return,
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn change(&self, rel: &Path, is_dir: bool) -> WatchChange {
+        WatchChange {
+            path: slash(&self.prefix.join(rel)),
+            is_dir,
+        }
+    }
+
+    /// Stops watching `rel` and everything under it: it moved, and its new name (if still
+    /// watched) is watched anew.
+    fn forget(&mut self, rel: &Path) {
+        let gone: Vec<(PathBuf, i32)> = self
+            .wds
+            .iter()
+            .filter(|(p, _)| p.starts_with(rel))
+            .map(|(p, wd)| (p.clone(), *wd))
+            .collect();
+        for (p, wd) in gone {
+            // SAFETY: removes a watch from our inotify descriptor.
+            unsafe { libc::inotify_rm_watch(self.fd(), wd) };
+            self.wds.remove(&p);
+            self.dirs.remove(&wd);
+        }
+    }
+
+    /// Reads a buffer of what the kernel has queued, without waiting, into `out`; once, so a
+    /// steady stream of changes still lets them be sent.
+    fn read(&mut self, out: &mut Vec<WatchEvent>) -> io::Result<()> {
+        // Taken while the events it holds change the tree.
+        let mut buf = std::mem::take(&mut self.buf);
+        let read = self.read_into(&mut buf, out);
+        self.buf = buf;
+        read
+    }
+
+    fn read_into(&mut self, buf: &mut [u8], out: &mut Vec<WatchEvent>) -> io::Result<()> {
+        const HEADER: usize = std::mem::size_of::<libc::inotify_event>();
+        loop {
+            // SAFETY: reads into our buffer of the length passed.
+            let n = unsafe { libc::read(self.fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                return match e.kind() {
+                    io::ErrorKind::WouldBlock => Ok(()),
+                    io::ErrorKind::Interrupted => continue,
+                    _ => Err(e),
+                };
+            }
+            let n = n as usize;
+            let mut at = 0;
+            while at + HEADER <= n {
+                // SAFETY: the kernel wrote a whole event header here; read unaligned from bytes.
+                let ev: libc::inotify_event =
+                    unsafe { std::ptr::read_unaligned(buf[at..].as_ptr().cast()) };
+                let end = (at + HEADER + ev.len as usize).min(n);
+                let name = &buf[at + HEADER..end];
+                let name = name.split(|b| *b == 0).next().unwrap_or_default();
+                at = end;
+                self.event(ev.wd, ev.mask, OsStr::from_bytes(name), out);
+            }
+            return Ok(());
+        }
+    }
+
+    fn event(&mut self, wd: i32, mask: u32, name: &OsStr, out: &mut Vec<WatchEvent>) {
+        if mask & libc::IN_Q_OVERFLOW != 0 {
+            self.lost = true;
+            return;
+        }
+        if mask & libc::IN_IGNORED != 0 {
+            // A directory deleted and made again may already have its new watch.
+            if let Some(rel) = self.dirs.remove(&wd)
+                && self.wds.get(&rel) == Some(&wd)
+            {
+                self.wds.remove(&rel);
+            }
+            return;
+        }
+        let Some(dir) = self.dirs.get(&wd).cloned() else {
+            return;
+        };
+        if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+            // A subdirectory's parent reports it; the watched directory itself has no parent here,
+            // and what happens under its new name is no longer under its path.
+            if dir.as_os_str().is_empty() {
+                out.push(WatchEvent::Remove(self.change(Path::new(""), true)));
+                self.forget(Path::new(""));
+            }
+            return;
+        }
+        let rel = dir.join(name);
+        let is_dir = mask & libc::IN_ISDIR != 0;
+        let change = self.change(&rel, is_dir);
+        if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
+            out.push(WatchEvent::Create(change));
+            if is_dir && self.recursive {
+                // Files made in it before its watch was added are reported here.
+                if let Ok(sub) = self.reopen(&rel)
+                    && let Ok(true) = self.add(&sub, rel.clone())
+                {
+                    self.walk(&sub, &rel, Some(out));
+                }
+            }
+        } else if mask & libc::IN_MODIFY != 0 {
+            out.push(WatchEvent::Write(change));
+        } else if mask & libc::IN_ATTRIB != 0 {
+            out.push(WatchEvent::Chmod(change));
+        } else if mask & libc::IN_DELETE != 0 {
+            out.push(WatchEvent::Remove(change));
+        } else if mask & libc::IN_MOVED_FROM != 0 {
+            out.push(WatchEvent::Rename(change));
+            if is_dir {
+                self.forget(&rel);
+            }
+        }
+    }
+}
+
+/// Lines waiting for the daemon. A write to a path already waiting is the same news.
+#[derive(Debug, Default)]
+struct Outbox {
+    queue: VecDeque<WatchEvent>,
+    writes: HashSet<String>,
+    /// The line being written, and how much of it is out.
+    head: Vec<u8>,
+    at: usize,
+    ending: bool,
+    max: usize,
+}
+
+impl Outbox {
+    fn push(&mut self, ev: WatchEvent) {
+        if self.ending {
+            return;
+        }
+        if let WatchEvent::Write(c) = &ev
+            && !self.writes.insert(c.path.clone())
+        {
+            return;
+        }
+        if self.queue.len() >= self.max {
+            return self.end(WatchEnd::Overflow);
+        }
+        self.queue.push_back(ev);
+    }
+
+    /// Drops what waits (a line half written is finished) and ends with `reason`.
+    fn end(&mut self, reason: WatchEnd) {
+        self.queue.clear();
+        self.writes.clear();
+        self.queue.push_back(WatchEvent::End { reason });
+        self.ending = true;
+    }
+
+    fn waiting(&self) -> bool {
+        self.at < self.head.len() || !self.queue.is_empty()
+    }
+
+    /// Writes what the socket takes now.
+    fn flush(&mut self, sock: &mut UnixStream) -> io::Result<()> {
+        loop {
+            if self.at == self.head.len() {
+                let Some(ev) = self.queue.pop_front() else {
+                    return Ok(());
+                };
+                if let WatchEvent::Write(c) = &ev {
+                    self.writes.remove(&c.path);
+                }
+                self.head = serde_json::to_vec(&ev).map_err(io::Error::other)?;
+                self.head.push(b'\n');
+                self.at = 0;
+            }
+            match sock.write(&self.head[self.at..]) {
+                Ok(n) => self.at += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn line(sock: &mut UnixStream, reply: &FileReply) -> io::Result<()> {
+    let mut l = serde_json::to_vec(reply).map_err(io::Error::other)?;
+    l.push(b'\n');
+    sock.write_all(&l)
+}
+
+/// Answers on `sock` that the watch can't start.
+pub fn refuse(sock: &mut UnixStream, e: &io::Error) {
+    let reply = FileReply {
+        error: Some(failure(e)),
+        ..Default::default()
+    };
+    let _ = line(sock, &reply);
+}
+
+/// Watches `rel` beneath `workspace`, answering on `sock` with a [`FileReply`] line, then
+/// writing a [`WatchEvent`] line per change until the daemon hangs up; after an `overflow`
+/// end it stops.
+pub fn serve(sock: &mut UnixStream, workspace: &OwnedFd, rel: &Path, recursive: bool, via: Via) {
+    serve_with(sock, Tree::new(workspace, rel, recursive, via), MAX_PENDING);
+}
+
+fn serve_with(sock: &mut UnixStream, tree: io::Result<Tree>, max: usize) {
+    let mut tree = match tree {
+        Ok(t) => t,
+        Err(e) => return refuse(sock, &e),
+    };
+    if line(sock, &FileReply::default()).is_err() || sock.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut out = Outbox {
+        max,
+        ..Default::default()
+    };
+    let mut batch = Vec::new();
+    loop {
+        if tree.lost && !out.ending {
+            out.end(WatchEnd::Overflow);
+        }
+        if out.waiting() && out.flush(sock).is_err() {
+            return;
+        }
+        if out.ending && !out.waiting() {
+            return;
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: tree.fd(),
+                events: if out.ending { 0 } else { libc::POLLIN },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: sock.as_raw_fd(),
+                events: libc::POLLIN | if out.waiting() { libc::POLLOUT } else { 0 },
+                revents: 0,
+            },
+        ];
+        // SAFETY: polls two descriptors we hold.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        // The daemon sends nothing: readable means it hung up.
+        if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut b = [0u8; 64];
+            match sock.read(&mut b) {
+                Ok(0) => return,
+                Err(e) if e.kind() != io::ErrorKind::WouldBlock => return,
+                _ => {}
+            }
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            if tree.read(&mut batch).is_err() {
+                tree.lost = true;
+            }
+            for ev in batch.drain(..) {
+                out.push(ev);
+            }
+        }
+    }
+}
+
+/// Whether `path` is one a watch of `prefix` could report: relative, with no `..`, under it.
+pub fn plain(path: &str, prefix: &Path) -> bool {
+    let p = Path::new(path);
+    path.len() <= libc::PATH_MAX as usize
+        && p.components().all(|c| matches!(c, Component::Normal(_)))
+        && p.starts_with(prefix)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The tests' threads share a working directory, so a `Cwd` watch needs one of its own,
+    /// which a container's seccomp profile may refuse.
+    fn own_cwd() -> bool {
+        // SAFETY: unshare with a valid flag, affecting only this thread.
+        let own = unsafe { libc::unshare(libc::CLONE_FS) } == 0;
+        if !own {
+            eprintln!("SKIP: no working directory of this thread's own");
+        }
+        own
+    }
+
+    fn open(p: &Path) -> OwnedFd {
+        let f = std::fs::File::open(p).unwrap();
+        f.into()
+    }
+
+    fn change(path: &str, is_dir: bool) -> WatchChange {
+        WatchChange {
+            path: path.into(),
+            is_dir,
+        }
+    }
+
+    /// Reads until `want` has been seen or two seconds pass.
+    fn until(tree: &mut Tree, want: &WatchEvent) -> Vec<WatchEvent> {
+        let mut got = vec![];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !got.contains(want) && Instant::now() < deadline {
+            tree.read(&mut got).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        got
+    }
+
+    #[test]
+    fn a_tree_reports_changes_with_their_paths_and_follows_new_directories() {
+        reports_changes(Via::Proc);
+        if own_cwd() {
+            reports_changes(Via::Cwd);
+        }
+    }
+
+    fn reports_changes(via: Via) {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("src/old")).unwrap();
+        let ws = open(d.path());
+        let mut t = Tree::new(&ws, Path::new("src"), true, via).unwrap();
+        let src = d.path().join("src");
+        std::fs::write(src.join("a.txt"), "1").unwrap();
+        std::fs::write(src.join("old/b.txt"), "2").unwrap();
+        std::fs::rename(src.join("a.txt"), src.join("c.txt")).unwrap();
+        std::fs::set_permissions(
+            src.join("c.txt"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::remove_file(src.join("c.txt")).unwrap();
+        let got = until(&mut t, &WatchEvent::Remove(change("src/c.txt", false)));
+        for want in [
+            WatchEvent::Create(change("src/a.txt", false)),
+            WatchEvent::Write(change("src/a.txt", false)),
+            WatchEvent::Create(change("src/old/b.txt", false)),
+            WatchEvent::Rename(change("src/a.txt", false)),
+            WatchEvent::Create(change("src/c.txt", false)),
+            WatchEvent::Chmod(change("src/c.txt", false)),
+            WatchEvent::Remove(change("src/c.txt", false)),
+        ] {
+            assert!(got.contains(&want), "{want:?} missing from {got:?}");
+        }
+
+        // A new directory, and a file made in it before its watch could be added.
+        std::fs::create_dir_all(src.join("new/deep")).unwrap();
+        std::fs::write(src.join("new/deep/f"), "x").unwrap();
+        let got = until(&mut t, &WatchEvent::Create(change("src/new/deep/f", false)));
+        assert!(
+            got.contains(&WatchEvent::Create(change("src/new", true))),
+            "{got:?}"
+        );
+        std::fs::write(src.join("new/deep/g"), "y").unwrap();
+        until(&mut t, &WatchEvent::Create(change("src/new/deep/g", false)));
+
+        // A directory moved within the tree is watched under its new name only.
+        std::fs::rename(src.join("new"), src.join("moved")).unwrap();
+        let got = until(&mut t, &WatchEvent::Create(change("src/moved", true)));
+        assert!(
+            got.contains(&WatchEvent::Rename(change("src/new", true))),
+            "{got:?}"
+        );
+        std::fs::write(src.join("moved/deep/h"), "z").unwrap();
+        let got = until(
+            &mut t,
+            &WatchEvent::Create(change("src/moved/deep/h", false)),
+        );
+        assert!(
+            !got.iter()
+                .any(|e| matches!(e, WatchEvent::Create(c) if c.path.starts_with("src/new/"))),
+            "{got:?}"
+        );
+        assert!(!t.lost);
+    }
+
+    #[test]
+    fn symlinks_are_never_followed_out_and_a_plain_watch_stays_on_its_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), d.path().join("out")).unwrap();
+        std::os::unix::fs::symlink("sub", d.path().join("in")).unwrap();
+        let ws = open(d.path());
+
+        let e = Tree::new(&ws, Path::new("out"), true, Via::Proc).unwrap_err();
+        assert!(failure(&e).outside, "{e}");
+        let e = Tree::new(&ws, Path::new("out/x"), true, Via::Proc).unwrap_err();
+        assert!(failure(&e).outside, "{e}");
+        std::fs::write(d.path().join("file"), "").unwrap();
+        let e = Tree::new(&ws, Path::new("file"), false, Via::Proc).unwrap_err();
+        let f = failure(&e);
+        assert_eq!(
+            (f.errno, f.message.as_str()),
+            (libc::ENOTDIR, "not a directory")
+        );
+        let e = Tree::new(&ws, Path::new("nope"), false, Via::Proc).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+
+        // A link that stays inside is followed for the watched directory, named as asked.
+        let mut t = Tree::new(&ws, Path::new("in"), false, Via::Proc).unwrap();
+        std::fs::write(d.path().join("sub/f"), "").unwrap();
+        until(&mut t, &WatchEvent::Create(change("in/f", false)));
+
+        // From the workspace, recursive: the link out is a name, never a directory to watch.
+        let mut t = Tree::new(&ws, Path::new(""), true, Via::Proc).unwrap();
+        assert_eq!(t.dirs.len(), 2, "the workspace and sub: {:?}", t.dirs);
+        std::fs::write(outside.path().join("secret"), "s").unwrap();
+        std::fs::write(d.path().join("sub/g"), "").unwrap();
+        let got = until(&mut t, &WatchEvent::Create(change("sub/g", false)));
+        assert!(!format!("{got:?}").contains("secret"), "{got:?}");
+
+        // Not recursive: a new directory is reported, what happens in it isn't.
+        let mut t = Tree::new(&ws, Path::new(""), false, Via::Proc).unwrap();
+        std::fs::create_dir(d.path().join("later")).unwrap();
+        std::fs::write(d.path().join("later/x"), "").unwrap();
+        std::fs::write(d.path().join("marker"), "").unwrap();
+        let got = until(&mut t, &WatchEvent::Create(change("marker", false)));
+        assert!(got.contains(&WatchEvent::Create(change("later", true))));
+        assert!(!got.contains(&WatchEvent::Create(change("later/x", false))));
+    }
+
+    #[test]
+    fn a_tree_too_big_or_a_daemon_too_slow_ends_with_overflow() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..4 {
+            std::fs::create_dir_all(d.path().join(format!("d{i}"))).unwrap();
+        }
+        let ws = open(d.path());
+        let t = Tree::with_limit(&ws, Path::new(""), true, Via::Proc, 3).unwrap();
+        assert!(t.lost, "five directories, room for three");
+
+        // Watching and served: a daemon that doesn't read gets an overflow end once it does.
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let tree = Tree::new(&ws, Path::new(""), false, Via::Proc);
+        let served = std::thread::spawn(move || serve_with(&mut theirs, tree, 8));
+        let mut first = String::new();
+        let mut r = std::io::BufReader::new(ours.try_clone().unwrap());
+        std::io::BufRead::read_line(&mut r, &mut first).unwrap();
+        let first: FileReply = serde_json::from_str(&first).unwrap();
+        assert_eq!(first.error, None, "watching");
+        for i in 0..20_000 {
+            std::fs::write(d.path().join(format!("f{i}")), "").unwrap();
+        }
+        let mut rest = String::new();
+        r.read_to_string(&mut rest).unwrap();
+        served.join().unwrap();
+        let last = rest.lines().last().unwrap();
+        assert_eq!(last, r#"{"type":"end","reason":"overflow"}"#);
+    }
+
+    #[test]
+    fn serving_stops_when_the_daemon_hangs_up() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = open(d.path());
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let tree = Tree::new(&ws, Path::new(""), false, Via::Proc);
+        let served = std::thread::spawn(move || serve_with(&mut theirs, tree, MAX_PENDING));
+        let mut r = std::io::BufReader::new(ours.try_clone().unwrap());
+        let mut l = String::new();
+        std::io::BufRead::read_line(&mut r, &mut l).unwrap();
+        std::fs::write(d.path().join("done"), "").unwrap();
+        l.clear();
+        std::io::BufRead::read_line(&mut r, &mut l).unwrap();
+        assert_eq!(
+            l,
+            "{\"type\":\"create\",\"path\":\"done\",\"is_dir\":false}\n"
+        );
+        ours.shutdown(std::net::Shutdown::Both).unwrap();
+        served.join().unwrap();
+
+        // The watch can't start: the only answer says why.
+        let (mut ours, mut theirs) = UnixStream::pair().unwrap();
+        serve(&mut theirs, &ws, Path::new("missing"), true, Via::Proc);
+        drop(theirs);
+        let mut all = String::new();
+        ours.read_to_string(&mut all).unwrap();
+        let reply: FileReply = serde_json::from_str(all.trim()).unwrap();
+        assert_eq!(reply.error.unwrap().errno, libc::ENOENT);
+    }
+
+    #[test]
+    fn writes_waiting_to_be_sent_are_one_and_too_many_waiting_overflow() {
+        let mut out = Outbox {
+            max: 4,
+            ..Default::default()
+        };
+        let write = |p: &str| WatchEvent::Write(change(p, false));
+        for _ in 0..10 {
+            out.push(write("a"));
+        }
+        out.push(write("b"));
+        assert_eq!(out.queue, [write("a"), write("b")]);
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        out.flush(&mut ours).unwrap();
+        assert!(!out.waiting());
+        out.push(write("a"));
+        assert_eq!(out.queue, [write("a")], "news again once sent");
+        for i in 0..4 {
+            out.push(WatchEvent::Create(change(&format!("f{i}"), false)));
+        }
+        let overflow = WatchEvent::End {
+            reason: WatchEnd::Overflow,
+        };
+        assert_eq!(out.queue, [overflow]);
+        out.push(write("late"));
+        assert_eq!(out.queue.len(), 1, "nothing after the end");
+        drop(theirs);
+    }
+
+    #[test]
+    fn plain_paths_stay_under_the_watched_directory() {
+        assert!(plain("src/a", Path::new("src")));
+        assert!(plain("src", Path::new("src")));
+        assert!(plain("a", Path::new("")));
+        assert!(!plain("src/../etc", Path::new("src")));
+        assert!(!plain("/etc/passwd", Path::new("")));
+        assert!(!plain("other/a", Path::new("src")));
+        assert!(!plain(&"a".repeat(5000), Path::new("")));
+    }
+}

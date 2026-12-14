@@ -2,12 +2,12 @@
 //! gVisor's inotify lives in its own kernel, so a file the daemon writes on the host wakes no
 //! watcher inside; made here, as the agent's user, the change is the agent's own.
 
+use basera_policy::fsat::{self, cstr, entries, is_dir};
 use basera_policy::wire::{FileChange, FileFailure, FileReply, IngressHello};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,13 +18,28 @@ const WORKSPACE: &str = "/workspace";
 const HEARTBEAT: Duration = Duration::from_secs(1);
 
 /// Forks a child that dials `socket` with `hello`, becomes `ids` under the commands' `seccomp`
-/// and makes `change`, answering with [`FileReply`] lines. Forking keeps pid 1 single-threaded.
+/// and makes `change`, answering with [`FileReply`] lines.
 pub(crate) fn start(
     hello: IngressHello,
     change: FileChange,
     socket: &Path,
     ids: (u32, u32),
     seccomp: &[seccompiler::BpfProgram],
+) {
+    child(hello, socket, ids, seccomp, |daemon, root| {
+        answer(daemon, &root, change)
+    });
+}
+
+/// Forks a child that dials `socket` with `hello`, becomes `ids` under the commands' `seccomp`
+/// and runs `work` on the workspace; a failure to get that far is its answer. Forking keeps
+/// pid 1 single-threaded.
+pub(crate) fn child(
+    hello: IngressHello,
+    socket: &Path,
+    ids: (u32, u32),
+    seccomp: &[seccompiler::BpfProgram],
+    work: impl FnOnce(&mut UnixStream, OwnedFd),
 ) {
     // SAFETY: called from pid 1, which is single-threaded.
     let pid = unsafe { libc::fork() };
@@ -39,7 +54,7 @@ pub(crate) fn start(
     if send(&mut daemon, serde_json::to_vec(&hello)).is_ok() {
         let root = become_user(ids, seccomp).and_then(|()| open_root(Path::new(WORKSPACE)));
         match root {
-            Ok(root) => answer(&mut daemon, &root, change),
+            Ok(root) => work(&mut daemon, root),
             Err(e) => {
                 let _ = send(&mut daemon, serde_json::to_vec(&failed(e)));
             }
@@ -156,15 +171,6 @@ fn failed(f: Failed) -> FileReply {
     }
 }
 
-fn cstr(p: &Path) -> io::Result<CString> {
-    let p = if p.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        p
-    };
-    CString::new(p.as_os_str().as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
-}
-
 fn open_root(at: &Path) -> Result<OwnedFd, Failed> {
     let path = cstr(at)?;
     // SAFETY: open with a valid path.
@@ -181,40 +187,12 @@ fn open_root(at: &Path) -> Result<OwnedFd, Failed> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// The kernel's `struct open_how` (libc's can't be built outside it).
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
-}
-
-/// Opens `rel` under `root` with the kernel refusing any resolution (`..`, a symlink) that
-/// would leave it, as the daemon's handle on the workspace does.
+/// [`fsat::beneath`], a way out of the workspace reported as such.
 fn beneath(root: &OwnedFd, rel: &Path, flags: i32, mode: u32) -> Result<OwnedFd, Failed> {
-    let path = cstr(rel)?;
-    let how = OpenHow {
-        flags: (flags | libc::O_CLOEXEC) as u64,
-        mode: mode.into(),
-        resolve: libc::RESOLVE_BENEATH,
-    };
-    // SAFETY: openat2 with a valid path and an open_how of the size passed.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            path.as_ptr(),
-            &how,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if fd < 0 {
-        let e = io::Error::last_os_error();
+    fsat::beneath(root, rel, flags, mode).map_err(|e| {
         let outside = e.raw_os_error() == Some(libc::EXDEV);
-        return Err(Failed { e, outside });
-    }
-    // SAFETY: just opened, owned by nobody else.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+        Failed { e, outside }
+    })
 }
 
 /// The directory holding `rel`, and its name in it.
@@ -328,22 +306,6 @@ fn remove(
     Ok(true)
 }
 
-/// Whether `name` in `dir` is a directory itself, not a symlink to one.
-fn is_dir(dir: &OwnedFd, name: &CStr) -> io::Result<bool> {
-    // SAFETY: a zeroed stat is a valid buffer for fstatat to fill.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstatat relative to a directory we hold, into our buffer; a symlink is not followed.
-    check(unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    })?;
-    Ok(st.st_mode & libc::S_IFMT == libc::S_IFDIR)
-}
-
 fn unlink(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
     // SAFETY: unlinkat relative to a directory we hold.
     check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) })
@@ -353,14 +315,7 @@ fn unlink(dir: &OwnedFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
 /// to the one above with O_NOFOLLOW, so nothing outside is reached; `/proc/self/fd` would need
 /// a dumpable process, which an unprivileged agent's child is not.
 fn remove_all(dir: &OwnedFd, name: &CStr, beat: &mut dyn FnMut()) -> io::Result<()> {
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    // SAFETY: openat relative to a directory we hold.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: just opened, owned by nobody else.
-    let sub = unsafe { OwnedFd::from_raw_fd(fd) };
+    let sub = fsat::subdir(dir, name)?;
     for entry in entries(&sub)? {
         beat();
         if is_dir(&sub, &entry)? {
@@ -370,43 +325,6 @@ fn remove_all(dir: &OwnedFd, name: &CStr, beat: &mut dyn FnMut()) -> io::Result<
         }
     }
     unlink(dir, name, libc::AT_REMOVEDIR)
-}
-
-/// The names in `dir`, without `.` and `..`.
-fn entries(dir: &OwnedFd) -> io::Result<Vec<CString>> {
-    // fdopendir takes the descriptor over; closedir closes this copy, not `dir`.
-    // SAFETY: duplicates a descriptor we hold.
-    let copy = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if copy < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fdopendir on the copy we own; on failure the copy is still ours to close.
-    let d = unsafe { libc::fdopendir(copy) };
-    if d.is_null() {
-        let e = io::Error::last_os_error();
-        // SAFETY: closes the copy fdopendir didn't take.
-        unsafe { libc::close(copy) };
-        return Err(e);
-    }
-    let mut out = vec![];
-    let failed = loop {
-        // SAFETY: errno is per thread; cleared so the end of the stream can be told from an error.
-        unsafe { *libc::__errno_location() = 0 };
-        // SAFETY: readdir on the stream we opened; the entry is copied before the next call.
-        let e = unsafe { libc::readdir(d) };
-        if e.is_null() {
-            let err = io::Error::last_os_error();
-            break (err.raw_os_error() != Some(0)).then_some(err);
-        }
-        // SAFETY: d_name is a NUL-terminated name inside the entry readdir returned.
-        let name = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) };
-        if name.to_bytes() != b"." && name.to_bytes() != b".." {
-            out.push(name.to_owned());
-        }
-    };
-    // SAFETY: closes the stream, and with it the copy.
-    unsafe { libc::closedir(d) };
-    failed.map_or(Ok(out), Err)
 }
 
 fn rename(root: &OwnedFd, from: &Path, to: &Path) -> Result<(), Failed> {

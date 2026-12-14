@@ -9,7 +9,8 @@ use basera_core::{
 };
 use basera_linux::light::{LightConfig, LightRuntime};
 use basera_platform::{
-    AgentRef, ExecLimits, ExecOutput, ExecSpec, Isolator, SandboxSpec, WorkerId,
+    AgentRef, ExecLimits, ExecOutput, ExecSpec, Isolator, SandboxSpec, WatchChange, WatchEnd,
+    WatchEvent, WorkerId,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1154,4 +1155,83 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
         "{out:?}"
     );
     a.stop().await;
+}
+
+/// Watch events until `want` arrives, the watch ends, or ten seconds pass.
+async fn watched_until(
+    events: &mut tokio::sync::mpsc::Receiver<WatchEvent>,
+    want: &WatchEvent,
+) -> Vec<WatchEvent> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut got = vec![];
+    while !got.contains(want) {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Some(ev)) => got.push(ev),
+            _ => break,
+        }
+    }
+    got
+}
+
+fn changed(kind: fn(WatchChange) -> WatchEvent, path: &str, is_dir: bool) -> WatchEvent {
+    kind(WatchChange {
+        path: path.into(),
+        is_dir,
+    })
+}
+
+/// The daemon watches a Light agent's workspace on the host's kernel, which the agent shares:
+/// its commands' changes and the API's, made on the host, both show.
+#[tokio::test]
+async fn a_watch_sees_the_agents_changes_and_the_daemons_and_ends_with_the_sandbox() {
+    let Some(rt) = runtime() else { return };
+    let a = Agent::start(&rt, "watched", None, None, None).await;
+    let ws = a.workspace.path().to_path_buf();
+    std::fs::create_dir(ws.join("src")).unwrap();
+    let mut events = rt.watch(&a.id, &ws, Path::new("src"), true).await.unwrap();
+    let out = a
+        .sh("cd /workspace/src && echo hi > a.txt && mv a.txt c.txt && rm c.txt && mkdir -p new/deep && echo x > new/deep/b")
+        .await;
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    std::fs::write(ws.join("src/new/api.txt"), "from the daemon").unwrap();
+    let got = watched_until(
+        &mut events,
+        &changed(WatchEvent::Create, "src/new/api.txt", false),
+    )
+    .await;
+    for want in [
+        changed(WatchEvent::Create, "src/a.txt", false),
+        changed(WatchEvent::Write, "src/a.txt", false),
+        changed(WatchEvent::Rename, "src/a.txt", false),
+        changed(WatchEvent::Create, "src/c.txt", false),
+        changed(WatchEvent::Remove, "src/c.txt", false),
+        changed(WatchEvent::Create, "src/new", true),
+        changed(WatchEvent::Create, "src/new/deep/b", false),
+        changed(WatchEvent::Create, "src/new/api.txt", false),
+    ] {
+        assert!(got.contains(&want), "{want:?} missing from {got:?}");
+    }
+
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), ws.join("out")).unwrap();
+    assert!(matches!(
+        rt.watch(&a.id, &ws, Path::new("out"), false).await,
+        Err(basera_platform::PlatformError::OutsideWorkspace(_))
+    ));
+    std::fs::write(outside.path().join("secret"), "s").unwrap();
+
+    let id = a.id.clone();
+    a.stop().await;
+    let rest = watched_until(
+        &mut events,
+        &WatchEvent::End {
+            reason: WatchEnd::Overflow,
+        },
+    )
+    .await;
+    assert!(
+        !rest.iter().any(|e| matches!(e, WatchEvent::End { .. })),
+        "{rest:?}"
+    );
+    assert!(rt.watch(&id, &ws, Path::new("src"), false).await.is_err());
 }

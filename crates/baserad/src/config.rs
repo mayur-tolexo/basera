@@ -779,6 +779,20 @@ pub struct AgentsSection {
     /// snapshot store when its class doesn't say (`durability.backupEvery`); `off` takes none.
     #[serde(default = "default_backup_every")]
     pub backup_every: String,
+    /// Watches (`files/watch`) one agent may have open at once; more answer 429.
+    #[serde(default = "default_max_watches")]
+    pub max_watches: usize,
+    /// The longest a watch stays open, and how long one that names no timeout does.
+    #[serde(default = "default_watch_timeout")]
+    pub watch_timeout: String,
+}
+
+fn default_max_watches() -> usize {
+    basera_server::agents::MAX_WATCHES
+}
+
+fn default_watch_timeout() -> String {
+    "1h".into()
 }
 
 fn default_backup_every() -> String {
@@ -816,6 +830,8 @@ impl Default for AgentsSection {
             warm_concurrency: default_warm_concurrency(),
             root_disk: default_root_disk(),
             backup_every: default_backup_every(),
+            max_watches: default_max_watches(),
+            watch_timeout: default_watch_timeout(),
         }
     }
 }
