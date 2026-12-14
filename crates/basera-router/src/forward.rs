@@ -166,10 +166,23 @@ impl Patience {
         let window = r.config().chunk_retry;
         Patience {
             chunk: to.chunk.to_owned(),
-            until: (to.retry && !window.is_zero()).then(|| Instant::now() + window),
+            // A fenced chunk ran nothing, so waiting out its renewal is safe even where a refused
+            // connection should move on at once (a create can try another chunk).
+            until: ((to.retry || to.resend_fenced) && !window.is_zero())
+                .then(|| Instant::now() + window),
             step: FIRST_STEP,
             tried: false,
         }
+    }
+
+    /// After a refused connection: `again`, where the call may wait for the chunk; else it is
+    /// only noted unreachable, so a create moves on to another chunk at once.
+    async fn reconnect(&mut self, r: &Router, wait: bool) -> Option<String> {
+        if wait {
+            return self.again(r).await;
+        }
+        r.note_unreachable(&self.chunk);
+        None
     }
 
     /// The chunk's address to try again, after a pause; `None` once the window or the lease ends.
@@ -255,10 +268,12 @@ pub async fn send(
                 }
                 break resp;
             }
-            Err(e) if e.is_connect() && body.unsent() => match patience.again(r).await {
-                Some(next) => endpoint = next,
-                None => return Err(e),
-            },
+            Err(e) if e.is_connect() && body.unsent() => {
+                match patience.reconnect(r, to.retry).await {
+                    Some(next) => endpoint = next,
+                    None => return Err(e),
+                }
+            }
             Err(e) => return Err(e),
         }
     };

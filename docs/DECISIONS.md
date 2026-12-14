@@ -1401,7 +1401,9 @@ away.
   only for bodies kept whole, never for calls to an agent's ports), is tried again with backoff while the chunk's lease holds, up to
   `--chunk-retry` (30 s: a gVisor chunk checkpoints its agents before it goes), rereading the
   chunk's address each time. Anything that may have reached a handler is never sent twice: an
-  exec runs once or fails. Placement doesn't wait: it can pick another chunk.
+  exec runs once or fails. Placement doesn't wait for a refused connection: it can pick another
+  chunk. A create answered fenced does wait (every chunk is fenced at once after the store was
+  away), then tries another chunk if it is still fenced.
 - **Chunks stop taking calls first.** On SIGTERM a chunk closes its API and gateway listeners
   and lets calls under way finish (5 s) before suspending its agents, so no call starts on an
   agent being suspended; routers retry the refused connections. Connections a router keeps
