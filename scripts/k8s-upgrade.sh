@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Upgrades a running install from the previous release to this checkout and checks that agents
-# keep what they had: a running agent its files, and suspended gVisor agents (on the host's
-# directories, on an image, and a root agent on an image) their files and memory (each
-# checkpoint restores under the new release, or with the runsc the new image keeps beside it).
+# keep what they had: a running agent, checkpointed as the pod stops, and suspended gVisor agents
+# (on the host's directories, on an image, and a root agent on an image) their files, memory and
+# processes (each checkpoint restores under the new release, with the runsc the new image keeps
+# beside it and the pid 1 binary the checkpoint keeps).
 # Checkpoints from before MEMORY_FROM (0.4.0) named a Secret's timestamped file in their mounts,
 # and root agents' from before ROOT_MEMORY_FROM (0.4.1) had /tmp in memory, so they come back
 # from their files once; the test checks that instead. Then a pod restart on this checkout must
@@ -30,8 +31,18 @@ older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head 
 step() { printf '== %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; kubectl logs basera-0 --tail 80 >&2 || true; exit 1; }
 in_pod() { kubectl exec basera-0 -- "$@"; }
-# An interpreter in agent $1 keeps memory (prints 42 for secret + 1), or starts over (no secret),
-# as a checkpoint from $FROM should when $2 is the first release whose checkpoints keep it.
+# A process in agent $1 that must live through suspends: its pid goes in /workspace/pid.
+start_process() {
+  in_pod basera start "$1" -- sh -c 'echo $$ > /workspace/pid; exec sleep 100000' >/dev/null \
+    || fail "start a process in $1"
+}
+check_process() {
+  out=$(in_pod basera exec "$1" -- sh -c 'kill -0 "$(cat /workspace/pid)" && echo alive') || true
+  [ "$out" = alive ] || fail "$1: its process didn't survive $2"
+}
+# An interpreter in agent $1 keeps memory (prints 42 for secret + 1), and its process runs on, or
+# both start over (no secret), as a checkpoint from $FROM should when $2 is the first release
+# whose checkpoints keep them.
 check_memory() {
   if older "$FROM" "$2"; then
     out=$(in_pod basera python "$1" -c "print('secret' in dir())") || fail "$1's interpreter"
@@ -39,6 +50,7 @@ check_memory() {
   else
     out=$(in_pod basera python "$1" -c 'print(secret + 1)') || fail "$1's interpreter"
     echo "$out" | grep -qx 42 || fail "$1: memory across the upgrade: interpreter printed $out (want 42)"
+    check_process "$1" "the upgrade"
   fi
 }
 
@@ -77,8 +89,11 @@ image_of | grep -q ":$FROM" || fail "the pod runs $(image_of), not $FROM"
 
 step "state on $FROM"
 in_pod basera exec running -- sh -c 'echo kept-running > /workspace/f' >/dev/null
+in_pod basera python running -c 'secret = 41' >/dev/null
+start_process running
 in_pod basera exec sleeper -- sh -c 'echo kept-files > /workspace/f' >/dev/null
 in_pod basera python sleeper -c 'secret = 41' >/dev/null
+start_process sleeper
 in_pod basera suspend sleeper >/dev/null || fail "suspend on $FROM"
 kubectl exec -i basera-0 -- basera apply -f - >/dev/null <<EOF || fail "image agents on $FROM"
 apiVersion: basera.dev/v1alpha1
@@ -96,6 +111,7 @@ in_pod basera exec rooted -- sh -c 'echo kept-root > /workspace/f && echo instal
   || fail "root agent on $FROM"
 for a in imaged rooted; do
   in_pod basera python $a -c 'secret = 41' >/dev/null || fail "$a's interpreter on $FROM"
+  start_process $a
   in_pod basera suspend $a >/dev/null || fail "suspend $a on $FROM"
 done
 
@@ -108,6 +124,7 @@ kubectl rollout status sts/basera --timeout=300s >/dev/null || fail "not ready a
 step "agents after the upgrade"
 out=$(in_pod basera exec running -- cat /workspace/f) || fail "running agent after the upgrade"
 [ "$out" = kept-running ] || fail "running agent's file: $out"
+check_memory running "$MEMORY_FROM"
 in_pod basera resume sleeper >/dev/null || fail "resume after the upgrade"
 out=$(in_pod basera exec sleeper -- cat /workspace/f) || fail "resumed agent's files"
 [ "$out" = kept-files ] || fail "resumed agent's file: $out"
@@ -129,11 +146,13 @@ fi
 
 step "a pod restart on $VERSION keeps memory"
 in_pod basera python sleeper -c 'again = 99' >/dev/null
+start_process sleeper
 in_pod basera suspend sleeper >/dev/null || fail "suspend on $VERSION"
 kubectl delete pod basera-0 --wait >/dev/null
 kubectl rollout status sts/basera --timeout=300s >/dev/null || fail "not ready after the restart"
 in_pod basera resume sleeper >/dev/null || fail "resume after the restart"
 out=$(in_pod basera python sleeper -c 'print(again + 1)') || fail "interpreter after the restart"
 echo "$out" | grep -qx 100 || fail "memory across a pod restart: interpreter printed $out (want 100)"
+check_process sleeper "a pod restart"
 
 echo "k8s upgrade $FROM -> $VERSION: passed ($memory); a pod restart keeps memory"

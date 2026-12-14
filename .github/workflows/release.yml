@@ -20,6 +20,11 @@ on:
 permissions:
   contents: read
 
+# bash adds -o pipefail to GitHub's default -e: `script | tee` fails when the script does.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   binaries:
     name: ${{ matrix.arch }} binaries

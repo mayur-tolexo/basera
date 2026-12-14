@@ -286,6 +286,9 @@ gvisor:
   # CPU features sandboxes may use, comma-separated: the features `runsc cpu-features` lists on
   # every node. Set it when nodes' CPUs differ, so a checkpoint restores on any of them.
   cpuFeatures: ""
+  # The oldest release whose pid 1 a checkpoint may restore with (for example after a fix to
+  # pid 1): older checkpoints, and those that don't say, come back from their files.
+  minExecVersion: ""
 
 # Whole devices agents ask for by class (`spec.resources.accelerators`, RFC-0007); gvisor only,
 # experimental. Kubernetes gives the pod its devices and the daemon hands them out, one agent per

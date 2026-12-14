@@ -1045,6 +1045,28 @@ documented), and relaxing runsc's restore validation, which would hide real inco
   directory now get no mount of their own. `scripts/k8s-upgrade.sh` (CI job `upgrade`) upgrades
   from the previous release and restarts the pod with a suspended agent, checking files and
   memory; checkpoints written by 0.3.18 or earlier still come back from their files once.
+- **What a restored process runs from (2026-12-14).** gVisor reads a restored process's code
+  from its files again, so a checkpoint restores only while those files are unchanged. The
+  daemon copied its own `basera-exec` into the run directory before every restore, so under any
+  other build pid 1 crashed ("the sandbox did not connect"), and an image rebuilt with newer
+  Debian packages crashed restored programs (a newer libc killed the interpreter). The CI job,
+  whose image is built from source, failed both ways on every run, unseen: `script | tee` hid
+  the exit status.
+  - Each checkpoint keeps its `basera-exec`, its release and SHA-256 in the stamp, and restores
+    with it; one from before uses the binary its run directory still holds, which started it.
+    `[gvisor] min_exec_version` retires older ones: they come back from their files.
+  - The bundle directory, which no sandbox reaches, holds pid 1's binary. The run directory,
+    which a root agent can write links into, is emptied and rewritten at every start, and pid 1
+    is copied following no link, as a new file of mode 0755 and at most 64 MiB.
+  - The image pins its base by digest and its packages to a Debian snapshot date, as it pins
+    runsc (`basera doctor` shows it as `sandbox-root`). The stamp records what the sandbox ran
+    from: that pin for an agent without an image or on a Basera image, else the image's digest.
+    A restore over other files, after a new pin or a moved tag, is refused with the reason and
+    the agent comes back from its files, instead of its processes crashing. Keeping the previous
+    release's files to restore over, as with runsc, is left for later: they are most of the
+    image.
+  - CI steps run in bash, with `pipefail`; the upgrade job also checks processes, and a running
+    agent checkpointed as the pod stops.
 
 ## ADR-054 Any public registry (2026-12-05)
 

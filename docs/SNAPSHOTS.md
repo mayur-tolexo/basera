@@ -221,7 +221,7 @@ agent wake on another node or after its disk is lost. You don't call anything fo
 ```mermaid
 flowchart LR
     S["Suspend<br/>idle, owner or scale-down"]:::cp --> C["gVisor: runsc checkpoint<br/>Light: sandbox stops"]:::dp
-    C --> D[("checkpoint dir<br/>memory image, procs.json,<br/>parked.json, runtime.json")]:::store
+    C --> D[("checkpoint dir<br/>memory image, procs.json,<br/>parked.json, runtime.json,<br/>basera-exec")]:::store
     D --> P["pack in the background<br/>record, workspace,<br/>checkpoint, upper"]:::cp
     P --> ST[("snapshot store<br/>tenants/tenant/uid/")]:::store
     R["Next call, or<br/>state Running"]:::cp --> W{"files on<br/>this node?"}:::cp
@@ -247,7 +247,13 @@ flowchart LR
   `process_logs` and `process_kill` reach the same processes under the same ids. `parked.json`
   holds the interpreter contexts and the ids of commands still running inside, so a daemon that
   restarted can reattach them. `runtime.json` stamps the runsc version and OCI spec the
-  checkpoint was written under.
+  checkpoint was written under, and `basera-exec` is the sandbox's pid 1 binary, whose release
+  and SHA-256 the stamp records: gVisor reads a restored process's code from its file again, so
+  the checkpoint restores with the pid 1 it started with, not a later release's. The stamp also
+  records what the sandbox ran programs from (the image's pin, or its digest). One whose binary
+  doesn't match its stamp, older than `[gvisor] min_exec_version`, or whose files changed comes
+  back from its files. The SHA-256 catches a corrupt or mismatched copy, not tampering: against
+  that, encrypt snapshots (`[snapshots] secret_key_file` with `require_encryption`).
 - **Store.** With a snapshot store, the suspended agent is packed and uploaded in the background
   (`snapshot_saved`, or `snapshot_failed` after retries). A newer suspend supersedes it, and an
   agent that started again while it was packed is not uploaded (the copy could be torn).

@@ -288,7 +288,7 @@ flowchart LR
     G --> M{"runtime checkpoints<br/>memory"}:::cp
     M -->|"gVisor"| P["park running processes<br/>with a 256 KiB log tail"]:::cp
     P --> C["runsc checkpoint"]:::star
-    C --> D[("checkpoint dir<br/>image · runtime.json<br/>parked.json · procs.json")]:::store
+    C --> D[("checkpoint dir<br/>image · runtime.json<br/>parked.json · procs.json · basera-exec")]:::store
     C -->|"fails"| K["end processes<br/>stop the sandbox"]:::dp
     M -->|"Light"| K
     D --> SM(["Suspended<br/>kept: memory"]):::store
@@ -758,6 +758,7 @@ reports what happened (ADR-011).
 | user-namespaces | Creates a user namespace and writes its uid map in a child. Ubuntu's AppArmor lets `unshare` succeed but fails the map write, so `unshare` alone proves nothing. |
 | network-namespaces | `unshare(CLONE_NEWNET)`, inside a mapped user namespace when unprivileged |
 | runsc, runsc-checkpoint | `runsc --version`, `runsc help checkpoint` |
+| sandbox-root | The pin in `/usr/share/basera/root-id`: what gVisor agents without an image run programs from, stamped on their checkpoints |
 | kvm | Opens `/dev/kvm` read-write |
 | ebpf | Reads `kernel.unprivileged_bpf_disabled`. Reported only. |
 
