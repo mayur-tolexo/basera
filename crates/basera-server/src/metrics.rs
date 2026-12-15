@@ -149,6 +149,7 @@ pub struct Metrics {
     pub agent_last_activity: Family<AgentLabels, FloatGauge>,
     pub agent_cpu: Family<AgentLabels, FloatCounter>,
     pub agent_memory: Family<AgentLabels, Gauge>,
+    pub agent_disk: Family<AgentLabels, Gauge>,
     pub agent_network: Family<AgentNetLabels, Counter>,
     pub agent_series_dropped: Counter,
 }
@@ -184,6 +185,7 @@ impl Metrics {
             agent_last_activity: Family::default(),
             agent_cpu: Family::default(),
             agent_memory: Family::default(),
+            agent_disk: Family::default(),
             agent_network: Family::default(),
             agent_series_dropped: Counter::default(),
             registry: Registry::default(),
@@ -319,6 +321,11 @@ impl Metrics {
             "agent_memory_bytes",
             "Each running agent's memory",
             m.agent_memory.clone(),
+        );
+        r.register(
+            "agent_disk_bytes",
+            "Disk each running agent uses on its workspace and root disks",
+            m.agent_disk.clone(),
         );
         r.register(
             "agent_network_bytes",

@@ -250,6 +250,21 @@ pub fn ensure(workspace: &Path, image: &Path, bytes: u64) -> Result<(), DiskErro
     mount(workspace)
 }
 
+/// Bytes in use on an agent's disk mounted on `dir`; `None` when none is mounted there.
+pub fn used(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt as _;
+    mounted_from(dir)?;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: zeroed is a valid statvfs, which the call below fills in.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a statvfs to write into.
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let blocks = (st.f_blocks as u64).saturating_sub(st.f_bfree as u64);
+    Some(blocks.saturating_mul(st.f_frsize as u64))
+}
+
 /// Unmounts an agent's disk, if it has one, and deletes its image.
 pub fn remove(workspace: &Path, image: &Path) {
     unmount(workspace);
