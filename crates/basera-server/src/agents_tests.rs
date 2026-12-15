@@ -51,6 +51,8 @@ struct Fake {
     specs: Mutex<Vec<(String, SandboxSpec)>>,
     /// How long each checkpoint takes.
     checkpoint_delay: Mutex<Duration>,
+    /// How long each sandbox takes to start.
+    start_delay: Mutex<Duration>,
     /// The spec of every terminal opened.
     ptys: Mutex<Vec<ExecSpec>>,
     /// Refuse every restore, as a checkpoint from another runtime version would be.
@@ -284,6 +286,8 @@ impl Isolator for Fake {
         spec: &SandboxSpec,
     ) -> Result<WorkerId, PlatformError> {
         assert!(workspace.is_dir());
+        let delay = *self.start_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         if self.fail_create.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(PlatformError::Driver("runsc run failed".into()));
         }
@@ -7020,6 +7024,41 @@ async fn a_caller_hanging_up_mid_fork_leaves_no_snapshot_behind() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("the fork's snapshot of a outlived its caller");
+}
+
+#[tokio::test]
+async fn an_owner_suspend_during_a_start_wins_once_it_boots() {
+    let fake = Fake {
+        start_delay: Mutex::new(Duration::from_millis(500)),
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    // A call boots it; while it boots there is nothing running yet for the suspend to stop.
+    let ((code, _), ()) = tokio::join!(tool(&e, "a", "fs_exists", json!({"path": "x"})), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        agent(&e, "a", json!({"class": "default", "state": "Suspended"})).await;
+    });
+    assert_eq!(
+        code,
+        StatusCode::CONFLICT,
+        "the call that booted it is refused: its owner suspended it"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while phase(&e, "a").await != "Suspended" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "still {} after its owner suspended it",
+            phase(&e, "a").await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        phase(&e, "a").await,
+        "Suspended",
+        "the start does not undo it"
+    );
 }
 
 #[tokio::test]

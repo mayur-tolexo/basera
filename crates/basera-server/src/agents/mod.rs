@@ -1688,7 +1688,15 @@ impl AgentManager {
             // Read again: a snapshot, rollback, fork or delete may have changed it meanwhile.
             let (agent, now, spec) = self.startable(tenant, name).await?;
             if now == uid {
-                return self.start(tenant, agent, spec).await;
+                let l = self.start(tenant, agent, spec).await?;
+                // Its owner suspended it while it booted, when there was nothing to suspend yet.
+                if let Err(e) = self.startable(tenant, name).await
+                    && e.1.code == "agent_suspended"
+                {
+                    self.suspend_now(&uid, "suspended by owner").await;
+                    return Err(e);
+                }
+                return Ok(l);
             }
         }
     }
