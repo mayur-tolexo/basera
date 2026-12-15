@@ -560,6 +560,7 @@ until deleted, or until `spec.snapshots.keep` newer ones exist. Roll back to one
 rollback`, or start a new agent from one with `basera fork`. Needs [snapshots] configured.",
         after_help = "Examples:
   basera snapshot demo before-upgrade
+  basera snapshot demo files --no-memory
   basera snapshots ls demo"
     )]
     Snapshot {
@@ -567,6 +568,9 @@ rollback`, or start a new agent from one with `basera fork`. Needs [snapshots] c
         agent: String,
         /// The snapshot's name: lowercase letters, digits and '-'.
         name: String,
+        /// Keep its files only, never its memory: a rollback to it starts the agent fresh.
+        #[arg(long)]
+        no_memory: bool,
     },
     /// List or delete an agent's snapshots, or recreate agents after losing the database.
     #[command(
@@ -1095,9 +1099,13 @@ async fn dispatch(
             .map(|_| 0),
         Command::Mcp { agent } => mcp::serve(client, agent).await.map(|_| 0),
         Command::Token { action } => commands::token(&client, action).await.map(|_| 0),
-        Command::Snapshot { agent, name } => {
-            agent::snapshot(&client, &agent, &name).await.map(|_| 0)
-        }
+        Command::Snapshot {
+            agent,
+            name,
+            no_memory,
+        } => agent::snapshot(&client, &agent, &name, !no_memory)
+            .await
+            .map(|_| 0),
         Command::Snapshots {
             action: SnapshotsAction::Ls { agent, output },
         } => agent::snapshots_ls(&client, &agent, output)
@@ -1396,7 +1404,14 @@ mod tests {
         let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
         assert!(matches!(
             parse(&["basera", "snapshot", "demo", "s1"]),
-            Command::Snapshot { agent, name } if agent == "demo" && name == "s1"
+            Command::Snapshot { agent, name, no_memory: false } if agent == "demo" && name == "s1"
+        ));
+        assert!(matches!(
+            parse(&["basera", "snapshot", "demo", "s1", "--no-memory"]),
+            Command::Snapshot {
+                no_memory: true,
+                ..
+            }
         ));
         assert!(matches!(
             parse(&["basera", "snapshots", "ls", "demo"]),

@@ -249,15 +249,18 @@ impl AgentManager {
             .collect())
     }
 
-    /// Saves agent `name` as snapshot `snapshot` in the snapshot store.
+    /// Saves agent `name` as snapshot `snapshot` in the snapshot store; without `memory`, its
+    /// files only.
     #[tracing::instrument(name = "agent_snapshot", skip(self))]
     pub async fn create_snapshot(
         &self,
         tenant: &str,
         name: &str,
         snapshot: &str,
+        memory: bool,
     ) -> Result<SnapshotInfo, ApiErr> {
-        self.take_snapshot(tenant, name, snapshot, true).await
+        self.take_snapshot(tenant, name, snapshot, true, memory)
+            .await
     }
 
     /// `keep` applies `spec.snapshots.keep`; a fork's own snapshot must not evict another.
@@ -267,6 +270,7 @@ impl AgentManager {
         name: &str,
         snapshot: &str,
         keep: bool,
+        memory: bool,
     ) -> Result<SnapshotInfo, ApiErr> {
         let store = self.named_store()?;
         check_snapshot_name(snapshot)?;
@@ -281,7 +285,9 @@ impl AgentManager {
         }
         let tar = self.scratch("exports", &format!("{uid}-named"))?;
         let bound_to = self.snapshot_binding(tenant, &agent);
-        let (size, memory) = self.capture(tenant, name, &uid, &tar.0, bound_to).await?;
+        let (size, memory) = self
+            .capture(tenant, name, &uid, &tar.0, bound_to, memory)
+            .await?;
         let key = SnapshotKey::named(tenant, &uid, snapshot);
         let r = store.put(&key, &tar.0).await.map_err(store_err)?;
         drop(tar);
@@ -441,8 +447,8 @@ impl AgentManager {
     }
 
     /// Writes agent `name` into the snapshot tar `out`, encrypted for `bound_to`, with its memory
-    /// when it is running on a runtime that checkpoints, or suspended with a checkpoint. Returns
-    /// (size, memory).
+    /// when `memory` is asked for and it is running on a runtime that checkpoints, or suspended
+    /// with a checkpoint. Returns (size, memory).
     async fn capture(
         &self,
         tenant: &str,
@@ -450,6 +456,7 @@ impl AgentManager {
         uid: &str,
         out: &Path,
         bound_to: String,
+        memory: bool,
     ) -> Result<(u64, bool), ApiErr> {
         let record = self.record(tenant, name, uid).await?;
         let seal = self.seal_for(bound_to);
@@ -458,7 +465,7 @@ impl AgentManager {
         let _held = gate.lock().await;
         let workspace = self.workspace_dir(tenant, uid);
         let live = self.get_live(uid);
-        let memory_runtime = live.as_ref().is_some_and(|l| l.keeps_memory());
+        let memory_runtime = memory && live.as_ref().is_some_and(|l| l.keeps_memory());
         let packed = match live {
             Some(l) if memory_runtime => return self.capture_memory(&l, record, out, seal).await,
             Some(l) => {
@@ -480,7 +487,7 @@ impl AgentManager {
             }
             None => {
                 let ckpt = self.checkpoint_dir(tenant, uid);
-                let ckpt = ckpt.is_dir().then_some(ckpt);
+                let ckpt = (memory && ckpt.is_dir()).then_some(ckpt);
                 let memory = ckpt.is_some();
                 let layer = self.layer_dir(tenant, uid);
                 let size =
@@ -803,7 +810,8 @@ impl AgentManager {
             Some(s) => (s.clone(), false),
             None => {
                 let s = fork_snapshot_name(new);
-                self.take_snapshot(tenant, &from.agent, &s, false).await?;
+                self.take_snapshot(tenant, &from.agent, &s, false, true)
+                    .await?;
                 (s, true)
             }
         };
@@ -891,14 +899,22 @@ impl AgentManager {
 
     /// A cluster chunk's half of a named snapshot: capture agent `name` and upload it to `url`,
     /// presigned by its router for exactly that snapshot. Returns what the router records.
-    pub async fn snapshot_to(&self, tenant: &str, name: &str, url: &str) -> Result<Value, ApiErr> {
+    pub async fn snapshot_to(
+        &self,
+        tenant: &str,
+        name: &str,
+        url: &str,
+        memory: bool,
+    ) -> Result<Value, ApiErr> {
         let url = self.router_url(url)?;
         let (agent, uid) = self.agent_named(tenant, name).await?;
         let _claim = self.named.claim(&uid)?;
         let tar = self.scratch("exports", &format!("{uid}-named"))?;
         let bound_to = self.snapshot_binding(tenant, &agent);
         let sealed = self.cfg.snapshot_keys.is_some();
-        let (size, memory) = self.capture(tenant, name, &uid, &tar.0, bound_to).await?;
+        let (size, memory) = self
+            .capture(tenant, name, &uid, &tar.0, bound_to, memory)
+            .await?;
         basera_snapshot::presigned::put_file(&basera_snapshot::presigned::client(), &url, &tar.0)
             .await
             .map_err(|e| match e {

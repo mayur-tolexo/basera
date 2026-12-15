@@ -1085,6 +1085,13 @@ pub async fn restore_snapshots(
 #[serde(deny_unknown_fields)]
 pub struct SnapshotBody {
     name: String,
+    /// `false` keeps the agent's files only, never its memory.
+    #[serde(default = "with_memory")]
+    memory: bool,
+}
+
+fn with_memory() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -1352,7 +1359,9 @@ pub async fn create_snapshot(
     Json(b): Json<SnapshotBody>,
 ) -> Result<Response, ApiErr> {
     let (mgr, tenant) = snapshot_call(&s, &p, &o.group, &o.version, &o.plural)?;
-    let info = mgr.create_snapshot(&tenant, &o.name, &b.name).await?;
+    let info = mgr
+        .create_snapshot(&tenant, &o.name, &b.name, b.memory)
+        .await?;
     Ok((StatusCode::CREATED, Json(info)).into_response())
 }
 

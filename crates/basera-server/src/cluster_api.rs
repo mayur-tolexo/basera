@@ -105,6 +105,14 @@ pub struct SnapshotRequest {
     snapshot: String,
     /// Where to upload it: presigned for exactly that snapshot.
     url: String,
+    /// `false` keeps the agent's files only. Sent only when false, so an older chunk refuses
+    /// it rather than taking memory.
+    #[serde(default = "with_memory")]
+    memory: bool,
+}
+
+fn with_memory() -> bool {
+    true
 }
 
 /// `POST /cluster/v1/agents/{name}/snapshots`: capture the agent and upload it for its router,
@@ -117,7 +125,10 @@ pub async fn snapshot(
 ) -> Result<Json<Value>, ApiErr> {
     let (tenant, mgr) = routed(&s, &p)?;
     crate::agents::check_snapshot_name(&req.snapshot)?;
-    Ok(Json(mgr.snapshot_to(&tenant, &name, &req.url).await?))
+    Ok(Json(
+        mgr.snapshot_to(&tenant, &name, &req.url, req.memory)
+            .await?,
+    ))
 }
 
 /// `POST /cluster/v1/agents/{name}/rollback`: roll the agent back to the snapshot at `url`.

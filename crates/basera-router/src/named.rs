@@ -28,6 +28,13 @@ pub(crate) const STALE_CLAIM: Duration = Duration::from_secs(URL_TTL.as_secs() +
 #[serde(deny_unknown_fields)]
 pub struct SnapshotBody {
     name: String,
+    /// `false` keeps the agent's files only, never its memory.
+    #[serde(default = "with_memory")]
+    memory: bool,
+}
+
+fn with_memory() -> bool {
+    true
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -162,6 +169,7 @@ pub(crate) async fn take(
     name: &str,
     snapshot: &str,
     keep: bool,
+    memory: bool,
 ) -> Result<SnapshotInfo, Response> {
     let store = snapshots(r)?;
     if let Some(resp) = invalid_snapshot_name(snapshot) {
@@ -229,6 +237,7 @@ pub(crate) async fn take(
         token,
         uid: row.uid.clone(),
         keep: row.spec["snapshots"]["keep"].as_u64().filter(|_| keep),
+        memory,
         route,
         key,
         uploaded,
@@ -253,6 +262,7 @@ struct Claimed {
     token: String,
     uid: String,
     keep: Option<u64>,
+    memory: bool,
     route: AgentRoute,
     key: SnapshotKey,
     uploaded: SnapshotRef,
@@ -269,7 +279,11 @@ impl Claimed {
             }
         };
         let path = format!("/cluster/v1/agents/{}/snapshots", self.name);
-        let body = json!({"snapshot": self.snapshot, "url": url});
+        let mut body = json!({"snapshot": self.snapshot, "url": url});
+        // Only when false: a chunk too old to know it refuses it instead of keeping memory.
+        if !self.memory {
+            body["memory"] = json!(false);
+        }
         let out = match post_chunk(&self.r, &self.p, &self.route, &path, &body).await {
             Ok(v) => v,
             Err(resp) => return Err(self.give_up(resp).await),
@@ -349,7 +363,7 @@ pub async fn create(
     Path(name): Path<String>,
     Json(b): Json<SnapshotBody>,
 ) -> Response {
-    match take(&r, &p, &name, &b.name, true).await {
+    match take(&r, &p, &name, &b.name, true, b.memory).await {
         Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
         Err(resp) => resp,
     }
@@ -520,7 +534,7 @@ pub(crate) async fn plan_fork(
             let mut s = format!("fork-{new}");
             s.truncate(63);
             let s = s.trim_end_matches('-').to_owned();
-            take(r, p, &from.agent, &s, false).await?;
+            take(r, p, &from.agent, &s, false, true).await?;
             (s.clone(), Some((src.uid.clone(), s)))
         }
     };

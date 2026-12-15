@@ -350,6 +350,24 @@ async fn a_failed_snapshot_leaves_no_claim_and_keep_trims_the_oldest() {
 }
 
 #[tokio::test]
+async fn a_files_only_snapshot_tells_its_chunk_and_others_say_nothing() {
+    let Some(h) = common::harness(&[("c1", 4)]).await else {
+        return;
+    };
+    let spec = json!({"spec": {"state": "Running"}});
+    assert_eq!(h.put("acme", "a", spec).await.status(), 201);
+    let files = post(&h, "a/snapshots", json!({"name": "files", "memory": false})).await;
+    assert_eq!(files.status(), 201);
+    let full = post(&h, "a/snapshots", json!({"name": "full"})).await;
+    assert_eq!(full.status(), 201);
+    assert_eq!(
+        *h.chunk("c1").fake.snapshot_memory.lock().unwrap(),
+        vec![Some(false), None],
+        "only a files-only snapshot names the field, which an older chunk refuses"
+    );
+}
+
+#[tokio::test]
 async fn without_a_snapshot_store_named_snapshots_are_501() {
     let Some(h) = common::harness_cfg(&[("c1", 4)], |c| c.snapshots = None).await else {
         return;
