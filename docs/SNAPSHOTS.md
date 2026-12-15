@@ -354,6 +354,15 @@ All paths are under `/apis/basera.dev/v1alpha1/agents/{name}`, with the caller's
 {"name": "before-upgrade"}
 ```
 
+| Field | Type | Meaning |
+|---|---|---|
+| `name` | string | The name: lowercase letters, digits and `-` |
+| `memory` | boolean | `false` keeps files only. Default `true`: memory too, where the runtime checkpoints |
+
+A files-only snapshot never checkpoints the agent, and leaves out a suspended agent's checkpoint.
+A rollback to it starts the agent fresh with its files: no process from before survives. In a
+cluster, a chunk older than 0.5.4 refuses `memory: false` (`422`) rather than keep memory.
+
 `201 Created`:
 
 ```json

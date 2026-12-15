@@ -797,13 +797,17 @@ fn kept(memory: bool) -> &'static str {
     if memory { "files+memory" } else { "files" }
 }
 
-pub async fn snapshot(client: &Client, agent: &str, name: &str) -> Result<()> {
+pub async fn snapshot(client: &Client, agent: &str, name: &str, memory: bool) -> Result<()> {
     let started = std::time::Instant::now();
+    let mut body = json!({"name": name});
+    if !memory {
+        body["memory"] = json!(false);
+    }
     let (_, s) = client
         .json(
             Method::POST,
             &format!("{AGENTS}/{agent}/snapshots"),
-            Some(&json!({"name": name})),
+            Some(&body),
         )
         .await?;
     println!(

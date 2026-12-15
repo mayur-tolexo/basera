@@ -203,7 +203,7 @@ impl AgentManager {
         if self.get_live(&uid).is_some() {
             self.suspend(&uid, "running elsewhere").await;
         }
-        self.snapshot_to(&copy.tenant, &copy.name, url).await
+        self.snapshot_to(&copy.tenant, &copy.name, url, true).await
     }
 
     /// Suspends every running agent but those in `keep` (tenant, name): this chunk has been cut

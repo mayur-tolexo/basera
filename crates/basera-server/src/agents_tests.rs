@@ -6589,6 +6589,54 @@ async fn on_a_checkpointing_runtime_snapshots_keep_memory_and_the_agent_runs_on(
 }
 
 #[tokio::test]
+async fn a_files_only_snapshot_keeps_no_memory_and_its_rollback_starts_fresh() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let files_only = |snap: &str| Some(json!({"name": snap, "memory": false}));
+    let (code, snap) = call(&e, "POST", &format!("{A}/a/snapshots"), files_only("files")).await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    assert_eq!(snap["memory"], false);
+    assert!(
+        e.fake.restored.lock().unwrap().is_empty(),
+        "the running agent was not checkpointed"
+    );
+    assert_eq!(phase(&e, "a").await, "Running");
+
+    write(&e, "a", "notes.txt", "v2").await;
+    let (code, out) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/rollback"),
+        Some(json!({"snapshot": "files"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["memory"], false);
+    assert!(
+        e.fake.restored.lock().unwrap().is_empty(),
+        "started fresh: nothing of its old processes comes back"
+    );
+    assert_eq!(read(&e, "a", "notes.txt").await, "v1");
+
+    // Suspended with a checkpoint: the checkpoint stays out.
+    suspend_and_save(&e, "a").await;
+    let (code, snap) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/snapshots"),
+        files_only("asleep"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    assert_eq!(snap["memory"], false);
+}
+
+#[tokio::test]
 async fn a_frozen_light_agent_is_snapshotted_and_thawed() {
     let fake = Fake {
         can_freeze: true,

@@ -284,6 +284,8 @@ pub struct Fake {
     pub router: Mutex<Option<String>>,
     /// (tenant, name, snapshot) for every named snapshot this chunk uploaded.
     pub snapshots: Mutex<Vec<(String, String, String)>>,
+    /// The `memory` field of every snapshot request, `None` when it was left out.
+    pub snapshot_memory: Mutex<Vec<Option<bool>>>,
     /// (tenant, name, snapshot, bytes downloaded) for every rollback.
     pub rollbacks: Mutex<Vec<Rollback>>,
     /// Answer snapshot requests with 507, like a chunk out of disk.
@@ -931,6 +933,10 @@ async fn take_snapshot(
             .into_response();
     }
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    f.snapshot_memory
+        .lock()
+        .unwrap()
+        .push(v["memory"].as_bool());
     let snap = v["snapshot"].as_str().unwrap_or_default().to_owned();
     let bytes = snapshot_bytes(&name, &snap);
     let url = absolute(&f, v["url"].as_str().unwrap_or_default());
