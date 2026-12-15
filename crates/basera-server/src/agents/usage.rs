@@ -42,6 +42,10 @@ pub struct AgentStats {
     /// Bytes received and sent through the agent's egress gateway, over its life.
     pub net_rx: u64,
     pub net_tx: u64,
+    /// Disk in use now, its workspace's and root's disks together; absent while it isn't
+    /// running or has no disk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk_bytes: Option<u64>,
     pub sampled_at: Option<DateTime<Utc>>,
     pub running: bool,
 }
@@ -60,6 +64,7 @@ struct Totals {
     rx_now: u64,
     tx_now: u64,
     memory: u64,
+    disk: Option<u64>,
     sampled_ms: Option<i64>,
     running: bool,
     sandbox: u64,
@@ -84,6 +89,8 @@ pub struct Sample {
     pub stats: SandboxStats,
     pub rx: u64,
     pub tx: u64,
+    /// Disk in use on the agent's disks; `None` when it has none.
+    pub disk_bytes: Option<u64>,
     pub last_activity_ms: i64,
     /// Which sandbox of the agent this came from; a retired one's samples are ignored.
     pub sandbox: u64,
@@ -139,6 +146,7 @@ impl Usage {
         t.rx_now = s.rx.max(t.rx_now);
         t.tx_now = s.tx.max(t.tx_now);
         t.memory = s.stats.memory_bytes;
+        t.disk = s.disk_bytes;
         if s.last_activity_ms > 0 {
             t.last_activity_ms = Some(t.last_activity_ms.unwrap_or(0).max(s.last_activity_ms));
         }
@@ -170,6 +178,7 @@ impl Usage {
         t.rx_now = 0;
         t.tx_now = 0;
         t.memory = 0;
+        t.disk = None;
         t.running = false;
         let (tenant, name) = (t.tenant.clone(), t.name.clone());
         let reg = metrics::get();
@@ -178,6 +187,7 @@ impl Usage {
             agent: name.clone(),
         };
         reg.agent_memory.remove(&l);
+        reg.agent_disk.remove(&l);
         reg.agent_cpu.remove(&l);
         for direction in ["rx", "tx"] {
             reg.agent_network.remove(&metrics::AgentNetLabels {
@@ -230,6 +240,7 @@ impl Usage {
             memory_bytes: t.memory,
             net_rx: t.rx(),
             net_tx: t.tx(),
+            disk_bytes: t.disk,
             sampled_at: t.sampled_ms.and_then(ms_to_time),
             running: t.running,
         }
@@ -262,6 +273,14 @@ impl Usage {
             m.agent_last_activity.get_or_create(&l).set(ms as f64 / 1e3);
         }
         m.agent_memory.get_or_create(&l).set(t.memory as i64);
+        match t.disk {
+            Some(d) => {
+                m.agent_disk.get_or_create(&l).set(d as i64);
+            }
+            None => {
+                m.agent_disk.remove(&l);
+            }
+        }
         raise(&m.agent_cpu.get_or_create(&l), t.cpu_usec() as f64 / 1e6);
         for (direction, v) in [("rx", t.rx()), ("tx", t.tx())] {
             let c = m.agent_network.get_or_create(&metrics::AgentNetLabels {
@@ -302,9 +321,43 @@ mod tests {
             },
             rx,
             tx,
+            disk_bytes: None,
             last_activity_ms: active,
             sandbox: 0,
         }
+    }
+
+    #[test]
+    fn disk_in_use_is_reported_while_it_runs() {
+        let s = Usage::default();
+        s.configure(UsageConfig {
+            agent_series: true,
+            max_series: 100,
+            sample_every: Duration::from_secs(1),
+        });
+        s.record("d1", "disk", "worker", sample(1, 64, 0, 0, 1));
+        assert_eq!(s.stats("d1").disk_bytes, None, "no disk, no reading");
+        let text = metrics::get().encode();
+        assert!(
+            !text.contains(r#"basera_agent_disk_bytes{tenant="disk""#),
+            "{text}"
+        );
+        let mut with_disk = sample(1, 64, 0, 0, 1);
+        with_disk.disk_bytes = Some(4096);
+        s.record("d1", "disk", "worker", with_disk);
+        assert_eq!(s.stats("d1").disk_bytes, Some(4096));
+        let text = metrics::get().encode();
+        assert!(
+            text.contains(r#"basera_agent_disk_bytes{tenant="disk",agent="worker"} 4096"#),
+            "{text}"
+        );
+        s.stopped("d1", 0);
+        assert_eq!(s.stats("d1").disk_bytes, None);
+        let text = metrics::get().encode();
+        assert!(
+            !text.contains(r#"basera_agent_disk_bytes{tenant="disk""#),
+            "gone while suspended: {text}"
+        );
     }
 
     #[test]

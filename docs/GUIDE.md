@@ -1426,6 +1426,7 @@ Each agent gets four series, labelled `tenant` and `agent`:
 | `basera_agent_last_activity_timestamp_seconds` | gauge | When the agent last did work (Unix seconds) |
 | `basera_agent_cpu_seconds_total` | counter | CPU used |
 | `basera_agent_memory_bytes` | gauge | Memory of a running agent |
+| `basera_agent_disk_bytes` | gauge | Disk a running agent uses, for agents with a disk |
 | `basera_agent_network_bytes_total` | counter | Bytes through the egress gateway, `direction` = `rx` or `tx` |
 
 ```promql

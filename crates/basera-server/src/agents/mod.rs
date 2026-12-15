@@ -1287,6 +1287,25 @@ impl AgentManager {
         }
     }
 
+    /// Bytes in use on the agent's workspace and root disks; `None` when it has neither.
+    async fn disk_in_use(&self, l: &Live) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let (ws, root) = (l.workspace.clone(), self.overlay_dir(&l.tenant, &l.uid));
+            tokio::task::spawn_blocking(move || match (disk::used(&ws), disk::used(&root)) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+            })
+            .await
+            .unwrap_or(None)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = l;
+            None
+        }
+    }
+
     /// The last sample of a sandbox about to stop, so none of its usage is lost.
     async fn retire(&self, l: &Live) {
         self.sample(l, false).await;
@@ -1301,6 +1320,7 @@ impl AgentManager {
         }
         let stats = l.runtime.stats(&l.worker).await.unwrap_or_default();
         let (rx, tx) = l.traffic();
+        let disk_bytes = self.disk_in_use(l).await;
         if if_live
             && !self
                 .get_live(&l.uid)
@@ -1316,6 +1336,7 @@ impl AgentManager {
                 stats,
                 rx,
                 tx,
+                disk_bytes,
                 last_activity_ms: l.last_activity_ms.load(Ordering::Relaxed),
                 sandbox: l.sandbox_id,
             },
