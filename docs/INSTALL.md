@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/in
 
 | Option | Effect |
 |---|---|
-| `--version v0.5.3` | A specific release instead of the latest |
+| `--version v0.5.4` | A specific release instead of the latest |
 | `--prefix DIR` | Install somewhere other than `~/.local/bin` |
 | `--from PATH` | Install from a downloaded tarball or a directory of binaries (offline installs, CI) |
 | `--no-service` | Don't install the systemd user service; run `basera up` yourself |
@@ -830,7 +830,7 @@ Upgrade: pull the image and recreate the container on the same volume. `docker s
 daemon time to suspend its agents.
 
 ```sh
-docker pull ghcr.io/mayur-tolexo/basera            # or a pinned release, ghcr.io/mayur-tolexo/basera:0.5.3
+docker pull ghcr.io/mayur-tolexo/basera            # or a pinned release, ghcr.io/mayur-tolexo/basera:0.5.4
 docker stop -t 30 basera && docker rm basera
 docker run -d --name basera --restart unless-stopped \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
@@ -852,7 +852,7 @@ docker volume rm basera                # agents, workspaces, journals and snapsh
 Upgrade, keeping your values (agents are suspended and woken as their pods are replaced):
 
 ```sh
-helm upgrade basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --reuse-values   # add --version 0.5.3 to pin
+helm upgrade basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --reuse-values   # add --version 0.5.4 to pin
 ```
 
 #### Restarting a cluster without failing calls
