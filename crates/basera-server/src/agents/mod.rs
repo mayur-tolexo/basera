@@ -5,6 +5,7 @@
 //! agent is started on demand by the first call that needs it (RFC-0001 F5's "claim a worker"
 //! collapses to "create one").
 
+pub(crate) mod control;
 #[cfg(target_os = "linux")]
 mod disk;
 pub mod display;
@@ -102,6 +103,10 @@ pub struct AgentsConfig {
     pub watch_timeout: Duration,
     /// The most pipe attaches and port tunnels one agent may have open at once.
     pub max_streams: usize,
+    /// The most live views of its display one agent may have open at once.
+    pub display_views: usize,
+    /// How long a live view stays open without input.
+    pub display_view_idle: Duration,
     /// How deep under its directory a recursive watch follows directories.
     pub watch_max_depth: usize,
 }
@@ -115,6 +120,10 @@ pub const WATCH_MAX_DEPTH: usize = 256;
 
 /// [`AgentsConfig::max_streams`] in the daemon unless configured.
 pub const MAX_STREAMS: usize = 64;
+/// [`AgentsConfig::display_views`] in the daemon unless configured.
+pub const DISPLAY_VIEWS: usize = 2;
+/// [`AgentsConfig::display_view_idle`] in the daemon unless configured.
+pub const DISPLAY_VIEW_IDLE: Duration = Duration::from_secs(30 * 60);
 /// How long a suspend, delete or snapshot waits for the streams it ends to close.
 const STREAMS_WAIT: Duration = Duration::from_secs(3);
 
@@ -373,6 +382,10 @@ pub struct Live {
     /// Its open watches.
     pub watches: AtomicUsize,
     streams: Streams,
+    /// Who may give its display input.
+    pub(crate) control: Mutex<control::ControlState>,
+    /// Its live views open now.
+    pub(crate) views: AtomicUsize,
     /// Its display recording, when its spec asks for one.
     pub recorder: recording::Recorder,
 }
@@ -398,9 +411,11 @@ impl Default for Streams {
 /// the agent from being parked, and learns when it must end.
 #[derive(Debug)]
 pub struct StreamSlot {
-    _busy: OwnedBusy,
+    _busy: Option<OwnedBusy>,
     live: Arc<Live>,
     seq: u64,
+    /// A live view: counted against the agent's views, not its activity.
+    view: bool,
 }
 
 impl StreamSlot {
@@ -439,6 +454,9 @@ impl Drop for StreamSlot {
             .streams
             .open
             .send_modify(|n| *n = n.saturating_sub(1));
+        if self.view {
+            self.live.views.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -493,6 +511,34 @@ impl Drop for OwnedBusy {
 impl Live {
     /// A slot for a new pipe attach or port tunnel, or `429 too_many_streams` past `max`.
     pub fn open_stream(self: &Arc<Self>, max: usize) -> Result<StreamSlot, ApiErr> {
+        self.open_slot(max, None)
+    }
+
+    /// A slot for a live view of the display, or `429 too_many_views` past `views` of them. It
+    /// doesn't keep the agent active: only the view's input does.
+    pub fn open_view(self: &Arc<Self>, max: usize, views: usize) -> Result<StreamSlot, ApiErr> {
+        let taken = self
+            .views
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < views).then_some(n + 1)
+            })
+            .is_ok();
+        if !taken {
+            return Err(ApiErr::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_views",
+                format!("agent {} already has {views} live views open", self.name),
+            ));
+        }
+        // Counted from here: dropping the slot, or failing to make one, gives it back.
+        let r = self.open_slot(max, Some(()));
+        if r.is_err() {
+            self.views.fetch_sub(1, Ordering::SeqCst);
+        }
+        r
+    }
+
+    fn open_slot(self: &Arc<Self>, max: usize, view: Option<()>) -> Result<StreamSlot, ApiErr> {
         self.stopping()?;
         let mut taken = false;
         self.streams.open.send_if_modified(|n| {
@@ -512,13 +558,16 @@ impl Live {
                 ),
             ));
         }
-        let slot = StreamSlot {
-            _busy: self.busy_owned(),
+        let mut slot = StreamSlot {
+            _busy: view.is_none().then(|| self.busy_owned()),
             live: self.clone(),
             seq: self.streams.end.borrow().0,
+            view: false,
         };
         // Again once counted: a stop that began meanwhile may have ended streams before this one.
         self.stopping()?;
+        // A view's count is the slot's to give back only once the slot is made.
+        slot.view = view.is_some();
         Ok(slot)
     }
 
@@ -566,6 +615,11 @@ impl Live {
         if let Ok(mut a) = self.env.agent.lock() {
             *a = env;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_count(&self) -> usize {
+        self.inflight.load(Ordering::SeqCst)
     }
 
     pub fn busy_owned(self: &Arc<Self>) -> OwnedBusy {
@@ -1700,6 +1754,10 @@ impl AgentManager {
         self.cfg.max_streams
     }
 
+    pub fn display_views(&self) -> (usize, Duration) {
+        (self.cfg.display_views, self.cfg.display_view_idle)
+    }
+
     fn get_live(&self, uid: &str) -> Option<Arc<Live>> {
         self.live.lock().ok()?.get(uid).cloned()
     }
@@ -2588,6 +2646,8 @@ impl AgentManager {
             deleting: Default::default(),
             watches: AtomicUsize::new(0),
             streams: Streams::default(),
+            control: Default::default(),
+            views: AtomicUsize::new(0),
             recorder: Default::default(),
         });
         self.live

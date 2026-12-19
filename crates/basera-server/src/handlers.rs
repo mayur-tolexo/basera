@@ -1476,6 +1476,33 @@ pub async fn display_actions(
         .map(Json)
 }
 
+/// `GET .../display/control`: who may give the display input.
+pub async fn display_control(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+) -> Result<Json<basera_api::display::Control>, ApiErr> {
+    let t = stream_target(&s, &p, &o).await?;
+    crate::agents::display::control(&t.mgr, &t.tenant, &t.agent)
+        .await
+        .map(Json)
+}
+
+/// `POST .../display/control`: `{"holder": "shared"|"agent"|"human", "message"?, "timeout_s"?}`.
+pub async fn set_display_control(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    body: Bytes,
+) -> Result<Json<basera_api::display::Control>, ApiErr> {
+    let t = stream_target(&s, &p, &o).await?;
+    let req: basera_api::display::ControlRequest =
+        serde_json::from_slice(&body).map_err(|e| ApiErr::bad_request(format!("body: {e}")))?;
+    crate::agents::display::set_control(&t.mgr, &t.tenant, &t.agent, &t.principal, req)
+        .await
+        .map(Json)
+}
+
 /// `GET .../display/vnc`: the display's RFB over a WebSocket, for a live view.
 pub async fn display_vnc(
     State(s): State<AppState>,

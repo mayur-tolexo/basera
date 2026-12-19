@@ -31,8 +31,9 @@ router.
 | `basera start AGENT -- CMD...` | Start a background process; prints its id |
 | `basera ps AGENT`, `logs AGENT PROCESS [-f]`, `kill AGENT PROCESS [-s N]` | List, follow and signal background processes |
 | `basera cp SRC DST` | Copy files in or out: `app.py demo:app.py` or `demo:out.csv .`. What a copy in creates is 0644 (directories 0755) and the agent's; on a running gVisor agent it is written inside the sandbox, so its file watchers see it |
-| `basera display AGENT [screenshot -o FILE [--format jpeg] [--quality N] \| act JSON\|--file F [-o FILE]]` | An agent's display (`spec.display`): its status, a screenshot, or mouse and keyboard actions run in order |
-| `basera tool AGENT TOOL [JSON]` | Call any of the 14 tools directly (16 for an agent with a display) |
+| `basera display AGENT [screenshot -o FILE [--format jpeg] [--quality N] \| act JSON\|--file F [-o FILE] \| control [shared\|agent\|human] [--message M] [--timeout 10m]]` | An agent's display (`spec.display`): its status, a screenshot, mouse and keyboard actions run in order, or who may give it input |
+| `basera recording AGENT [--uid UID] [ls [--limit N] \| export -o FILE]` | An agent's display recording (`spec.recording`): its steps, or all of it as a tar |
+| `basera tool AGENT TOOL [JSON]` | Call any of the agent's tools directly: 14, plus 3 snapshot tools with a snapshot store and 3 display tools for an agent with a display |
 
 `exec`, `shell`, `port-forward` and `logs -f` stream: output arrives as it is written (see
 [Working with a running agent](GUIDE.md#working-with-a-running-agent)). Ctrl-C ends the remote
@@ -223,6 +224,8 @@ backup_every = "off"          # cluster chunks: back up running agents' changed 
 max_watches = 32              # files/watch streams one agent may have open; more answer 429
 watch_timeout = "1h"          # the longest a watch stays open, and how long one without timeout_ms does
 max_streams = 64              # pipe attaches and port tunnels one agent may have open at once; more answer 429 too_many_streams
+display_views = 2             # live views of its display one agent may have open; more answer 429 too_many_views
+display_view_idle = "30m"     # a live view without input closes after this (close code 4000)
 watch_max_depth = 256         # how deep a recursive watch follows directories; deeper ends it with overflow
 
 [policy.presets]              # your own policy.net presets, beside the built-in ones

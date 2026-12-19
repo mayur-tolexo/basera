@@ -807,6 +807,13 @@ pub struct AgentsSection {
     /// `429 too_many_streams`.
     #[serde(default = "default_max_streams")]
     pub max_streams: usize,
+    /// The most live views of its display one agent may have open at once; more answer
+    /// `429 too_many_views`.
+    #[serde(default = "default_display_views")]
+    pub display_views: usize,
+    /// How long a live view stays open without input, e.g. `30m`.
+    #[serde(default = "default_display_view_idle")]
+    pub display_view_idle: String,
     /// How deep under its directory a recursive watch follows; deeper ends it with `overflow`.
     #[serde(default = "default_watch_max_depth")]
     pub watch_max_depth: usize,
@@ -826,6 +833,14 @@ fn default_watch_timeout() -> String {
 
 fn default_max_streams() -> usize {
     basera_server::agents::MAX_STREAMS
+}
+
+fn default_display_views() -> usize {
+    basera_server::agents::DISPLAY_VIEWS
+}
+
+fn default_display_view_idle() -> String {
+    "30m".into()
 }
 
 fn default_backup_every() -> String {
@@ -866,6 +881,8 @@ impl Default for AgentsSection {
             max_watches: default_max_watches(),
             watch_timeout: default_watch_timeout(),
             max_streams: default_max_streams(),
+            display_views: default_display_views(),
+            display_view_idle: default_display_view_idle(),
             watch_max_depth: default_watch_max_depth(),
         }
     }

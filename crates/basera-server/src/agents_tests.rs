@@ -947,6 +947,9 @@ struct Env {
 const TEST_WARM_QUIET: Duration = Duration::from_millis(400);
 /// Small, so a test reaches the limit quickly.
 const TEST_MAX_STREAMS: usize = 3;
+const TEST_DISPLAY_VIEWS: usize = 2;
+/// Short, so a test sees an idle view closed.
+const TEST_VIEW_IDLE: Duration = Duration::from_millis(600);
 
 fn owner(t: &str) -> Principal {
     Principal {
@@ -1031,6 +1034,8 @@ async fn env_build(
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
             max_streams: TEST_MAX_STREAMS,
+            display_views: TEST_DISPLAY_VIEWS,
+            display_view_idle: TEST_VIEW_IDLE,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators,
@@ -2328,6 +2333,8 @@ async fn restart_marks_running_agents_suspended() {
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
             max_streams: TEST_MAX_STREAMS,
+            display_views: TEST_DISPLAY_VIEWS,
+            display_view_idle: TEST_VIEW_IDLE,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators: None,
@@ -2446,6 +2453,8 @@ async fn restart_marks_frozen_agents_suspended() {
             warm_concurrency: 2,
             warm_quiet: TEST_WARM_QUIET,
             max_streams: TEST_MAX_STREAMS,
+            display_views: TEST_DISPLAY_VIEWS,
+            display_view_idle: TEST_VIEW_IDLE,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators: None,
@@ -9275,7 +9284,7 @@ async fn the_display_tools_are_listed_for_agents_with_one_and_journal_no_text() 
     let (_, plain) = call(&e, "GET", &format!("{A}/plain/tools"), None).await;
     assert!(!names(&plain).contains(&"display_act".to_owned()));
     let (_, with) = call(&e, "GET", &format!("{A}/a/tools"), None).await;
-    assert_eq!(names(&with).len(), 16, "{with}");
+    assert_eq!(names(&with).len(), 17, "{with}");
 
     let (code, shot) = tool(&e, "a", "display_screenshot", json!({"format": "jpeg"})).await;
     assert_eq!(code, StatusCode::OK, "{shot}");
@@ -9881,4 +9890,228 @@ async fn a_cluster_chunk_uploads_each_recorded_frame_once() {
     let ids: Vec<&String> = got.iter().flat_map(|g| &g.3).collect();
     let unique: std::collections::BTreeSet<_> = ids.iter().collect();
     assert_eq!(ids.len(), unique.len(), "each frame once: {ids:?}");
+}
+
+async fn desk_agent(e: &Env) {
+    let (code, body) = class_with(
+        e,
+        "desk",
+        json!({"runtimeClass": "fake", "display": {"width": 800, "height": 600}}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    agent(e, "a", json!({"class": "desk"})).await;
+}
+
+#[tokio::test]
+async fn an_agent_hands_its_display_to_a_person_and_gets_it_back() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    let act = |actions: Value| {
+        let uri = format!("{A}/a/display/actions");
+        let e = &e;
+        async move { call(e, "POST", &uri, Some(json!({"actions": actions}))).await }
+    };
+    let (code, c) = tool(
+        &e,
+        "a",
+        "display_handoff",
+        json!({"message": "log in to the bank", "timeout_s": 120}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{c}");
+    assert_eq!(c["holder"], "human");
+    assert!(c["until"].is_string());
+
+    let (code, err) = act(json!([{"type": "click", "x": 1, "y": 1}])).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{err}");
+    assert_eq!(err["code"], "human_in_control");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("log in to the bank")
+    );
+    let (code, err) = tool(
+        &e,
+        "a",
+        "display_act",
+        json!({"actions": [{"type": "type", "text": "x"}]}),
+    )
+    .await;
+    assert_eq!(
+        (code, err["code"].clone()),
+        (StatusCode::CONFLICT, json!("human_in_control"))
+    );
+    // Looking still works, so the agent can watch for the person to finish.
+    let (code, r) = act(json!([{"type": "wait", "ms": 1}, {"type": "screenshot"}])).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let (_, s) = call(&e, "GET", &format!("{A}/a/display"), None).await;
+    assert_eq!(s["control"]["holder"], "human");
+
+    let (code, c) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/control"),
+        Some(json!({"holder": "agent"})),
+    )
+    .await;
+    assert_eq!(
+        (code, c["holder"].clone()),
+        (StatusCode::OK, json!("agent"))
+    );
+    let (code, r) = act(json!([{"type": "click", "x": 1, "y": 1}])).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let changes: Vec<Value> = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev["type"] == "display_control")
+        .map(|ev| ev["payload"].clone())
+        .collect();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert_eq!(
+        (changes[0]["from"].clone(), changes[0]["to"].clone()),
+        (json!("shared"), json!("human"))
+    );
+    assert_eq!(changes[1]["to"], "agent");
+    assert!(
+        changes[1]["held_ms"].is_u64(),
+        "how long the person held it"
+    );
+
+    for bad in [
+        json!({"holder": "human", "timeout_s": 1}),
+        json!({"holder": "agent", "timeout_s": 60}),
+        json!({"holder": "nobody"}),
+        json!({"holder": "human", "message": "x".repeat(501)}),
+    ] {
+        let (code, _) = call(
+            &e,
+            "POST",
+            &format!("{A}/a/display/control"),
+            Some(bad.clone()),
+        )
+        .await;
+        assert!(code.is_client_error(), "{bad}");
+    }
+}
+
+/// A stand-in VNC server on the agent's display port: everything a viewer's bytes become.
+async fn fake_vnc(e: &Env) -> Arc<std::sync::Mutex<Vec<u8>>> {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    e.fake
+        .ports
+        .lock()
+        .unwrap()
+        .insert(basera_api::display::VNC_PORT, l.local_addr().unwrap());
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let g = got.clone();
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let g = g.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    g.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        }
+    });
+    got
+}
+
+#[tokio::test]
+async fn live_views_are_capped_follow_the_holder_and_close_when_idle() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message as M;
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    let got = fake_vnc(&e).await;
+    let base = listen(&e).await;
+    let open = || tokio_tungstenite::connect_async(format!("{base}{A}/a/display/vnc"));
+    let (mut v1, _) = open().await.unwrap();
+    let (_v2, _) = open().await.unwrap();
+    let third = open().await;
+    assert!(third.is_err(), "a third view is refused");
+
+    const KEY: [u8; 8] = [4, 1, 0, 0, 0, 0, 0, 0x61];
+    const UPDATE: [u8; 10] = [3, 1, 0, 0, 0, 0, 3, 0x20, 2, 0x58];
+    let hello = b"RFB 003.008\n\x01\x01".to_vec();
+    v1.send(M::Binary(hello.clone().into())).await.unwrap();
+    // The agent holds it: the person's key is dropped, the update request isn't.
+    let (code, _) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/control"),
+        Some(json!({"holder": "agent"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    v1.send(M::Binary([KEY.as_slice(), &UPDATE].concat().into()))
+        .await
+        .unwrap();
+    let reached = |n: usize| {
+        let got = got.clone();
+        async move {
+            for _ in 0..300 {
+                if got.lock().unwrap().len() >= n {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    // Relayed before the holder changes again.
+    reached(hello.len() + UPDATE.len()).await;
+    let (code, _) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/control"),
+        Some(json!({"holder": "shared"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    v1.send(M::Binary(KEY.to_vec().into())).await.unwrap();
+    let want = [hello.as_slice(), &UPDATE, &KEY].concat();
+    reached(want.len()).await;
+    assert_eq!(*got.lock().unwrap(), want);
+
+    // With no input for the idle time, a view closes with 4000.
+    loop {
+        match next_ws(&mut v1).await {
+            M::Close(Some(f)) => {
+                assert_eq!(u16::from(f.code), 4000);
+                break;
+            }
+            M::Close(None) => panic!("closed without a code"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_open_view_alone_lets_the_agent_go_idle() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    fake_vnc(&e).await;
+    let base = listen(&e).await;
+    let live = e.mgr.live("me", "a").await.unwrap();
+    let before = live.busy_count();
+    let (_view, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/display/vnc"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        live.busy_count(),
+        before,
+        "a view holds the agent busy no more"
+    );
 }

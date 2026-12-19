@@ -349,7 +349,39 @@ async fn send(live: &Live, op: Op) -> Result<Reply, ApiErr> {
 pub async fn status(mgr: &Arc<AgentManager>, tenant: &str, name: &str) -> Result<Value, ApiErr> {
     let live = mgr.live(tenant, name).await?;
     let _busy = live.busy();
-    status_of(&live).await
+    let mut s = status_of(&live).await?;
+    s["control"] = serde_json::to_value(super::control::current(mgr, &live).await)
+        .map_err(ApiErr::internal)?;
+    Ok(s)
+}
+
+/// `GET display/control`.
+pub async fn control(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+) -> Result<basera_api::display::Control, ApiErr> {
+    let live = mgr.live(tenant, name).await?;
+    Ok(super::control::current(mgr, &live).await)
+}
+
+/// `POST display/control`.
+pub async fn set_control(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    principal: &str,
+    req: basera_api::display::ControlRequest,
+) -> Result<basera_api::display::Control, ApiErr> {
+    let live = mgr.live(tenant, name).await?;
+    if live.sandbox.display.is_none() {
+        return Err(ApiErr::new(
+            StatusCode::CONFLICT,
+            "display_not_enabled",
+            format!("agent {name} has no display"),
+        ));
+    }
+    super::control::set(mgr, &live, principal, req).await
 }
 
 pub(crate) async fn status_of(live: &Live) -> Result<Value, ApiErr> {
@@ -765,6 +797,7 @@ pub async fn act(
 ) -> Result<ActResult, ApiErr> {
     let live = mgr.live(tenant, name).await?;
     let _busy = live.busy();
+    super::control::agent_may_act(mgr, &live, &actions).await?;
     if let Some(r) =
         super::recording::act(mgr, &live, principal, "api", actions.clone(), opts).await
     {

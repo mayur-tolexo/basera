@@ -730,7 +730,32 @@ after its action. A failed action's index is `failed_at`, and its reason is `err
 `display_screenshot` (an image, over MCP too) and `display_act`.
 
 For a live view, `GET display/vnc` is a WebSocket carrying RFB (VNC), so noVNC can connect to
-it with your token. Like a port tunnel, an open view keeps the agent from going idle.
+it with your token. Only a view's input counts as activity: a view left open lets the agent go
+idle, and closes after 30 minutes without input (`agents.display_view_idle`, close code 4000). An
+agent has at most 2 views open (`agents.display_views`). The viewer's clipboard and resizes never
+reach the agent.
+
+### Hand the display to a person
+
+For a login, a CAPTCHA or an approval the agent can't do, it hands its display to a person and
+waits; the person works in the live view and hands it back.
+
+```sh
+basera tool desk display_handoff '{"message": "solve the CAPTCHA", "timeout_s": 300}'
+basera display desk control              # human by token:ci until ...: solve the CAPTCHA
+basera display desk control agent        # the person hands it back
+```
+
+| Holder (`GET`/`POST display/control`) | The agent's input actions | A live view's input |
+|---|---|---|
+| `shared` (the default, and after a restart) | run | reaches the display |
+| `agent` | run | dropped: the view is view only |
+| `human` | `409 human_in_control`, with the message | reaches the display |
+
+Screenshots, waits, the cursor and windows work for the agent whoever holds it, so it can watch
+for the person to finish. A handoff to a person returns to the agent after `timeout_s` (600 s by
+default). Each change is journalled as `display_control`, with who made it and how long the last
+holder held the display; platforms that notify people watch for it.
 
 The journal records each call's action kinds and counts, never typed text or key names. To keep
 the screens too, record the agent (below).
@@ -1276,8 +1301,18 @@ display_timeout` with `results` and `failed_at`; no input lands after it.
 
 A WebSocket of RFB 3.8 bytes in binary frames, to the display's VNC server on the agent's
 loopback. It answers the `binary` subprotocol noVNC asks for. `409 display_not_enabled` or `503
-display_not_ready` before the upgrade. Otherwise it behaves as a [port
-tunnel](#get-portsportconnect).
+display_not_ready` before the upgrade, and `429 too_many_views` past `agents.display_views`.
+Otherwise it behaves as a [port tunnel](#get-portsportconnect), except that the daemon reads what
+the viewer sends: key and pointer events reach the display unless the agent holds it, clipboard
+text and desktop resizes never do, and a message no RFB client sends closes the view with `1003`.
+After `agents.display_view_idle` without input it closes with `4000`.
+
+#### `GET`, `POST display/control`
+
+`GET` answers `{"holder", "by"?, "since"?, "message"?, "until"?}`. `POST {"holder": "shared" |
+"agent" | "human", "message"?, "timeout_s"?}` gives the display to the holder: `timeout_s` (10 to
+86400, 600 by default) is only for `human`, and `message` is at most 500 characters. While
+`human` holds it, display calls with input actions answer `409 human_in_control`.
 
 #### `GET recording`
 

@@ -1645,8 +1645,11 @@ fn signal_label(n: i32) -> String {
 pub async fn display_view(t: Target, ws: WebSocketUpgrade) -> Result<Response, ApiErr> {
     let live = t.live().await?;
     crate::agents::display::ready_for_view(&live).await?;
+    let (views, idle) = t.mgr.display_views();
+    let slot = live.open_view(t.mgr.max_streams(), views)?;
     // noVNC asks for `binary`; a client that asks for nothing gets none.
-    tunnel(t, basera_api::display::VNC_PORT, ws.protocols(["binary"])).await
+    let ws = ws.protocols(["binary"]);
+    open_tunnel(t, basera_api::display::VNC_PORT, ws, slot, Some(idle)).await
 }
 
 /// `GET .../ports/{port}/connect` upgraded to a WebSocket: a TCP connection to the port on the
@@ -1660,10 +1663,23 @@ pub async fn tunnel(t: Target, port: u16, ws: WebSocketUpgrade) -> Result<Respon
         return Err(ApiErr::bad_request("port must be 1 to 65535"));
     }
     let live = t.live().await?;
+    let slot = live.open_stream(t.mgr.max_streams())?;
+    open_tunnel(t, port, ws, slot, None).await
+}
+
+/// A tunnel in `slot`; with `view_idle`, a live view of the display, closed after that long
+/// without input.
+async fn open_tunnel(
+    t: Target,
+    port: u16,
+    ws: WebSocketUpgrade,
+    slot: crate::agents::StreamSlot,
+    view_idle: Option<std::time::Duration>,
+) -> Result<Response, ApiErr> {
+    let live = t.live().await?;
     if !live.runtime.capabilities().ports {
         return Err(streams_unsupported("port tunnels"));
     }
-    let slot = live.open_stream(t.mgr.max_streams())?;
     let stream = live
         .runtime
         .connect_port(&live.worker, port)
@@ -1680,7 +1696,22 @@ pub async fn tunnel(t: Target, port: u16, ws: WebSocketUpgrade) -> Result<Respon
     Ok(ws
         .max_message_size(MAX_STREAM_MESSAGE)
         .max_frame_size(MAX_STREAM_MESSAGE)
-        .on_upgrade(move |socket| serve_tunnel(t, live, port, stream, slot, socket)))
+        .on_upgrade(move |socket| serve_tunnel(t, live, port, stream, slot, view_idle, socket)))
+}
+
+/// Resolves at `at`, or never without one.
+async fn sleep_until_or_never(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What a live view's client may do with the display.
+struct View {
+    rfb: crate::rfb::ClientFilter,
+    idle: std::time::Duration,
+    last_input: tokio::time::Instant,
 }
 
 async fn serve_tunnel(
@@ -1689,10 +1720,17 @@ async fn serve_tunnel(
     port: u16,
     stream: Box<dyn basera_platform::PortStream>,
     slot: crate::agents::StreamSlot,
+    view_idle: Option<std::time::Duration>,
     mut ws: WebSocket,
 ) {
     use tokio::io::AsyncReadExt;
     let opened = std::time::Instant::now();
+    let mut view = view_idle.map(|idle| View {
+        rfb: Default::default(),
+        idle,
+        last_input: tokio::time::Instant::now(),
+    });
+    let idle_at = |v: &Option<View>| v.as_ref().map(|v| v.last_input + v.idle);
     let (mut rd, wr) = tokio::io::split(stream);
     let (in_tx, in_rx) = mpsc::channel::<Option<Bytes>>(STREAM_QUEUE);
     let mut writer = tokio::spawn(write_input(wr, in_rx));
@@ -1725,10 +1763,31 @@ async fn serve_tunnel(
                 Sent::Done
             }
             m = ws.recv(), if pending.is_none() => match incoming(m) {
-                Incoming::Data(b) if !client_eof => {
-                    pending = Some(Some(b));
-                    Sent::Done
-                }
+                Incoming::Data(b) if !client_eof => match view.as_mut() {
+                    None => {
+                        pending = Some(Some(b));
+                        Sent::Done
+                    }
+                    Some(v) => {
+                        // People's input reaches the display unless the agent holds it.
+                        let allowed = live.holder() != basera_api::display::Holder::Agent;
+                        match v.rfb.feed(&b, allowed) {
+                            Ok(f) => {
+                                if f.input {
+                                    v.last_input = tokio::time::Instant::now();
+                                    live.touch();
+                                }
+                                if !f.forward.is_empty() {
+                                    pending = Some(Some(Bytes::from(f.forward)));
+                                }
+                                Sent::Done
+                            }
+                            Err(crate::rfb::Refused(why)) => {
+                                break Some(Some(close(1003, &format!("not a VNC viewer's message: {why}"))));
+                            }
+                        }
+                    }
+                },
                 Incoming::Eof if !client_eof => {
                     client_eof = true;
                     pending = Some(None);
@@ -1738,6 +1797,9 @@ async fn serve_tunnel(
                 _ => Sent::Done,
             },
             why = must_end.wait() => Sent::Ending(why),
+            _ = sleep_until_or_never(idle_at(&view)) => {
+                break Some(Some(close(4000, "no input for too long")));
+            }
         };
         match sent {
             Sent::Done => {}

@@ -43,6 +43,7 @@ Run code in an agent:
   kill           Signal a background process
   cp             Copy files in or out of an agent
   display        See and drive an agent's display: screenshots, mouse and keyboard
+  recording      What an agent did on its display, step by step, or all of it as a tar
   tool           Call any agent tool with JSON input
 
 Manage agents:
@@ -189,6 +190,41 @@ pub enum DisplayAction {
         /// Where to write the image a last `screenshot` action takes.
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+    /// Who may give the display input; with a holder, give it to them.
+    Control {
+        /// shared (the agent and people in live views), agent, or human.
+        #[arg(value_enum)]
+        holder: Option<HolderKind>,
+        /// Why, shown to the person.
+        #[arg(long)]
+        message: Option<String>,
+        /// For human: when it returns to the agent, e.g. 10m (default 10 minutes).
+        #[arg(long)]
+        timeout: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HolderKind {
+    Shared,
+    Agent,
+    Human,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RecordingAction {
+    /// The recorded steps, oldest first (the default).
+    Ls {
+        /// At most this many.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// All of it as a tar: steps.jsonl and frames/<id>.jpg.
+    Export {
+        /// The file to write, or - for stdout.
+        #[arg(short, long)]
+        output: PathBuf,
     },
 }
 
@@ -443,13 +479,29 @@ screenshot as the last one.",
   basera display desk screenshot -o screen.png
   basera display desk screenshot -o screen.jpg --format jpeg --quality 70
   basera display desk act '[{\"type\":\"click\",\"x\":200,\"y\":120},{\"type\":\"type\",\"text\":\"hello\"}]'
-  basera display desk act --file steps.json -o after.png"
+  basera display desk act --file steps.json -o after.png
+  basera display desk control human --message 'solve the CAPTCHA' --timeout 5m
+  basera display desk control agent                      # hand it back"
     )]
     Display {
         /// The agent.
         agent: String,
         #[command(subcommand)]
         action: Option<DisplayAction>,
+    },
+    /// An agent's display recording (`spec.recording`): its steps, or all of it as a tar.
+    #[command(after_help = "Examples:
+  basera recording desk                         # the steps
+  basera recording desk export -o desk.tar
+  basera recording desk --uid 0193f0c2-... ls   # an agent deleted since")]
+    Recording {
+        /// The agent.
+        agent: String,
+        /// The uid of an agent deleted since.
+        #[arg(long)]
+        uid: Option<String>,
+        #[command(subcommand)]
+        action: Option<RecordingAction>,
     },
     /// Reach a port inside an agent from a local port, like `kubectl port-forward`.
     #[command(
@@ -1126,6 +1178,11 @@ async fn dispatch(
         Command::Display { agent, action } => {
             agent::display(&client, &agent, action).await.map(|_| 0)
         }
+        Command::Recording { agent, uid, action } => {
+            agent::recording(&client, &agent, uid.as_deref(), action)
+                .await
+                .map(|_| 0)
+        }
         Command::Start { agent, command } => {
             agent::start(&client, &agent, command).await.map(|_| 0)
         }
@@ -1558,6 +1615,59 @@ mod tests {
         let c = Cli::try_parse_from(["basera", "ports", "web"]).unwrap();
         assert!(matches!(c.command, Command::Ports { action: None, .. }));
         assert!(Cli::try_parse_from(["basera", "ports", "web", "rm", "x"]).is_err());
+    }
+
+    #[test]
+    fn control_and_recording_parse() {
+        let c = Cli::try_parse_from([
+            "basera",
+            "display",
+            "desk",
+            "control",
+            "human",
+            "--message",
+            "log in",
+            "--timeout",
+            "5m",
+        ])
+        .unwrap();
+        match c.command {
+            Command::Display {
+                action:
+                    Some(DisplayAction::Control {
+                        holder,
+                        message,
+                        timeout,
+                    }),
+                ..
+            } => assert_eq!(
+                (holder, message.as_deref(), timeout.as_deref()),
+                (Some(HolderKind::Human), Some("log in"), Some("5m"))
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(Cli::try_parse_from(["basera", "display", "desk", "control", "bob"]).is_err());
+        let c = Cli::try_parse_from([
+            "basera",
+            "recording",
+            "desk",
+            "--uid",
+            "u1",
+            "export",
+            "-o",
+            "d.tar",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.command,
+            Command::Recording {
+                uid: Some(_),
+                action: Some(RecordingAction::Export { .. }),
+                ..
+            }
+        ));
+        let c = Cli::try_parse_from(["basera", "recording", "desk"]).unwrap();
+        assert!(matches!(c.command, Command::Recording { action: None, .. }));
     }
 
     #[test]
