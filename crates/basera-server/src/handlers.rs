@@ -346,6 +346,22 @@ pub async fn put_one(
     if info.builtin == Some(Builtin::Agent) {
         check_agent_quota(&s.store, &tenant, &o.name).await?;
         crate::ports::normalize_spec(&tenant, &o.name, &mut obj.spec)?;
+        // The browser's DevTools drive it with the owner's rights: never from a public URL.
+        if let Some(m) = &s.agents {
+            let devtools = m.devtools_port();
+            let public =
+                obj.spec["ports"].as_array().into_iter().flatten().any(|p| {
+                    p["port"].as_u64() == Some(u64::from(devtools)) && p["public"] == true
+                });
+            if public {
+                return Err(ApiErr::invalid(
+                    format!(
+                        "spec.ports: {devtools} is where the browser's DevTools listen; it can't be public"
+                    ),
+                    vec![],
+                ));
+            }
+        }
         if let Some(m) = &s.agents {
             m.admit_accelerators(&tenant, &o.name, &obj.spec).await?;
         }
@@ -1205,14 +1221,14 @@ pub struct RollbackBody {
 
 #[derive(Debug, Deserialize)]
 pub struct AgentPath {
-    group: String,
-    version: String,
-    plural: String,
-    name: String,
+    pub(crate) group: String,
+    pub(crate) version: String,
+    pub(crate) plural: String,
+    pub(crate) name: String,
 }
 
 /// Resolves a stream call's agent the way tool calls do.
-async fn stream_target(
+pub(crate) async fn stream_target(
     s: &AppState,
     p: &Principal,
     o: &AgentPath,

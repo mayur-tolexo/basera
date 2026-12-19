@@ -179,7 +179,7 @@ pub(crate) fn port_err(port: u16, e: PlatformError) -> ApiErr {
 pub async fn proxy(
     t: Target,
     port: u16,
-    mut req: Request,
+    req: Request,
     path_and_query: &str,
 ) -> Result<Response, ApiErr> {
     let path = path_and_query.split('?').next().unwrap_or("/");
@@ -195,6 +195,19 @@ pub async fn proxy(
         .into_iter()
         .find(|p| p.port == port)
         .ok_or_else(|| ApiErr::not_found(format!("port {port} is not exposed")))?;
+    relay(t, port, req, path_and_query, spec.public).await
+}
+
+/// Relays `req` to `port` on the agent's loopback as `path_and_query`, upgrades included. A
+/// `public` port's server gets the caller's own `Authorization`; nothing else of Basera's goes in.
+pub(crate) async fn relay(
+    t: Target,
+    port: u16,
+    mut req: Request,
+    path_and_query: &str,
+    public: bool,
+) -> Result<Response, ApiErr> {
+    let path = path_and_query.split('?').next().unwrap_or("/");
     let live = t.mgr.live(&t.tenant, &t.agent).await?;
     if !live.runtime.capabilities().ports {
         return Err(port_err(
@@ -240,14 +253,13 @@ pub async fn proxy(
         let drop = k == "host"
             || k.starts_with("x-basera-")
             || k == FORWARDED_AUTHORIZATION
-            || (k == "authorization"
-                && (!spec.public || basera_api::ports::basera_token(v.as_bytes())))
+            || (k == "authorization" && (!public || basera_api::ports::basera_token(v.as_bytes())))
             || (HOP.contains(&k) && !(upgrade && (k == "connection" || k == "upgrade")));
         if !drop {
             out = out.header(k, v);
         }
     }
-    if spec.public
+    if public
         && let Some(a) = headers.get(FORWARDED_AUTHORIZATION)
         && !basera_api::ports::basera_token(a.as_bytes())
     {

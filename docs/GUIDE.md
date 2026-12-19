@@ -831,6 +831,27 @@ bucket lifecycle rule on `recordings/` can do it too. It needs the routers' audi
 (`--audit`, chart `cluster.audit`) and a snapshot store: without them `spec.recording` is refused with
 `422 recording_unavailable`.
 
+### Drive its browser through DevTools
+
+For web tasks, a page's elements are steadier to work with than its pixels. Start the agent's
+browser with remote debugging on its loopback (`--remote-debugging-port=9222`), and its DevTools
+are at `agents/{name}/devtools/`, with your token:
+
+```js
+const browser = await chromium.connectOverCDP(
+  "https://basera.example/apis/basera.dev/v1alpha1/agents/desk/devtools",
+  { headers: { Authorization: `Bearer ${token}` } });
+```
+
+- The `/json` answers point their WebSocket URLs back through the API, as you reached it
+  (`X-Forwarded-Host` and `X-Forwarded-Proto` from a proxy in front are honoured).
+- A request with an `Origin` header is refused (`403 origin_refused`): a web page can't drive the
+  browser with your credentials. Clients such as Playwright and Puppeteer send none.
+- The port needn't be in `spec.ports`, and it can't be public there: a preview URL never reaches
+  it. The daemon's `agents.devtools_port` (9222) says which port it is.
+- Connections are journalled as `port_opened` and `port_closed`, and screenshots and
+  `display/actions` keep working on the same desktop.
+
 ### Follow a background process
 
 ```sh
@@ -1296,6 +1317,13 @@ scaled by `scale_to`; a point outside them is `422 out_of_bounds` with its `inde
 display started by 0.7.0 or later; an older one answers `409 display_outdated`. A list that breaks a limit is `422 invalid_action` with the
 action's `index`, before anything runs. Past the call's 30 s deadline the answer is `504
 display_timeout` with `results` and `failed_at`; no input lands after it.
+
+#### `devtools/{path}`
+
+Any method, WebSocket upgrades included, relayed to `path` on `agents.devtools_port` (9222) on
+the agent's loopback with `Host: localhost:9222`. `403 origin_refused` for a request with an
+`Origin`, and `409 human_in_control` while a person holds the display. In `/json` answers, `webSocketDebuggerUrl` points back at `devtools/` as the caller
+reached it, and `devtoolsFrontendUrl` is dropped.
 
 #### `GET display/vnc`
 

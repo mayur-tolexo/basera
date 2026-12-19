@@ -107,6 +107,8 @@ pub struct AgentsConfig {
     pub display_views: usize,
     /// How long a live view stays open without input.
     pub display_view_idle: Duration,
+    /// Where an agent's browser serves Chrome DevTools on its loopback (`devtools/...`).
+    pub devtools_port: u16,
     /// How deep under its directory a recursive watch follows directories.
     pub watch_max_depth: usize,
 }
@@ -124,6 +126,8 @@ pub const MAX_STREAMS: usize = 64;
 pub const DISPLAY_VIEWS: usize = 2;
 /// [`AgentsConfig::display_view_idle`] in the daemon unless configured.
 pub const DISPLAY_VIEW_IDLE: Duration = Duration::from_secs(30 * 60);
+/// [`AgentsConfig::devtools_port`] in the daemon unless configured: Chrome's usual one.
+pub const DEVTOOLS_PORT: u16 = 9222;
 /// How long a suspend, delete or snapshot waits for the streams it ends to close.
 const STREAMS_WAIT: Duration = Duration::from_secs(3);
 
@@ -1756,6 +1760,16 @@ impl AgentManager {
 
     pub fn display_views(&self) -> (usize, Duration) {
         (self.cfg.display_views, self.cfg.display_view_idle)
+    }
+
+    pub fn devtools_port(&self) -> u16 {
+        self.cfg.devtools_port
+    }
+
+    /// Refuses DevTools calls while a person holds the agent's display.
+    pub async fn devtools_allowed(&self, tenant: &str, name: &str) -> Result<(), ApiErr> {
+        let live = self.live(tenant, name).await?;
+        control::agent_holds_input(self, &live).await
     }
 
     fn get_live(&self, uid: &str) -> Option<Arc<Live>> {

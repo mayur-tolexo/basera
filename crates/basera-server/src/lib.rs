@@ -5,6 +5,7 @@ pub mod agents;
 pub mod auth;
 mod cluster_api;
 pub mod cluster_auth;
+mod devtools;
 mod error;
 pub mod export;
 pub mod gateway;
@@ -232,6 +233,10 @@ fn api(
         .route(
             "/apis/{group}/{version}/{plural}/{name}/display/control",
             get(handlers::display_control).post(handlers::set_display_control),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/devtools/{*rest}",
+            axum::routing::any(devtools::devtools),
         )
         .route(
             "/apis/{group}/{version}/{plural}/{name}/recording",

@@ -327,6 +327,12 @@ fn request(
             req = req.header(k, v);
         }
     }
+    // The host the caller reached, for answers that point back at it.
+    if !headers.contains_key("x-forwarded-host")
+        && let Some(h) = headers.get(axum::http::header::HOST)
+    {
+        req = req.header("x-forwarded-host", h);
+    }
     // A streamed body is the client's own, so its length still holds and goes along: a server
     // behind a port may read by it and nothing else. A buffered one gets its length from reqwest.
     if matches!(body, Payload::Stream(_))
@@ -418,6 +424,11 @@ pub async fn upgrade(
                         if !UPGRADE_HOP.contains(&k) && !k.starts_with("x-basera-") {
                             out = out.header(k, v);
                         }
+                    }
+                    if !req.headers().contains_key("x-forwarded-host")
+                        && let Some(h) = req.headers().get(header::HOST)
+                    {
+                        out = out.header("x-forwarded-host", h);
                     }
                     out = out
                         .header(cluster::SECRET, r.secret_for(to.pool))

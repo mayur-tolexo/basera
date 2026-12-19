@@ -1036,6 +1036,7 @@ async fn env_build(
             max_streams: TEST_MAX_STREAMS,
             display_views: TEST_DISPLAY_VIEWS,
             display_view_idle: TEST_VIEW_IDLE,
+            devtools_port: crate::agents::DEVTOOLS_PORT,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators,
@@ -2335,6 +2336,7 @@ async fn restart_marks_running_agents_suspended() {
             max_streams: TEST_MAX_STREAMS,
             display_views: TEST_DISPLAY_VIEWS,
             display_view_idle: TEST_VIEW_IDLE,
+            devtools_port: crate::agents::DEVTOOLS_PORT,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators: None,
@@ -2455,6 +2457,7 @@ async fn restart_marks_frozen_agents_suspended() {
             max_streams: TEST_MAX_STREAMS,
             display_views: TEST_DISPLAY_VIEWS,
             display_view_idle: TEST_VIEW_IDLE,
+            devtools_port: crate::agents::DEVTOOLS_PORT,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators: None,
@@ -10114,4 +10117,101 @@ async fn an_open_view_alone_lets_the_agent_go_idle() {
         before,
         "a view holds the agent busy no more"
     );
+}
+
+/// A stand-in for a browser's DevTools on the agent's port 9222: answers `/json/version` and
+/// remembers the Host and Authorization it was sent.
+async fn fake_devtools(e: &Env) -> Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = seen.clone();
+    let app = axum::Router::new().route(
+        "/json/version",
+        axum::routing::get(move |h: axum::http::HeaderMap| {
+            let s = s.clone();
+            async move {
+                let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                s.lock()
+                    .unwrap()
+                    .push((get("host").unwrap_or_default(), get("authorization")));
+                axum::Json(json!({"Browser": "Chrome/140",
+                    "webSocketDebuggerUrl": "ws://localhost:9222/devtools/browser/B1"}))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    e.fake
+        .ports
+        .lock()
+        .unwrap()
+        .insert(crate::agents::DEVTOOLS_PORT, l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    seen
+}
+
+#[tokio::test]
+async fn devtools_are_reached_through_the_api_and_never_from_a_page() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    let seen = fake_devtools(&e).await;
+    let get = |headers: Vec<(&'static str, &'static str)>| {
+        let mut b = Request::builder()
+            .uri(format!("{A}/a/devtools/json/version"))
+            .header("host", "api.example");
+        for (k, v) in headers {
+            b = b.header(k, v);
+        }
+        let app = e.app.clone();
+        async move {
+            let resp = app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+            let code = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (
+                code,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let (code, v) = get(vec![("x-forwarded-proto", "https")]).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["webSocketDebuggerUrl"],
+        format!("wss://api.example{A}/a/devtools/browser/B1")
+    );
+    let (host, auth) = seen.lock().unwrap()[0].clone();
+    assert_eq!((host.as_str(), auth), ("localhost:9222", None));
+
+    let (code, v) = get(vec![("origin", "https://evil.example")]).await;
+    assert_eq!(
+        (code, v["code"].clone()),
+        (StatusCode::FORBIDDEN, json!("origin_refused"))
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1, "never reached the browser");
+
+    let (code, _) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/control"),
+        Some(json!({"holder": "human"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, v) = get(vec![]).await;
+    assert_eq!(
+        (code, v["code"].clone()),
+        (StatusCode::CONFLICT, json!("human_in_control"))
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "a person's turn is never driven"
+    );
+
+    let (code, v) = put(
+        &e,
+        &format!("{A}/b"),
+        json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "b"},
+               "spec": {"class": "default", "ports": [{"port": 9222, "public": true}]}}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
 }

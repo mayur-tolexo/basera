@@ -814,6 +814,10 @@ pub struct AgentsSection {
     /// How long a live view stays open without input, e.g. `30m`.
     #[serde(default = "default_display_view_idle")]
     pub display_view_idle: String,
+    /// Where agents' browsers serve Chrome DevTools on their loopback, reached at
+    /// `agents/{name}/devtools/`.
+    #[serde(default = "default_devtools_port")]
+    pub devtools_port: u16,
     /// How deep under its directory a recursive watch follows; deeper ends it with `overflow`.
     #[serde(default = "default_watch_max_depth")]
     pub watch_max_depth: usize,
@@ -841,6 +845,10 @@ fn default_display_views() -> usize {
 
 fn default_display_view_idle() -> String {
     "30m".into()
+}
+
+fn default_devtools_port() -> u16 {
+    basera_server::agents::DEVTOOLS_PORT
 }
 
 fn default_backup_every() -> String {
@@ -883,6 +891,7 @@ impl Default for AgentsSection {
             max_streams: default_max_streams(),
             display_views: default_display_views(),
             display_view_idle: default_display_view_idle(),
+            devtools_port: default_devtools_port(),
             watch_max_depth: default_watch_max_depth(),
         }
     }

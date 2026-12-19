@@ -1744,3 +1744,23 @@ keeping agents awake.
 
 Not chosen: a lock in the display controller (a protocol change for no gain), per-person locks,
 and keeping the holder across restarts (the views end with the sandbox anyway).
+
+## ADR-079 Browser DevTools through the API (2026-12-19)
+
+Agents doing web tasks work better through a page's elements than its pixels, and the browser on
+an agent's display already serves Chrome DevTools on its loopback.
+
+- **The owner's own access, like exec.** `agents/{name}/devtools/...` relays to
+  `agents.devtools_port` (9222) on the agent's loopback through the port relay, so upgrades and
+  the journal come with it; the port needn't be exposed, and it can't be made public.
+- **Not from a page.** Any request with an `Origin` is refused: a site the owner visits can't use
+  their credentials to drive the browser. CDP clients send none.
+- **A person's turn holds.** While a person holds the display (ADR-078), DevTools calls answer
+  `409 human_in_control` like the agent's input actions.
+- **URLs point back.** `/json` answers name WebSocket URLs on the browser's loopback; they are
+  rewritten to the API path the caller reached, using `X-Forwarded-Host` and `-Proto` (routers
+  now send the host). Frontend URLs are dropped.
+
+Not chosen: a DevTools port per agent in its spec (one convention per daemon is enough, and the
+browser is the owner's to start), and a public DevTools URL (it would hand the browser, cookies
+included, to anyone with the link).

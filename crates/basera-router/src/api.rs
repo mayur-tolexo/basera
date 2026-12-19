@@ -107,6 +107,10 @@ pub fn api(r: Router) -> axum::Router {
             get(agent_call).post(agent_call),
         )
         .route(
+            &format!("{AGENTS}/{{name}}/devtools/{{*rest}}"),
+            axum::routing::any(agent_call),
+        )
+        .route(
             &format!("{AGENTS}/{{name}}/display/windows"),
             get(agent_call),
         )

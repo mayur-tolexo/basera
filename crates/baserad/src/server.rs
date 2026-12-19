@@ -120,6 +120,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                     config.agents.display_view_idle
                 )
             })?,
+            devtools_port: config.agents.devtools_port,
             root_disk: basera_server::agents::parse_memory(&config.agents.root_disk).ok_or_else(
                 || anyhow::anyhow!("agents.root_disk {:?}: not a size", config.agents.root_disk),
             )?,
