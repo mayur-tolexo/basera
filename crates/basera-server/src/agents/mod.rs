@@ -15,6 +15,7 @@ mod housekeeping;
 pub mod interpreters;
 mod named;
 pub mod procs;
+pub(crate) mod recording;
 mod recovery;
 pub mod sealed;
 pub mod tools;
@@ -359,6 +360,8 @@ pub struct Live {
     /// Its open watches.
     pub watches: AtomicUsize,
     streams: Streams,
+    /// Its display recording, when its spec asks for one.
+    pub recorder: recording::Recorder,
 }
 
 /// The pipe attaches and port tunnels open on a sandbox: how many, and a bump each time the
@@ -1292,7 +1295,13 @@ impl AgentManager {
         if let Some(l) = self.get_live(&uid) {
             self.sample(&l, true).await;
         }
-        Ok(self.usage.stats(&uid))
+        let mut stats = self.usage.stats(&uid);
+        let dir = self.recording_dir(tenant, &uid);
+        stats.recording_bytes = tokio::task::spawn_blocking(move || recording::size_of(&dir))
+            .await
+            .ok()
+            .filter(|b| *b > 0);
+        Ok(stats)
     }
 
     /// Marks a running agent active now, for code that serves it outside a tool call (a
@@ -2566,6 +2575,7 @@ impl AgentManager {
             deleting: Default::default(),
             watches: AtomicUsize::new(0),
             streams: Streams::default(),
+            recorder: Default::default(),
         });
         self.live
             .lock()
@@ -2962,6 +2972,7 @@ impl AgentManager {
         let Ok((_, class, _)) = self.runtime_for(&live.tenant, &obj).await else {
             return;
         };
+        live.recorder.set(spec.recording(&class));
         // The gateway enforces the network outside the sandbox, so a new policy applies to the
         // next connection; file rules are enforced inside and wait for the next start.
         if let Ok(layers) = self.layers_for(&live.tenant, &spec, &class).await

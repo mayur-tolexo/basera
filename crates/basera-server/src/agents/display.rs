@@ -224,7 +224,7 @@ fn out_of_bounds(what: String, index: Option<usize>) -> ApiErr {
 
 /// Cuts a checked PNG to `region` (display pixels), scales it by `scale_to`, and encodes it as
 /// asked. The changed area and the scale are given in the returned image's pixels.
-fn shaped(
+pub(crate) fn shaped(
     img: &Image,
     bytes: &[u8],
     region: Option<Rect>,
@@ -471,7 +471,9 @@ pub async fn screenshot(
 ) -> Result<Shot, ApiErr> {
     let live = mgr.live(tenant, name).await?;
     let _busy = live.busy();
-    screenshot_of(&live, q).await
+    let shot = screenshot_of(&live, q).await?;
+    super::recording::saw_shot(mgr, &live, q, &shot).await;
+    Ok(shot)
 }
 
 /// `GET display/windows`: the top-level windows, top of the stack first.
@@ -751,7 +753,8 @@ pub(crate) async fn act_on(
     }
 }
 
-/// `POST display/actions`, journalled as `display_actions` with each kind's count.
+/// `POST display/actions`, journalled as `display_actions` with each kind's count, or as a
+/// recorded step.
 pub async fn act(
     mgr: &Arc<AgentManager>,
     tenant: &str,
@@ -762,6 +765,11 @@ pub async fn act(
 ) -> Result<ActResult, ApiErr> {
     let live = mgr.live(tenant, name).await?;
     let _busy = live.busy();
+    if let Some(r) =
+        super::recording::act(mgr, &live, principal, "api", actions.clone(), opts).await
+    {
+        return r;
+    }
     let counts = kinds(&actions);
     let result = act_on(&live, actions, opts).await;
     let entry = match &result {

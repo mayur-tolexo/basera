@@ -12,6 +12,7 @@ mod handlers;
 pub mod metrics;
 mod ports;
 mod principal;
+mod recording_api;
 mod registry;
 mod streams;
 mod watch;
@@ -226,6 +227,18 @@ fn api(
         .route(
             "/apis/{group}/{version}/{plural}/{name}/display/vnc",
             get(handlers::display_vnc),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/recording",
+            get(recording_api::steps),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/recording/frames/{frame}",
+            get(recording_api::frame),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/recording/export",
+            get(recording_api::export),
         )
         .route(
             "/apis/{group}/{version}/{plural}/{name}/ports",

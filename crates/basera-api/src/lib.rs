@@ -5,6 +5,7 @@ pub mod error;
 pub mod kinds;
 pub mod object;
 pub mod ports;
+pub mod recording;
 pub mod secrets;
 pub mod tools;
 pub mod watch;

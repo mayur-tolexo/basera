@@ -1677,3 +1677,28 @@ Not chosen: restoring on claim (ADR-056 rejected it: every create waits for a re
 `status` field on the class for a missing source (a metric and a log line, without a new write
 path for classes), and slots keyed by snapshot (one source per class keeps the router's warm key
 as it is).
+
+## ADR-076 Recording what an agent did on its display (2026-12-19)
+
+RFC-0013 records an agent's display calls as steps with a frame before and after each, for
+audit and debugging.
+
+- **No capture before the reply.** Before is the screen the caller last saw: its last whole
+  screenshot, or the previous step's after frame. After is the step's own last screenshot, or one
+  the daemon takes once it has replied. A per-agent lock is held only until that capture, so the
+  next step can't change the screen first; storing and journalling go through a short ordered
+  queue per agent.
+- **Steps in the journal.** A recorded call is one `display_step` entry, in place of
+  `display_actions`, so steps keep their order, carry the principal and reach the cluster store
+  like every entry. Typed text and key names are counted, never kept.
+- **Frames by content.** JPEG at `frameSize`, named by the hash of their bytes under the day they
+  expire, so an unchanged screen is stored once and retention deletes whole days.
+- **Outside snapshots.** Frames live under the daemon's state, not the workspace: a rollback
+  restores the agent, not its recording, and a deleted agent's recording stays until it expires.
+- **Read without waking.** The recording endpoints read the journal and the frames, and a router
+  forwards them only to a chunk that holds the agent.
+
+Not chosen: a capture before each step (5–12 ms on steps of 1–30 ms), video (large, and a step
+can't be found in it), and frames in snapshots (a rollback would rewrite the record). A
+recording that survives its chunk (frames in the snapshot store, served by routers) is the next
+step.

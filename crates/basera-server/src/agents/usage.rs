@@ -46,6 +46,9 @@ pub struct AgentStats {
     /// running or has no disk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_bytes: Option<u64>,
+    /// Bytes of recorded frames the agent keeps; absent when it keeps none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_bytes: Option<u64>,
     pub sampled_at: Option<DateTime<Utc>>,
     pub running: bool,
 }
@@ -241,6 +244,7 @@ impl Usage {
             net_rx: t.rx(),
             net_tx: t.tx(),
             disk_bytes: t.disk,
+            recording_bytes: None,
             sampled_at: t.sampled_ms.and_then(ms_to_time),
             running: t.running,
         }

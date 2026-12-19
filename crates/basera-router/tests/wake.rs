@@ -264,3 +264,38 @@ async fn a_move_waits_for_a_pending_snapshot() {
     let now = h.where_is("acme", "a").await;
     assert_eq!(h.chunk(&now).restores()[0].2, newest);
 }
+
+#[tokio::test]
+async fn reading_a_recording_never_wakes_its_agent() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    suspended_with_snapshot(&h, "a").await;
+    // Released: it holds no chunk, so a call that wakes it would place and restore it.
+    assert_eq!(
+        h.store.release_suspended(Duration::ZERO, 10).await.unwrap(),
+        1
+    );
+    h.router.forget("acme", "a");
+    let get = |path: &str| {
+        h.http
+            .get(format!(
+                "{}/apis/basera.dev/v1alpha1/agents/a/{path}",
+                h.base
+            ))
+            .bearer_auth(&h.tokens["acme"])
+            .send()
+    };
+    for path in [
+        "recording",
+        "recording/export",
+        "recording/frames/2027-01-01.0123456789abcdef0123456789abcdef",
+    ] {
+        get(path).await.unwrap();
+    }
+    let row = h.store.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.phase, basera_cluster::Phase::Suspended);
+    assert!(h.chunk("c1").restores().is_empty(), "nothing restored it");
+    let bad = get("recording/frames/..%2F..%2Fx").await.unwrap();
+    assert_eq!(bad.status(), 400);
+}

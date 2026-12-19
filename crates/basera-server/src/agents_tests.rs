@@ -9609,3 +9609,202 @@ async fn with_no_warm_slot_an_agent_is_forked_from_its_classs_snapshot() {
     );
     assert_eq!(read(&e, "a", "session").await, "logged-in");
 }
+
+async fn display_act(e: &Env, actions: Value) -> (StatusCode, Value) {
+    let uri = format!("{A}/a/display/actions");
+    call(e, "POST", &uri, Some(json!({"actions": actions}))).await
+}
+
+/// The recording's steps, once `n` are journalled (they are written after each reply).
+async fn steps(e: &Env, name: &str, query: &str, n: usize) -> Vec<Value> {
+    for _ in 0..500 {
+        let (code, body) = call(e, "GET", &format!("{A}/{name}/recording{query}"), None).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().cloned().unwrap_or_default();
+        if items.len() >= n {
+            return items;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {n} recorded steps");
+}
+
+#[tokio::test]
+async fn a_recorded_agent_keeps_each_display_call_as_a_step_with_frames() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "display": {"width": 1024, "height": 768},
+               "recording": {"display": true, "frameSize": 320}}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    agent(&e, "a", json!({"class": "desk"})).await;
+
+    // What the caller looked at is the first step's before frame.
+    let (code, _, _) = call_raw(&e, &format!("{A}/a/display/screenshot")).await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, r) = display_act(
+        &e,
+        json!([
+            {"type": "click", "x": 10, "y": 20},
+            {"type": "type", "text": "hunter2"},
+            {"type": "key", "keys": "Return"},
+        ]),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let (code, r) = display_act(
+        &e,
+        json!([{"type": "click", "x": 1, "y": 1}, {"type": "screenshot"}]),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let (code, out) = tool(
+        &e,
+        "a",
+        "display_act",
+        json!({"actions": [{"type": "type", "text": "ab"}]}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+
+    let s = steps(&e, "a", "", 3).await;
+    assert_eq!(s.len(), 3);
+    assert_eq!(
+        s.iter().map(|s| s["via"].clone()).collect::<Vec<_>>(),
+        [json!("api"), json!("api"), json!("tool")]
+    );
+    assert_eq!(
+        (s[0]["typed_chars"].clone(), s[0]["key_presses"].clone()),
+        (json!(7), json!(1))
+    );
+    assert_eq!(s[0]["actions"], json!({"click": 1, "type": 1, "key": 1}));
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1"), None).await;
+    assert_eq!(
+        s[0]["principal"], evs["items"][0]["principal"],
+        "who made the call"
+    );
+    for step in &s {
+        assert!(step["before"]["id"].is_string(), "{step}");
+        assert!(step["after"]["id"].is_string(), "{step}");
+        assert_eq!(step["after"]["width"], 320, "scaled to frameSize");
+    }
+    // A step's before frame is the screen the last one left.
+    assert_eq!(s[1]["before"]["id"], s[0]["after"]["id"]);
+
+    let id = s[0]["after"]["id"].as_str().unwrap();
+    let (code, ctype, jpeg) = call_raw(&e, &format!("{A}/a/recording/frames/{id}")).await;
+    assert_eq!((code, ctype.as_str()), (StatusCode::OK, "image/jpeg"));
+    assert!(jpeg.starts_with(&[0xff, 0xd8]));
+    let (code, _, _) = call_raw(&e, &format!("{A}/a/recording/frames/..%2F..%2Fx")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    // Typed text and key names are kept nowhere: not the steps, not the journal, not the export.
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let (_, _, tar) = call_raw(&e, &format!("{A}/a/recording/export")).await;
+    let mut archive = tar::Archive::new(tar.as_slice());
+    let mut names = Vec::new();
+    let mut lines = String::new();
+    for f in archive.entries().unwrap() {
+        let mut f = f.unwrap();
+        let path = f.path().unwrap().to_string_lossy().into_owned();
+        if path == "steps.jsonl" {
+            std::io::Read::read_to_string(&mut f, &mut lines).unwrap();
+        }
+        names.push(path);
+    }
+    assert_eq!(lines.lines().count(), 3, "{lines}");
+    assert!(names.contains(&format!("frames/{id}.jpg")), "{names:?}");
+    for text in [evs.to_string(), lines.clone(), json!(s).to_string()] {
+        assert!(
+            !text.contains("hunter2") && !text.contains("Return"),
+            "{text}"
+        );
+    }
+    assert!(
+        !evs.to_string().contains("\"display_actions\""),
+        "a recorded call is journalled once, as its step"
+    );
+
+    let (_, stats) = call(&e, "GET", &format!("{A}/a/stats"), None).await;
+    assert!(stats["recording_bytes"].as_u64().unwrap() > 0, "{stats}");
+
+    // The recording outlives the agent until it expires.
+    let (_, obj) = call(&e, "GET", &format!("{A}/a"), None).await;
+    let uid = obj["metadata"]["uid"].as_str().unwrap().to_owned();
+    let (code, _) = call(&e, "DELETE", &format!("{A}/a"), None).await;
+    assert!(code.is_success());
+    let gone = steps(&e, "a", &format!("?uid={uid}"), 3).await;
+    assert_eq!(gone.len(), 3);
+    let (code, _, _) = call_raw(&e, &format!("{A}/a/recording/frames/{id}?uid={uid}")).await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn recording_is_opt_in_and_checked() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    let (code, _) = class_with(
+        &e,
+        "bad",
+        json!({"runtimeClass": "fake", "recording": {"display": true, "frameSize": 50}}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "display": {"width": 800, "height": 600}}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    agent(&e, "a", json!({"class": "desk"})).await;
+    let (code, r) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/actions"),
+        Some(json!({"actions": [{"type": "click", "x": 1, "y": 1}]})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let (_, list) = call(&e, "GET", &format!("{A}/a/recording"), None).await;
+    assert_eq!(list["items"], json!([]), "not recorded");
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    assert!(evs.to_string().contains("\"display_actions\""));
+
+    // Turned on by a spec change, for the next call, without a restart.
+    agent(
+        &e,
+        "a",
+        json!({"class": "desk", "recording": {"display": true}}),
+    )
+    .await;
+    let (code, r) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/actions"),
+        Some(json!({"actions": [{"type": "click", "x": 1, "y": 1}]})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let s = steps(&e, "a", "", 1).await;
+    assert_eq!(s.len(), 1);
+    assert!(s[0]["before"].is_null(), "nothing was seen before it");
+    assert_eq!(s[0]["after"]["width"], 640, "the default frame size");
+}
+
+#[tokio::test]
+async fn the_janitor_deletes_recorded_frames_once_their_day_has_passed() {
+    let e = env().await;
+    let dir = e.state.path().join("recordings/me/u1");
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    for day in ["2020-01-01", today.as_str()] {
+        std::fs::create_dir_all(dir.join(day)).unwrap();
+        std::fs::write(dir.join(day).join("f.jpg"), b"jpeg").unwrap();
+    }
+    let r = e.mgr.janitor_pass(&janitor()).await;
+    assert_eq!(r.removed("recording"), 1);
+    assert!(!dir.join("2020-01-01").exists());
+    assert!(dir.join(&today).exists(), "kept to the end of its day");
+}

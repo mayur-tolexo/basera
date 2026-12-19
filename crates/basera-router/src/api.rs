@@ -106,6 +106,18 @@ pub fn api(r: Router) -> axum::Router {
             &format!("{AGENTS}/{{name}}/display/windows"),
             get(agent_call),
         )
+        .route(
+            &format!("{AGENTS}/{{name}}/recording"),
+            get(agent_recording),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/recording/frames/{{frame}}"),
+            get(agent_recording),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/recording/export"),
+            get(agent_recording),
+        )
         .route(&format!("{AGENTS}/{{name}}/ports"), get(crate::ports::list))
         .route(
             &format!("{AGENTS}/{{name}}/ports/{{port}}/connect"),
@@ -1213,6 +1225,41 @@ pub(crate) async fn agent_stats(
             ),
             Err(e) => store_error(e),
         },
+        Err(e) => store_error(e),
+    }
+}
+
+/// An agent's recording, from the chunk that holds the agent; reading it never wakes the agent.
+pub(crate) async fn agent_recording(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    let Some(name) = params
+        .iter()
+        .find(|(k, _)| k == "name")
+        .map(|(_, v)| v.clone())
+    else {
+        return error(StatusCode::NOT_FOUND, "not_found", "no agent");
+    };
+    let frame_ok = params
+        .iter()
+        .all(|(k, v)| k != "frame" || basera_api::recording::frame_id_ok(v));
+    if !plain_name(&name) || !frame_ok {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_name",
+            "bad agent or frame",
+        );
+    }
+    match r.route(&p.tenant, &name).await {
+        Ok(Some(_)) => agent_call(State(r), Extension(p), Path(params), req).await,
+        Ok(None) => error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("agent {name} holds no chunk to read its recording from"),
+        ),
         Err(e) => store_error(e),
     }
 }
