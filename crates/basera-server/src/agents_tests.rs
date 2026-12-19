@@ -1252,6 +1252,18 @@ async fn a_fork_its_owner_sets_running_starts_without_waiting_for_a_call() {
 }
 
 #[tokio::test]
+async fn a_fork_reserves_its_uid_with_its_start_held() {
+    let e = env().await;
+    let (uid, held) = e.mgr.reserve_fork().await.unwrap();
+    assert!(
+        e.mgr.start_gate(&uid).try_lock().is_err(),
+        "nothing may start it before its snapshot is in place"
+    );
+    e.mgr.unreserve_fork(&uid, held);
+    assert!(e.mgr.start_gate(&uid).try_lock().is_ok());
+}
+
+#[tokio::test]
 async fn an_agent_suspended_for_idleness_waits_for_a_call_after_a_spec_change() {
     let e = env().await;
     agent(&e, "a", json!({"class": "default"})).await;
