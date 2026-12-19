@@ -36,6 +36,25 @@ async fn stale_route_is_repaired_once() {
 }
 
 #[tokio::test]
+async fn a_call_finds_an_agent_on_a_chunk_this_router_has_not_read_yet() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    // Another router placed the agent on a chunk that joined after this one last read them.
+    let c2 = common::stand_in("c2", 8).await;
+    common::register_at(&h.store, "c2", &c2.endpoint, 8, Duration::from_secs(30)).await;
+    common::place(&h.store, "acme", "a", "c2").await;
+    c2.fake
+        .agents
+        .lock()
+        .unwrap()
+        .insert(("acme".into(), "a".into()), 1 << 30);
+    let r = h.call("acme", "a", "exec").await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["chunk"], "c2");
+}
+
+#[tokio::test]
 async fn calls_follow_a_chunk_that_restarted_at_a_new_address() {
     // Keep the controller out: the restart must not be declared a loss meanwhile.
     let Some(h) =

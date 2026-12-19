@@ -626,6 +626,10 @@ impl Router {
         let Some(chunk_id) = row.chunk_id else {
             return Ok(None);
         };
+        // A chunk that joined since the last read: another router placed the agent there.
+        if self.chunk(&chunk_id).is_none() {
+            self.refresh_now().await;
+        }
         let Some(chunk) = self.chunk(&chunk_id) else {
             return Ok(None);
         };
