@@ -26,7 +26,8 @@ IMAGE=basera:upgrade-gvisor
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 MEMORY_FROM=${MEMORY_FROM:-0.4.0}
 ROOT_MEMORY_FROM=${ROOT_MEMORY_FROM:-0.4.1}
-DISPLAY_FROM=${DISPLAY_FROM:-0.6.0}
+# 0.6.0 couldn't start a display for an image agent's user, so it has none to upgrade.
+DISPLAY_FROM=${DISPLAY_FROM:-0.7.0}
 IMG=${IMG:-docker.io/library/python:3.12-slim}
 older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }
 

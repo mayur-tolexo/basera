@@ -451,6 +451,16 @@ YAML
   check   "image: overlay restored"  "kept"      "$basera" exec imga -- cat /var/tmp/k
   check   "image: cached second use" "again"     "$basera" exec imga -- echo again
 
+  if [[ -n "${BASERA_GVISOR__DISPLAY:-}" ]]; then
+    echo "== gVisor tier: a display on an image, as the agent's user"
+    printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: desk}\nspec: {class: img, display: {width: 640, height: 480}, resources: {memory: 1Gi}}\n' \
+      | "$basera" apply -f - >/dev/null
+    for _ in $(seq 60); do "$basera" display desk 2>/dev/null | grep -q '^640x480 ready' && break; sleep 0.5; done
+    check   "display: ready"           "640x480 ready" "$basera" display desk
+    check   "display: driven"          '"x": 12'   "$basera" display desk act '[{"type":"move","x":12,"y":34}]'
+    "$basera" rm desk >/dev/null
+  fi
+
   echo "== gVisor tier: root agents install packages"
   cat >"$HOME/root.yaml" <<'YAML'
 apiVersion: basera.dev/v1alpha1
