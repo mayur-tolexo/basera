@@ -114,6 +114,11 @@ pub(crate) async fn agent_may_act(
     if !actions.iter().any(|a| a.is_input()) {
         return Ok(());
     }
+    agent_holds_input(mgr, live).await
+}
+
+/// Refuses input from the agent's side, such as DevTools, while a person holds the display.
+pub(crate) async fn agent_holds_input(mgr: &AgentManager, live: &Live) -> Result<(), ApiErr> {
     let c = current(mgr, live).await;
     if c.holder != Holder::Human {
         return Ok(());
