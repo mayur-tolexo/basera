@@ -41,7 +41,7 @@ pub const CONTROLLER: &str = "/basera-display";
 /// the version it was started with, so changes are additive: a new op, action or field raises
 /// this, and the daemon sends it only to controllers that report at least the version that
 /// added it.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// `spec.display` on an Agent or AgentClass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -132,6 +132,10 @@ pub enum Action {
         button: Button,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         count: Option<u8>,
+        /// In place of `x` and `y`: the centre of this mark from the agent's last
+        /// `display/marks`. The daemon resolves it; a controller never sees it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<u32>,
     },
     MouseDown {
         #[serde(default)]
@@ -232,6 +236,14 @@ pub fn check_actions(actions: &[Action]) -> Result<(), (usize, String)> {
         match a {
             Action::Click { count: Some(c), .. } if !(1..=3).contains(c) => {
                 return Err((i, "count is 1 to 3".into()));
+            }
+            Action::Click {
+                mark: Some(_),
+                x,
+                y,
+                ..
+            } if x.is_some() || y.is_some() => {
+                return Err((i, "give a mark or x and y, not both".into()));
             }
             Action::Click { x, y, .. } | Action::Scroll { x, y, .. }
                 if x.is_some() != y.is_some() =>
@@ -461,6 +473,44 @@ pub enum Op {
         actions: Vec<Action>,
         deadline_ms: u64,
     },
+    /// Protocol 3: the words on the screen, or in `region` of it, read by OCR.
+    Text {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<Rect>,
+    },
+}
+
+/// A word read off the screen, in display pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Word {
+    pub text: String,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// How sure the reader is, 0 to 100.
+    pub confidence: u8,
+    /// Words with the same `line` were read as one line of text, in order.
+    pub line: u32,
+}
+
+/// The most words one read returns.
+pub const MAX_WORDS: usize = 4000;
+/// The longest a word's text is kept.
+pub const MAX_WORD_CHARS: usize = 200;
+
+/// A numbered box drawn on a screenshot (`display/marks`): something to point at by number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Mark {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// What it is: a word or phrase read off the screen, or a window's title. Untrusted text.
+    pub label: String,
+    /// `text` or `window`.
+    pub source: String,
 }
 
 /// A line from `basera-display` to the daemon. The first line it writes has `id` 0 and a
@@ -477,6 +527,9 @@ pub struct Reply {
     pub unchanged: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act: Option<ActResult>,
+    /// Protocol 3: the words a `text` request read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<Word>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ControllerError>,
 }
@@ -499,7 +552,8 @@ mod tests {
                 x: Some(10),
                 y: Some(20),
                 button: Button::Left,
-                count: None
+                count: None,
+                mark: None,
             }
         );
         assert_eq!(check_actions(&a), Ok(()));
@@ -544,7 +598,8 @@ mod tests {
                     x: Some(1),
                     y: None,
                     button: Button::Left,
-                    count: None
+                    count: None,
+                    mark: None,
                 }
             ])
             .map_err(|e| e.0),

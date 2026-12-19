@@ -17,6 +17,7 @@ mod named;
 pub mod procs;
 pub(crate) mod recording;
 mod recovery;
+pub mod screen;
 pub mod sealed;
 pub mod tools;
 pub mod usage;
@@ -375,6 +376,8 @@ pub struct Live {
     streams: Streams,
     /// Its display recording, when its spec asks for one.
     pub recorder: recording::Recorder,
+    /// The boxes of its latest `display/marks`, in display pixels, for `click {mark}`.
+    pub(crate) marks: Mutex<Vec<basera_api::display::Mark>>,
 }
 
 /// The pipe attaches and port tunnels open on a sandbox: how many, and a bump each time the
@@ -2589,6 +2592,7 @@ impl AgentManager {
             watches: AtomicUsize::new(0),
             streams: Streams::default(),
             recorder: Default::default(),
+            marks: Mutex::new(Vec::new()),
         });
         self.live
             .lock()

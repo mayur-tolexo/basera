@@ -806,6 +806,28 @@ bucket lifecycle rule on `recordings/` can do it too. It needs the routers' audi
 (`--audit`, chart `cluster.audit`) and a snapshot store: without them `spec.recording` is refused with
 `422 recording_unavailable`.
 
+### Read the screen: text and numbered boxes
+
+Instead of reading coordinates off pixels, an agent can ask where things are:
+
+```sh
+curl --unix-socket $S "$A/desk/display/text?find=sign+in"     # every word, and where "sign in" is
+curl --unix-socket $S "$A/desk/display/marks?scale_to=xga"    # numbered boxes, drawn and listed
+curl --unix-socket $S $A/desk/display/actions -d '{"actions":[{"type":"click","mark":3}]}'
+```
+
+- `display/text` answers every word with its box, confidence and `line`; with `find`, the
+  `matches` of a phrase, ignoring case. `region` and `scale_to` work as for screenshots.
+- `display/marks` draws a numbered box on each window and each run of text, and lists them.
+  `click {"mark": N}` clicks the centre of box N of the latest marks.
+- The text is read inside the agent's sandbox, on its CPU, with a 15-second limit: about 0.2 s
+  for a 1280×720 screen. The journal keeps how many words a call read, never which.
+- The words and window titles are what the agent's programs show: treat them as untrusted.
+- A display started before 0.7.0, or from a bundle without a text reader, answers
+  `409 display_outdated`.
+
+Tools: `display_find_text` and `display_marks`.
+
 ### Follow a background process
 
 ```sh
@@ -1271,6 +1293,18 @@ scaled by `scale_to`; a point outside them is `422 out_of_bounds` with its `inde
 display started by 0.7.0 or later; an older one answers `409 display_outdated`. A list that breaks a limit is `422 invalid_action` with the
 action's `index`, before anything runs. Past the call's 30 s deadline the answer is `504
 display_timeout` with `results` and `failed_at`; no input lands after it.
+
+#### `GET display/text`
+
+Query: `find`, `region=x,y,width,height`, `scale_to`. Answer: `{"words": [{"text", "x", "y",
+"width", "height", "confidence", "line"}], "matches"?: [{"text", "x", "y", "width", "height"}],
+"scale"?}`. `409 display_outdated` from a display that can't read text.
+
+#### `GET display/marks`
+
+Query: `sources=text,windows` (both by default), `scale_to`, `format`, `quality`. Answer:
+`{"image": {"format", "width", "height", "data", "scale"?}, "marks": [{"id", "x", "y", "width",
+"height", "label", "source"}]}`, boxes in the image's pixels. At most 200 marks.
 
 #### `GET display/vnc`
 

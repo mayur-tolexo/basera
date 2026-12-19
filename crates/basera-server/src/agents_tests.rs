@@ -100,6 +100,8 @@ struct Fake {
     display_reply: Mutex<Option<basera_api::display::Reply>>,
     /// Answers as a protocol-1 controller restored from 0.6.0 does.
     display_v1: std::sync::atomic::AtomicBool,
+    /// What the display's text reader reads.
+    words: Mutex<Vec<basera_api::display::Word>>,
 }
 
 /// [`Fake`]'s workspace changes: plain host writes, recorded. A path under `out` leads out of
@@ -713,6 +715,10 @@ impl Isolator for Fake {
             }
         };
         Ok(match op {
+            Op::Text { .. } => Reply {
+                words: Some(self.words.lock().unwrap().clone()),
+                ..Default::default()
+            },
             Op::Status => Reply {
                 status: Some(DisplayStatus {
                     enabled: true,
@@ -721,7 +727,11 @@ impl Isolator for Fake {
                     height: d.height,
                     restarts: 0,
                     error: None,
-                    protocol: PROTOCOL,
+                    protocol: if self.display_v1.load(std::sync::atomic::Ordering::SeqCst) {
+                        1
+                    } else {
+                        PROTOCOL
+                    },
                 }),
                 ..Default::default()
             },
@@ -9275,7 +9285,7 @@ async fn the_display_tools_are_listed_for_agents_with_one_and_journal_no_text() 
     let (_, plain) = call(&e, "GET", &format!("{A}/plain/tools"), None).await;
     assert!(!names(&plain).contains(&"display_act".to_owned()));
     let (_, with) = call(&e, "GET", &format!("{A}/a/tools"), None).await;
-    assert_eq!(names(&with).len(), 16, "{with}");
+    assert_eq!(names(&with).len(), 18, "{with}");
 
     let (code, shot) = tool(&e, "a", "display_screenshot", json!({"format": "jpeg"})).await;
     assert_eq!(code, StatusCode::OK, "{shot}");
@@ -9881,4 +9891,124 @@ async fn a_cluster_chunk_uploads_each_recorded_frame_once() {
     let ids: Vec<&String> = got.iter().flat_map(|g| &g.3).collect();
     let unique: std::collections::BTreeSet<_> = ids.iter().collect();
     assert_eq!(ids.len(), unique.len(), "each frame once: {ids:?}");
+}
+
+fn word(text: &str, x: u32, line: u32) -> basera_api::display::Word {
+    basera_api::display::Word {
+        text: text.into(),
+        x,
+        y: 100,
+        width: 10 * text.len() as u32,
+        height: 20,
+        confidence: 95,
+        line,
+    }
+}
+
+#[tokio::test]
+async fn the_screens_text_is_found_and_numbered_boxes_are_clicked() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "display": {"width": 1280, "height": 720}}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    agent(&e, "a", json!({"class": "desk"})).await;
+    *e.fake.words.lock().unwrap() = vec![
+        word("Please", 100, 1),
+        word("Sign", 170, 1),
+        word("in", 220, 1),
+        word("password-hunter2", 100, 2),
+    ];
+
+    let (code, t) = call(&e, "GET", &format!("{A}/a/display/text?find=sign+in"), None).await;
+    assert_eq!(code, StatusCode::OK, "{t}");
+    assert_eq!(t["words"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        t["matches"],
+        json!([{"text": "Sign in", "x": 170, "y": 100, "width": 70, "height": 20}])
+    );
+    let (_, t) = call(
+        &e,
+        "GET",
+        &format!("{A}/a/display/text?find=sign+in&scale_to=640"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (t["matches"][0]["x"].clone(), t["scale"].clone()),
+        (json!(85), json!(2.0))
+    );
+
+    let (code, m) = call(&e, "GET", &format!("{A}/a/display/marks"), None).await;
+    assert_eq!(code, StatusCode::OK, "{m}");
+    let marks = m["marks"].as_array().unwrap().clone();
+    let labels: Vec<&str> = marks.iter().map(|m| m["label"].as_str().unwrap()).collect();
+    assert_eq!(labels.len(), 3, "a window and two phrases: {labels:?}");
+    assert_eq!(marks[0]["source"], "window");
+    let sign = marks
+        .iter()
+        .find(|m| m["label"] == "Please Sign in")
+        .unwrap();
+    let png = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        m["image"]["data"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+
+    let (code, r) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/actions"),
+        Some(json!({"actions": [{"type": "click", "mark": sign["id"]}]})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let sent = e.fake.display_ops.lock().unwrap().last().cloned();
+    let Some(basera_api::display::Op::Act { actions, .. }) = sent else {
+        panic!("{sent:?}")
+    };
+    assert!(
+        matches!(
+            actions[0],
+            basera_api::display::Action::Click {
+                x: Some(170),
+                y: Some(110),
+                mark: None,
+                ..
+            }
+        ),
+        "the mark's centre, never the mark: {actions:?}"
+    );
+    for bad in [
+        json!([{"type": "click", "mark": 99}]),
+        json!([{"type": "click", "mark": 1, "x": 1, "y": 1}]),
+    ] {
+        let (code, _) = call(
+            &e,
+            "POST",
+            &format!("{A}/a/display/actions"),
+            Some(json!({"actions": bad})),
+        )
+        .await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // The journal keeps how much was read, never what.
+    let (code, _) = tool(&e, "a", "display_find_text", json!({"text": "sign in"})).await;
+    assert_eq!(code, StatusCode::OK);
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    assert!(!evs.to_string().contains("hunter2"), "{evs}");
+
+    e.fake
+        .display_v1
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (code, err) = call(&e, "GET", &format!("{A}/a/display/text"), None).await;
+    assert_eq!(
+        (code, err["code"].clone()),
+        (StatusCode::CONFLICT, json!("display_outdated"))
+    );
 }

@@ -1476,6 +1476,34 @@ pub async fn display_actions(
         .map(Json)
 }
 
+/// `GET .../display/text`: the words on the screen, read inside the sandbox.
+pub async fn display_text(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    uri: axum::http::Uri,
+) -> Result<Json<Value>, ApiErr> {
+    let q = crate::agents::screen::text_query(uri.query())?;
+    let t = stream_target(&s, &p, &o).await?;
+    crate::agents::screen::text(&t.mgr, &t.tenant, &t.agent, q)
+        .await
+        .map(Json)
+}
+
+/// `GET .../display/marks`: a screenshot with numbered boxes, and the boxes.
+pub async fn display_marks(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    uri: axum::http::Uri,
+) -> Result<Json<Value>, ApiErr> {
+    let q = crate::agents::screen::marks_query(uri.query())?;
+    let t = stream_target(&s, &p, &o).await?;
+    crate::agents::screen::marks(&t.mgr, &t.tenant, &t.agent, q)
+        .await
+        .map(Json)
+}
+
 /// `GET .../display/vnc`: the display's RFB over a WebSocket, for a live view.
 pub async fn display_vnc(
     State(s): State<AppState>,

@@ -312,6 +312,7 @@ fn run_one(
             y,
             button,
             count,
+            ..
         } => {
             if let (Some(x), Some(y)) = (x, y) {
                 gate.check()?;
@@ -527,6 +528,13 @@ pub fn handle(
             let deadline = received + Duration::from_millis(deadline_ms.min(CALL_DEADLINE_MS));
             reply.act = Some(act(s, shots, &actions, deadline));
         }
+        Op::Text { region } => match s.capture() {
+            Ok(frame) => match crate::ocr::words(&frame, region) {
+                Ok(w) => reply.words = Some(w),
+                Err(e) => reply.error = Some(e),
+            },
+            Err(e) => reply.error = Some(e),
+        },
     }
     reply
 }
@@ -652,6 +660,7 @@ mod tests {
                 y: Some(20),
                 button: Button::Right,
                 count: Some(2),
+                mark: None,
             }],
             later(),
         );
@@ -942,6 +951,7 @@ mod tests {
                     y: Some(1),
                     button: Button::Left,
                     count: None,
+                    mark: None,
                 },
                 Action::KeyDown {
                     keys: "ctrl".into(),

@@ -102,6 +102,8 @@ pub fn api(r: Router) -> axum::Router {
             post(agent_call),
         )
         .route(&format!("{AGENTS}/{{name}}/display/vnc"), get(agent_call))
+        .route(&format!("{AGENTS}/{{name}}/display/text"), get(agent_call))
+        .route(&format!("{AGENTS}/{{name}}/display/marks"), get(agent_call))
         .route(
             &format!("{AGENTS}/{{name}}/display/windows"),
             get(agent_call),

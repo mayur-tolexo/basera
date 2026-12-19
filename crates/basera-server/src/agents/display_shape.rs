@@ -269,3 +269,96 @@ mod tests {
         assert!(m.y + m.height <= 174, "{m:?}");
     }
 }
+
+/// Digits 0-9, 3 pixels wide and 5 high, a row per byte (low 3 bits, left to right).
+const DIGITS: [[u8; 5]; 10] = [
+    [7, 5, 5, 5, 7],
+    [2, 6, 2, 2, 7],
+    [7, 1, 7, 4, 7],
+    [7, 1, 7, 1, 7],
+    [5, 5, 7, 1, 1],
+    [7, 4, 7, 1, 7],
+    [7, 4, 7, 5, 7],
+    [7, 1, 2, 2, 2],
+    [7, 5, 7, 5, 7],
+    [7, 5, 7, 1, 7],
+];
+
+/// How large a label's digits are drawn: each font pixel is this many.
+const LABEL_SCALE: u32 = 2;
+
+fn fill(img: &mut Rgb, x: i64, y: i64, w: i64, h: i64, rgb: [u8; 3]) {
+    let (x0, y0) = (x.max(0), y.max(0));
+    let (x1, y1) = (
+        (x + w).min(img.width as i64),
+        (y + h).min(img.height as i64),
+    );
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let i = ((yy as u32 * img.width + xx as u32) * 3) as usize;
+            img.px[i..i + 3].copy_from_slice(&rgb);
+        }
+    }
+}
+
+/// Draws each mark's box and, at its top left, its number in white on the box's colour.
+pub fn draw_marks(img: &mut Rgb, marks: &[(i64, i64, u32, u32, u32)]) {
+    const COLOURS: [[u8; 3]; 4] = [[230, 25, 75], [0, 130, 200], [60, 160, 60], [245, 130, 48]];
+    for (n, &(x, y, w, h, id)) in marks.iter().enumerate() {
+        let c = COLOURS[n % COLOURS.len()];
+        let (w, h) = (w as i64, h as i64);
+        for (fx, fy, fw, fh) in [
+            (x, y, w, 2),
+            (x, y + h - 2, w, 2),
+            (x, y, 2, h),
+            (x + w - 2, y, 2, h),
+        ] {
+            fill(img, fx, fy, fw, fh, c);
+        }
+        let digits: Vec<usize> = id
+            .to_string()
+            .bytes()
+            .map(|b| (b - b'0') as usize)
+            .collect();
+        let s = LABEL_SCALE as i64;
+        let (lw, lh) = (digits.len() as i64 * 4 * s + s, 7 * s);
+        let (lx, ly) = (x, (y - lh).max(0));
+        fill(img, lx, ly, lw, lh, c);
+        for (k, d) in digits.iter().enumerate() {
+            for (row, bits) in DIGITS[*d].iter().enumerate() {
+                for col in 0..3 {
+                    if bits & (4 >> col) != 0 {
+                        let px = lx + s + k as i64 * 4 * s + col * s;
+                        let py = ly + s + row as i64 * s;
+                        fill(img, px, py, s, s, [255, 255, 255]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    #[test]
+    fn a_mark_draws_its_box_and_number_inside_the_image() {
+        let mut img = Rgb {
+            width: 40,
+            height: 40,
+            px: vec![0; 40 * 40 * 3],
+        };
+        draw_marks(&mut img, &[(10, 20, 15, 10, 7), (35, 35, 20, 20, 12)]);
+        let at = |x: u32, y: u32| {
+            let i = ((y * 40 + x) * 3) as usize;
+            [img.px[i], img.px[i + 1], img.px[i + 2]]
+        };
+        assert_eq!(at(10, 25), [230, 25, 75], "the box's left edge");
+        assert_eq!(at(17, 25), [0, 0, 0], "inside stays");
+        assert!(
+            (6..20).any(|y| at(12, y) == [255, 255, 255]),
+            "a digit above the box"
+        );
+    }
+}

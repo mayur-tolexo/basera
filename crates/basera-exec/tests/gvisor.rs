@@ -2405,6 +2405,7 @@ async fn a_display_is_driven_and_survives_a_checkpoint() {
                     y: Some(200),
                     button: Default::default(),
                     count: None,
+                    mark: None,
                 },
                 Action::Key {
                     keys: "Return".into(),
@@ -2474,6 +2475,17 @@ async fn a_display_is_driven_and_survives_a_checkpoint() {
     assert_eq!(
         v2.results[6].image.as_ref().map(|i| i.format),
         Some(ImageFormat::Jpeg)
+    );
+
+    // Protocol 3: the bundle's reader reads the screen inside the sandbox. An empty desktop has
+    // no words; what matters is that it runs there, and how long it takes.
+    let started = Instant::now();
+    let text = display(&rt, &w, Op::Text { region: None }).await;
+    assert_eq!(text.error, None, "{text:?}");
+    assert!(text.words.is_some());
+    eprintln!(
+        "MEASURE gvisor read_text_ms={}",
+        started.elapsed().as_millis()
     );
 
     // An idle screen is unchanged since its token.

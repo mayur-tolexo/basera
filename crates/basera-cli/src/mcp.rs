@@ -118,6 +118,7 @@ fn result(tool: &str, mut out: Value) -> Value {
     let mut images = Vec::new();
     match tool {
         "display_screenshot" => images.extend(take(&mut out)),
+        "display_marks" => images.extend(take(&mut out["image"])),
         "display_act" => {
             if let Some(results) = out.get_mut("results").and_then(Value::as_array_mut) {
                 images.extend(results.iter_mut().filter_map(|r| take(&mut r["image"])));

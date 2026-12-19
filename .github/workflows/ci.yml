@@ -198,7 +198,7 @@ jobs:
       - name: build a display bundle for the display test
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends \
-            tigervnc-standalone-server x11-xkb-utils xkb-data
+            tigervnc-standalone-server x11-xkb-utils xkb-data tesseract-ocr tesseract-ocr-eng
           t="$(uname -m)-unknown-linux-musl" && rustup target add "$t"
           cargo build -q --release --target "$t" -p basera-display
           mkdir -p /tmp/display-bundles

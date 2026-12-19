@@ -262,6 +262,7 @@ fn requires(op: &Op) -> u32 {
     use basera_api::display::Action;
     match op {
         Op::Status => 1,
+        Op::Text { .. } => 3,
         Op::Screenshot {
             if_changed_since, ..
         } => {

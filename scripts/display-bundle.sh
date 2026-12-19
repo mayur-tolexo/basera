@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the display bundle from a root filesystem with tigervnc-standalone-server,
-# x11-xkb-utils, xkb-data and dash installed. Libraries are resolved by that root's own loader
+# x11-xkb-utils, xkb-data and dash installed, and, for reading the screen's text,
+# tesseract-ocr and tesseract-ocr-eng when they are. Libraries are resolved by that root's own loader
 # and must come from that root, so none is taken from the host by mistake.
 #   scripts/display-bundle.sh <root> <basera-display> <out-dir>
 # Writes <out-dir>/<id>/ and <out-dir>/current (the id). The id hashes the contents, so the same
@@ -37,7 +38,12 @@ put() {
 
 declare -A libs=()
 interp=
-for bin in /usr/bin/Xtigervnc /usr/bin/xkbcomp /usr/bin/dash; do
+bins=(/usr/bin/Xtigervnc /usr/bin/xkbcomp /usr/bin/dash)
+eng=$(find "$root/usr/share/tesseract-ocr" -path '*/tessdata/eng.traineddata' 2>/dev/null | head -1 || true)
+if [[ -x $root/usr/bin/tesseract && -n $eng ]]; then
+  bins+=(/usr/bin/tesseract)
+fi
+for bin in "${bins[@]}"; do
   put "$bin"
   listing=$("$loader" --library-path "$libdir" --list "$root$bin")
   while read -r name arrow path _; do
@@ -68,6 +74,11 @@ mkdir -p "$stage/usr$idir"
 ln -sf "$(realpath -m --relative-to="/usr$idir" "${loader#"$root"}")" "$stage/usr$interp"
 [[ -e $stage/bin ]] || ln -s usr/bin "$stage/bin"
 ln -s dash "$stage/usr/bin/sh"
+
+if [[ " ${bins[*]} " == *" /usr/bin/tesseract "* ]]; then
+  mkdir -p "$stage/usr/share/tessdata"
+  cp "$eng" "$stage/usr/share/tessdata/"
+fi
 
 mkdir -p "$stage/usr/share/X11"
 cp -a "$root/usr/share/X11/xkb" "$stage/usr/share/X11/"

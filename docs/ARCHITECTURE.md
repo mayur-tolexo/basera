@@ -87,7 +87,7 @@ flowchart LR
 | Crate | Role |
 |---|---|
 | `basera-core` | Validated names (`TenantId`, `AgentName`), `Phase` and its transition table, `DesiredState`, `Tier`, `Isolation`, and policy rule types. No I/O, and it builds everywhere. |
-| `basera-api` | Wire types: the object envelope, built-in kind specs, the 19-tool catalogue, the display protocol, and watch and journal events. JSON Schemas are generated from these types. |
+| `basera-api` | Wire types: the object envelope, built-in kind specs, the 21-tool catalogue, the display protocol, and watch and journal events. JSON Schemas are generated from these types. |
 | `basera-store` | SQLite: the `resources` table, the append-only `events` journal, migrations, and a live event broadcast. |
 | `basera-policy` | Validates policy layers, intersects them, answers "is this allowed", and defines the request format `basera-exec` reads. |
 | `basera-platform` | The driver traits (`Isolator`, `Snapshotter`, `NetPolicy`, `FsPolicy`), capability types, the Python interpreter protocol, and `HostReport`. |

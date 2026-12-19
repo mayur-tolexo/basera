@@ -1723,3 +1723,22 @@ live only where it ran.
 
 Not chosen: a table of steps (the journal already holds them, ordered and attributed), and
 redirecting frame reads to presigned URLs (the store may not be reachable from callers).
+
+## ADR-080 Reading the screen for agents (2026-12-19)
+
+RFC-0015: agents find what to act on by its text and by numbered boxes, not by reading pixels.
+
+- **Read inside the sandbox.** The display bundle carries tesseract and its English data;
+  controller protocol 3 adds `text`, which hands the captured screen over as a PPM and parses
+  the TSV. It runs on one thread with a deadline, so it costs the agent's CPU, never the node's.
+  A bundle built without tesseract answers `not_supported`, and older controllers are never sent
+  it.
+- **The daemon shapes it.** Phrase finding, runs of words for marks, drawing the boxes (a 3×5
+  digit font, no font files) and scaling happen in the daemon, so the controller stays small.
+- **Marks by number.** The latest marks are kept with the running agent; `click {mark}` becomes
+  coordinates before any controller sees it, so old controllers need nothing new for it.
+- **Nothing read is journalled.** Calls are kept as counts, as screenshots are kept without
+  pixels.
+
+Not chosen: reading in the daemon (the node's CPU for one agent's work), a hosted OCR service
+(screens would leave the machine), and per-word marks (a button's label is one box).

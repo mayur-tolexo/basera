@@ -5,6 +5,7 @@
 
 mod image;
 mod keys;
+mod ocr;
 mod serve;
 
 #[cfg(target_os = "linux")]

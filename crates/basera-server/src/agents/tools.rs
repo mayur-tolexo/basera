@@ -589,6 +589,15 @@ fn summarize(tool: &str, out: &Value) -> Value {
     match tool {
         "fs_read" => json!({"size": out["size"], "eof": out["eof"]}),
         "display_screenshot" => image_summary(out),
+        // What the screen says stays out of the journal, as its pixels do.
+        "display_find_text" => json!({
+            "words": out["words"].as_array().map_or(0, Vec::len),
+            "matches": out["matches"].as_array().map(Vec::len),
+        }),
+        "display_marks" => json!({
+            "image": image_summary(&out["image"]),
+            "marks": out["marks"].as_array().map_or(0, Vec::len),
+        }),
         "display_act" => {
             let mut v = out.clone();
             if !out["image"].is_null() {
@@ -814,6 +823,29 @@ async fn dispatch(
                 None => super::display::act_on(live, actions, &opts).await?,
             };
             serde_json::to_value(r).map_err(ApiErr::internal)
+        }
+        "display_find_text" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                #[serde(default)]
+                text: Option<String>,
+                #[serde(default)]
+                region: Option<basera_api::display::Rect>,
+                #[serde(default)]
+                scale_to: Option<basera_api::display::ScaleTo>,
+            }
+            let i: In = parse(tool, input)?;
+            let q = super::screen::TextQuery {
+                find: i.text,
+                region: i.region,
+                scale_to: i.scale_to,
+            };
+            super::screen::text(mgr, &live.tenant, &live.name, q).await
+        }
+        "display_marks" => {
+            let q: super::screen::MarksQuery = parse(tool, input)?;
+            super::screen::marks(mgr, &live.tenant, &live.name, q).await
         }
         "fs_read" => {
             let i: PathIn = parse(tool, input)?;

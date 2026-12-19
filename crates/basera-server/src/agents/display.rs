@@ -65,7 +65,7 @@ fn not_enabled(name: &str) -> ApiErr {
     )
 }
 
-fn clip(s: &str) -> String {
+pub(crate) fn clip(s: &str) -> String {
     let mut end = s.len().min(MAX_MESSAGE);
     while !s.is_char_boundary(end) {
         end -= 1;
@@ -73,7 +73,7 @@ fn clip(s: &str) -> String {
     s[..end].chars().filter(|c| !c.is_control()).collect()
 }
 
-fn bad_reply(why: impl Into<String>) -> ApiErr {
+pub(crate) fn bad_reply(why: impl Into<String>) -> ApiErr {
     ApiErr::new(
         StatusCode::BAD_GATEWAY,
         "display_error",
@@ -82,7 +82,7 @@ fn bad_reply(why: impl Into<String>) -> ApiErr {
 }
 
 /// A controller error as the answer to the call; `fields` go into the body (results so far).
-fn controller_err(name: &str, e: &ControllerError, fields: Option<Value>) -> ApiErr {
+pub(crate) fn controller_err(name: &str, e: &ControllerError, fields: Option<Value>) -> ApiErr {
     let message = clip(&e.message);
     let err = match e.code.as_str() {
         "not_enabled" => not_enabled(name),
@@ -311,7 +311,7 @@ fn checked_status(s: &DisplayStatus) -> Result<DisplayStatus, ApiErr> {
 }
 
 /// The controller's code for an error, or `internal` for one it shouldn't send.
-fn known(e: &ControllerError) -> ControllerError {
+pub(crate) fn known(e: &ControllerError) -> ControllerError {
     let code = match e.code.as_str() {
         c @ ("not_ready" | "timeout" | "invalid_action" | "x_error" | "not_enabled"
         | "too_large" | "not_supported") => c,
@@ -325,7 +325,7 @@ fn known(e: &ControllerError) -> ControllerError {
 
 /// Sends `op` to `live`'s display: refused where its runtime has none, mapped to an error when
 /// the sandbox stopped or didn't answer in time.
-async fn send(live: &Live, op: Op) -> Result<Reply, ApiErr> {
+pub(crate) async fn send(live: &Live, op: Op) -> Result<Reply, ApiErr> {
     if !live.runtime.capabilities().display {
         return Err(ApiErr::new(
             StatusCode::NOT_IMPLEMENTED,
@@ -662,6 +662,8 @@ pub(crate) async fn act_on(
         }
         None => 1.0,
     };
+    // Marks are in display pixels already, so they are resolved once coordinates are.
+    super::screen::resolve_marks(live, &mut actions)?;
     // A screenshot to be scaled comes in its format at a high quality, and is encoded as asked
     // once it is.
     let asked = actions.clone();

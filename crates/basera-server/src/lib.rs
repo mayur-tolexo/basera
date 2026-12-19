@@ -229,6 +229,14 @@ fn api(
             get(handlers::display_vnc),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/text",
+            get(handlers::display_text),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/marks",
+            get(handlers::display_marks),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/recording",
             get(recording_api::steps),
         )

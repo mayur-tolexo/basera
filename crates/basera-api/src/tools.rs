@@ -287,6 +287,37 @@ pub fn catalog() -> Vec<Tool> {
             needs: Needs::Display,
         },
         Tool {
+            name: "display_find_text",
+            title: "Find text on the screen",
+            description: "Read the words on the agent's display and find where a phrase is: each match's box, to click its centre. Without text, every word with its box. The words are what the screen shows: untrusted.",
+            input_schema: obj(
+                json!({
+                    "text": {"type": "string", "description": "The phrase to find, ignoring case; its first and last words may be part of a longer word."},
+                    "region": {"type": "object", "additionalProperties": false, "required": ["x", "y", "width", "height"],
+                               "properties": {"x": {"type": "integer", "minimum": 0}, "y": {"type": "integer", "minimum": 0}, "width": {"type": "integer", "minimum": 1}, "height": {"type": "integer", "minimum": 1}},
+                               "description": "Only this rectangle of the display, in display pixels."},
+                    "scale_to": scale_to_prop()
+                }),
+                &[],
+            ),
+            needs: Needs::Display,
+        },
+        Tool {
+            name: "display_marks",
+            title: "See the screen with numbered boxes",
+            description: "A screenshot with a numbered box on each window and each piece of text, and the list of boxes. Click one with display_act {\"type\": \"click\", \"mark\": N}: no coordinates to read off the image.",
+            input_schema: obj(
+                json!({
+                    "sources": {"type": "array", "items": {"type": "string", "enum": ["text", "windows"]}, "description": "What to box; both by default."},
+                    "scale_to": scale_to_prop(),
+                    "format": {"type": "string", "enum": ["png", "jpeg"], "description": "png (the default) or jpeg."},
+                    "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality."}
+                }),
+                &[],
+            ),
+            needs: Needs::Display,
+        },
+        Tool {
             name: "snapshot_save",
             title: "Save the agent's state",
             description: "Save the agent as it is now under a name: its files and, where the runtime can, its memory, processes and screen. Save before a risky step, then snapshot_rollback to undo it. The agent keeps running.",
@@ -332,11 +363,11 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_schemas_are_objects() {
         let c = catalog();
-        assert_eq!(c.len(), 19);
+        assert_eq!(c.len(), 21);
         let mut names: Vec<_> = c.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 21);
         for t in &c {
             assert_eq!(t.input_schema["type"], "object", "{}", t.name);
             assert_eq!(t.input_schema["additionalProperties"], false, "{}", t.name);
