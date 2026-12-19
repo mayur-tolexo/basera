@@ -269,7 +269,9 @@ Every start runs under the agent's start gate, so concurrent calls wait for one 
   disks are ready in the slot. Only tenant-boundary runtimes (gVisor) keep pools.
 - **Refill.** Slots boot `[agents] warm_concurrency` at a time (0: one per CPU, at most 16), once
   claims pause for 250 ms (at most 1 s into a burst), at `cpu.weight` 1 until claimed
-  (`Isolator::foreground`), so refills use only CPU the agents leave idle. Slots count against
+  (`Isolator::foreground`), so refills use only CPU the agents leave idle. Pools take turns, one
+  slot each. While a node keeps any blank pool, slots restored from a snapshot (`warmFrom`) hold
+  at most half of those boots (at least one), so a slow download never stalls the blank pools. Slots count against
   the node's capacity; an agent that can't claim one and finds no room stops a free slot first.
   The janitor spares a slot's files from its boot until it is claimed or stopped.
 - **Restore** (gVisor). A suspended agent with a checkpoint is restored with its processes and

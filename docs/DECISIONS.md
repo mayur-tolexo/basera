@@ -1664,8 +1664,12 @@ that starts from that state, such as a logged-in desktop, gets it at warm-slot s
   class's `warmFrom`, so fresh-boot classes and restored ones never trade slots. A create asking
   for the state when no slot is free is forked from the same snapshot where it lands, on a chunk
   too, so the router places it as a warm create and needs no fallback.
-- **Never a stale slot.** Each refill resolves the class's current snapshot reference; slots
-  restored from another are discarded, and a claim checks the reference again.
+- **Never a stale slot.** Each refill resolves the class's current snapshot reference (a chunk
+  asks its router at most every 15 s); slots restored from another are discarded, and a claim
+  checks the reference again. A source that can't be had or restored backs off, 5 s to 5 min.
+- **Fair refills.** Pools take turns, one slot each. Restored slots boot slowly, so while the
+  node keeps any blank pool they hold at most half of the concurrent boots (at least one): a
+  big `warmFrom` pool never starves the blank ones, and with none to protect it uses them all.
 - **Cluster.** A chunk gets the download from `POST /cluster/v1/snapshots/warm`, refused for a
   tenant its pool doesn't run. The journal records `forked` with `warm: true`.
 
