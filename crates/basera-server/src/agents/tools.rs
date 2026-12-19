@@ -793,7 +793,9 @@ async fn dispatch(
         "interpreter_run" => interpreter_cell(live, input, None, true).await,
         "display_screenshot" => {
             let q: super::display::ShotQuery = parse(tool, input)?;
-            match super::display::screenshot_of(live, &q).await? {
+            let shot = super::display::screenshot_of(live, &q).await?;
+            super::recording::saw_shot(mgr, live, &q, &shot).await;
+            match shot {
                 super::display::Shot::Image(image, _) => {
                     serde_json::to_value(image).map_err(ApiErr::internal)
                 }
@@ -805,7 +807,12 @@ async fn dispatch(
         "display_act" => {
             let body = serde_json::to_vec(&input).map_err(ApiErr::internal)?;
             let (actions, opts) = super::display::parse_actions(&body)?;
-            let r = super::display::act_on(live, actions, &opts).await?;
+            let recorded =
+                super::recording::act(mgr, live, principal, "tool", actions.clone(), &opts).await;
+            let r = match recorded {
+                Some(r) => r?,
+                None => super::display::act_on(live, actions, &opts).await?,
+            };
             serde_json::to_value(r).map_err(ApiErr::internal)
         }
         "fs_read" => {

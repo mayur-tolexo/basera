@@ -130,6 +130,9 @@ pub struct Metrics {
     pub warm_claims: Counter,
     pub warm_slots: Gauge,
     pub warm_source_errors: Counter,
+    pub recording_steps: Counter,
+    pub recording_frame_bytes: Counter,
+    pub recording_frame_errors: Counter,
     pub checkpoint_duration: Hist<RuntimeLabel>,
     pub transitions: Family<TransitionLabels, Counter>,
     pub agents: Family<PhaseLabels, Gauge>,
@@ -167,6 +170,9 @@ impl Metrics {
             warm_claims: Counter::default(),
             warm_slots: Gauge::default(),
             warm_source_errors: Counter::default(),
+            recording_steps: Counter::default(),
+            recording_frame_bytes: Counter::default(),
+            recording_frame_errors: Counter::default(),
             checkpoint_duration: Family::new_with_constructor(latency),
             transitions: Family::default(),
             agents: Family::default(),
@@ -227,6 +233,21 @@ impl Metrics {
             "warm_source_errors",
             "Refills of a class with warmFrom that couldn't find its snapshot: it restores no slots",
             m.warm_source_errors.clone(),
+        );
+        r.register(
+            "recording_steps",
+            "Display calls recorded as steps",
+            m.recording_steps.clone(),
+        );
+        r.register(
+            "recording_frame_bytes",
+            "Bytes of recorded frames written",
+            m.recording_frame_bytes.clone(),
+        );
+        r.register(
+            "recording_frame_errors",
+            "Recorded frames that couldn't be stored: their step has none",
+            m.recording_frame_errors.clone(),
         );
         r.register(
             "warm_slots",

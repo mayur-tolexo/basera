@@ -732,7 +732,8 @@ after its action. A failed action's index is `failed_at`, and its reason is `err
 For a live view, `GET display/vnc` is a WebSocket carrying RFB (VNC), so noVNC can connect to
 it with your token. Like a port tunnel, an open view keeps the agent from going idle.
 
-The journal records each call's action kinds and counts, never typed text or key names.
+The journal records each call's action kinds and counts, never typed text or key names. To keep
+the screens too, record the agent (below).
 
 **For computer-use models** (RFC-0011):
 
@@ -762,6 +763,40 @@ curl --unix-socket $S $A/desk/display/actions -d '{"scale_to":"xga","coordinate_
 A display started before 0.7.0 answers the new actions with `409 display_outdated` until the
 agent starts fresh. Scaling and regions work on every display, and a conditional screenshot it
 can't test comes back whole.
+
+### Record what it did on its display
+
+`spec.recording` on an Agent or its AgentClass keeps every display call (`display/actions` or
+the `display_act` tool) as a **step**: when it ran and for how long, who made it, its action
+kinds and counts, the characters it typed (never the text), and two frames. **Before** is the
+screen the caller last saw, its last screenshot or the previous step's after frame. **After** is
+the screen once the call returned.
+
+```yaml
+spec:
+  recording:
+    display: true
+    frameSize: 640        # a frame's longest edge, 160 to 1280
+    retainDays: 30        # 1 to 365
+```
+
+```sh
+curl --unix-socket $S "$A/desk/recording?limit=100"        # steps, oldest first; then ?after=<continue>
+curl --unix-socket $S $A/desk/recording/frames/<id> -o f.jpg
+curl --unix-socket $S $A/desk/recording/export -o desk.tar  # steps.jsonl and frames/<id>.jpg
+```
+
+- **Free on the step.** No frame is taken before a call replies. Without a final screenshot the
+  daemon takes one after replying, and only a step that comes right behind waits for it.
+- **Applies to the next call.** Turning it on or off needs no restart.
+- **Frames expire.** Each is deleted after `retainDays`, and the steps that name it leave the
+  recording (the journal keeps their counts). The
+  recording outlives the agent until then: read a deleted agent's with `?uid=`. A rollback
+  restores the agent, not its recording.
+- **Metered.** `GET .../stats` reports `recording_bytes`.
+
+Frames show the screen, so they can show what was typed on it. Recording is off unless asked
+for. In a cluster, a recording is read from the chunk that holds the agent.
 
 ### Follow a background process
 
@@ -1235,6 +1270,23 @@ A WebSocket of RFB 3.8 bytes in binary frames, to the display's VNC server on th
 loopback. It answers the `binary` subprotocol noVNC asks for. `409 display_not_enabled` or `503
 display_not_ready` before the upgrade. Otherwise it behaves as a [port
 tunnel](#get-portsportconnect).
+
+#### `GET recording`
+
+The display steps of an agent with `spec.recording`, oldest first:
+`{"items": [{"seq", "principal", "at", "duration_ms", "via", "actions", "typed_chars",
+"key_presses", "ok", "failed_at"?, "error"?, "before"?, "after"?}, ...], "continue"?}`. `via` is
+`api` or `tool`; `before` and `after` are `{"id", "at", "width", "height"}`. Query: `after` (a
+`continue`), `limit` (1–1000, 100 by default), `uid` for a deleted agent. Steps whose frames
+expired are left out. Reading a recording never starts the agent.
+
+#### `GET recording/frames/{id}`
+
+One frame, `image/jpeg`. `404` once it expired; `400` for an id that isn't one.
+
+#### `GET recording/export`
+
+A tar of `steps.jsonl` (the steps, one per line) and `frames/<id>.jpg`, streamed.
 
 #### `POST processes/logs`
 

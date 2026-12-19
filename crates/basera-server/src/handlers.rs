@@ -27,10 +27,10 @@ pub struct KindPath {
 
 #[derive(Debug, Deserialize)]
 pub struct ObjectPath {
-    group: String,
-    version: String,
-    plural: String,
-    name: String,
+    pub(crate) group: String,
+    pub(crate) version: String,
+    pub(crate) plural: String,
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -77,7 +77,12 @@ pub async fn discovery(State(s): State<AppState>) -> Json<Vec<ApiResource>> {
     Json(s.registry.discovery())
 }
 
-fn kind(s: &AppState, group: &str, version: &str, plural: &str) -> Result<Arc<KindInfo>, ApiErr> {
+pub(crate) fn kind(
+    s: &AppState,
+    group: &str,
+    version: &str,
+    plural: &str,
+) -> Result<Arc<KindInfo>, ApiErr> {
     let info = s
         .registry
         .lookup(group, plural)
@@ -296,6 +301,15 @@ pub async fn put_one(
     if matches!(
         info.builtin,
         Some(Builtin::Agent) | Some(Builtin::AgentClass)
+    ) && let Some(r) = obj.spec.get("recording").filter(|r| !r.is_null())
+        && let Ok(r) = serde_json::from_value::<basera_api::recording::RecordingSpec>(r.clone())
+        && let Some(why) = r.error()
+    {
+        return Err(ApiErr::invalid(format!("spec.{why}"), vec![]));
+    }
+    if matches!(
+        info.builtin,
+        Some(Builtin::Agent) | Some(Builtin::AgentClass)
     ) {
         check_accelerators(&obj.spec)?;
         check_display(&obj.spec)?;
@@ -426,6 +440,13 @@ pub async fn put_one(
         }
     }
     let (mut saved, outcome) = applied?;
+    if let Some(m) = &s.agents {
+        match info.builtin {
+            Some(Builtin::Agent) => m.recording_changed(saved.metadata.uid.as_deref()),
+            Some(Builtin::AgentClass) => m.recording_changed(None),
+            _ => {}
+        }
+    }
     if let Some(k) = new_kind {
         s.registry.register(k).map_err(ApiErr::internal)?;
     }
@@ -779,11 +800,35 @@ async fn events_inner(
     let info = kind(&s, &o.group, &o.version, &o.plural)?;
     let tenant = tenant_for(&p, &info)?;
     let limit = page_size(q.limit)?;
+    let uid = journal_uid(&s, &info, &tenant, &o.name, q.uid.clone()).await?;
+    if q.watch {
+        return Ok(watch::object(s, uid, q.since).await);
+    }
     let store = s.store.clone();
-    let info2 = info.clone();
-    let wanted: Option<String> = q.uid.clone();
-    let name = o.name.clone();
-    let uid: String = blocking(move || -> Result<String, ApiErr> {
+    let mut evs = blocking(move || Ok(store.events_for_uid(&uid, q.since, limit + 1)?)).await?;
+    let more = evs.len() as i64 > limit;
+    evs.truncate(limit as usize);
+    let next = evs.last().map(|e| e.object_seq);
+    let items: Vec<_> = evs.into_iter().map(watch::journal_event).collect();
+    let mut body = json!({"items": items});
+    if more && let Some(n) = next {
+        body["continue"] = json!(n.to_string());
+    }
+    Ok(Json(body).into_response())
+}
+
+/// The uid whose journal a call on object `name` reads: the object's, or `wanted` for a deleted
+/// one, which must have been this tenant's object of this kind and name.
+pub(crate) async fn journal_uid(
+    s: &AppState,
+    info: &Arc<KindInfo>,
+    tenant: &str,
+    name: &str,
+    wanted: Option<String>,
+) -> Result<String, ApiErr> {
+    let store = s.store.clone();
+    let (info2, tenant, name) = (info.clone(), tenant.to_owned(), name.to_owned());
+    blocking(move || -> Result<String, ApiErr> {
         let Some(uid) = wanted else {
             return store
                 .get(store_key(&info2, &tenant, &name))?
@@ -806,21 +851,7 @@ async fn events_inner(
             _ => Err(ApiErr::not_found(format!("no journal for uid {uid}"))),
         }
     })
-    .await?;
-    if q.watch {
-        return Ok(watch::object(s, uid, q.since).await);
-    }
-    let store = s.store.clone();
-    let mut evs = blocking(move || Ok(store.events_for_uid(&uid, q.since, limit + 1)?)).await?;
-    let more = evs.len() as i64 > limit;
-    evs.truncate(limit as usize);
-    let next = evs.last().map(|e| e.object_seq);
-    let items: Vec<_> = evs.into_iter().map(watch::journal_event).collect();
-    let mut body = json!({"items": items});
-    if more && let Some(n) = next {
-        body["continue"] = json!(n.to_string());
-    }
-    Ok(Json(body).into_response())
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -838,7 +869,7 @@ pub struct ToolQuery {
     stream: bool,
 }
 
-fn agents_of(
+pub(crate) fn agents_of(
     s: &AppState,
     group: &str,
     version: &str,
@@ -962,7 +993,7 @@ async fn check_agent_quota(store: &Arc<Store>, tenant: &str, name: &str) -> Resu
 
 /// For a router-named caller: 421 when this chunk holds no such agent, so the router re-resolves.
 /// Every other error, a missing file or tool included, passes through unchanged.
-async fn held_here(
+pub(crate) async fn held_here(
     s: &AppState,
     p: &Principal,
     group: &str,

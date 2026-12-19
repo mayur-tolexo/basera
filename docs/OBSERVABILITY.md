@@ -58,6 +58,10 @@ family below, which is capped; otherwise they're in traces and the journal.
 | `checkpoint_duration_seconds` | histogram | `runtime` | Time to checkpoint on suspend (gVisor) |
 | `warm_slots` | gauge | | Booted warm sandboxes waiting for an agent (AgentClass `warmPool`) |
 | `warm_claims_total` | counter | | Agents that started on a warm slot instead of booting |
+| `warm_source_errors_total` | counter | | Refills of a class with `warmFrom` whose snapshot couldn't be had or restored |
+| `recording_steps_total` | counter | | Display calls recorded as steps (`spec.recording`) |
+| `recording_frame_bytes_total` | counter | | Bytes of recorded frames written |
+| `recording_frame_errors_total` | counter | | Recorded frames that couldn't be stored: their step names none |
 | `agents` | gauge | `phase` | Agents by phase, counted at scrape time |
 | `live_agents` | gauge | `runtime` | Agents with a sandbox (running or frozen) |
 | `accelerators` | gauge | `class`, `state` | Accelerator devices by class: `free`, `used` (held by an agent's sandbox), or `unavailable` (found, but no runsc here drives them under the host's driver: `basera doctor --accelerators` says why) |
@@ -72,7 +76,7 @@ family below, which is capped; otherwise they're in traces and the journal.
 | `snapshot_uploads_total` | counter | `outcome` | A single daemon's snapshot uploads after a suspend: `saved`, `failed`, or `skipped` (a newer suspend, a deleted agent, or one that started while being packed) |
 | `backups_total` | counter | `result` | A cluster chunk's backup rounds of running agents: `uploaded`, `unchanged` (nothing written), `skipped` (moved, or no snapshot store) or `failed` |
 | `backup_age_seconds` | gauge | | The oldest durable copy among running agents that take backups: how much work a lost chunk could cost |
-| `janitor_removed_total` | counter | `kind` | What the janitor removed: `orphan`, `checkpoint`, `image` or `snapshot` |
+| `janitor_removed_total` | counter | `kind` | What the janitor removed: `orphan`, `checkpoint`, `image`, `snapshot` or `recording` (days of expired frames) |
 | `janitor_reclaimed_bytes_total` | counter | `kind` | Bytes those removals freed (not counted for store snapshots) |
 
 **Memory kills.** An agent that stays over its memory limit loses its largest process to Basera

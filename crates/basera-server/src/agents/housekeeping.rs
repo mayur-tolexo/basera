@@ -661,6 +661,17 @@ impl AgentManager {
         if cfg.prune_snapshots {
             self.prune_snapshots(&mut report, cfg.dry_run).await;
         }
+        // Recorded frames whose day has passed; agents deleted since keep theirs until then.
+        if !cfg.dry_run {
+            let recordings = root.join("recordings");
+            let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            if let Ok((days, bytes)) =
+                tokio::task::spawn_blocking(move || super::recording::expire(&recordings, &today))
+                    .await
+            {
+                report.add("recording", days, bytes);
+            }
+        }
         let m = crate::metrics::get();
         for (kind, (items, bytes)) in &report.by_kind {
             if cfg.dry_run || *items == 0 {

@@ -99,6 +99,11 @@ pub struct AgentSpec {
     /// (gvisor) and at least 512Mi of memory; applies at the next fresh start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<crate::display::DisplaySpec>,
+    /// What the agent's calls leave behind beyond the journal, replacing the class's: with
+    /// `display`, each display call becomes a step with the screen before and after it. Applies
+    /// to the next call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<crate::recording::RecordingSpec>,
 }
 
 /// One environment variable of an agent.
@@ -557,6 +562,11 @@ impl AgentSpec {
         self.display.clone().or_else(|| class.display.clone())
     }
 
+    /// How this agent is recorded: its own, else its class's.
+    pub fn recording(&self, class: &AgentClassSpec) -> Option<crate::recording::RecordingSpec> {
+        self.recording.clone().or_else(|| class.recording.clone())
+    }
+
     /// The devices this agent asks for: its own, else its class's.
     pub fn accelerators(&self, class: &AgentClassSpec) -> std::collections::BTreeMap<String, u32> {
         let own = self.resources.as_ref().map(|r| &r.accelerators);
@@ -630,6 +640,9 @@ pub struct AgentClassSpec {
     /// An agent of the class created with the same `from` starts from such a slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_from: Option<ForkFrom>,
+    /// How this class's agents are recorded (see `AgentSpec.recording`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording: Option<crate::recording::RecordingSpec>,
 }
 
 impl AgentClassSpec {
