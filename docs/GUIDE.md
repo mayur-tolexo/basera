@@ -796,7 +796,15 @@ curl --unix-socket $S $A/desk/recording/export -o desk.tar  # steps.jsonl and fr
 - **Metered.** `GET .../stats` reports `recording_bytes`.
 
 Frames show the screen, so they can show what was typed on it. Recording is off unless asked
-for. In a cluster, a recording is read from the chunk that holds the agent.
+for.
+
+**In a cluster** recordings outlive their chunk. Chunks upload each frame to the snapshot store
+(`recordings/<expiry day>/<tenant>/<uid>/`) and ship each step in the journal; routers serve the
+recording from both, so it reads the same after the agent moves, sleeps or is deleted. A frame not
+uploaded yet comes from the chunk that holds the agent. The controller deletes expired days, and a
+bucket lifecycle rule on `recordings/` can do it too. It needs the routers' audit trail
+(`--audit`, chart `cluster.audit`) and a snapshot store: without them `spec.recording` is refused with
+`422 recording_unavailable`.
 
 ### Follow a background process
 

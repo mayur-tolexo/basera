@@ -1136,6 +1136,16 @@ impl ClusterStore for ToggleStore {
     async fn journal_ids_after(&self, a: i64, l: i64) -> Result<EventIds, StoreError> {
         fwd!(self, self.inner.journal_ids_after(a, l))
     }
+    async fn display_steps(
+        &self,
+        t: &str,
+        a: &str,
+        u: &str,
+        after: i64,
+        l: i64,
+    ) -> Result<Vec<JournalEntry>, StoreError> {
+        fwd!(self, self.inner.display_steps(t, a, u, after, l))
+    }
     async fn max_journal_id(&self) -> Result<i64, StoreError> {
         fwd!(self, self.inner.max_journal_id())
     }

@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Built for 0.7.0 (ADR-076); recordings that survive their chunk follow |
+| Status | Built for 0.7.0 (ADR-076, ADR-077) |
 | Builds on | RFC-0010 (displays), RFC-0011 (display v2), RFC-0004 (cluster mode), ADR-036 (journal) |
 
 ## Summary

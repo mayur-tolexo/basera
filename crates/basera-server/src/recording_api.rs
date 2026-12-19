@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use basera_api::recording::{STEP_EVENT, Step, frame_expiry, frame_id_ok};
+use basera_api::recording::{STEP_EVENT, Step, frame_id_ok};
 use basera_store::StoredEvent;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,8 +20,6 @@ const SCAN: i64 = 500;
 const MAX_SCANS: usize = 20;
 const DEFAULT_STEPS: usize = 100;
 const MAX_STEPS: usize = 1000;
-/// Days a step without frames is listed, as for one with the default retention.
-const FRAMELESS_DAYS: i64 = basera_api::recording::DEFAULT_RETAIN_DAYS as i64;
 
 #[derive(Debug, Deserialize)]
 pub struct RecordingQuery {
@@ -53,31 +51,13 @@ fn item(e: &StoredEvent, today: &str) -> Option<Value> {
         return None;
     }
     let step: Step = serde_json::from_value(e.payload.clone()).ok()?;
-    if expires(&step).as_str() < today {
+    if step.expires().as_str() < today {
         return None;
     }
     let mut v = serde_json::to_value(&step).ok()?;
     v["seq"] = json!(e.object_seq);
     v["principal"] = json!(e.principal);
     Some(v)
-}
-
-/// The day a step leaves the recording: when its last frame does.
-fn expires(step: &Step) -> String {
-    let days = [&step.before, &step.after]
-        .into_iter()
-        .flatten()
-        .filter_map(|f| frame_expiry(&f.id).map(str::to_owned))
-        .max();
-    days.unwrap_or_else(|| {
-        chrono::DateTime::parse_from_rfc3339(&step.at)
-            .map(|t| {
-                (t + chrono::Duration::days(FRAMELESS_DAYS))
-                    .format("%Y-%m-%d")
-                    .to_string()
-            })
-            .unwrap_or_default()
-    })
 }
 
 fn today() -> String {

@@ -280,4 +280,6 @@ end $$;
     // Suspended agents still on a chunk, oldest first, for releasing them to the store.
     "create index agents_suspended_on_chunk on agents (phase_since)
        where phase = 'Suspended' and chunk_id is not null;",
+    // An agent's recorded display steps, read in order.
+    "create index journal_display_steps on journal (tenant, agent, id) where type = 'display_step';",
 ];

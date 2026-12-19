@@ -9796,3 +9796,77 @@ async fn the_janitor_deletes_recorded_frames_once_their_day_has_passed() {
     assert!(!dir.join("2020-01-01").exists());
     assert!(dir.join(&today).exists(), "kept to the end of its day");
 }
+
+/// One upload: agent, cluster uid, epoch, frame ids, and whether every file was there.
+type Uploaded = (String, String, i64, Vec<String>, bool);
+
+/// Records the frames a chunk uploads.
+#[derive(Debug, Default)]
+struct FrameSink(std::sync::Mutex<Vec<Uploaded>>);
+
+impl crate::agents::SnapshotSink for FrameSink {
+    fn suspended(&self, _: crate::agents::SuspendedAgent) {}
+    fn upload_frames(
+        &self,
+        _tenant: &str,
+        name: &str,
+        uid: &str,
+        epoch: i64,
+        frames: Vec<(String, std::path::PathBuf)>,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let there = frames.iter().all(|(_, f)| f.is_file());
+        let ids = frames.into_iter().map(|(id, _)| id).collect();
+        self.0
+            .lock()
+            .unwrap()
+            .push((name.into(), uid.into(), epoch, ids, there));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn a_cluster_chunk_uploads_each_recorded_frame_once() {
+    let sink = Arc::new(FrameSink::default());
+    let e = env_build(
+        display_fake(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            sink: Some(sink.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "display": {"width": 800, "height": 600},
+               "recording": {"display": true}}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    let (code, body) = put(&e, &format!("{A}/a"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent",
+        "metadata": {"name": "a", "labels": {crate::agents::EPOCH_LABEL: "3", crate::agents::UID_LABEL: "u-1"}},
+        "spec": {"class": "desk", "state": "Running"}})).await;
+    assert!(code.is_success(), "{body}");
+    call_raw(&e, &format!("{A}/a/display/screenshot")).await;
+    for actions in [
+        json!([{"type": "click", "x": 1, "y": 1}]),
+        json!([{"type": "click", "x": 1, "y": 1}, {"type": "screenshot"}]),
+    ] {
+        let (code, r) = display_act(&e, actions).await;
+        assert_eq!(code, StatusCode::OK, "{r}");
+    }
+    steps(&e, "a", "", 2).await;
+    until("an upload", || !sink.0.lock().unwrap().is_empty()).await;
+    let got = sink.0.lock().unwrap().clone();
+    for (name, uid, epoch, _, there) in &got {
+        assert_eq!((name.as_str(), uid.as_str(), *epoch), ("a", "u-1", 3));
+        assert!(there, "uploaded from the frames kept here");
+    }
+    let ids: Vec<&String> = got.iter().flat_map(|g| &g.3).collect();
+    let unique: std::collections::BTreeSet<_> = ids.iter().collect();
+    assert_eq!(ids.len(), unique.len(), "each frame once: {ids:?}");
+}
