@@ -702,6 +702,35 @@ it with your token. Like a port tunnel, an open view keeps the agent from going 
 
 The journal records each call's action kinds and counts, never typed text or key names.
 
+**For computer-use models** (RFC-0011):
+
+- **Scale.** `scale_to=xga` (1024×768), `wxga` (1280×800) or a longest edge in pixels fits the
+  screenshot inside that box. Models read coordinates best off images this size. The
+  `Basera-Display-Scale` header (or `scale` in JSON) is display pixels per image pixel. Send
+  actions with `"scale_to"` and `"coordinate_space": "scaled"` to click in the image's pixels;
+  results come back in them too.
+- **Zoom.** `region=x,y,width,height` returns that part of the display.
+- **Settle, then look.** `wait_stable` waits until the screen stops changing (`stable: false` at
+  its timeout is not a failure), and `screenshot` can come anywhere in a list, each image in its
+  own result.
+- **Skip unchanged screens.** Every screenshot's `ETag` (or `token`) names the screen. Send it
+  back as `If-None-Match` (or `if_changed_since`): a screen that hasn't changed is `304` with no
+  image, and one that has carries `Basera-Display-Changed: x,y,width,height`. `crop=changed`
+  returns only that area.
+- **Keys and windows.** `key_down` and `key_up` hold keys across actions, and every held key is
+  released when the call ends. `GET display/windows` (or the `windows` action) lists the
+  top-level windows. Titles are the agent's programs' text.
+
+```sh
+basera display desk screenshot -o s.png --scale-to xga
+curl --unix-socket $S $A/desk/display/actions -d '{"scale_to":"xga","coordinate_space":"scaled",
+  "actions":[{"type":"click","x":512,"y":288},{"type":"wait_stable"},{"type":"screenshot"}]}'
+```
+
+A display started before 0.7.0 answers the new actions with `409 display_outdated` until the
+agent starts fresh. Scaling and regions work on every display, and a conditional screenshot it
+can't test comes back whole.
+
 ### Follow a background process
 
 ```sh
@@ -1119,14 +1148,31 @@ bigger one ends the tunnel.
 display answers `enabled: false`. `restarts` counts how often X was restarted since the display
 started.
 
-#### `GET display/screenshot?format=png|jpeg&quality=1..100`
+#### `GET display/screenshot`
 
-The image itself, as `image/png` (the default) or `image/jpeg`. `quality` applies to JPEG.
+The image itself, as `image/png` (the default) or `image/jpeg`. Query:
+
+| Option | Meaning |
+|---|---|
+| `format=png\|jpeg`, `quality=1..100` | The encoding; `quality` applies to JPEG |
+| `scale_to=xga\|wxga\|N` | Fit inside 1024×768, 1280×800 or a longest edge of N pixels (64–3840), never enlarging; `Basera-Display-Scale` says by how much |
+| `region=x,y,width,height` | Only that rectangle, in display pixels; one outside the display is `422 out_of_bounds` |
+| `if_changed_since=TOKEN` | Or `If-None-Match`: `304` when the screen is still the one the token names. Otherwise the image, with `Basera-Display-Changed: x,y,width,height` in its pixels |
+| `crop=changed` | With a token: only the area that changed |
+
+Every image has an `ETag`, its token. A token from an earlier controller or another agent gets
+the whole screen.
+
+#### `GET display/windows`
+
+`{"windows": [{"id", "title", "x", "y", "width", "height", "focused"}, ...]}`, top of the stack
+first. Titles are set by the agent's programs.
 
 #### `POST display/actions`
 
-Request body: `{"actions": [...]}`, run in order, stopping at the first that fails. Answer:
-`{"results": [{"x", "y"}, ...], "failed_at"?, "error"?: {"code", "message"}, "image"?}`.
+Request body: `{"actions": [...], "scale_to"?, "coordinate_space"?}`, run in order, stopping at
+the first that fails. Answer: `{"results": [{"x", "y", ...}, ...], "failed_at"?, "error"?:
+{"code", "message"}, "image"?}`. `image` is the last screenshot's.
 
 | `type` | Fields | Does |
 |---|---|---|
@@ -1137,11 +1183,17 @@ Request body: `{"actions": [...]}`, run in order, stopping at the first that fai
 | `scroll` | `x?, y?, dx, dy` | Wheel steps; positive `dy` scrolls down, positive `dx` right |
 | `type` | `text` | Types the text |
 | `key` | `keys`, like `ctrl+shift+t` or `Return` | Presses the chord, then releases it in reverse |
+| `key_down`, `key_up` | `keys` | Holds a chord's keys, or releases them; held keys are released when the call ends |
 | `wait` | `ms` | Sleeps |
+| `wait_stable` | `quiet_ms?` (300), `timeout_ms?` (3000) | Waits until the screen hasn't changed for `quiet_ms`: `stable` and `waited_ms` in its result |
 | `cursor` | | Reports the pointer |
-| `screenshot` | `format?, quality?` | Last action only: the image, base64, in `image` |
+| `windows` | | The top-level windows, in its result's `windows` |
+| `screenshot` | `format?, quality?` | The image, base64, in its result's `image` |
 
-Coordinates are display pixels. A list that breaks a limit is `422 invalid_action` with the
+Coordinates are display pixels, or with `"coordinate_space": "scaled"` the pixels of screenshots
+scaled by `scale_to`; a point outside them is `422 out_of_bounds` with its `index`.
+`key_down`, `key_up`, `wait_stable`, `windows` and a screenshot before the last action need a
+display started by 0.7.0 or later; an older one answers `409 display_outdated`. A list that breaks a limit is `422 invalid_action` with the
 action's `index`, before anything runs. Past the call's 30 s deadline the answer is `504
 display_timeout` with `results` and `failed_at`; no input lands after it.
 

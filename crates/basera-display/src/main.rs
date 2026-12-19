@@ -1,4 +1,4 @@
-//! `basera-display`: an agent's display (RFC-0010). Pid 1 starts it inside the agent's sandbox,
+//! `basera-display`: an agent's display. Pid 1 starts it inside the agent's sandbox,
 //! already chrooted into the bundle with a private `/tmp` (`Spawn.root`). It runs Xtigervnc on
 //! `:1` and answers the daemon's JSON lines on stdin with one reply line each on stdout.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]

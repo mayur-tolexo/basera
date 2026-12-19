@@ -97,7 +97,7 @@ pub enum ToInit {
         confirm: bool,
         /// Sandbox mode: run the command chrooted into this read-only directory, with `/proc`
         /// and `/dev` bound in and a private tmpfs at `/tmp`, in a user and mount namespace of
-        /// its own (RFC-0010's display controller). `argv[0]` and `cwd` are resolved inside it.
+        /// its own (the display controller). `argv[0]` and `cwd` are resolved inside it.
         /// The seccomp filter is applied after, as for every command. A pid 1 older than this
         /// field ignores it, so the daemon sends it only to one that has it.
         #[serde(default, skip_serializing_if = "Option::is_none")]

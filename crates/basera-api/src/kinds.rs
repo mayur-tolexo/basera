@@ -95,7 +95,7 @@ pub struct AgentSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<SnapshotRetention>,
     /// An X display the agent's programs draw on (`DISPLAY=:1`), seen and driven through the
-    /// agent's `display` calls (RFC-0010), overriding the class. Needs a runtime with displays
+    /// agent's `display` calls, overriding the class. Needs a runtime with displays
     /// (gvisor) and at least 512Mi of memory; applies at the next fresh start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<crate::display::DisplaySpec>,

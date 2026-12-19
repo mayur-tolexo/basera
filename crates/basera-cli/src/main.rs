@@ -170,7 +170,15 @@ pub enum DisplayAction {
         /// JPEG quality, 1 to 100.
         #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: Option<u8>,
+        /// Fit inside xga (1024x768), wxga (1280x800) or a longest edge in pixels.
+        #[arg(long)]
+        scale_to: Option<String>,
+        /// Only this rectangle of the display: x,y,width,height in display pixels.
+        #[arg(long)]
+        region: Option<String>,
     },
+    /// The open windows: title, position, size and focus, top first.
+    Windows,
     /// Run mouse and keyboard actions in order, given as JSON: a list, or {"actions": [...]}.
     Act {
         /// The actions; read from --file, or else stdin, when absent.
@@ -426,7 +434,7 @@ Use --context for separate sessions in one agent. Other languages run through `b
     },
     /// See and drive an agent's display: its status, a screenshot, mouse and keyboard actions.
     #[command(
-        long_about = "See and drive the display of an agent created with spec.display (RFC-0010): \
+        long_about = "See and drive the display of an agent created with spec.display: \
 its status, a screenshot, or mouse and keyboard actions run in order. Coordinates are display \
 pixels. Actions: move, click, mouse_down, mouse_up, drag, scroll, type, key, wait, cursor, and \
 screenshot as the last one.",

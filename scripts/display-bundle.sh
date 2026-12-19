@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the display bundle (RFC-0010) from a root filesystem with tigervnc-standalone-server,
+# Builds the display bundle from a root filesystem with tigervnc-standalone-server,
 # x11-xkb-utils, xkb-data and dash installed. Libraries are resolved by that root's own loader
 # and must come from that root, so none is taken from the host by mistake.
 #   scripts/display-bundle.sh <root> <basera-display> <out-dir>

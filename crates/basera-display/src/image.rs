@@ -1,7 +1,7 @@
 //! Screen captures as PNG or JPEG.
 
 use base64::Engine;
-use basera_api::display::{Image, ImageFormat};
+use basera_api::display::{Image, ImageFormat, Rect};
 
 pub const DEFAULT_QUALITY: u8 = 75;
 
@@ -11,6 +11,45 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub bgrx: Vec<u8>,
+}
+
+/// The smallest rectangle holding every pixel that differs between two frames of one size;
+/// `None` when none does (or the sizes differ, which a caller treats as all of it).
+pub fn changed(a: &Frame, b: &Frame) -> Option<Rect> {
+    if (a.width, a.height) != (b.width, b.height) {
+        return Some(Rect {
+            x: 0,
+            y: 0,
+            width: b.width,
+            height: b.height,
+        });
+    }
+    let row = a.width as usize * 4;
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    for (y, (ra, rb)) in a.bgrx.chunks(row).zip(b.bgrx.chunks(row)).enumerate() {
+        if ra == rb {
+            continue;
+        }
+        let first = ra
+            .chunks(4)
+            .zip(rb.chunks(4))
+            .position(|(p, q)| p[..3] != q[..3]);
+        let last = ra
+            .chunks(4)
+            .zip(rb.chunks(4))
+            .rposition(|(p, q)| p[..3] != q[..3]);
+        if let (Some(f), Some(l)) = (first, last) {
+            let y = y as u32;
+            (x0, x1) = (x0.min(f as u32), x1.max(l as u32));
+            (y0, y1) = (y0.min(y), y1.max(y));
+        }
+    }
+    (x0 != u32::MAX).then(|| Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0 + 1,
+        height: y1 - y0 + 1,
+    })
 }
 
 pub fn bgrx_to_rgb(bgrx: &[u8]) -> Vec<u8> {
@@ -49,6 +88,9 @@ pub fn encode(frame: &Frame, format: ImageFormat, quality: Option<u8>) -> Result
         width: frame.width,
         height: frame.height,
         data: base64::engine::general_purpose::STANDARD.encode(out),
+        token: None,
+        changed: None,
+        scale: None,
     })
 }
 
@@ -92,5 +134,28 @@ mod tests {
         let jpeg = encode(&f, ImageFormat::Jpeg, Some(50)).unwrap();
         let bytes = b64.decode(&jpeg.data).unwrap();
         assert!(bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]));
+    }
+
+    #[test]
+    fn changed_is_the_box_around_every_differing_pixel() {
+        let a = frame();
+        let mut b = a.clone();
+        assert_eq!(changed(&a, &b), None);
+        let px = |x: usize, y: usize| (y * a.width as usize + x) * 4;
+        b.bgrx[px(1, 0)] ^= 0xff;
+        b.bgrx[px(2, 1) + 2] ^= 0xff;
+        assert_eq!(
+            changed(&a, &b),
+            Some(Rect {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 2
+            })
+        );
+        // The unused fourth byte isn't a change.
+        let mut c = a.clone();
+        c.bgrx[3] ^= 0xff;
+        assert_eq!(changed(&a, &c), None);
     }
 }

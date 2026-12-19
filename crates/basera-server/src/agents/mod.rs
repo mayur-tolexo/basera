@@ -8,6 +8,7 @@
 #[cfg(target_os = "linux")]
 mod disk;
 pub mod display;
+pub(crate) mod display_shape;
 pub mod egress;
 pub mod files;
 mod housekeeping;

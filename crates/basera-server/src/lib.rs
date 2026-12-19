@@ -212,6 +212,10 @@ fn api(
             get(handlers::display_screenshot),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/windows",
+            get(handlers::display_windows),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/display/actions",
             axum::routing::post(handlers::display_actions),
         )

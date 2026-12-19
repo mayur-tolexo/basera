@@ -542,6 +542,12 @@ fn summarize(tool: &str, out: &Value) -> Value {
             if !out["image"].is_null() {
                 v["image"] = image_summary(&out["image"]);
             }
+            // Each screenshot in the list too: the journal keeps no screen.
+            if let Some(results) = v["results"].as_array_mut() {
+                for r in results.iter_mut().filter(|r| !r["image"].is_null()) {
+                    r["image"] = image_summary(&r["image"]);
+                }
+            }
             v
         }
         "exec" | "interpreter_run" => {
@@ -734,22 +740,20 @@ async fn dispatch(
         }
         "interpreter_run" => interpreter_cell(live, input, None, true).await,
         "display_screenshot" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct In {
-                #[serde(default)]
-                format: basera_api::display::ImageFormat,
-                #[serde(default)]
-                quality: Option<u8>,
+            let q: super::display::ShotQuery = parse(tool, input)?;
+            match super::display::screenshot_of(live, &q).await? {
+                super::display::Shot::Image(image, _) => {
+                    serde_json::to_value(image).map_err(ApiErr::internal)
+                }
+                super::display::Shot::Unchanged(token) => {
+                    Ok(json!({"unchanged": true, "token": token}))
+                }
             }
-            let i: In = parse(tool, input)?;
-            let (image, _) = super::display::screenshot_of(live, i.format, i.quality).await?;
-            serde_json::to_value(image).map_err(ApiErr::internal)
         }
         "display_act" => {
             let body = serde_json::to_vec(&input).map_err(ApiErr::internal)?;
-            let actions = super::display::parse_actions(&body)?;
-            let r = super::display::act_on(live, actions).await?;
+            let (actions, opts) = super::display::parse_actions(&body)?;
+            let r = super::display::act_on(live, actions, &opts).await?;
             serde_json::to_value(r).map_err(ApiErr::internal)
         }
         "fs_read" => {

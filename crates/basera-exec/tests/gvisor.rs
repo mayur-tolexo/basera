@@ -2363,6 +2363,7 @@ async fn a_display_is_driven_and_survives_a_checkpoint() {
         started.elapsed().as_millis()
     );
     assert_eq!((s.enabled, s.width, s.height), (true, 800, 600));
+    assert_eq!(s.protocol, basera_api::display::PROTOCOL);
 
     // The agent's programs reach X through the abstract socket the sandbox shares.
     let unix = sh(&rt, &w, "cat /proc/net/unix").await.stdout;
@@ -2382,6 +2383,7 @@ async fn a_display_is_driven_and_survives_a_checkpoint() {
         Op::Screenshot {
             format: ImageFormat::Png,
             quality: None,
+            if_changed_since: None,
         },
     )
     .await;
@@ -2422,7 +2424,82 @@ async fn a_display_is_driven_and_survives_a_checkpoint() {
     assert_eq!((act.failed_at, act.error), (None, None));
     assert_eq!(act.results.len(), 6);
     assert_eq!((act.results[0].x, act.results[0].y), (100, 120));
-    assert_eq!(act.image.map(|i| i.format), Some(ImageFormat::Jpeg));
+    // Protocol 2 puts each screenshot in its own result; the daemon derives `image`.
+    assert_eq!(
+        act.results
+            .last()
+            .and_then(|r| r.image.as_ref())
+            .map(|i| i.format),
+        Some(ImageFormat::Jpeg)
+    );
+
+    // Protocol 2: held keys, a settled screen, the windows, and screenshots anywhere.
+    let shot_at = |format| Action::Screenshot {
+        format,
+        quality: None,
+    };
+    let v2 = display(
+        &rt,
+        &w,
+        Op::Act {
+            actions: vec![
+                Action::KeyDown {
+                    keys: "shift".into(),
+                },
+                Action::KeyUp {
+                    keys: "shift".into(),
+                },
+                Action::WaitStable {
+                    quiet_ms: Some(200),
+                    timeout_ms: Some(3_000),
+                },
+                Action::Windows,
+                shot_at(ImageFormat::Png),
+                Action::Cursor,
+                shot_at(ImageFormat::Jpeg),
+            ],
+            deadline_ms: 10_000,
+        },
+    )
+    .await;
+    let v2 = v2.act.unwrap_or_else(|| panic!("{:?}", v2.error));
+    assert_eq!((v2.failed_at, v2.error), (None, None));
+    assert_eq!(v2.results[2].stable, Some(true), "an idle screen settles");
+    eprintln!(
+        "MEASURE gvisor wait_stable_ms={}",
+        v2.results[2].waited_ms.unwrap_or_default()
+    );
+    assert!(v2.results[3].windows.is_some());
+    assert!(v2.results[4].image.is_some() && v2.results[5].image.is_none());
+    assert_eq!(
+        v2.results[6].image.as_ref().map(|i| i.format),
+        Some(ImageFormat::Jpeg)
+    );
+
+    // An idle screen is unchanged since its token.
+    let token = |r: &basera_api::display::Reply| r.image.as_ref().and_then(|i| i.token.clone());
+    let first = display(
+        &rt,
+        &w,
+        Op::Screenshot {
+            format: ImageFormat::Png,
+            quality: None,
+            if_changed_since: None,
+        },
+    )
+    .await;
+    let t = token(&first).unwrap_or_else(|| panic!("no token: {:?}", first.error));
+    let again = display(
+        &rt,
+        &w,
+        Op::Screenshot {
+            format: ImageFormat::Png,
+            quality: None,
+            if_changed_since: Some(t.clone()),
+        },
+    )
+    .await;
+    assert_eq!((again.unchanged, again.image), (Some(t), None));
 
     let img = state.path().join("img");
     rt.checkpoint(&w, &img).await.unwrap();

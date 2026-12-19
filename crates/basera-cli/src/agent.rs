@@ -337,6 +337,14 @@ fn display_actions(text: &str) -> Result<Value> {
     }
 }
 
+/// Keeps a query value to the characters the daemon reads (letters, digits, `,`): anything
+/// else is dropped rather than passed through.
+fn query_value(v: &str) -> String {
+    v.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ',')
+        .collect()
+}
+
 /// Writes `bytes` to `path`, or to stdout for `-`.
 fn write_out(path: &Path, bytes: &[u8]) -> Result<()> {
     if path == Path::new("-") {
@@ -374,10 +382,28 @@ pub async fn display(
                 println!("{e}");
             }
         }
+        DisplayAction::Windows => {
+            let (_, w) = client
+                .json(Method::GET, &format!("{path}/windows"), None)
+                .await?;
+            for win in w["windows"].as_array().into_iter().flatten() {
+                println!(
+                    "{}{}x{}+{}+{}  {}",
+                    if win["focused"] == true { "* " } else { "  " },
+                    win["width"],
+                    win["height"],
+                    win["x"],
+                    win["y"],
+                    win["title"].as_str().unwrap_or_default()
+                );
+            }
+        }
         DisplayAction::Screenshot {
             output,
             format,
             quality,
+            scale_to,
+            region,
         } => {
             let format = match format {
                 crate::ImageKind::Png => "png",
@@ -386,6 +412,11 @@ pub async fn display(
             let mut q = format!("{path}/screenshot?format={format}");
             if let Some(n) = quality {
                 q.push_str(&format!("&quality={n}"));
+            }
+            for (k, v) in [("scale_to", scale_to), ("region", region)] {
+                if let Some(v) = v {
+                    q.push_str(&format!("&{k}={}", query_value(&v)));
+                }
             }
             let resp = client.send(Method::GET, &q, None).await?;
             let status = resp.status();

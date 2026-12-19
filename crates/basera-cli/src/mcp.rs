@@ -103,33 +103,37 @@ async fn call(client: &Client, agent_name: &str, params: &Value) -> Value {
     }
 }
 
-/// A tool's output as MCP content. A screenshot is image content the model sees, and its
+/// A tool's output as MCP content. Each screenshot is image content the model sees, and its
 /// bytes are left out of the text and structured content.
 fn result(tool: &str, mut out: Value) -> Value {
-    let image = match tool {
-        "display_screenshot" => Some(out.clone()),
-        "display_act" => out.get("image").filter(|i| !i.is_null()).cloned(),
-        _ => None,
-    };
-    let mut content = Vec::new();
-    if let Some(i) = &image {
-        let target = match tool {
-            "display_screenshot" => &mut out,
-            _ => &mut out["image"],
-        };
-        if let Some(o) = target.as_object_mut() {
-            o.remove("data");
-        }
-        let mime = match i["format"].as_str() {
+    fn take(slot: &mut Value) -> Option<Value> {
+        let o = slot.as_object_mut()?;
+        let data = o.remove("data")?;
+        let mime = match o.get("format").and_then(Value::as_str) {
             Some("jpeg") => "image/jpeg",
             _ => "image/png",
         };
-        content.push(json!({"type": "image", "data": i["data"], "mimeType": mime}));
+        Some(json!({"type": "image", "data": data, "mimeType": mime}))
     }
-    content.insert(
-        0,
+    let mut images = Vec::new();
+    match tool {
+        "display_screenshot" => images.extend(take(&mut out)),
+        "display_act" => {
+            if let Some(results) = out.get_mut("results").and_then(Value::as_array_mut) {
+                images.extend(results.iter_mut().filter_map(|r| take(&mut r["image"])));
+            }
+            // The last screenshot again, for clients of protocol 1's single image.
+            let last = take(&mut out["image"]);
+            if images.is_empty() {
+                images.extend(last);
+            }
+        }
+        _ => {}
+    }
+    let mut content = vec![
         json!({"type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default()}),
-    );
+    ];
+    content.extend(images);
     json!({"content": content, "structuredContent": out, "isError": false})
 }
 
@@ -171,5 +175,24 @@ mod tests {
         );
         let r = result("exec", json!({"stdout": "hi"}));
         assert_eq!(r["structuredContent"]["stdout"], "hi");
+    }
+
+    #[test]
+    fn each_screenshot_in_an_action_list_is_an_image() {
+        let img = |f: &str| json!({"format": f, "width": 2, "height": 1, "data": "QUJD"});
+        let r = result(
+            "display_act",
+            json!({"results": [{"x": 0, "y": 0, "image": img("jpeg")}, {"x": 1, "y": 1}, {"x": 1, "y": 1, "image": img("png")}], "image": img("png")}),
+        );
+        let content = r["content"].as_array().unwrap();
+        let kinds: Vec<_> = content.iter().map(|c| c["mimeType"].clone()).collect();
+        assert_eq!(
+            kinds,
+            [Value::Null, json!("image/jpeg"), json!("image/png")]
+        );
+        assert!(
+            !r["structuredContent"].to_string().contains("QUJD"),
+            "bytes only in images"
+        );
     }
 }

@@ -105,6 +105,7 @@ pub fn run(args: Args) -> i32 {
     }
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || read_lines(tx));
+    let mut shots = serve::Shots::default();
     loop {
         let reply = match rx.recv_timeout(server.wait().max(Duration::from_millis(10))) {
             Ok(Msg::Line(line, at)) => {
@@ -115,6 +116,7 @@ pub fn run(args: Args) -> i32 {
                     at,
                     &st,
                     server.screen().map(|s| s as &mut dyn Screen),
+                    &mut shots,
                 )
             }
             Ok(Msg::TooLong) => Reply {

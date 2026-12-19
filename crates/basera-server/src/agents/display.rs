@@ -1,15 +1,17 @@
-//! `.../agents/{name}/display`: the agent's screen, seen and driven (RFC-0010). Every reply
+//! `.../agents/{name}/display`: the agent's screen, seen and driven. Every reply
 //! comes from inside the sandbox, so it is checked and re-encoded before it goes anywhere. The
 //! journal records action kinds and counts, never typed text or key names.
 
+use super::display_shape as shape;
 use super::tools::sandbox_err;
 use super::{AgentManager, Live};
 use crate::error::ApiErr;
 use axum::http::StatusCode;
 use base64::Engine;
 use basera_api::display::{
-    ActResult, Action, ControllerError, DisplaySpec, DisplayStatus, Image, ImageFormat, MAX_HEIGHT,
-    MAX_REPLY_BYTES, MAX_WIDTH, MIN_MEMORY_BYTES, Op, Reply, check_actions,
+    ActResult, Action, ActionResult, ControllerError, CoordinateSpace, DisplaySpec, DisplayStatus,
+    Image, ImageFormat, MAX_HEIGHT, MAX_REPLY_BYTES, MAX_TITLE_CHARS, MAX_WIDTH, MAX_WINDOWS,
+    MIN_MEMORY_BYTES, Op, Rect, Reply, ScaleTo, Window, check_actions,
 };
 use basera_platform::{PlatformError, RuntimeCapabilities};
 use serde_json::{Value, json};
@@ -19,6 +21,8 @@ use std::sync::Arc;
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 /// The most of a controller's error message passed on.
 const MAX_MESSAGE: usize = 1024;
+/// JPEG quality asked of the controller for an image the daemon reshapes and encodes again.
+const RESHAPE_QUALITY: u8 = 90;
 
 /// Why an agent can't have `display`, if it can't: its size, its memory (`memory`, the limit
 /// it runs with; `None` is unlimited) or its runtime.
@@ -95,6 +99,11 @@ fn controller_err(name: &str, e: &ControllerError, fields: Option<Value>) -> Api
         "invalid_action" => {
             ApiErr::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_action", message)
         }
+        "not_supported" => ApiErr::new(
+            StatusCode::CONFLICT,
+            "display_outdated",
+            format!("agent {name}'s display was started by an older release: {message}"),
+        ),
         "too_large" => ApiErr::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "screenshot_too_large",
@@ -109,6 +118,14 @@ fn controller_err(name: &str, e: &ControllerError, fields: Option<Value>) -> Api
         Some(f) => err.with_fields(f),
         None => err,
     }
+}
+
+/// Whether `r` is a non-empty rectangle inside a `w`×`h` image, without overflowing.
+fn inside(r: Rect, w: u32, h: u32) -> bool {
+    r.width > 0
+        && r.height > 0
+        && u64::from(r.x) + u64::from(r.width) <= u64::from(w)
+        && u64::from(r.y) + u64::from(r.height) <= u64::from(h)
 }
 
 /// An image the controller wrote, checked: the format asked for, a size a display can have, the
@@ -140,13 +157,142 @@ fn checked_image(i: &Image, want: ImageFormat) -> Result<(Image, Vec<u8>), ApiEr
             "an image that isn't a {want:?} of its size"
         )));
     }
+    let changed = match i.changed {
+        Some(r) if !inside(r, i.width, i.height) => {
+            return Err(bad_reply("a changed area outside its image"));
+        }
+        c => c,
+    };
     let image = Image {
         format: want,
         width: i.width,
         height: i.height,
         data: B64.encode(&bytes),
+        token: i.token.as_deref().map(checked_token).transpose()?,
+        changed,
+        scale: None,
     };
     Ok((image, bytes))
+}
+
+/// A screen token is the controller's: short, and only letters, digits and dots.
+fn checked_token(t: &str) -> Result<String, ApiErr> {
+    if !well_formed(t, 64) {
+        return Err(bad_reply("a malformed screen token"));
+    }
+    Ok(t.to_owned())
+}
+
+fn well_formed(t: &str, max: usize) -> bool {
+    !t.is_empty() && t.len() <= max && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+}
+
+/// This sandbox's prefix for screen tokens. The controller's own token is part of its memory, so
+/// every fork and every restore of one checkpoint starts from the same one: the prefix tells
+/// their screens apart.
+fn incarnation(live: &Live) -> String {
+    use std::hash::{Hash, Hasher};
+    static BOOT: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    });
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&live.uid, live.sandbox_id, *BOOT).hash(&mut h);
+    format!("{:x}", h.finish())
+}
+
+/// A caller's token, if this sandbox gave it: the controller's part of it.
+fn ours<'a>(live: &Live, token: &'a str) -> Option<&'a str> {
+    let rest = token.strip_prefix(&incarnation(live))?.strip_prefix('.')?;
+    well_formed(rest, 64).then_some(rest)
+}
+
+fn stamp(live: &Live, img: &mut Image) {
+    if let Some(t) = img.token.take() {
+        img.token = Some(format!("{}.{t}", incarnation(live)));
+    }
+}
+
+fn out_of_bounds(what: String, index: Option<usize>) -> ApiErr {
+    let e = ApiErr::new(StatusCode::UNPROCESSABLE_ENTITY, "out_of_bounds", what);
+    match index {
+        Some(i) => e.with_fields(json!({"index": i})),
+        None => e,
+    }
+}
+
+/// Cuts a checked PNG to `region` (display pixels), scales it by `scale_to`, and encodes it as
+/// asked. The changed area and the scale are given in the returned image's pixels.
+fn shaped(
+    img: &Image,
+    bytes: &[u8],
+    region: Option<Rect>,
+    scale_to: Option<ScaleTo>,
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<(Image, Vec<u8>), ApiErr> {
+    let rgb = match img.format {
+        ImageFormat::Png => shape::decode_png(bytes),
+        ImageFormat::Jpeg => shape::decode_jpeg(bytes, img.width, img.height),
+    }
+    .map_err(bad_reply)?;
+    let full = Rect {
+        x: 0,
+        y: 0,
+        width: rgb.width,
+        height: rgb.height,
+    };
+    let region = region.unwrap_or(full);
+    if !inside(region, rgb.width, rgb.height) {
+        return Err(out_of_bounds(
+            format!("region is outside the {}x{} display", rgb.width, rgb.height),
+            None,
+        ));
+    }
+    let cut = if region == full {
+        rgb
+    } else {
+        shape::crop(&rgb, region)
+    };
+    let factor = scale_to.map_or(1.0, |s| s.factor(cut.width, cut.height));
+    let out = shape::scale(&cut, factor);
+    let data = shape::encode(&out, format, quality).map_err(ApiErr::internal)?;
+    let image = Image {
+        format,
+        width: out.width,
+        height: out.height,
+        data: B64.encode(&data),
+        token: img.token.clone(),
+        changed: img
+            .changed
+            .and_then(|c| shape::map_rect(c, region, factor, (out.width, out.height))),
+        scale: scale_to.map(|_| factor),
+    };
+    Ok((image, data))
+}
+
+/// [`shaped`], off the async workers: decoding, scaling and encoding a large screen takes a
+/// while.
+async fn shaped_off(
+    img: Image,
+    bytes: Vec<u8>,
+    region: Option<Rect>,
+    scale_to: Option<ScaleTo>,
+    format: ImageFormat,
+    quality: Option<u8>,
+) -> Result<(Image, Vec<u8>), ApiErr> {
+    tokio::task::spawn_blocking(move || shaped(&img, &bytes, region, scale_to, format, quality))
+        .await
+        .map_err(ApiErr::internal)?
+}
+
+/// The format asked of the controller for an image the daemon will reshape into `format`.
+fn reshape_source(format: ImageFormat) -> (ImageFormat, Option<u8>) {
+    match format {
+        ImageFormat::Png => (ImageFormat::Png, None),
+        ImageFormat::Jpeg => (ImageFormat::Jpeg, Some(RESHAPE_QUALITY)),
+    }
 }
 
 fn checked_status(s: &DisplayStatus) -> Result<DisplayStatus, ApiErr> {
@@ -168,7 +314,7 @@ fn checked_status(s: &DisplayStatus) -> Result<DisplayStatus, ApiErr> {
 fn known(e: &ControllerError) -> ControllerError {
     let code = match e.code.as_str() {
         c @ ("not_ready" | "timeout" | "invalid_action" | "x_error" | "not_enabled"
-        | "too_large") => c,
+        | "too_large" | "not_supported") => c,
         _ => "internal",
     };
     ControllerError {
@@ -215,34 +361,133 @@ pub(crate) async fn status_of(live: &Live) -> Result<Value, ApiErr> {
     serde_json::to_value(checked_status(&s)?).map_err(ApiErr::internal)
 }
 
-/// A screenshot, checked, and its bytes.
-pub(crate) async fn screenshot_of(
-    live: &Live,
-    format: ImageFormat,
-    quality: Option<u8>,
-) -> Result<(Image, Vec<u8>), ApiErr> {
-    if quality.is_some_and(|q| !(1..=100).contains(&q)) {
+/// What a screenshot asks for.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShotQuery {
+    #[serde(default)]
+    pub format: ImageFormat,
+    #[serde(default)]
+    pub quality: Option<u8>,
+    /// Fit the image inside a box: `xga`, `wxga` or a longest edge in pixels.
+    #[serde(default)]
+    pub scale_to: Option<ScaleTo>,
+    /// Only this rectangle of the display, in display pixels.
+    #[serde(default)]
+    pub region: Option<Rect>,
+    /// A token from an earlier screenshot: answered `unchanged` when the screen still is.
+    #[serde(default)]
+    pub if_changed_since: Option<String>,
+    /// `changed`: only the area that changed since `if_changed_since`.
+    #[serde(default)]
+    pub crop: Option<Crop>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Crop {
+    Changed,
+}
+
+/// A screenshot: the image and its bytes, or the token of a screen that hasn't changed.
+#[derive(Debug)]
+pub enum Shot {
+    Image(Image, Vec<u8>),
+    Unchanged(String),
+}
+
+/// A screenshot, checked and shaped.
+pub(crate) async fn screenshot_of(live: &Live, q: &ShotQuery) -> Result<Shot, ApiErr> {
+    if q.quality.is_some_and(|q| !(1..=100).contains(&q)) {
         return Err(ApiErr::invalid("quality is 1 to 100", vec![]));
     }
-    let r = send(live, Op::Screenshot { format, quality }).await?;
+    if q.crop.is_some() && q.if_changed_since.is_none() {
+        return Err(ApiErr::invalid(
+            "crop=changed needs if_changed_since",
+            vec![],
+        ));
+    }
+    if q.scale_to.is_some_and(|s| !s.valid()) {
+        return Err(ApiErr::invalid(
+            "scale_to is xga, wxga or a longest edge of 64 to 3840",
+            vec![],
+        ));
+    }
+    let plain = q.scale_to.is_none() && q.region.is_none() && q.crop.is_none();
+    let (want, quality) = if plain {
+        (q.format, q.quality)
+    } else {
+        reshape_source(q.format)
+    };
+    // A token from another sandbox, or from before this one started, names no screen here.
+    let since = q
+        .if_changed_since
+        .as_deref()
+        .and_then(|t| ours(live, t))
+        .map(str::to_owned);
+    let ask = |since| Op::Screenshot {
+        format: want,
+        quality,
+        if_changed_since: since,
+    };
+    let mut r = send(live, ask(since.clone())).await?;
+    // A display started before protocol 2 can't compare: the condition is dropped, as HTTP lets
+    // a server do, and the whole screen comes back.
+    if since.is_some() && r.error.as_ref().is_some_and(|e| e.code == "not_supported") {
+        r = send(live, ask(None)).await?;
+    }
     if let Some(e) = &r.error {
         return Err(controller_err(&live.name, &known(e), None));
     }
+    if let Some(t) = &r.unchanged {
+        return Ok(Shot::Unchanged(format!(
+            "{}.{}",
+            incarnation(live),
+            checked_token(t)?
+        )));
+    }
     let image = r.image.ok_or_else(|| bad_reply("no image"))?;
-    checked_image(&image, format)
+    let (img, bytes) = checked_image(&image, want)?;
+    let (mut img, bytes) = if plain {
+        (img, bytes)
+    } else {
+        let region = match q.crop {
+            // A screen the token didn't name comes whole.
+            Some(Crop::Changed) => img.changed.or(q.region),
+            None => q.region,
+        };
+        shaped_off(img, bytes, region, q.scale_to, q.format, q.quality).await?
+    };
+    stamp(live, &mut img);
+    Ok(Shot::Image(img, bytes))
 }
 
-/// `GET display/screenshot`: the image and its type.
+/// `GET display/screenshot`.
 pub async fn screenshot(
     mgr: &Arc<AgentManager>,
     tenant: &str,
     name: &str,
-    format: ImageFormat,
-    quality: Option<u8>,
-) -> Result<Vec<u8>, ApiErr> {
+    q: &ShotQuery,
+) -> Result<Shot, ApiErr> {
     let live = mgr.live(tenant, name).await?;
     let _busy = live.busy();
-    screenshot_of(&live, format, quality).await.map(|(_, b)| b)
+    screenshot_of(&live, q).await
+}
+
+/// `GET display/windows`: the top-level windows, top of the stack first.
+pub async fn windows(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+) -> Result<Vec<Window>, ApiErr> {
+    let live = mgr.live(tenant, name).await?;
+    let _busy = live.busy();
+    let r = act_on(&live, vec![Action::Windows], &ActOptions::default()).await?;
+    Ok(r.results
+        .into_iter()
+        .next()
+        .and_then(|r| r.windows)
+        .unwrap_or_default())
 }
 
 /// Each action kind and how often it occurs: what the journal keeps of a call.
@@ -268,10 +513,120 @@ pub(crate) fn redact_input(input: &Value) -> Value {
     json!({"actions": n, "count": list.len()})
 }
 
+/// How an action list's coordinates and screenshots are scaled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActOptions {
+    pub scale_to: Option<ScaleTo>,
+    pub coordinate_space: CoordinateSpace,
+}
+
+/// Maps scaled coordinates in `actions` to display pixels, refusing one outside the scaled
+/// image with its index.
+fn to_display(actions: &mut [Action], factor: f64, (w, h): (u32, u32)) -> Result<(), ApiErr> {
+    let (sw, sh) = shape::scaled_size(w, h, factor);
+    let map = |i: usize, x: &mut i32, y: &mut i32| -> Result<(), ApiErr> {
+        if *x < 0 || *y < 0 || *x as u32 >= sw || *y as u32 >= sh {
+            return Err(out_of_bounds(
+                format!("actions[{i}]: ({x}, {y}) is outside the {sw}x{sh} scaled image"),
+                Some(i),
+            ));
+        }
+        *x = ((f64::from(*x) * factor).round() as i32).min(w as i32 - 1);
+        *y = ((f64::from(*y) * factor).round() as i32).min(h as i32 - 1);
+        Ok(())
+    };
+    for (i, a) in actions.iter_mut().enumerate() {
+        match a {
+            Action::Move { x, y } => map(i, x, y)?,
+            Action::Click {
+                x: Some(x),
+                y: Some(y),
+                ..
+            }
+            | Action::Scroll {
+                x: Some(x),
+                y: Some(y),
+                ..
+            } => map(i, x, y)?,
+            Action::Drag { path, .. } => {
+                for [x, y] in path.iter_mut() {
+                    map(i, x, y)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// What one result may carry: what its action returns, and nothing else.
+fn checked_result(
+    r: ActionResult,
+    action: Option<&Action>,
+    sent: Option<ImageFormat>,
+    opts: &ActOptions,
+    factor: f64,
+) -> Result<ActionResult, ApiErr> {
+    let image = match (r.image, action, sent) {
+        (None, _, _) => None,
+        (Some(i), Some(Action::Screenshot { .. }), Some(sent)) => Some(checked_image(&i, sent)?.0),
+        _ => return Err(bad_reply("an image no action asked for")),
+    };
+    let waiting = matches!(action, Some(Action::WaitStable { .. }));
+    if !waiting && (r.stable.is_some() || r.waited_ms.is_some()) {
+        return Err(bad_reply("a wait result no action asked for"));
+    }
+    let scaled = opts.coordinate_space == CoordinateSpace::Scaled;
+    // The inverse of the forward map's rounding, so a click reports where it was sent.
+    let back = |v: i32| {
+        if scaled {
+            (f64::from(v) / factor).round().max(0.0) as i32
+        } else {
+            v
+        }
+    };
+    let size = |v: u32| {
+        if scaled {
+            ((f64::from(v) / factor).round() as u32).max(1)
+        } else {
+            v
+        }
+    };
+    let windows = match (r.windows, action) {
+        (None, _) => None,
+        (Some(ws), Some(Action::Windows)) => Some(
+            ws.into_iter()
+                .take(MAX_WINDOWS)
+                .map(|w| Window {
+                    title: clip(&w.title).chars().take(MAX_TITLE_CHARS).collect(),
+                    x: back(w.x),
+                    y: back(w.y),
+                    width: size(w.width),
+                    height: size(w.height),
+                    ..w
+                })
+                .collect(),
+        ),
+        _ => return Err(bad_reply("windows no action asked for")),
+    };
+    Ok(ActionResult {
+        x: back(r.x),
+        y: back(r.y),
+        image,
+        stable: r.stable,
+        waited_ms: r.waited_ms.map(|w| w.min(60_000)),
+        windows,
+    })
+}
+
 /// Runs `actions` in order on `live`'s display. A failed action is in the answer (`failed_at`,
 /// `error`); a refused list, a display that isn't up and a deadline passed are errors, the last
 /// carrying the results so far.
-pub(crate) async fn act_on(live: &Live, actions: Vec<Action>) -> Result<ActResult, ApiErr> {
+pub(crate) async fn act_on(
+    live: &Live,
+    mut actions: Vec<Action>,
+    opts: &ActOptions,
+) -> Result<ActResult, ApiErr> {
     if let Err((index, why)) = check_actions(&actions) {
         return Err(ApiErr::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -280,10 +635,45 @@ pub(crate) async fn act_on(live: &Live, actions: Vec<Action>) -> Result<ActResul
         )
         .with_fields(json!({"index": index})));
     }
-    let shot = match actions.last() {
-        Some(Action::Screenshot { format, .. }) => Some(*format),
-        _ => None,
+    if opts.scale_to.is_some_and(|s| !s.valid()) {
+        return Err(ApiErr::invalid(
+            "scale_to is xga, wxga or a longest edge of 64 to 3840",
+            vec![],
+        ));
+    }
+    let scaled = opts.coordinate_space == CoordinateSpace::Scaled;
+    if scaled && opts.scale_to.is_none() {
+        return Err(ApiErr::invalid(
+            "coordinate_space scaled needs scale_to",
+            vec![],
+        ));
+    }
+    let factor = match opts.scale_to {
+        Some(s) => {
+            let st: DisplayStatus =
+                serde_json::from_value(status_of(live).await?).map_err(ApiErr::internal)?;
+            let f = s.factor(st.width, st.height);
+            if scaled {
+                to_display(&mut actions, f, (st.width, st.height))?;
+            }
+            f
+        }
+        None => 1.0,
     };
+    // A screenshot to be scaled comes in its format at a high quality, and is encoded as asked
+    // once it is.
+    let asked = actions.clone();
+    let sent: Vec<Option<ImageFormat>> = actions
+        .iter_mut()
+        .map(|a| match a {
+            Action::Screenshot { format, quality } if opts.scale_to.is_some() => {
+                (*format, *quality) = reshape_source(*format);
+                Some(*format)
+            }
+            Action::Screenshot { format, .. } => Some(*format),
+            _ => None,
+        })
+        .collect();
     let n = actions.len();
     let r = send(
         live,
@@ -302,13 +692,49 @@ pub(crate) async fn act_on(live: &Live, actions: Vec<Action>) -> Result<ActResul
         return Err(bad_reply("results that don't match the actions"));
     }
     let error = a.error.as_ref().map(known);
-    let image = match (&a.image, shot, &error) {
-        (Some(i), Some(f), None) => Some(checked_image(i, f)?.0),
-        (None, _, _) => None,
-        _ => return Err(bad_reply("an image no action asked for")),
-    };
+    let mut results = a
+        .results
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            checked_result(
+                r,
+                asked.get(i),
+                sent.get(i).copied().flatten(),
+                opts,
+                factor,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Protocol 1 put its only screenshot, the last action's, in `image` rather than its result.
+    if let (Some(i), Some(at)) = (a.image, results.len().checked_sub(1))
+        && results[at].image.is_none()
+    {
+        if !matches!(asked.get(at), Some(Action::Screenshot { .. })) {
+            return Err(bad_reply("an image no action asked for"));
+        }
+        let sent = sent.get(at).copied().flatten().unwrap_or(ImageFormat::Png);
+        results[at].image = Some(checked_image(&i, sent)?.0);
+    }
+    for (r, a) in results.iter_mut().zip(&asked) {
+        let (Some(img), Action::Screenshot { format, quality }) = (r.image.take(), a) else {
+            continue;
+        };
+        let mut img = match opts.scale_to {
+            Some(s) => {
+                let bytes = B64.decode(img.data.as_bytes()).map_err(ApiErr::internal)?;
+                shaped_off(img, bytes, None, Some(s), *format, *quality)
+                    .await?
+                    .0
+            }
+            None => img,
+        };
+        stamp(live, &mut img);
+        r.image = Some(img);
+    }
+    let image = results.iter().rev().find_map(|r| r.image.clone());
     let out = ActResult {
-        results: a.results,
+        results,
         failed_at,
         error,
         image,
@@ -332,11 +758,12 @@ pub async fn act(
     name: &str,
     principal: &str,
     actions: Vec<Action>,
+    opts: &ActOptions,
 ) -> Result<ActResult, ApiErr> {
     let live = mgr.live(tenant, name).await?;
     let _busy = live.busy();
     let counts = kinds(&actions);
-    let result = act_on(&live, actions).await;
+    let result = act_on(&live, actions, opts).await;
     let entry = match &result {
         Ok(r) => json!({"actions": counts, "ok": r.error.is_none(), "failed_at": r.failed_at}),
         Err(e) => json!({"actions": counts, "ok": false, "error": e.1.code}),
@@ -346,39 +773,69 @@ pub async fn act(
     result
 }
 
-/// `format` and `quality` from `GET display/screenshot`'s query.
-pub fn screenshot_query(raw: Option<&str>) -> Result<(ImageFormat, Option<u8>), ApiErr> {
-    let (mut format, mut quality) = (ImageFormat::Png, None);
+/// `GET display/screenshot`'s query: `format`, `quality`, `scale_to`, `region=x,y,w,h`,
+/// `if_changed_since` and `crop=changed`.
+pub fn screenshot_query(raw: Option<&str>) -> Result<ShotQuery, ApiErr> {
+    let mut q = ShotQuery::default();
     for pair in raw.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
         match pair.split_once('=').unwrap_or((pair, "")) {
-            ("format", "png") => format = ImageFormat::Png,
-            ("format", "jpeg" | "jpg") => format = ImageFormat::Jpeg,
+            ("format", "png") => q.format = ImageFormat::Png,
+            ("format", "jpeg" | "jpg") => q.format = ImageFormat::Jpeg,
             ("format", _) => return Err(ApiErr::bad_request("format is png or jpeg")),
-            ("quality", q) => {
-                quality = Some(
-                    q.parse::<u8>()
+            ("quality", v) => {
+                q.quality = Some(
+                    v.parse::<u8>()
                         .ok()
-                        .filter(|q| (1..=100).contains(q))
+                        .filter(|v| (1..=100).contains(v))
                         .ok_or_else(|| ApiErr::bad_request("quality is 1 to 100"))?,
                 )
             }
+            ("scale_to", v) => {
+                q.scale_to = Some(ScaleTo::parse(v).ok_or_else(|| {
+                    ApiErr::bad_request("scale_to is xga, wxga or a longest edge of 64 to 3840")
+                })?)
+            }
+            ("region", v) => {
+                let n: Vec<u32> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+                let [x, y, width, height] = n[..] else {
+                    return Err(ApiErr::bad_request("region is x,y,width,height"));
+                };
+                q.region = Some(Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+            ("if_changed_since", v) if !v.is_empty() => q.if_changed_since = Some(v.into()),
+            ("crop", "changed") => q.crop = Some(Crop::Changed),
+            ("crop", _) => return Err(ApiErr::bad_request("crop is changed")),
             (k, _) => return Err(ApiErr::bad_request(format!("unknown option {k:?}"))),
         }
     }
-    Ok((format, quality))
+    Ok(q)
 }
 
-/// `{"actions": [...]}`: an action that doesn't parse is refused with its index, as one past a
-/// limit is.
-pub fn parse_actions(body: &[u8]) -> Result<Vec<Action>, ApiErr> {
+/// `{"actions": [...], "scale_to"?, "coordinate_space"?}`: an action that doesn't parse is
+/// refused with its index, as one past a limit is.
+pub fn parse_actions(body: &[u8]) -> Result<(Vec<Action>, ActOptions), ApiErr> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Body {
         actions: Vec<Value>,
+        #[serde(default)]
+        scale_to: Option<ScaleTo>,
+        #[serde(default)]
+        coordinate_space: CoordinateSpace,
     }
     let b: Body =
         serde_json::from_slice(body).map_err(|e| ApiErr::bad_request(format!("body: {e}")))?;
-    b.actions
+    let opts = ActOptions {
+        scale_to: b.scale_to,
+        coordinate_space: b.coordinate_space,
+    };
+    let actions = b
+        .actions
         .into_iter()
         .enumerate()
         .map(|(i, a)| {
@@ -391,7 +848,8 @@ pub fn parse_actions(body: &[u8]) -> Result<Vec<Action>, ApiErr> {
                 .with_fields(json!({"index": i}))
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((actions, opts))
 }
 
 /// `GET display/vnc` before the upgrade: the display must be up.
@@ -430,6 +888,9 @@ mod tests {
             width: w,
             height: h,
             data: B64.encode(bytes),
+            token: None,
+            changed: None,
+            scale: None,
         }
     }
 
@@ -491,12 +952,35 @@ mod tests {
 
     #[test]
     fn queries_and_bodies_are_read_strictly() {
-        assert_eq!(screenshot_query(None).unwrap(), (ImageFormat::Png, None));
+        assert_eq!(screenshot_query(None).unwrap(), ShotQuery::default());
+        let q = screenshot_query(Some(
+            "format=jpeg&quality=40&scale_to=xga&region=1,2,30,40&if_changed_since=a.1&crop=changed",
+        ))
+        .unwrap();
+        assert_eq!((q.format, q.quality), (ImageFormat::Jpeg, Some(40)));
+        assert_eq!(q.scale_to, ScaleTo::parse("xga"));
         assert_eq!(
-            screenshot_query(Some("format=jpeg&quality=40")).unwrap(),
-            (ImageFormat::Jpeg, Some(40))
+            q.region,
+            Some(Rect {
+                x: 1,
+                y: 2,
+                width: 30,
+                height: 40
+            })
         );
-        for bad in ["format=gif", "quality=0", "quality=101", "zoom=2"] {
+        assert_eq!(
+            (q.if_changed_since.as_deref(), q.crop),
+            (Some("a.1"), Some(Crop::Changed))
+        );
+        for bad in [
+            "format=gif",
+            "quality=0",
+            "quality=101",
+            "zoom=2",
+            "scale_to=8",
+            "region=1,2,3",
+            "crop=all",
+        ] {
             assert!(screenshot_query(Some(bad)).is_err(), "{bad}");
         }
         let e =
@@ -508,8 +992,18 @@ mod tests {
         assert_eq!(e.0, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(parse_actions(b"{}").is_err());
         assert_eq!(
-            parse_actions(br#"{"actions":[{"type":"wait","ms":5}]}"#).unwrap(),
+            parse_actions(br#"{"actions":[{"type":"wait","ms":5}]}"#)
+                .unwrap()
+                .0,
             [Action::Wait { ms: 5 }]
+        );
+        let (_, o) = parse_actions(
+            br#"{"actions":[{"type":"cursor"}],"scale_to":"wxga","coordinate_space":"scaled"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (o.scale_to, o.coordinate_space),
+            (ScaleTo::parse("wxga"), CoordinateSpace::Scaled)
         );
     }
 

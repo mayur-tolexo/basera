@@ -1313,25 +1313,79 @@ pub async fn display_status(
         .map(Json)
 }
 
-/// `GET .../display/screenshot?format=png|jpeg&quality=1..100`: the image itself.
+/// `GET .../display/screenshot`: the image itself. Its `ETag` is the screen's token: a
+/// request with `If-None-Match` (or `if_changed_since`) for a screen that hasn't changed is
+/// answered `304`.
 pub async fn display_screenshot(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(o): Path<AgentPath>,
+    headers: axum::http::HeaderMap,
     query: axum::extract::RawQuery,
 ) -> Result<Response, ApiErr> {
-    let (format, quality) = crate::agents::display::screenshot_query(query.0.as_deref())?;
+    use crate::agents::display::Shot;
+    use axum::http::{HeaderValue, header};
+    let mut q = crate::agents::display::screenshot_query(query.0.as_deref())?;
+    if q.if_changed_since.is_none() {
+        q.if_changed_since = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                v.trim()
+                    .trim_start_matches("W/")
+                    .trim_matches('"')
+                    .to_owned()
+            })
+            .filter(|v| !v.is_empty());
+    }
     let t = stream_target(&s, &p, &o).await?;
-    let bytes =
-        crate::agents::display::screenshot(&t.mgr, &t.tenant, &t.agent, format, quality).await?;
-    Ok((
-        [
-            (axum::http::header::CONTENT_TYPE, format.content_type()),
-            (axum::http::header::CACHE_CONTROL, "no-store"),
-        ],
-        bytes,
-    )
-        .into_response())
+    let etag = |t: &str| HeaderValue::from_str(&format!("\"{t}\"")).ok();
+    match crate::agents::display::screenshot(&t.mgr, &t.tenant, &t.agent, &q).await? {
+        Shot::Unchanged(token) => {
+            let mut r = axum::http::StatusCode::NOT_MODIFIED.into_response();
+            if let Some(v) = etag(&token) {
+                r.headers_mut().insert(header::ETAG, v);
+            }
+            Ok(r)
+        }
+        Shot::Image(image, bytes) => {
+            let mut r = (
+                [
+                    (header::CONTENT_TYPE, image.format.content_type()),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                bytes,
+            )
+                .into_response();
+            let h = r.headers_mut();
+            if let Some(v) = image.token.as_deref().and_then(etag) {
+                h.insert(header::ETAG, v);
+            }
+            if let Some(f) = image.scale
+                && let Ok(v) = HeaderValue::from_str(&format!("{f}"))
+            {
+                h.insert("basera-display-scale", v);
+            }
+            if let Some(c) = image.changed
+                && let Ok(v) =
+                    HeaderValue::from_str(&format!("{},{},{},{}", c.x, c.y, c.width, c.height))
+            {
+                h.insert("basera-display-changed", v);
+            }
+            Ok(r)
+        }
+    }
+}
+
+/// `GET .../display/windows`: the top-level windows, top of the stack first.
+pub async fn display_windows(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+) -> Result<Json<Value>, ApiErr> {
+    let t = stream_target(&s, &p, &o).await?;
+    let w = crate::agents::display::windows(&t.mgr, &t.tenant, &t.agent).await?;
+    Ok(Json(serde_json::json!({"windows": w})))
 }
 
 /// `POST .../display/actions`: `{"actions": [...]}`, run in order.
@@ -1342,8 +1396,8 @@ pub async fn display_actions(
     body: Bytes,
 ) -> Result<Json<basera_api::display::ActResult>, ApiErr> {
     let t = stream_target(&s, &p, &o).await?;
-    let actions = crate::agents::display::parse_actions(&body)?;
-    crate::agents::display::act(&t.mgr, &t.tenant, &t.agent, &t.principal, actions)
+    let (actions, opts) = crate::agents::display::parse_actions(&body)?;
+    crate::agents::display::act(&t.mgr, &t.tenant, &t.agent, &t.principal, actions, &opts)
         .await
         .map(Json)
 }

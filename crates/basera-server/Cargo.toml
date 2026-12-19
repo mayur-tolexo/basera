@@ -17,6 +17,9 @@ basera-platform.workspace = true
 basera-policy.workspace = true
 axum = { workspace = true, features = ["ws"] }
 base64 = "0.23"
+jpeg-decoder = { version = "0.3", default-features = false }
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+png = "0.18"
 cap-std = "4"
 cap-fs-ext = "4"
 chrono.workspace = true

@@ -2,7 +2,9 @@
 
 use crate::image::Frame;
 use crate::serve::{Key, Screen, fault};
-use basera_api::display::{ControllerError, DISPLAY_NUMBER, VNC_PORT};
+use basera_api::display::{
+    ControllerError, DISPLAY_NUMBER, MAX_TITLE_CHARS, MAX_WINDOWS, VNC_PORT, Window,
+};
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::net::UnixStream;
@@ -161,6 +163,68 @@ impl XScreen {
     }
 }
 
+impl XScreen {
+    fn atom(&mut self, name: &str) -> Option<xproto::Atom> {
+        let r = self
+            .conn
+            .intern_atom(true, name.as_bytes())
+            .map_err(ReplyError::from)
+            .and_then(|c| c.reply());
+        r.ok().map(|a| a.atom).filter(|a| *a != x11rb::NONE)
+    }
+
+    /// `_NET_WM_NAME` when the program set one, else `WM_NAME`; the program's text, so cleaned
+    /// of control characters and clipped.
+    fn title(&mut self, w: xproto::Window, net: Option<(xproto::Atom, xproto::Atom)>) -> String {
+        let read = |prop: xproto::Atom, ty: xproto::Atom| {
+            self.conn
+                .get_property(false, w, prop, ty, 0, 1024)
+                .map_err(ReplyError::from)
+                .and_then(|c| c.reply())
+                .ok()
+                .map(|r| r.value)
+                .filter(|v| !v.is_empty())
+        };
+        let raw = net
+            .and_then(|(name, utf8)| read(name, utf8))
+            .map(|v| String::from_utf8_lossy(&v).into_owned())
+            .or_else(|| {
+                read(
+                    xproto::AtomEnum::WM_NAME.into(),
+                    xproto::AtomEnum::STRING.into(),
+                )
+                .map(|v| v.iter().map(|b| char::from(*b)).collect())
+            })
+            .unwrap_or_default();
+        raw.chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_TITLE_CHARS)
+            .collect()
+    }
+
+    /// Whether `inner` is `outer` or inside it.
+    fn within(&mut self, mut inner: xproto::Window, outer: xproto::Window) -> bool {
+        for _ in 0..32 {
+            if inner == outer {
+                return true;
+            }
+            if inner == self.root || inner == x11rb::NONE {
+                return false;
+            }
+            let r = self
+                .conn
+                .query_tree(inner)
+                .map_err(ReplyError::from)
+                .and_then(|c| c.reply());
+            match r {
+                Ok(t) => inner = t.parent,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+}
+
 impl Screen for XScreen {
     fn size(&self) -> (u32, u32) {
         self.size
@@ -261,6 +325,60 @@ impl Screen for XScreen {
             xproto::KEY_RELEASE_EVENT
         };
         self.fake(kind, code, 0, 0)
+    }
+
+    fn windows(&mut self) -> Result<Vec<Window>, ControllerError> {
+        let r = self
+            .conn
+            .query_tree(self.root)
+            .map_err(ReplyError::from)
+            .and_then(|c| c.reply());
+        let children = r.map_err(|e| self.x(e))?.children;
+        let r = self
+            .conn
+            .get_input_focus()
+            .map_err(ReplyError::from)
+            .and_then(|c| c.reply());
+        let focus = r.map_err(|e| self.x(e))?.focus;
+        let net = self.atom("_NET_WM_NAME").zip(self.atom("UTF8_STRING"));
+        let mut out = Vec::new();
+        // Top of the stack first; a window that went away meanwhile is left out, and a flood of
+        // them stops at the cap.
+        for w in children.into_iter().rev() {
+            if out.len() >= MAX_WINDOWS {
+                break;
+            }
+            let attrs = self
+                .conn
+                .get_window_attributes(w)
+                .map_err(ReplyError::from)
+                .and_then(|c| c.reply());
+            let geo = self
+                .conn
+                .get_geometry(w)
+                .map_err(ReplyError::from)
+                .and_then(|c| c.reply());
+            let (Ok(a), Ok(g)) = (attrs, geo) else {
+                continue;
+            };
+            // Menus and tooltips draw over everything without being windows to act on.
+            if a.map_state != xproto::MapState::VIEWABLE || a.override_redirect {
+                continue;
+            }
+            let title = self.title(w, net);
+            let focused = self.within(focus, w);
+            out.push(Window {
+                id: w,
+                title,
+                x: i32::from(g.x),
+                y: i32::from(g.y),
+                width: u32::from(g.width),
+                height: u32::from(g.height),
+                focused,
+            });
+        }
+        self.drain();
+        Ok(out)
     }
 
     fn capture(&mut self) -> Result<Frame, ControllerError> {
