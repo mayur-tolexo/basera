@@ -807,6 +807,7 @@ async fn dispatch(
         "display_act" => {
             let body = serde_json::to_vec(&input).map_err(ApiErr::internal)?;
             let (actions, opts) = super::display::parse_actions(&body)?;
+            super::control::agent_may_act(mgr, live, &actions).await?;
             let recorded =
                 super::recording::act(mgr, live, principal, "tool", actions.clone(), &opts).await;
             let r = match recorded {
@@ -814,6 +815,23 @@ async fn dispatch(
                 None => super::display::act_on(live, actions, &opts).await?,
             };
             serde_json::to_value(r).map_err(ApiErr::internal)
+        }
+        "display_handoff" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                message: String,
+                #[serde(default)]
+                timeout_s: Option<u64>,
+            }
+            let i: In = parse(tool, input)?;
+            let req = basera_api::display::ControlRequest {
+                holder: basera_api::display::Holder::Human,
+                message: Some(i.message),
+                timeout_s: i.timeout_s,
+            };
+            let c = super::control::set(mgr, live, principal, req).await?;
+            serde_json::to_value(c).map_err(ApiErr::internal)
         }
         "fs_read" => {
             let i: PathIn = parse(tool, input)?;

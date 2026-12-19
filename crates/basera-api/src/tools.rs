@@ -287,6 +287,19 @@ pub fn catalog() -> Vec<Tool> {
             needs: Needs::Display,
         },
         Tool {
+            name: "display_handoff",
+            title: "Ask a person to take over the display",
+            description: "Hand the display to a person for something the agent can't do itself: a login, a CAPTCHA, an approval. Until they hand it back, or timeout_s passes, the agent's mouse and keyboard actions are refused with human_in_control; screenshots still work, so the agent can watch for the result.",
+            input_schema: obj(
+                json!({
+                    "message": {"type": "string", "maxLength": crate::display::MAX_CONTROL_MESSAGE_CHARS, "description": "What the person should do, shown to them."},
+                    "timeout_s": {"type": "integer", "minimum": crate::display::MIN_HANDOFF_S, "maximum": crate::display::MAX_HANDOFF_S, "description": "Seconds until control returns to the agent if the person doesn't hand it back; 600 by default."}
+                }),
+                &["message"],
+            ),
+            needs: Needs::Display,
+        },
+        Tool {
             name: "snapshot_save",
             title: "Save the agent's state",
             description: "Save the agent as it is now under a name: its files and, where the runtime can, its memory, processes and screen. Save before a risky step, then snapshot_rollback to undo it. The agent keeps running.",
@@ -332,11 +345,11 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_schemas_are_objects() {
         let c = catalog();
-        assert_eq!(c.len(), 19);
+        assert_eq!(c.len(), 20);
         let mut names: Vec<_> = c.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 20);
         for t in &c {
             assert_eq!(t.input_schema["type"], "object", "{}", t.name);
             assert_eq!(t.input_schema["additionalProperties"], false, "{}", t.name);

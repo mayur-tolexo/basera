@@ -14,6 +14,7 @@ mod ports;
 mod principal;
 mod recording_api;
 mod registry;
+mod rfb;
 mod streams;
 mod watch;
 
@@ -227,6 +228,10 @@ fn api(
         .route(
             "/apis/{group}/{version}/{plural}/{name}/display/vnc",
             get(handlers::display_vnc),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/control",
+            get(handlers::display_control).post(handlers::set_display_control),
         )
         .route(
             "/apis/{group}/{version}/{plural}/{name}/recording",

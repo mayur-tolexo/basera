@@ -217,6 +217,101 @@ impl Action {
             Self::Windows => "windows",
         }
     }
+
+    /// Whether it gives the display input, rather than only reading or waiting.
+    pub fn is_input(&self) -> bool {
+        !matches!(
+            self,
+            Self::Wait { .. }
+                | Self::Cursor
+                | Self::Screenshot { .. }
+                | Self::WaitStable { .. }
+                | Self::Windows
+        )
+    }
+}
+
+/// Who may give the display input (see `display/control`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Holder {
+    /// The agent's calls and people in a live view.
+    #[default]
+    Shared,
+    /// The agent's calls only: live views are view only.
+    Agent,
+    /// People in a live view only: the agent's input actions are refused.
+    Human,
+}
+
+impl Holder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Agent => "agent",
+            Self::Human => "human",
+        }
+    }
+}
+
+/// `GET display/control`: who holds the display's input now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Control {
+    pub holder: Holder,
+    /// Who gave it to the holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Since when (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// Why, for the person asked to help.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When a handoff to a person lapses back to the agent (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+}
+
+/// `POST display/control`, and the `display_handoff` tool (with `holder` set to `human`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ControlRequest {
+    pub holder: Holder,
+    /// Why, shown to the person; at most 500 characters.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// For `human`: seconds until it returns to the agent, 10 to 86400; 600 when unset.
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
+}
+
+pub const MAX_CONTROL_MESSAGE_CHARS: usize = 500;
+pub const DEFAULT_HANDOFF_S: u64 = 600;
+pub const MIN_HANDOFF_S: u64 = 10;
+pub const MAX_HANDOFF_S: u64 = 86_400;
+
+impl ControlRequest {
+    /// Why it is refused, if it is.
+    pub fn error(&self) -> Option<String> {
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|m| m.chars().count() > MAX_CONTROL_MESSAGE_CHARS)
+        {
+            return Some(format!(
+                "message is at most {MAX_CONTROL_MESSAGE_CHARS} characters"
+            ));
+        }
+        match (self.holder, self.timeout_s) {
+            (Holder::Human, Some(t)) if !(MIN_HANDOFF_S..=MAX_HANDOFF_S).contains(&t) => {
+                Some(format!("timeout_s is {MIN_HANDOFF_S} to {MAX_HANDOFF_S}"))
+            }
+            (Holder::Agent | Holder::Shared, Some(_)) => {
+                Some("timeout_s is only for a handoff to a person".into())
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The first action that breaks a limit, by index, and why.

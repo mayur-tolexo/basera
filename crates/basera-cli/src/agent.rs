@@ -356,6 +356,94 @@ fn write_out(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
 }
 
+/// A GET's body, or the API error it answered with.
+async fn fetch(client: &Client, path: &str) -> Result<Vec<u8>> {
+    let resp = client.send(Method::GET, path, None).await?;
+    let status = resp.status();
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await?
+        .to_bytes();
+    if !status.is_success() {
+        match serde_json::from_slice::<basera_api::ApiError>(&bytes) {
+            Ok(e) => bail!("{} ({})", e.message, e.code),
+            Err(_) => bail!("daemon returned {status}"),
+        }
+    }
+    Ok(bytes.to_vec())
+}
+
+/// Seconds in `10m`, `90s`, `1h` or a plain number of seconds.
+fn humantime_secs(s: &str) -> Option<u64> {
+    let (n, unit) = s.trim().split_at(
+        s.trim()
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(s.trim().len()),
+    );
+    let n: u64 = n.parse().ok()?;
+    Some(match unit {
+        "" | "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        _ => return None,
+    })
+}
+
+/// `basera recording AGENT [ls|export]`.
+pub async fn recording(
+    client: &Client,
+    agent: &str,
+    uid: Option<&str>,
+    action: Option<crate::RecordingAction>,
+) -> Result<()> {
+    let base = format!("{AGENTS}/{agent}/recording");
+    let with_uid = |q: &str| match uid {
+        Some(u) => format!(
+            "{q}{}uid={}",
+            if q.contains('?') { '&' } else { '?' },
+            query_value(u)
+        ),
+        None => q.to_owned(),
+    };
+    match action.unwrap_or(crate::RecordingAction::Ls { limit: 100 }) {
+        crate::RecordingAction::Ls { limit } => {
+            let (_, r) = client
+                .json(
+                    Method::GET,
+                    &with_uid(&format!("{base}?limit={limit}")),
+                    None,
+                )
+                .await?;
+            for s in r["items"].as_array().into_iter().flatten() {
+                let kinds = s["actions"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .map(|(k, v)| format!("{k}x{v}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "{}  {:>5} ms  {:4}  {}  {}{}",
+                    s["at"].as_str().unwrap_or_default(),
+                    s["duration_ms"],
+                    s["via"].as_str().unwrap_or_default(),
+                    s["principal"].as_str().unwrap_or_default(),
+                    kinds,
+                    if s["ok"] == true { "" } else { "  (failed)" }
+                );
+            }
+        }
+        crate::RecordingAction::Export { output } => {
+            write_out(
+                &output,
+                &fetch(client, &with_uid(&format!("{base}/export"))).await?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn display(
     client: &Client,
     agent: &str,
@@ -419,18 +507,53 @@ pub async fn display(
                     q.push_str(&format!("&{k}={}", query_value(&v)));
                 }
             }
-            let resp = client.send(Method::GET, &q, None).await?;
-            let status = resp.status();
-            let bytes = http_body_util::BodyExt::collect(resp.into_body())
-                .await?
-                .to_bytes();
-            if !status.is_success() {
-                match serde_json::from_slice::<basera_api::ApiError>(&bytes) {
-                    Ok(e) => bail!("{} ({})", e.message, e.code),
-                    Err(_) => bail!("daemon returned {status}"),
+            write_out(&output, &fetch(client, &q).await?)?;
+        }
+        DisplayAction::Control {
+            holder,
+            message,
+            timeout,
+        } => {
+            let c = match holder {
+                None => {
+                    client
+                        .json(Method::GET, &format!("{path}/control"), None)
+                        .await?
+                        .1
+                }
+                Some(h) => {
+                    let holder = match h {
+                        crate::HolderKind::Shared => "shared",
+                        crate::HolderKind::Agent => "agent",
+                        crate::HolderKind::Human => "human",
+                    };
+                    let mut body = json!({"holder": holder});
+                    if let Some(m) = message {
+                        body["message"] = json!(m);
+                    }
+                    if let Some(t) = timeout {
+                        let d = humantime_secs(&t).with_context(|| {
+                            format!("--timeout {t:?} is not a duration like 10m")
+                        })?;
+                        body["timeout_s"] = json!(d);
+                    }
+                    client
+                        .json(Method::POST, &format!("{path}/control"), Some(&body))
+                        .await?
+                        .1
+                }
+            };
+            let mut line = c["holder"].as_str().unwrap_or("shared").to_owned();
+            for (k, label) in [("by", "by"), ("until", "until"), ("message", "")] {
+                if let Some(v) = c[k].as_str() {
+                    line.push_str(&if label.is_empty() {
+                        format!(": {v}")
+                    } else {
+                        format!(" {label} {v}")
+                    });
                 }
             }
-            write_out(&output, &bytes)?;
+            println!("{line}");
         }
         DisplayAction::Act {
             actions,
@@ -1086,6 +1209,15 @@ pub async fn forks(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn handoff_timeouts_are_seconds_minutes_or_hours() {
+        assert_eq!(humantime_secs("90"), Some(90));
+        assert_eq!(humantime_secs("5m"), Some(300));
+        assert_eq!(humantime_secs("2h"), Some(7200));
+        assert_eq!(humantime_secs("5d"), None);
+        assert_eq!(humantime_secs("m"), None);
+    }
 
     #[test]
     fn a_fork_copies_ports_without_their_slugs() {

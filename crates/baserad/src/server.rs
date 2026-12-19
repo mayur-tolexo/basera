@@ -110,6 +110,16 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             warm_concurrency: config.agents.warm_concurrency,
             warm_quiet: basera_server::agents::WARM_QUIET,
             max_streams: config.agents.max_streams.max(1),
+            display_views: config.agents.display_views,
+            display_view_idle: basera_server::agents::parse_duration(
+                &config.agents.display_view_idle,
+            )
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "agents.display_view_idle {:?} is not a duration like 30m",
+                    config.agents.display_view_idle
+                )
+            })?,
             root_disk: basera_server::agents::parse_memory(&config.agents.root_disk).ok_or_else(
                 || anyhow::anyhow!("agents.root_disk {:?}: not a size", config.agents.root_disk),
             )?,

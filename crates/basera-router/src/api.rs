@@ -103,6 +103,10 @@ pub fn api(r: Router) -> axum::Router {
         )
         .route(&format!("{AGENTS}/{{name}}/display/vnc"), get(agent_call))
         .route(
+            &format!("{AGENTS}/{{name}}/display/control"),
+            get(agent_call).post(agent_call),
+        )
+        .route(
             &format!("{AGENTS}/{{name}}/display/windows"),
             get(agent_call),
         )

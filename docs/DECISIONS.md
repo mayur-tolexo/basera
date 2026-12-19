@@ -1723,3 +1723,24 @@ live only where it ran.
 
 Not chosen: a table of steps (the journal already holds them, ordered and attributed), and
 redirecting frame reads to presigned URLs (the store may not be reachable from callers).
+
+## ADR-078 People on an agent's display (2026-12-19)
+
+RFC-0014 lets a person take over an agent's display and hand it back, and stops live views from
+keeping agents awake.
+
+- **Control in the daemon.** `display/control` holds `shared`, `agent` or `human` with the
+  running agent; every display call and every view goes through the daemon, so no controller
+  change is needed and displays started since 0.6.0 get it. `shared` is the default, as before,
+  and after a restart.
+- **The relay reads RFB.** After the handshake every client message has a known size, so the
+  daemon forwards updates and encodings, forwards key and pointer events only while people may
+  give input, drops clipboard text and resizes (discarded as they arrive, whatever their size),
+  and closes a view that sends an unknown type.
+- **Views are watchers, not activity.** A view's slot doesn't mark the agent busy; its input
+  does. Views are capped per agent and close after a spell without input.
+- **Lapses are journalled where they're seen.** A handoff past its timeout returns to the agent
+  at the next display call, view message or read, journalled then.
+
+Not chosen: a lock in the display controller (a protocol change for no gain), per-person locks,
+and keeping the holder across restarts (the views end with the sandbox anyway).
