@@ -152,6 +152,10 @@ fn meta_name(uid: &str, snapshot: &str) -> String {
 }
 
 impl AgentManager {
+    pub fn has_snapshot_store(&self) -> bool {
+        self.named_store().is_ok()
+    }
+
     fn named_store(&self) -> Result<Arc<dyn SnapshotStore>, ApiErr> {
         self.cfg.snapshots.clone().ok_or_else(no_store)
     }

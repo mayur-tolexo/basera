@@ -138,8 +138,12 @@ pub fn api(r: Router) -> axum::Router {
             post(crate::named::rollback),
         )
         .route(
+            &format!("{AGENTS}/{{name}}/forks"),
+            post(crate::named::forks),
+        )
+        .route(
             &format!("{AGENTS}/{{name}}/tools/{{tool}}"),
-            post(agent_call),
+            post(crate::named::tool),
         )
         .route("/apis", get(discovery))
         .route(
@@ -372,7 +376,7 @@ fn invalid_name(name: &str) -> Option<Response> {
 }
 
 /// `PUT agents/{name}`: create (placing it), or update where it lives.
-async fn put_agent(
+pub(crate) async fn put_agent(
     State(r): State<Router>,
     Extension(p): Extension<Principal>,
     Path(name): Path<String>,

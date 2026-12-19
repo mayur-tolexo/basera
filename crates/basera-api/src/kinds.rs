@@ -154,6 +154,72 @@ pub struct ForkFrom {
     pub snapshot: Option<String>,
 }
 
+/// The most copies one `forks` call makes.
+pub const MAX_FORKS: u32 = 32;
+
+/// `POST agents/{name}/forks`: `count` copies of the agent, from one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForksRequest {
+    /// 1 to 32.
+    pub count: u32,
+    /// The agent's snapshot to fork from; without one, the call saves the agent as it is now,
+    /// memory included, forks every copy from that, and deletes it once they have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// The copies are named `<prefix>-1` to `<prefix>-<count>`; the agent's name when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Start every copy at once (the default), rather than on its first call.
+    #[serde(default = "yes")]
+    pub running: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl ForksRequest {
+    /// The copies' names, or why the request can't make them.
+    pub fn names(&self, agent: &str) -> Result<Vec<String>, String> {
+        if !(1..=MAX_FORKS).contains(&self.count) {
+            return Err(format!("count is 1 to {MAX_FORKS}"));
+        }
+        let prefix = self.prefix.as_deref().unwrap_or(agent);
+        (1..=self.count)
+            .map(|i| {
+                let n = format!("{prefix}-{i}");
+                basera_core::AgentName::new(&n)
+                    .map(|_| n)
+                    .map_err(|e| format!("copy name: {e}"))
+            })
+            .collect()
+    }
+}
+
+/// The spec a fork of an agent with spec `src` gets: the same, but starting from `snapshot`
+/// (the agent as it is now when `None`), with its own port slugs and no desired state.
+pub fn fork_spec(
+    src: &serde_json::Value,
+    agent: &str,
+    snapshot: Option<&str>,
+) -> serde_json::Value {
+    let mut spec = src.clone();
+    if let Some(s) = spec.as_object_mut() {
+        s.remove("state");
+    }
+    if let Some(ports) = spec.get_mut("ports").and_then(|p| p.as_array_mut()) {
+        for p in ports.iter_mut().filter_map(|p| p.as_object_mut()) {
+            p.remove("slug");
+        }
+    }
+    spec["from"] = match snapshot {
+        Some(s) => serde_json::json!({"agent": agent, "snapshot": s}),
+        None => serde_json::json!({"agent": agent}),
+    };
+    spec
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SnapshotRetention {

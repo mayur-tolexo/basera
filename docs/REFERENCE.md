@@ -68,7 +68,7 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 | `basera snapshot AGENT NAME` | Save the agent as a named snapshot: its files, and its memory on gVisor ([guide](SNAPSHOTS.md)). A snapshot with memory checkpoints the agent, which ends its open `files/watch` streams with `suspended` though it keeps running: clients open them again |
 | `basera snapshots ls AGENT [-o json\|yaml]`, `snapshots rm AGENT NAME...` | List (name, size, what it keeps, age) or delete an agent's named snapshots |
 | `basera rollback AGENT SNAPSHOT` | Put the agent back to a snapshot in place: same name and uid, files (and memory on gVisor) from the snapshot |
-| `basera fork AGENT NEW [--snapshot S]` | Create NEW with AGENT's spec, starting from snapshot S (from AGENT as it is now when omitted) |
+| `basera fork AGENT NEW [--snapshot S] [--count N]` | Create NEW with AGENT's spec, starting from snapshot S (from AGENT as it is now when omitted). With `--count`, N copies NEW-1 to NEW-N from one snapshot, started at once |
 | `basera snapshots restore [--all \| AGENT...] [--dry-run]` | Recreate agents from `[snapshots]` after losing `basera.db`, as Suspended; never overwrites (admins). Env values come back only with the same `secret_key_file`; otherwise each such agent gets a `warning` line saying to re-apply them |
 
 **Any resource**

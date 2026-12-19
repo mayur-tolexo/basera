@@ -176,8 +176,10 @@ curl -H "Authorization: Bearer $BASERA_TOKEN" \
 
 Every agent has 14 tools: `exec`, `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`,
 `fs_remove`, `fs_move`, `process_start`, `process_get`, `process_list`, `process_logs`,
-`process_kill` and `interpreter_run`. An agent with a display (`spec.display`, on gVisor) has 16:
-`display_screenshot` and `display_act` see and drive its screen. [examples/](examples) has dependency-free Python and Node
+`process_kill` and `interpreter_run`. Where a snapshot store is set up, `snapshot_save`,
+`snapshot_rollback` and `snapshot_list` let an agent undo its own steps. An agent with a display
+(`spec.display`, on gVisor) also has `display_screenshot` and `display_act`, which see and
+drive its screen. [examples/](examples) has dependency-free Python and Node
 clients.
 
 For long-lived work, an agent also offers streams:

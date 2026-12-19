@@ -162,6 +162,10 @@ fn api(
             axum::routing::post(handlers::rollback),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/forks",
+            axum::routing::post(handlers::forks),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/tools/{tool}",
             axum::routing::post(handlers::call_tool),
         )

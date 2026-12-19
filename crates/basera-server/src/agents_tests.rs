@@ -9367,3 +9367,104 @@ async fn a_class_with_a_display_boots_its_warm_slots_with_it() {
     let (_, s) = call(&e, "GET", &format!("{A}/c/display"), None).await;
     assert_eq!(s["width"], 1024, "never a slot booted with the old display");
 }
+
+#[tokio::test]
+async fn an_agent_undoes_through_its_own_snapshot_tools() {
+    let (e, _store, _dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (_, tools) = call(&e, "GET", &format!("{A}/a/tools"), None).await;
+    let listed = tools.to_string();
+    for t in ["snapshot_save", "snapshot_rollback", "snapshot_list"] {
+        assert!(listed.contains(t), "{t} where a store is configured");
+    }
+    write(&e, "a", "notes.txt", "v1").await;
+    let (code, saved) = tool(&e, "a", "snapshot_save", json!({"name": "before"})).await;
+    assert_eq!(code, StatusCode::OK, "{saved}");
+    assert_eq!(saved["snapshot"], "before");
+    write(&e, "a", "notes.txt", "a mistake").await;
+    let (_, list) = tool(&e, "a", "snapshot_list", json!({})).await;
+    assert_eq!(list["items"][0]["snapshot"], "before");
+    let (code, out) = tool(&e, "a", "snapshot_rollback", json!({"name": "before"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(read(&e, "a", "notes.txt").await, "v1");
+    let (code, _) = tool(&e, "a", "snapshot_save", json!({"name": "Bad Name"})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    let (code, _) = tool(&e, "a", "snapshot_save", json!({"name": "x", "extra": 1})).await;
+    assert!(code.is_client_error(), "unknown input fields are refused");
+
+    // Saving a suspended agent doesn't start it.
+    suspend_and_save(&e, "a").await;
+    let (code, out) = tool(&e, "a", "snapshot_save", json!({"name": "asleep"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(phase(&e, "a").await, "Suspended");
+
+    // Without a store the tools aren't listed, and a call says why.
+    let e = env().await;
+    agent(&e, "b", json!({"class": "default"})).await;
+    let (_, tools) = call(&e, "GET", &format!("{A}/b/tools"), None).await;
+    assert!(!tools.to_string().contains("snapshot_save"));
+    let (code, err) = tool(&e, "b", "snapshot_save", json!({"name": "x"})).await;
+    assert_eq!(
+        (code, err["code"].as_str()),
+        (StatusCode::NOT_IMPLEMENTED, Some("snapshots_unavailable"))
+    );
+}
+
+#[tokio::test]
+async fn forks_make_copies_from_one_snapshot() {
+    let (e, _store, _dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    let uri = format!("{A}/a/forks");
+    let forks = |body: Value| call(&e, "POST", &uri, Some(body));
+    let (code, out) = forks(json!({"count": 3})).await;
+    assert_eq!(code, StatusCode::CREATED, "{out}");
+    let names: Vec<_> = out["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["a-1", "a-2", "a-3"]);
+    assert!(
+        out["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["error"].is_null()),
+        "{out}"
+    );
+    for n in &names {
+        assert_eq!(read(&e, n, "notes.txt").await, "v1");
+        assert_eq!(phase(&e, n).await, "Running", "started at once");
+    }
+    // Each copy is its own agent.
+    write(&e, "a-1", "notes.txt", "one").await;
+    assert_eq!(read(&e, "a-2", "notes.txt").await, "v1");
+    // The snapshot it took for them is gone once they have it.
+    assert!(out["snapshot"].is_null());
+    let (_, list) = call(&e, "GET", &format!("{A}/a/snapshots"), None).await;
+    assert_eq!(list["items"], json!([]));
+
+    // An existing name changes nothing; a count out of range is refused.
+    let (code, err) = forks(json!({"count": 2})).await;
+    assert_eq!(
+        (code, err["code"].as_str()),
+        (StatusCode::CONFLICT, Some("already_exists"))
+    );
+    let (code, _) = forks(json!({"count": 0})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    let (code, _) = forks(json!({"count": 33, "prefix": "z"})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // From a named snapshot, kept afterwards, under a prefix, started on first call.
+    snapshot(&e, "a", "s1").await;
+    let (code, out) =
+        forks(json!({"count": 2, "snapshot": "s1", "prefix": "try", "running": false})).await;
+    assert_eq!(code, StatusCode::CREATED, "{out}");
+    assert_eq!(out["snapshot"], "s1");
+    assert_eq!(phase(&e, "try-2").await, "Suspended");
+    assert_eq!(read(&e, "try-2", "notes.txt").await, "v1");
+    let (_, list) = call(&e, "GET", &format!("{A}/a/snapshots"), None).await;
+    assert_eq!(list["items"][0]["snapshot"], "s1");
+}

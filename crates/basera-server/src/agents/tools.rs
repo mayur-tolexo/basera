@@ -29,6 +29,8 @@ pub fn supported(caps: &RuntimeCapabilities, needs: Needs) -> bool {
         Needs::Processes => caps.exec,
         Needs::Interpreter => caps.interpreter,
         Needs::Display => caps.display,
+        // Whether a store answers is the daemon's to say (or the router's), not the runtime's.
+        Needs::Snapshots => true,
     }
 }
 
@@ -248,6 +250,52 @@ pub(crate) fn denied(layer: &str) {
         .inc();
 }
 
+/// `snapshot_save`, `snapshot_rollback` and `snapshot_list`, as the snapshot API does them;
+/// those calls journal what they did.
+async fn snapshot_tool(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    principal: &str,
+    tool: &str,
+    input: Value,
+) -> Result<Value, ApiErr> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Save {
+        name: String,
+        #[serde(default = "yes")]
+        memory: bool,
+    }
+    fn yes() -> bool {
+        true
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Named {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Nothing {}
+    match tool {
+        "snapshot_save" => {
+            let i: Save = parse(tool, input)?;
+            let info = mgr.create_snapshot(tenant, name, &i.name, i.memory).await?;
+            serde_json::to_value(info).map_err(ApiErr::internal)
+        }
+        "snapshot_rollback" => {
+            let i: Named = parse(tool, input)?;
+            mgr.rollback(tenant, name, &i.name, principal).await
+        }
+        "snapshot_list" => {
+            let _: Nothing = parse(tool, input)?;
+            Ok(json!({"items": mgr.snapshots(tenant, name).await?}))
+        }
+        _ => Err(ApiErr::not_found(format!("no tool {tool:?}"))),
+    }
+}
+
 async fn call_inner(
     mgr: &Arc<AgentManager>,
     tenant: &str,
@@ -257,6 +305,10 @@ async fn call_inner(
     input: Value,
 ) -> Result<Value, ApiErr> {
     let def = catalog::find(tool).ok_or_else(|| ApiErr::not_found(format!("no tool {tool:?}")))?;
+    // Before `live`: saving or rolling back a suspended agent must not start it first.
+    if def.needs == Needs::Snapshots {
+        return snapshot_tool(mgr, tenant, name, principal, tool, input).await;
+    }
     let live = mgr.live(tenant, name).await?;
     if !supported(&live.runtime.capabilities(), def.needs) {
         return Err(ApiErr::new(

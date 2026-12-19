@@ -685,6 +685,9 @@ journal; nothing it does reaches AGENT. Without --snapshot, NEW starts from AGEN
         /// Which of AGENT's snapshots to start from; AGENT as it is now when omitted.
         #[arg(long)]
         snapshot: Option<String>,
+        /// Make this many copies, NEW-1 to NEW-N, from one snapshot, started at once.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=32))]
+        count: Option<u32>,
     },
     /// Print the daemon's Prometheus metrics (the same text `GET /metrics` serves).
     #[command(after_help = "Examples:
@@ -1197,7 +1200,16 @@ async fn dispatch(
             agent,
             new,
             snapshot,
+            count: None,
         } => agent::fork(&client, &agent, &new, snapshot.as_deref())
+            .await
+            .map(|_| 0),
+        Command::Fork {
+            agent,
+            new,
+            snapshot,
+            count: Some(count),
+        } => agent::forks(&client, &agent, &new, snapshot.as_deref(), count)
             .await
             .map(|_| 0),
         Command::Metrics { filter } => {

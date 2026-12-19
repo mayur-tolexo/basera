@@ -158,6 +158,40 @@ agent plus the download. A fork created with `state: Suspended` stays asleep unt
 `Running`, and then starts at once too. `from` is read only when the agent is created; changing
 it later does nothing.
 
+### Many copies at once
+
+To try several plans from one point, fork the agent into copies in one call:
+
+```sh
+basera fork demo try --count 4      # agents try-1 to try-4
+```
+
+`POST .../forks` with `{"count": 4}` saves the agent once, memory included, forks every copy from
+that snapshot and deletes it once they have it. Name a `snapshot` to fork from one of yours (it
+is kept), a `prefix` for the copies' names (the agent's own by default), and `"running": false`
+to start each copy on its first call instead. Every copy is checked for a free name before any
+is made: an existing one is `409 already_exists`, and nothing changes. The answer gives each
+copy's name, and an `error` for any that failed; the others are made anyway.
+
+Copies of a logged-in session share its cookies and tokens. A site may see one session from
+several places, and a token one copy rotates stops working in the others.
+
+### Undo from inside the agent
+
+Where a snapshot store is set up, an agent has three tools of its own, so a model driving it
+can save before a risky step and undo a wrong one:
+
+| Tool | Input | Does |
+|---|---|---|
+| `snapshot_save` | `name`, `memory?` | Saves the agent as a snapshot, as `POST snapshots` does; it keeps running |
+| `snapshot_rollback` | `name` | Rolls the agent back, as `POST rollback` does |
+| `snapshot_list` | | Its snapshots, oldest first |
+
+They never start a suspended agent to do it. A rollback ends the calls running on the agent,
+including one its own program made, so a program inside the agent should save, and leave
+rolling back to whoever drives it. In a cluster the router answers them, as it answers the
+snapshot routes.
+
 ## A worked example
 
 Save the agent before a risky step, roll back if the step fails, then fork three copies to try
