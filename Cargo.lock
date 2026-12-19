@@ -215,7 +215,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "basera-api"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "basera-core",
  "chrono",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "basera-cli"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "basera-cluster"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "basera-core",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "basera-core"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "basera-display"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "basera-api",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "basera-example-accelerator"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "basera-platform",
  "serde_json",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "basera-example-runtime"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "basera-core",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "basera-exec"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "basera-api",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "basera-image"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "base64 0.23.1",
  "basera-policy",
@@ -372,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "basera-linux"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "basera-platform"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "basera-api",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "basera-policy"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "basera-core",
  "libc",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "basera-router"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "basera-server"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "basera-snapshot"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -523,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "basera-store"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "basera-api",
  "chrono",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "baserad"
-version = "0.5.6"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
