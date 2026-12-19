@@ -214,6 +214,38 @@ spec:
 - Slots refill `[agents] warm_concurrency` at a time (default one per CPU), once claims pause.
   [EXTENDING.md](EXTENDING.md#extension-points) (`warmPool`) has the rest.
 
+#### Warm slots from a saved state
+
+With `warmFrom`, a class's slots are restored from a named snapshot instead of booted: its files
+and, on gVisor, its memory and processes, so with a display its open windows and logged-in
+sessions too. An agent of the class created with the same `from` starts from a slot, at
+warm-slot speed rather than a restore's:
+
+```yaml
+kind: AgentClass
+metadata: {name: desk}
+spec:
+  runtimeClass: gvisor
+  warmPool: 4
+  warmFrom: {agent: setup, snapshot: logged-in}   # a snapshot, never the agent as it is
+  display: {}
+---
+kind: Agent
+metadata: {name: task-17}
+spec: {class: desk, state: Running, from: {agent: setup, snapshot: logged-in}}
+```
+
+- **Only that state.** An agent of the class without that `from` boots fresh and never takes such
+  a slot. One that asks for it when no slot is free is forked from the same snapshot.
+- **A new save replaces the slots.** Saving the snapshot again (delete it and save it under the
+  same name) retires the slots restored from the old one before any is handed out. If the
+  snapshot is gone, no slots are restored until it is back, and the
+  `basera_warm_source_errors_total` metric counts the attempts.
+- **Who can use it.** `warmFrom` names an agent in the class's own tenant, and a sealed snapshot
+  opens only as its source. Copies share the saved session's cookies and tokens (see
+  [SNAPSHOTS.md](SNAPSHOTS.md#many-copies-at-once)).
+- In a cluster, a chunk gets the snapshot through its routers, as forks do.
+
 ### Env values in snapshots
 
 A daemon with `[snapshots]` set keeps a copy of each suspended agent in a snapshot store (a

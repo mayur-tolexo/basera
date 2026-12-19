@@ -169,6 +169,81 @@ pub async fn upload(
     }
 }
 
+/// `POST /cluster/v1/snapshots/warm` `{tenant, class}`: a download of the snapshot the class's
+/// warm slots are restored from, for a chunk to fill its pool or fork a create it has no slot
+/// for. `url` is null when the class names none.
+pub async fn warm(
+    State(r): State<Router>,
+    Extension(ChunkPool(pool)): Extension<ChunkPool>,
+    Json(q): Json<Value>,
+) -> Response {
+    let Some(snapshots) = r.config().snapshots.clone() else {
+        return no_store();
+    };
+    let (Some(tenant), Some(class)) = (q["tenant"].as_str(), q["class"].as_str()) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            "tenant and class are needed",
+        );
+    };
+    // Only a chunk that may run the tenant's agents gets its snapshot.
+    if !r.pools_for(tenant).iter().any(|p| p == &pool) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("pool {pool} runs no agents of tenant {tenant}"),
+        );
+    }
+    let class = match r.agent_class(tenant, class).await {
+        Ok(c) => c,
+        Err(e) => return store_error(e),
+    };
+    let from = class
+        .and_then(|c| serde_json::from_value::<basera_api::AgentClassSpec>(c["spec"].clone()).ok())
+        .and_then(|c| c.warm_from);
+    let Some(basera_api::ForkFrom {
+        agent,
+        snapshot: Some(snapshot),
+    }) = from
+    else {
+        return Json(json!({"url": null})).into_response();
+    };
+    let src = match r.store().agent(tenant, &agent).await {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("warmFrom: agent {agent} not found"),
+            );
+        }
+        Err(e) => return store_error(e),
+    };
+    let found = match r.store().named_snapshots(tenant, &src.uid).await {
+        Ok(all) => all.into_iter().find(|n| n.name == snapshot),
+        Err(e) => return store_error(e),
+    };
+    let Some(found) = found else {
+        return error(
+            StatusCode::NOT_FOUND,
+            "snapshot_not_found",
+            format!("warmFrom: agent {agent} has no snapshot {snapshot}"),
+        );
+    };
+    match snapshots.presign_get(&SnapshotRef(found.snapshot_ref.clone()), URL_TTL) {
+        // A save under the same name reuses the reference: the time tells the saves apart.
+        Ok(url) => Json(json!({
+            "url": url,
+            "ref": found.snapshot_ref,
+            "version": format!("{}@{}", found.snapshot_ref, found.created_at.to_rfc3339()),
+            "sealed_for": found.sealed.then_some(src.uid),
+        }))
+        .into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, "snapshot_store", e.to_string()),
+    }
+}
+
 /// `POST /cluster/v1/snapshots/record`: records an uploaded snapshot if it still counts, and
 /// deletes whichever copy no longer does.
 pub async fn record(

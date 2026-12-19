@@ -35,6 +35,15 @@ pub struct UploadUrl {
     pub snapshot: String,
 }
 
+/// Where a class's warm slots are restored from: a download URL, which save of the snapshot it
+/// is, and the source agent's uid when the snapshot is sealed for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmUrl {
+    pub url: String,
+    pub snapshot: String,
+    pub sealed_for: Option<String>,
+}
+
 impl RouterClient {
     /// `base` like `http://basera-router:7878`.
     pub fn new(base: &str, pool: &str, secret: &str) -> Result<Self, StoreError> {
@@ -98,6 +107,25 @@ impl RouterClient {
             Err(StoreError::Conflict(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// A download of the snapshot class `class` in `tenant` keeps its warm slots from; `None`
+    /// when the class names none.
+    pub async fn warm_url(&self, tenant: &str, class: &str) -> Result<Option<WarmUrl>, StoreError> {
+        let v = self
+            .post(
+                "/cluster/v1/snapshots/warm",
+                json!({"tenant": tenant, "class": class}),
+            )
+            .await?;
+        if v["url"].is_null() {
+            return Ok(None);
+        }
+        Ok(Some(WarmUrl {
+            url: v["url"].as_str().unwrap_or_default().to_owned(),
+            snapshot: v["version"].as_str().unwrap_or_default().to_owned(),
+            sealed_for: v["sealed_for"].as_str().map(str::to_owned),
+        }))
     }
 
     /// Gives up on upload `f`, so the agent stops waiting for it.

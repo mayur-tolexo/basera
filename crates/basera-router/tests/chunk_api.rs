@@ -392,3 +392,108 @@ async fn deleting_an_agent_deletes_its_snapshot() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!exists(&h, &r).await);
 }
+
+#[tokio::test]
+async fn a_chunk_gets_its_classs_warm_source_and_a_warm_fork_is_a_warm_create() {
+    let Some(h) =
+        common::harness_pools(&[("s1", 8, "default")], &[org_a()], Duration::from_secs(30)).await
+    else {
+        return;
+    };
+    assert_eq!(
+        h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+            .await
+            .status(),
+        201
+    );
+    let snap = h
+        .post_with(
+            "acme",
+            "/apis/basera.dev/v1alpha1/agents/a/snapshots",
+            json!({"name": "s1"}),
+        )
+        .await;
+    assert_eq!(snap.status(), 201);
+    let put_class = |name: &str, spec: Value| {
+        h.http
+            .put(format!(
+                "{}/apis/basera.dev/v1alpha1/agentclasses/{name}",
+                h.base
+            ))
+            .bearer_auth(&h.tokens["acme"])
+            .json(&json!({"kind": "AgentClass", "metadata": {"name": name}, "spec": spec}))
+            .send()
+    };
+    let from = json!({"agent": "a", "snapshot": "s1"});
+    let r = put_class(
+        "desk",
+        json!({"runtimeClass": "light", "warmPool": 1, "warmFrom": from}),
+    )
+    .await
+    .unwrap();
+    assert!(r.status().is_success(), "{:?}", r.text().await);
+    put_class("plain", json!({"runtimeClass": "light"}))
+        .await
+        .unwrap();
+    put_class("cold", json!({"runtimeClass": "light", "warmFrom": from}))
+        .await
+        .unwrap();
+
+    let d = common::pool_secret("default");
+    let warm = |class: &str| json!({"tenant": "acme", "class": class});
+    let v: Value = chunk_call(
+        &h,
+        "default",
+        &d,
+        "/cluster/v1/snapshots/warm",
+        warm("desk"),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    let uid = h.store.agent("acme", "a").await.unwrap().unwrap().uid;
+    assert!(v["url"].is_string(), "{v}");
+    assert!(
+        v["ref"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("named/acme/{uid}/s1.tar"))
+    );
+    let none: Value = chunk_call(
+        &h,
+        "default",
+        &d,
+        "/cluster/v1/snapshots/warm",
+        warm("plain"),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert!(none["url"].is_null());
+    // Another pool's chunk runs none of acme's agents: it gets none of its snapshots.
+    let r = chunk_call(
+        &h,
+        "org-a",
+        &common::pool_secret("org-a"),
+        "/cluster/v1/snapshots/warm",
+        warm("desk"),
+    )
+    .await;
+    assert_eq!(r.status(), 403);
+
+    // A fork of the class's warmFrom goes to a chunk as a warm create: no restore from here.
+    let b = json!({"spec": {"class": "desk", "state": "Running", "from": from}});
+    assert_eq!(h.put("acme", "b", b).await.status(), 201);
+    let at = h.where_is("acme", "b").await;
+    assert!(
+        h.chunk(&at).restores().iter().all(|(_, n, _)| n != "b"),
+        "the chunk serves it from a slot or forks it itself"
+    );
+    // So does one of a class with no pool: the chunk forks it, never the router as well.
+    let c = json!({"spec": {"class": "cold", "state": "Running", "from": from}});
+    assert_eq!(h.put("acme", "c", c).await.status(), 201);
+    let at = h.where_is("acme", "c").await;
+    assert!(h.chunk(&at).restores().iter().all(|(_, n, _)| n != "c"));
+}

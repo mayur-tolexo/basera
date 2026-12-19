@@ -192,6 +192,29 @@ impl SnapshotSink for Uploader {
         });
     }
 
+    fn warm_source(
+        &self,
+        tenant: &str,
+        class: &str,
+    ) -> futures_util::future::BoxFuture<
+        'static,
+        Result<Option<basera_server::agents::WarmUrl>, String>,
+    > {
+        let (up, tenant, class) = (self.clone(), tenant.to_owned(), class.to_owned());
+        Box::pin(async move {
+            let w =
+                up.0.router
+                    .warm_url(&tenant, &class)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            Ok(w.map(|w| basera_server::agents::WarmUrl {
+                url: w.url,
+                snapshot: w.snapshot,
+                sealed_for: w.sealed_for,
+            }))
+        })
+    }
+
     fn backup(
         &self,
         a: SuspendedAgent,

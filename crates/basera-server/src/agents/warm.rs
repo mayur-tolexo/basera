@@ -47,6 +47,10 @@ pub(super) struct Slot {
     pub worker: WorkerId,
     pub plan: Planned,
     pub can_freeze: bool,
+    /// The snapshot it was restored from (its reference), for a class with `warmFrom`.
+    pub source: Option<String>,
+    /// Its processes from that snapshot, followed again once an agent claims it.
+    pub procs: Vec<super::procs::Saved>,
 }
 
 /// The slots of every pool on this daemon.
@@ -67,6 +71,89 @@ pub(super) struct Pools {
     /// Every slot's uid from its boot until it is claimed or stopped: its files are in use
     /// though no agent has the uid yet.
     held: Mutex<std::collections::HashSet<String>>,
+    /// The snapshot each class with `warmFrom` restores its slots from now, by (tenant, class):
+    /// a slot from another is never handed out.
+    sources: Mutex<HashMap<(String, String), Source>>,
+}
+
+/// How long a chunk trusts a class's resolved source before a refill asks its router again:
+/// every chunk asks. A daemon on its own reads its store each refill.
+const SOURCE_TTL: Duration = Duration::from_secs(15);
+/// After a class's source can't be had or restored, refills wait this long, doubling to
+/// [`MAX_SOURCE_BACKOFF`]: each attempt downloads the whole snapshot.
+const FIRST_SOURCE_BACKOFF: Duration = Duration::from_secs(5);
+const MAX_SOURCE_BACKOFF: Duration = Duration::from_secs(300);
+
+/// A class's warm source as refills see it.
+#[derive(Debug, Clone, Default)]
+struct Source {
+    sref: Option<String>,
+    checked: Option<std::time::Instant>,
+    retry_at: Option<std::time::Instant>,
+    backoff: Duration,
+}
+
+impl Source {
+    /// Whether refills may try the class now.
+    fn ready(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    /// Whether the resolved source is recent enough to use without asking again.
+    fn fresh(&self, now: std::time::Instant) -> bool {
+        self.sref.is_some() && self.checked.is_some_and(|c| now < c + SOURCE_TTL)
+    }
+
+    fn failed(&mut self, now: std::time::Instant) {
+        self.backoff = if self.backoff.is_zero() {
+            FIRST_SOURCE_BACKOFF
+        } else {
+            (self.backoff * 2).min(MAX_SOURCE_BACKOFF)
+        };
+        self.retry_at = Some(now + self.backoff);
+    }
+
+    fn resolved(&mut self, sref: String, now: std::time::Instant) {
+        self.sref = Some(sref);
+        self.checked = Some(now);
+    }
+
+    /// A slot booted from `sref`, the newest the class has seen: slots from it are kept.
+    fn booted(&mut self, sref: String, now: std::time::Instant) {
+        self.resolved(sref, now);
+        self.backoff = Duration::ZERO;
+        self.retry_at = None;
+    }
+}
+
+impl Pools {
+    fn source(&self, key: &(String, String)) -> Option<String> {
+        self.sources.lock().ok()?.get(key)?.sref.clone()
+    }
+
+    fn with_source<T>(
+        &self,
+        key: &(String, String),
+        f: impl FnOnce(&mut Source) -> T,
+    ) -> Option<T> {
+        let mut s = self.sources.lock().ok()?;
+        Some(f(s.entry(key.clone()).or_default()))
+    }
+
+    /// Takes the free slots of `key` that came from another snapshot than `current`.
+    fn stale(&self, key: &(String, String), current: Option<&str>) -> Vec<Slot> {
+        let Ok(mut f) = self.free.lock() else {
+            return Vec::new();
+        };
+        let Some(slots) = f.get_mut(key) else {
+            return Vec::new();
+        };
+        let (keep, old): (Vec<_>, Vec<_>) = slots
+            .drain(..)
+            .partition(|s| s.source.as_deref() == current);
+        *slots = keep;
+        old
+    }
 }
 
 impl Pools {
@@ -271,7 +358,12 @@ impl AgentManager {
             .is_none_or(|rx| !*rx.borrow());
         // A display is fixed at boot: a class that gained or resized one since needs a new slot.
         let same_display = slot.plan.sandbox.display == spec.display(class);
-        if current.as_ref() != Some(&slot.plan.layers) || !alive || !same_display {
+        // A slot restored from a snapshot saved again, or deleted, since: not this state.
+        let key = (tenant.to_owned(), spec.class.clone());
+        // A slot booted before the class gained or lost `warmFrom` is neither.
+        let same_source = slot.source.is_some() == class.warm_from.is_some()
+            && (slot.source.is_none() || slot.source == self.warm.source(&key));
+        if current.as_ref() != Some(&slot.plan.layers) || !alive || !same_display || !same_source {
             self.discard_slot(slot).await;
             return None;
         }
@@ -294,8 +386,9 @@ impl AgentManager {
         slot.plan.sandbox.background = false;
         self.warm.hold(uid, false);
         crate::metrics::get().warm_claims.inc();
-        Some(
-            self.finish_planned(
+        let procs = std::mem::take(&mut slot.procs);
+        let live = self
+            .finish_planned(
                 tenant,
                 name,
                 uid,
@@ -305,8 +398,11 @@ impl AgentManager {
                 slot.can_freeze,
                 spec,
             )
-            .await,
-        )
+            .await;
+        if let Ok(l) = &live {
+            self.reattach_procs(l, procs);
+        }
+        Some(live)
     }
 
     /// Stops a slot and frees what it held.
@@ -374,6 +470,51 @@ impl AgentManager {
             let tenant = c.metadata.tenant.clone().unwrap_or_default();
             wanted.insert((tenant, c.metadata.name.clone()), (size, spec));
         }
+        // A class restoring from a snapshot learns which one it is now; slots from an older one
+        // go, and one whose snapshot can't be had or restored waits out its backoff.
+        let mut unsourced = std::collections::HashSet::new();
+        let now = std::time::Instant::now();
+        for (key, (_, class)) in &wanted {
+            let Some(from) = &class.warm_from else {
+                if let Ok(mut s) = self.warm.sources.lock() {
+                    s.remove(key);
+                }
+                for slot in self.warm.stale(key, None) {
+                    self.discard_slot(slot).await;
+                }
+                continue;
+            };
+            let src = self
+                .warm
+                .with_source(key, |s| s.clone())
+                .unwrap_or_default();
+            if !src.ready(now) {
+                unsourced.insert(key.clone());
+                continue;
+            }
+            let current = if self.cfg.router.is_some() && src.fresh(now) {
+                src.sref
+            } else {
+                match self.warm_source(&key.0, &key.1, from).await {
+                    Ok(w) => {
+                        self.warm
+                            .with_source(key, |s| s.resolved(w.sref.clone(), now));
+                        Some(w.sref)
+                    }
+                    Err(e) => {
+                        tracing::warn!(class = %key.1, error = %e.1.message, "warm source unavailable: no slots restored");
+                        crate::metrics::get().warm_source_errors.inc();
+                        self.warm.with_source(key, |s| s.failed(now));
+                        unsourced.insert(key.clone());
+                        continue;
+                    }
+                }
+            };
+            for slot in self.warm.stale(key, current.as_deref()) {
+                self.discard_slot(slot).await;
+            }
+        }
+        wanted.retain(|k, _| !unsourced.contains(k));
         // Pools whose class went away or shrank give back their extra slots.
         for key in self.warm.pool_keys() {
             let size = wanted.get(&key).map_or(0, |(n, _)| *n);
@@ -411,9 +552,22 @@ impl AgentManager {
                 tokio::spawn(async move {
                     match me.boot_slot(&key.0, &key.1, &class).await {
                         Ok(slot) => {
+                            if let Some(sref) = slot.source.clone() {
+                                me.warm.with_source(&key, |s| {
+                                    s.booted(sref, std::time::Instant::now())
+                                });
+                            }
                             if let Ok(mut f) = me.warm.free.lock() {
                                 f.entry(key.clone()).or_default().push(slot);
                             }
+                        }
+                        // A slot from a snapshot that didn't restore waits before the next
+                        // download.
+                        Err(e) if class.warm_from.is_some() => {
+                            tracing::warn!(class = %key.1, error = %e.1.message, "warm slot not restored from its snapshot");
+                            crate::metrics::get().warm_source_errors.inc();
+                            me.warm
+                                .with_source(&key, |s| s.failed(std::time::Instant::now()));
                         }
                         Err(e) => {
                             tracing::debug!(class = %key.1, error = %e.1.message, "warm slot did not boot")
@@ -453,21 +607,47 @@ impl AgentManager {
         let booted = async {
             let spec: AgentSpec = serde_json::from_value(serde_json::json!({"class": class_name}))
                 .map_err(ApiErr::internal)?;
+            // A saved state is put in place before planning, as a start over a snapshot does.
+            let source = match &class.warm_from {
+                Some(from) => {
+                    let w = self.warm_source(tenant, class_name, from).await?;
+                    let src = self.fetch_warm(tenant, &uid, &w).await?;
+                    self.install_warm(tenant, &uid, &src).await?;
+                    Some(w.sref)
+                }
+                None => None,
+            };
             let mut plan = self
                 .plan_sandbox(tenant, &name, &uid, &spec, class, &rc, &caps, false)
                 .await?;
             plan.sandbox.background = true;
-            let worker = tokio::time::timeout(
-                START_TIMEOUT,
-                runtime.create(&plan.agent_ref, &plan.workspace, &plan.sandbox),
-            )
-            .await
-            .map_err(|_| ApiErr::internal("the warm sandbox did not start in time"))?
-            .map_err(ApiErr::internal)?;
-            Ok((worker, plan))
+            let ckpt = self.checkpoint_dir(tenant, &uid);
+            let restore = source.is_some()
+                && ckpt.exists()
+                && caps.checkpoint == basera_core::Checkpoint::Memory;
+            if restore && let Some(m) = super::read_parked_memory(&ckpt) {
+                self.fit_checkpoint(&uid, &mut plan, m);
+            }
+            let started = if restore {
+                runtime.restore(&plan.agent_ref, &plan.workspace, &plan.sandbox, &ckpt)
+            } else {
+                runtime.create(&plan.agent_ref, &plan.workspace, &plan.sandbox)
+            };
+            let worker = tokio::time::timeout(START_TIMEOUT, started)
+                .await
+                .map_err(|_| ApiErr::internal("the warm sandbox did not start in time"))?
+                .map_err(ApiErr::internal)?;
+            let procs = if restore {
+                let kept = super::read_parked(&ckpt);
+                let _ = std::fs::remove_dir_all(&ckpt);
+                kept
+            } else {
+                Vec::new()
+            };
+            Ok((worker, plan, source, procs))
         }
         .await;
-        let (worker, plan) = match booted {
+        let (worker, plan, source, procs) = match booted {
             Ok(b) => b,
             Err(e) => {
                 self.remove_files(tenant, &uid).await;
@@ -483,6 +663,8 @@ impl AgentManager {
             worker,
             plan,
             can_freeze: caps.freeze,
+            source,
+            procs,
         })
     }
 }
@@ -501,6 +683,31 @@ mod tests {
         assert!(!placed_here(Some(&p), Some(&none)));
         assert!(placed_here(Some(&p), None), "a single daemon");
         assert!(placed_here(None, Some(&none)), "no placement");
+    }
+
+    #[test]
+    fn a_warm_source_backs_off_and_is_asked_again_only_when_stale() {
+        use super::{FIRST_SOURCE_BACKOFF, MAX_SOURCE_BACKOFF, SOURCE_TTL, Source};
+        let t0 = std::time::Instant::now();
+        let mut s = Source::default();
+        assert!(s.ready(t0) && !s.fresh(t0));
+        s.resolved("r@1".into(), t0);
+        assert!(s.fresh(t0 + SOURCE_TTL / 2));
+        assert!(!s.fresh(t0 + SOURCE_TTL), "asked again once stale");
+        s.failed(t0);
+        assert!(!s.ready(t0 + FIRST_SOURCE_BACKOFF / 2));
+        assert!(s.ready(t0 + FIRST_SOURCE_BACKOFF));
+        for _ in 0..20 {
+            s.failed(t0);
+        }
+        assert_eq!(s.backoff, MAX_SOURCE_BACKOFF, "capped");
+        s.booted("r@2".into(), t0);
+        assert!(s.ready(t0), "a restored slot clears it");
+        assert_eq!(
+            s.sref.as_deref(),
+            Some("r@2"),
+            "and its source is the current one"
+        );
     }
 
     #[test]
