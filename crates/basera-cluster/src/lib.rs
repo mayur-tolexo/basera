@@ -302,6 +302,15 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
         limit: i64,
     ) -> Result<Vec<JournalEntry>, StoreError>;
     async fn journal_ids_after(&self, after: i64, limit: i64) -> Result<EventIds, StoreError>;
+    /// One agent's recorded display steps after `after` (a journal id), oldest first.
+    async fn display_steps(
+        &self,
+        tenant: &str,
+        agent: &str,
+        cluster_uid: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<JournalEntry>, StoreError>;
     async fn max_journal_id(&self) -> Result<i64, StoreError>;
     async fn oldest_journal_id(&self) -> Result<Option<i64>, StoreError>;
     /// Deletes entries older than `older_than` that every one of `sinks` has passed.

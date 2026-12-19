@@ -301,6 +301,7 @@ impl Router {
         self.spawn_controller();
         self.spawn_scaler();
         self.spawn_snapshot_gc();
+        self.spawn_recording_gc();
         self.spawn_releaser();
         self.spawn_events();
         self.spawn_journal();

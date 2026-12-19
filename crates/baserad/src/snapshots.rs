@@ -215,6 +215,39 @@ impl SnapshotSink for Uploader {
         })
     }
 
+    fn upload_frames(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        epoch: i64,
+        frames: Vec<(String, std::path::PathBuf)>,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let up = self.clone();
+        let (tenant, name, uid) = (tenant.to_owned(), name.to_owned(), uid.to_owned());
+        Box::pin(async move {
+            let ids: Vec<String> = frames.iter().map(|(id, _)| id.clone()).collect();
+            let Some(urls) =
+                up.0.router
+                    .recording_urls(&tenant, &name, &uid, epoch, &ids)
+                    .await
+                    .map_err(|e| e.to_string())?
+            else {
+                return Err("the router no longer places this agent here".into());
+            };
+            for (id, file) in frames {
+                let Some(url) = urls.get(&id) else {
+                    continue;
+                };
+                let url = basera_snapshot::presigned::resolve(up.0.router.base(), url);
+                basera_snapshot::presigned::put_file(&up.0.http, &url, &file)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    }
+
     fn backup(
         &self,
         a: SuspendedAgent,

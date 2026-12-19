@@ -14,6 +14,7 @@ pub mod place;
 pub mod plugins;
 pub mod pools;
 pub mod ports;
+mod recording;
 pub mod scale;
 pub mod shared;
 pub mod state;

@@ -105,6 +105,15 @@ pub async fn put_object(
         Err(e) => return store_error(e),
     };
     let name = kind_name(&v).to_owned();
+    if name == "AgentClass"
+        && let Some(why) = crate::recording::refused(&r, &v["spec"])
+    {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "recording_unavailable",
+            why,
+        );
+    }
     let old_spec = stored.as_ref().map(|b| b["spec"].clone());
     if let Some(spec) = v.get_mut("spec")
         && let Err(e) = basera_api::secrets::keep_stored(&name, spec, old_spec.as_ref())

@@ -171,6 +171,19 @@ pub trait SnapshotSink: Send + Sync + std::fmt::Debug {
         let _ = (tenant, class);
         Box::pin(async { Ok(None) })
     }
+    /// Uploads recorded frames (id, file) of agent `name`, placed at cluster uid `uid` and
+    /// `epoch`, to the cluster's store. Without an override they stay on this node.
+    fn upload_frames(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        epoch: i64,
+        frames: Vec<(String, PathBuf)>,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), String>> {
+        let _ = (tenant, name, uid, epoch, frames);
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// A download of a class's warm source: its URL (relative to the router), which save of the
@@ -2917,7 +2930,11 @@ impl AgentManager {
     }
 
     /// The epoch and cluster uid a router labelled the agent with.
-    async fn placement_of(&self, tenant: &str, name: &str) -> (Option<i64>, Option<String>) {
+    pub(crate) async fn placement_of(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> (Option<i64>, Option<String>) {
         let store = self.store.clone();
         let (t, n) = (tenant.to_owned(), name.to_owned());
         let obj = tokio::task::spawn_blocking(move || {

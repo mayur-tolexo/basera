@@ -109,6 +109,34 @@ impl RouterClient {
         }
     }
 
+    /// Upload URLs for recorded frames of agent `name`, by frame id; `None` when this pool no
+    /// longer holds it at that uid and epoch.
+    pub async fn recording_urls(
+        &self,
+        tenant: &str,
+        name: &str,
+        uid: &str,
+        epoch: i64,
+        frames: &[String],
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, StoreError> {
+        let body =
+            json!({"tenant": tenant, "name": name, "uid": uid, "epoch": epoch, "frames": frames});
+        match self.post("/cluster/v1/recordings/upload", body).await {
+            Ok(v) => Ok(Some(
+                v["urls"]
+                    .as_object()
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )),
+            Err(StoreError::Conflict(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// A download of the snapshot class `class` in `tenant` keeps its warm slots from; `None`
     /// when the class names none.
     pub async fn warm_url(&self, tenant: &str, class: &str) -> Result<Option<WarmUrl>, StoreError> {

@@ -116,6 +116,14 @@ impl LocalStore {
         self.resolve(&SnapshotRef(format!("local:{rel}")))
     }
 
+    /// A file path beside the snapshots, and where it is on disk.
+    fn file<'a>(&self, path: &'a str) -> Result<(&'a str, PathBuf), SnapshotError> {
+        if !crate::plain_path(path) {
+            return Err(SnapshotError::Refused(format!("{path} leaves the store")));
+        }
+        Ok((path, self.root.join(path.trim_end_matches('/'))))
+    }
+
     fn resolve(&self, r: &SnapshotRef) -> Result<PathBuf, SnapshotError> {
         let rel = r
             .0
@@ -211,6 +219,61 @@ impl SnapshotStore for LocalStore {
         SnapshotRef(format!("local:{}", key.path()))
     }
 
+    fn presign_put_file(&self, path: &str, ttl: Duration) -> Result<String, SnapshotError> {
+        self.sign(BlobMethod::Put, self.file(path)?.0, ttl)
+    }
+
+    async fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>, SnapshotError> {
+        match tokio::fs::read(self.file(path)?.1).await {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, SnapshotError> {
+        let dir = self.file(prefix)?.1;
+        let mut out = Vec::new();
+        let mut rd = match tokio::fs::read_dir(&dir).await {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(e) = rd.next_entry().await? {
+            if e.file_type().await?.is_dir() {
+                out.push(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete_dir(&self, prefix: &str) -> Result<u64, SnapshotError> {
+        let dir = self.file(prefix)?.1;
+        tokio::task::spawn_blocking(move || {
+            fn count(p: &Path) -> u64 {
+                std::fs::read_dir(p)
+                    .map(|rd| {
+                        rd.flatten()
+                            .map(|e| match e.file_type() {
+                                Ok(t) if t.is_dir() => count(&e.path()),
+                                Ok(_) => 1,
+                                Err(_) => 0,
+                            })
+                            .sum()
+                    })
+                    .unwrap_or(0)
+            }
+            let n = count(&dir);
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                Err(e) => Err(e.into()),
+            }
+        })
+        .await
+        .map_err(|e| SnapshotError::Io(std::io::Error::other(e)))?
+    }
+
     fn presign_put(&self, key: &SnapshotKey, ttl: Duration) -> Result<String, SnapshotError> {
         self.sign(BlobMethod::Put, &key.path(), ttl)
     }
@@ -219,5 +282,45 @@ impl SnapshotStore for LocalStore {
         self.resolve(r)?;
         let rel = r.0.strip_prefix("local:").unwrap_or_default();
         self.sign(BlobMethod::Get, rel, ttl)
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn files_beside_snapshots_are_uploaded_read_listed_and_swept() {
+        let root = tempfile::tempdir().unwrap();
+        let s = LocalStore::new(root.path()).with_signing(b"k".to_vec());
+        let url = s
+            .presign_put_file("recordings/2027-01-02/t/u/abc.jpg", Duration::from_secs(60))
+            .unwrap();
+        let token = url.strip_prefix(BLOB_PATH).unwrap();
+        let path = s.blob(token, BlobMethod::Put).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"jpeg").unwrap();
+        assert_eq!(
+            s.read_file("recordings/2027-01-02/t/u/abc.jpg")
+                .await
+                .unwrap(),
+            Some(b"jpeg".to_vec())
+        );
+        assert_eq!(
+            s.read_file("recordings/2027-01-02/t/u/x.jpg")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(s.list_dirs("recordings/").await.unwrap(), ["2027-01-02"]);
+        assert_eq!(s.delete_dir("recordings/2027-01-02/").await.unwrap(), 1);
+        assert!(s.list_dirs("recordings/").await.unwrap().is_empty());
+        for bad in ["../x", "/etc/passwd", "recordings/../../x", "a//b"] {
+            assert!(s.read_file(bad).await.is_err(), "{bad}");
+            assert!(
+                s.presign_put_file(bad, Duration::from_secs(1)).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

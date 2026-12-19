@@ -2488,3 +2488,57 @@ async fn a_renewal_records_the_chunks_free_warm_slots() {
         "the latest renewal wins"
     );
 }
+
+#[tokio::test]
+async fn recorded_steps_are_kept_until_their_frames_expire_and_read_per_agent() {
+    let Some(s) = store().await else {
+        return;
+    };
+    let today = chrono::Utc::now().date_naive();
+    let day = |d: i64| {
+        (today + chrono::Duration::days(d))
+            .format("%Y-%m-%d")
+            .to_string()
+    };
+    let hash = "0123456789abcdef0123456789abcdef";
+    let step = |seq: i64, after: Option<String>| {
+        let mut e = jentry("rec", "desk", "u-desk", seq);
+        e.kind = "display_step".into();
+        e.detail = match after {
+            Some(d) => serde_json::json!({"after": {"id": format!("{d}.{hash}")}}),
+            None => serde_json::json!({}),
+        };
+        e
+    };
+    let batch = vec![
+        step(1, Some(day(-1))),
+        step(2, Some(day(0))),
+        step(3, Some(day(30))),
+        step(4, None),
+        jentry("rec", "desk", "u-desk", 5),
+    ];
+    assert_eq!(s.insert_journal(&batch, "default").await.unwrap(), 5);
+    let mut other = step(1, Some(day(30)));
+    other.uid = "u-old".into();
+    other.cluster_uid = Some("cluster-u-old".into());
+    s.insert_journal(&[other], "default").await.unwrap();
+
+    s.prune_journal(Duration::ZERO, &[]).await.unwrap();
+    let kept: Vec<i64> = s
+        .display_steps("rec", "desk", "cluster-u-desk", 0, 100)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(
+        kept,
+        [2, 3, 4],
+        "expired and ordinary entries go, live steps stay"
+    );
+    let old = s
+        .display_steps("rec", "desk", "cluster-u-old", 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(old.len(), 1, "another incarnation's steps are its own");
+}

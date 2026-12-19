@@ -129,7 +129,7 @@ fn key(f: &SnapshotFence) -> Result<SnapshotKey, Response> {
     })
 }
 
-fn fenced() -> Response {
+pub(crate) fn fenced() -> Response {
     error(
         StatusCode::CONFLICT,
         "fenced",
@@ -137,7 +137,7 @@ fn fenced() -> Response {
     )
 }
 
-fn no_store() -> Response {
+pub(crate) fn no_store() -> Response {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         "no_snapshot_store",

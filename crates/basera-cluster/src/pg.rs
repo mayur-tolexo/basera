@@ -2003,20 +2003,31 @@ impl ClusterStore for PgStore {
             .await
             .map_err(db)?
             .iter()
-            .map(|r| {
-                Ok(JournalEntry {
-                    tenant: r.try_get("tenant").map_err(db)?,
-                    agent: r.try_get("agent").map_err(db)?,
-                    uid: r.try_get("uid").map_err(db)?,
-                    seq: r.try_get("seq").map_err(db)?,
-                    at: r.try_get("entry_at").map_err(db)?,
-                    kind: r.try_get("type").map_err(db)?,
-                    principal: r.try_get("principal").map_err(db)?,
-                    detail: r.try_get("detail").map_err(db)?,
-                    cursor: r.try_get("id").map_err(db)?,
-                    cluster_uid: r.try_get("cluster_uid").map_err(db)?,
-                })
-            })
+            .map(journal_row)
+            .collect()
+    }
+
+    async fn display_steps(
+        &self,
+        tenant: &str,
+        agent: &str,
+        cluster_uid: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<JournalEntry>, StoreError> {
+        let c = self.client().await?;
+        let st = c
+            .prepare_cached(
+                "select * from journal where tenant = $1 and agent = $2 and type = 'display_step'
+                   and cluster_uid = $3 and id > $4 order by id limit $5",
+            )
+            .await
+            .map_err(db)?;
+        c.query(&st, &[&tenant, &agent, &cluster_uid, &after, &limit])
+            .await
+            .map_err(db)?
+            .iter()
+            .map(journal_row)
             .collect()
     }
 
@@ -2061,11 +2072,16 @@ impl ClusterStore for PgStore {
         sinks: &[String],
     ) -> Result<u64, StoreError> {
         let c = self.client().await?;
-        // An entry a sink hasn't had yet stays, however old.
+        // An entry a sink hasn't had yet stays, however old, and a recorded step stays as long
+        // as its frames: until the day its last one expires.
         c.execute(
             "delete from journal where at < now() - make_interval(secs => $1)
                and id <= coalesce((select min(coalesce(c.last_id, 0)) from unnest($2::text[]) s(name)
-                                   left join sink_cursors c on c.sink = s.name), 9223372036854775807)",
+                                   left join sink_cursors c on c.sink = s.name), 9223372036854775807)
+               and not (type = 'display_step' and coalesce(
+                     greatest(left(detail->'after'->>'id', 10), left(detail->'before'->>'id', 10)),
+                     to_char(entry_at + interval '30 days', 'YYYY-MM-DD'))
+                   >= to_char(now() at time zone 'utc', 'YYYY-MM-DD'))",
             &[&older_than.as_secs_f64(), &sinks],
         )
         .await
@@ -2464,6 +2480,21 @@ fn without_nul(v: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value>
     } else {
         std::borrow::Cow::Borrowed(v)
     }
+}
+
+fn journal_row(r: &tokio_postgres::Row) -> Result<JournalEntry, StoreError> {
+    Ok(JournalEntry {
+        tenant: r.try_get("tenant").map_err(db)?,
+        agent: r.try_get("agent").map_err(db)?,
+        uid: r.try_get("uid").map_err(db)?,
+        seq: r.try_get("seq").map_err(db)?,
+        at: r.try_get("entry_at").map_err(db)?,
+        kind: r.try_get("type").map_err(db)?,
+        principal: r.try_get("principal").map_err(db)?,
+        detail: r.try_get("detail").map_err(db)?,
+        cursor: r.try_get("id").map_err(db)?,
+        cluster_uid: r.try_get("cluster_uid").map_err(db)?,
+    })
 }
 
 #[cfg(test)]

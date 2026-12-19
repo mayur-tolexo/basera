@@ -15,6 +15,8 @@ pub const MAX_RETAIN_DAYS: u32 = 365;
 pub const STEP_EVENT: &str = "display_step";
 /// Hex digits of a frame's content hash in its id.
 pub const FRAME_HASH_LEN: usize = 32;
+/// Where a cluster's snapshot store keeps recorded frames: `recordings/<expires>/<tenant>/<uid>/`.
+pub const STORE_PREFIX: &str = "recordings/";
 
 /// See `AgentSpec.recording`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -112,6 +114,34 @@ pub struct Step {
     /// The screen once the call returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<FrameRef>,
+}
+
+impl Step {
+    /// The day (`YYYY-MM-DD`) the step leaves the recording: when its last frame expires, or,
+    /// with no frame, `DEFAULT_RETAIN_DAYS` after it ran.
+    pub fn expires(&self) -> String {
+        let last = [&self.before, &self.after]
+            .into_iter()
+            .flatten()
+            .filter_map(|f| frame_expiry(&f.id))
+            .max()
+            .map(str::to_owned);
+        last.unwrap_or_else(|| {
+            chrono::DateTime::parse_from_rfc3339(&self.at)
+                .map(|t| {
+                    (t + chrono::Duration::days(i64::from(DEFAULT_RETAIN_DAYS)))
+                        .format("%Y-%m-%d")
+                        .to_string()
+                })
+                .unwrap_or_default()
+        })
+    }
+}
+
+/// Where frame `id` of agent `uid` is in a cluster's snapshot store, for a valid id.
+pub fn store_path(tenant: &str, uid: &str, id: &str) -> Option<String> {
+    let (day, hash) = id.split_once('.').filter(|_| frame_id_ok(id))?;
+    Some(format!("{STORE_PREFIX}{day}/{tenant}/{uid}/{hash}.jpg"))
 }
 
 /// What a step keeps of `actions`: each kind's count, characters typed and chords pressed.
