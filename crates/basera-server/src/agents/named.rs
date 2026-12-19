@@ -841,8 +841,24 @@ impl AgentManager {
         })
     }
 
+    /// A uid for an agent about to be forked, with its start gate held: an agent created
+    /// Running can't be started before its snapshot is in place.
+    pub async fn reserve_fork(&self) -> Result<(String, tokio::sync::OwnedMutexGuard<()>), ApiErr> {
+        let uid = uuid::Uuid::now_v7().to_string();
+        let held = self.gate(&uid)?.lock_owned().await;
+        Ok((uid, held))
+    }
+
+    /// Drops the gate of a reserved uid no agent took.
+    pub fn unreserve_fork(&self, uid: &str, held: tokio::sync::OwnedMutexGuard<()>) {
+        drop(held);
+        if let Ok(mut s) = self.starting.lock() {
+            s.remove(uid);
+        }
+    }
+
     /// The just-created agent `name` gets its source's files and memory, and begins Suspended so
-    /// its first call resumes from them.
+    /// its first call resumes from them. `_held` is its start gate, from [`Self::reserve_fork`].
     pub async fn start_fork(
         &self,
         tenant: &str,
@@ -850,9 +866,8 @@ impl AgentManager {
         uid: &str,
         src: ForkSource,
         principal: &str,
+        _held: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), ApiErr> {
-        let gate = self.gate(uid)?;
-        let _held = gate.lock().await;
         if self.get_live(uid).is_some() {
             return Err(ApiErr::new(
                 StatusCode::CONFLICT,
