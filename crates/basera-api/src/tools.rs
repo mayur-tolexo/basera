@@ -14,7 +14,7 @@ pub enum Needs {
     Exec,
     Processes,
     Interpreter,
-    /// An agent with a display, on a runtime that has them (RFC-0010).
+    /// An agent with a display, on a runtime that has them.
     Display,
 }
 
@@ -68,10 +68,35 @@ fn inline_schema<T: schemars::JsonSchema>() -> Value {
     v
 }
 
+fn scale_to_prop() -> Value {
+    json!({
+        "oneOf": [
+            {"type": "string", "enum": ["xga", "wxga"]},
+            {"type": "integer", "minimum": 64, "maximum": crate::display::MAX_WIDTH}
+        ],
+        "description": "Fit the image inside xga (1024x768), wxga (1280x800) or a longest edge in pixels, keeping its aspect ratio. Models read coordinates best off images this size."
+    })
+}
+
 fn screenshot_props() -> Value {
     json!({
         "format": {"type": "string", "enum": ["png", "jpeg"], "description": "png (the default) or jpeg."},
-        "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality; the controller's default when unset."}
+        "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality; the controller's default when unset."},
+        "scale_to": scale_to_prop(),
+        "region": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "minimum": 0},
+                "y": {"type": "integer", "minimum": 0},
+                "width": {"type": "integer", "minimum": 1},
+                "height": {"type": "integer", "minimum": 1}
+            },
+            "required": ["x", "y", "width", "height"],
+            "additionalProperties": false,
+            "description": "Only this rectangle of the display, in display pixels: to zoom in."
+        },
+        "if_changed_since": {"type": "string", "description": "The token of an earlier screenshot: the answer is {unchanged: true} with no image when the screen hasn't changed, else the image with the area that changed."},
+        "crop": {"type": "string", "enum": ["changed"], "description": "With if_changed_since: only the area that changed."}
     })
 }
 
@@ -242,7 +267,7 @@ pub fn catalog() -> Vec<Tool> {
         Tool {
             name: "display_act",
             title: "Use the mouse and keyboard",
-            description: "Run mouse and keyboard actions on the agent's display, in order, stopping at the first that fails: move, click (which also focuses the window clicked), mouse_down, mouse_up, drag, scroll, type, key (a chord like ctrl+shift+t or Return), wait, cursor, and screenshot as the last action to see the result. Every result is the pointer's position after the action.",
+            description: "Run mouse and keyboard actions on the agent's display, in order, stopping at the first that fails: move, click (which also focuses the window clicked), mouse_down, mouse_up, drag, scroll, type, key (a chord like ctrl+shift+t or Return), key_down and key_up (held until key_up or the end of the call), wait, wait_stable (until the screen stops changing), cursor, windows (the open windows, titles untrusted) and screenshot anywhere to see the screen at that point. Every result is the pointer's position after the action. With scale_to and coordinate_space scaled, coordinates are the scaled screenshots' pixels.",
             input_schema: obj(
                 json!({
                     "actions": {
@@ -251,7 +276,9 @@ pub fn catalog() -> Vec<Tool> {
                         "maxItems": crate::display::MAX_ACTIONS,
                         "items": inline_schema::<crate::display::Action>(),
                         "description": "Actions, run in order: at most 64, 16 KiB of typed text and 10 s of wait in all."
-                    }
+                    },
+                    "scale_to": scale_to_prop(),
+                    "coordinate_space": {"type": "string", "enum": ["display", "scaled"], "description": "scaled: coordinates in and out are pixels of screenshots scaled by scale_to."}
                 }),
                 &["actions"],
             ),

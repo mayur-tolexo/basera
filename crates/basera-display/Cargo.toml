@@ -1,6 +1,6 @@
 [package]
 name = "basera-display"
-description = "Basera's display controller: runs Xtigervnc inside an agent's sandbox and drives it over stdin and stdout (RFC-0010)."
+description = "Basera's display controller: runs Xtigervnc inside an agent's sandbox and drives it over stdin and stdout."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

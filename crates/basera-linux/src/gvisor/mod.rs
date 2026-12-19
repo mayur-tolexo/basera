@@ -65,7 +65,7 @@ pub struct GvisorConfig {
     /// checkpoints that don't say, come back from their files. `None` restores every one.
     pub min_exec_version: Option<String>,
     /// Where the display bundles are, each in a directory named by its id, with `current`
-    /// naming the one new sandboxes get (RFC-0010); `None` gives no agent a display.
+    /// naming the one new sandboxes get; `None` gives no agent a display.
     pub display: Option<PathBuf>,
 }
 

@@ -1604,3 +1604,33 @@ filter would no longer cover every command pid 1 starts), keeping only the previ
 bundle in the image (an agent suspended across two upgrades would lose its desktop), starting the controller on the first call (a warm slot would boot without its
 desktop), one Isolator method per call (one `display(op)` keeps custom runtimes to one method),
 and controller replies passed through unchecked (they come from inside the tenant's sandbox).
+
+## ADR-073 What computer-use agents need from a display (2026-12-19)
+
+RFC-0011 answers what models driving a display trip over: coordinates read off downscaled
+images, acting on screens still drawing, paying for unchanged images, and no held keys or window
+list.
+
+- **Shaping in the daemon.** `scale_to` and `region` on screenshots, and `coordinate_space:
+  scaled` on actions, are done by the daemon, which already decodes and re-encodes every image.
+  So displays restored with a protocol-1 controller get them too. It asks the controller for
+  PNG whenever it will reshape an image.
+- **Protocol 2 in the controller.** `key_down`/`key_up` (released when the call ends, also on an
+  error), `wait_stable` (raw frames compared, so no encoding while it waits), `windows`, a
+  screenshot anywhere in a list, and screen tokens. The controller keeps the last frame it
+  captured under a token unique to the process, and diffs the next against it.
+- **Gating.** The daemon sends a protocol-2 action or field only to a controller that reports 2.
+  An older one answers `409 display_outdated` and keeps everything else. Frozen protocol-2
+  transcripts join the protocol-1 ones.
+- **HTTP.** The token is the screenshot's `ETag`, and `If-None-Match` gets `304`. The scale and
+  the changed area travel as headers, so `GET display/screenshot` stays a plain image. The daemon
+  prefixes each token with its sandbox's id, since forks and restores share the controller's
+  memory, and drops a condition an older controller can't test.
+- **Untrusted pixels.** Rectangles are checked without overflow, a JPEG's header must say the
+  size its reply did before it is decoded, and reshaping runs off the async workers. The
+  journal keeps each screenshot's format and size, never its bytes.
+
+Not chosen: scaling in the controller (restored older controllers wouldn't have it), a token
+per caller (one per screen is enough, and a stale or foreign token only costs a full image), and
+a window manager for the window list (the X tree's top-level windows are what an agent can act
+on).

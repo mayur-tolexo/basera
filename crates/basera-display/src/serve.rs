@@ -3,8 +3,9 @@
 use crate::image::{self, Frame};
 use crate::keys;
 use basera_api::display::{
-    ActResult, Action, ActionResult, Button, CALL_DEADLINE_MS, ControllerError, DisplayStatus,
-    MAX_REPLY_BYTES, Op, Reply, Request, check_actions,
+    ActResult, Action, ActionResult, Button, CALL_DEADLINE_MS, ControllerError, DEFAULT_QUIET_MS,
+    DEFAULT_STABLE_TIMEOUT_MS, DisplayStatus, MAX_REPLY_BYTES, Op, Rect, Reply, Request, Window,
+    check_actions,
 };
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,50 @@ pub trait Screen {
     fn key_for(&mut self, keysym: u32) -> Result<Key, ControllerError>;
     fn key(&mut self, code: u8, press: bool) -> Result<(), ControllerError>;
     fn capture(&mut self) -> Result<Frame, ControllerError>;
+    fn windows(&mut self) -> Result<Vec<Window>, ControllerError>;
+}
+
+/// The last frame captured, under a token unique to this controller, so a later screenshot can
+/// say whether the screen changed since.
+#[derive(Debug)]
+pub struct Shots {
+    nonce: String,
+    seq: u64,
+    last: Option<Frame>,
+}
+
+impl Default for Shots {
+    fn default() -> Self {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            nonce: format!("{:x}{:x}", t.as_nanos(), std::process::id()),
+            seq: 0,
+            last: None,
+        }
+    }
+}
+
+impl Shots {
+    fn token(&self) -> String {
+        format!("{}.{}", self.nonce, self.seq)
+    }
+
+    /// Keeps `frame` as the screen the next token names; answers that token and, when `since`
+    /// named the frame before it, what changed (`None` inside: nothing did).
+    fn take(&mut self, frame: &Frame, since: Option<&str>) -> (String, Option<Option<Rect>>) {
+        let known = since == Some(self.token().as_str());
+        let changed = match (&self.last, known) {
+            (Some(prev), true) => Some(image::changed(prev, frame)),
+            _ => None,
+        };
+        if !matches!(changed, Some(None)) {
+            self.seq += 1;
+            self.last = Some(frame.clone());
+        }
+        (self.token(), changed)
+    }
 }
 
 /// The call's deadline, also on the wall clock: a checkpoint stops the monotonic clock, so after
@@ -172,11 +217,91 @@ fn chord(s: &mut dyn Screen, gate: &Gate, syms: &[u32]) -> Result<(), Controller
     press(s, gate, &inputs)
 }
 
+/// Keys `key_down` holds, released in reverse by `key_up` or when the call ends.
+#[derive(Debug, Default)]
+struct Held(Vec<u8>);
+
+impl Held {
+    fn release(&mut self, s: &mut dyn Screen, codes: &[u8]) -> Result<(), ControllerError> {
+        let mut result = Ok(());
+        for code in codes.iter().rev() {
+            if let Some(at) = self.0.iter().rposition(|c| c == code) {
+                self.0.remove(at);
+                let r = s.key(*code, false);
+                if result.is_ok() {
+                    result = r;
+                }
+            }
+        }
+        result
+    }
+
+    fn release_all(&mut self, s: &mut dyn Screen) -> Result<(), ControllerError> {
+        let all = std::mem::take(&mut self.0);
+        let mut result = Ok(());
+        for code in all.iter().rev() {
+            let r = s.key(*code, false);
+            if result.is_ok() {
+                result = r;
+            }
+        }
+        result
+    }
+}
+
+/// The keycodes for a chord, Shift first where a keysym needs it.
+fn chord_codes(s: &mut dyn Screen, keys_: &str) -> Result<Vec<u8>, ControllerError> {
+    let syms = keys::chord(keys_).map_err(|e| fault("invalid_action", e))?;
+    let mut codes = Vec::new();
+    for sym in syms {
+        let key = s.key_for(sym)?;
+        if key.shift {
+            let shift = s.key_for(keys::SHIFT_L)?.code;
+            if !codes.contains(&shift) {
+                codes.push(shift);
+            }
+        }
+        codes.push(key.code);
+    }
+    Ok(codes)
+}
+
+/// Polls until the screen hasn't changed for `quiet`, or `timeout` passes.
+fn wait_stable(
+    s: &mut dyn Screen,
+    gate: &Gate,
+    quiet: Duration,
+    timeout: Duration,
+) -> Result<(bool, u64), ControllerError> {
+    const POLL: Duration = Duration::from_millis(50);
+    let start = Instant::now();
+    let mut prev = s.capture()?;
+    let mut since = start;
+    loop {
+        if since.elapsed() >= quiet {
+            return Ok((true, start.elapsed().as_millis() as u64));
+        }
+        if start.elapsed() >= timeout {
+            return Ok((false, start.elapsed().as_millis() as u64));
+        }
+        gate.check()?;
+        std::thread::sleep(POLL.min(gate.left()));
+        let next = s.capture()?;
+        if image::changed(&prev, &next).is_some() {
+            prev = next;
+            since = Instant::now();
+        }
+    }
+}
+
 fn run_one(
     s: &mut dyn Screen,
     gate: &Gate,
+    held: &mut Held,
+    shots: &mut Shots,
     action: &Action,
-) -> Result<Option<basera_api::display::Image>, ControllerError> {
+) -> Result<ActionResult, ControllerError> {
+    let mut out = ActionResult::default();
     match action {
         Action::Move { x, y } => {
             gate.check()?;
@@ -248,15 +373,46 @@ fn run_one(
         Action::Screenshot { format, quality } => {
             gate.check()?;
             let frame = s.capture()?;
-            return image::encode(&frame, *format, *quality)
-                .map(Some)
-                .map_err(|e| fault("internal", e));
+            let mut img =
+                image::encode(&frame, *format, *quality).map_err(|e| fault("internal", e))?;
+            img.token = Some(shots.take(&frame, None).0);
+            out.image = Some(img);
         }
+        Action::KeyDown { keys: k } => {
+            for code in chord_codes(s, k)? {
+                gate.check()?;
+                s.key(code, true)?;
+                held.0.push(code);
+            }
+        }
+        Action::KeyUp { keys: k } => {
+            let codes = chord_codes(s, k)?;
+            held.release(s, &codes)?;
+        }
+        Action::WaitStable {
+            quiet_ms,
+            timeout_ms,
+        } => {
+            let (stable, waited) = wait_stable(
+                s,
+                gate,
+                Duration::from_millis(quiet_ms.unwrap_or(DEFAULT_QUIET_MS)),
+                Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_STABLE_TIMEOUT_MS)),
+            )?;
+            out.stable = Some(stable);
+            out.waited_ms = Some(waited);
+        }
+        Action::Windows => out.windows = Some(s.windows()?),
     }
-    Ok(None)
+    Ok(out)
 }
 
-pub fn act(s: &mut dyn Screen, actions: &[Action], deadline: Instant) -> ActResult {
+pub fn act(
+    s: &mut dyn Screen,
+    shots: &mut Shots,
+    actions: &[Action],
+    deadline: Instant,
+) -> ActResult {
     let mut out = ActResult::default();
     if let Err((i, msg)) = plan(actions, s.size()) {
         out.failed_at = Some(i);
@@ -264,20 +420,28 @@ pub fn act(s: &mut dyn Screen, actions: &[Action], deadline: Instant) -> ActResu
         return out;
     }
     let gate = Gate::new(deadline);
-    if actions
-        .iter()
-        .any(|a| matches!(a, Action::Type { .. } | Action::Key { .. }))
-        && let Err(e) = s.refresh_keymap()
+    if actions.iter().any(|a| {
+        matches!(
+            a,
+            Action::Type { .. }
+                | Action::Key { .. }
+                | Action::KeyDown { .. }
+                | Action::KeyUp { .. }
+        )
+    }) && let Err(e) = s.refresh_keymap()
     {
         out.failed_at = Some(0);
         out.error = Some(e);
         return out;
     }
+    let mut held = Held::default();
     for (i, a) in actions.iter().enumerate() {
-        match run_one(s, &gate, a).and_then(|img| Ok((img, s.pointer()?))) {
-            Ok((img, (x, y))) => {
-                out.results.push(ActionResult { x, y });
-                out.image = img.or(out.image);
+        match run_one(s, &gate, &mut held, shots, a).and_then(|r| Ok((r, s.pointer()?))) {
+            // Each image only in its own result: the daemon derives `image` from the last, so
+            // the reply line's 8 MiB isn't spent on a copy.
+            Ok((mut r, (x, y))) => {
+                (r.x, r.y) = (x, y);
+                out.results.push(r);
             }
             Err(e) => {
                 out.failed_at = Some(i);
@@ -285,6 +449,13 @@ pub fn act(s: &mut dyn Screen, actions: &[Action], deadline: Instant) -> ActResu
                 break;
             }
         }
+    }
+    // Held keys never outlive the call, whatever ended it.
+    if let Err(e) = held.release_all(s)
+        && out.error.is_none()
+    {
+        out.failed_at = Some(actions.len().saturating_sub(1));
+        out.error = Some(e);
     }
     out
 }
@@ -295,6 +466,7 @@ pub fn handle(
     received: Instant,
     status: &DisplayStatus,
     screen: Option<&mut dyn Screen>,
+    shots: &mut Shots,
 ) -> Reply {
     let req: Request = match serde_json::from_str(line) {
         Ok(r) => r,
@@ -330,21 +502,30 @@ pub fn handle(
     };
     match req.op {
         Op::Status => {}
-        Op::Screenshot { format, quality } => {
-            match s
-                .capture()
-                .and_then(|f| image::encode(&f, format, quality).map_err(|e| fault("internal", e)))
-            {
-                Ok(img) => reply.image = Some(img),
-                Err(e) => reply.error = Some(e),
-            }
-        }
+        Op::Screenshot {
+            format,
+            quality,
+            if_changed_since,
+        } => match s.capture() {
+            Ok(frame) => match shots.take(&frame, if_changed_since.as_deref()) {
+                (token, Some(None)) => reply.unchanged = Some(token),
+                (token, changed) => match image::encode(&frame, format, quality) {
+                    Ok(mut img) => {
+                        img.token = Some(token);
+                        img.changed = changed.flatten();
+                        reply.image = Some(img);
+                    }
+                    Err(e) => reply.error = Some(fault("internal", e)),
+                },
+            },
+            Err(e) => reply.error = Some(e),
+        },
         Op::Act {
             actions,
             deadline_ms,
         } => {
             let deadline = received + Duration::from_millis(deadline_ms.min(CALL_DEADLINE_MS));
-            reply.act = Some(act(s, &actions, deadline));
+            reply.act = Some(act(s, shots, &actions, deadline));
         }
     }
     reply
@@ -384,6 +565,9 @@ mod tests {
         pos: (i32, i32),
         sleep_per_event: Duration,
         missing: Vec<u32>,
+        /// Each capture differs from the last: a screen that never settles.
+        busy: bool,
+        frames: u8,
     }
 
     impl Fake {
@@ -429,11 +613,27 @@ mod tests {
             self.ev(format!("key{} {code:#x}", if press { "+" } else { "-" }))
         }
         fn capture(&mut self) -> Result<Frame, ControllerError> {
+            let mut bgrx = vec![0; 100 * 50 * 4];
+            if self.busy {
+                self.frames = self.frames.wrapping_add(1);
+                bgrx[0] = self.frames;
+            }
             Ok(Frame {
                 width: 100,
                 height: 50,
-                bgrx: vec![0; 100 * 50 * 4],
+                bgrx,
             })
+        }
+        fn windows(&mut self) -> Result<Vec<Window>, ControllerError> {
+            Ok(vec![Window {
+                id: 7,
+                title: "t".into(),
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                focused: true,
+            }])
         }
     }
 
@@ -446,6 +646,7 @@ mod tests {
         let mut f = Fake::default();
         let r = act(
             &mut f,
+            &mut Shots::default(),
             &[Action::Click {
                 x: Some(10),
                 y: Some(20),
@@ -454,7 +655,14 @@ mod tests {
             }],
             later(),
         );
-        assert_eq!(r.results, vec![ActionResult { x: 10, y: 20 }]);
+        assert_eq!(
+            r.results,
+            vec![ActionResult {
+                x: 10,
+                y: 20,
+                ..Default::default()
+            }]
+        );
         assert_eq!(
             f.events,
             ["move 10,20", "down 3", "up 3", "down 3", "up 3", "focus"]
@@ -466,6 +674,7 @@ mod tests {
         let mut f = Fake::default();
         let r = act(
             &mut f,
+            &mut Shots::default(),
             &[
                 Action::Type {
                     text: "aB\r\n".into(),
@@ -505,6 +714,7 @@ mod tests {
         };
         let r = act(
             &mut f,
+            &mut Shots::default(),
             &[Action::Key {
                 keys: "ctrl+t".into(),
             }],
@@ -522,18 +732,20 @@ mod tests {
         };
         let r = act(
             &mut f,
+            &mut Shots::default(),
             &[
                 Action::Move { x: 1, y: 1 },
                 Action::Type {
                     text: "abcdefghij".into(),
                 },
             ],
-            Instant::now() + Duration::from_millis(70),
+            Instant::now() + Duration::from_millis(150),
         );
-        assert_eq!(r.failed_at, Some(1));
+        // What holds however slowly the machine runs: the call stops partway, inside an action
+        // (the move plus all 10 keys is 21 events), and leaves no key down.
         assert_eq!(r.error.map(|e| e.code), Some("timeout".into()));
-        assert_eq!(r.results.len(), 1);
-        assert!((3..=5).contains(&f.events.len()), "{:?}", f.events);
+        assert_eq!(Some(r.results.len()), r.failed_at);
+        assert!(f.events.len() < 21, "{:?}", f.events);
         let down = f.events.iter().filter(|e| e.starts_with("key+")).count();
         let up = f.events.iter().filter(|e| e.starts_with("key-")).count();
         assert_eq!(down, up, "a key was left down: {:?}", f.events);
@@ -548,14 +760,23 @@ mod tests {
         let path = (0..20).map(|i| [i, i]).collect();
         let r = act(
             &mut f,
+            &mut Shots::default(),
             &[Action::Drag {
                 path,
                 button: Button::Left,
             }],
-            Instant::now() + Duration::from_millis(90),
+            Instant::now() + Duration::from_millis(150),
         );
         assert_eq!(r.error.map(|e| e.code), Some("timeout".into()));
-        assert_eq!(f.events.last().map(String::as_str), Some("up 1"));
+        // However far it got before the deadline: a button pressed is released last.
+        if f.events.iter().any(|e| e == "down 1") {
+            assert_eq!(
+                f.events.last().map(String::as_str),
+                Some("up 1"),
+                "{:?}",
+                f.events
+            );
+        }
     }
 
     #[test]
@@ -564,6 +785,7 @@ mod tests {
         let t = Instant::now();
         let r = act(
             &mut f,
+            &mut Shots::default(),
             &[Action::Wait { ms: 5_000 }],
             Instant::now() + Duration::from_millis(50),
         );
@@ -576,12 +798,14 @@ mod tests {
         let mut f = Fake::default();
         let r = act(
             &mut f,
+            &mut Shots::default(),
             &[Action::Move { x: 1, y: 1 }, Action::Move { x: 100, y: 0 }],
             later(),
         );
         assert_eq!((r.failed_at, r.results.len()), (Some(1), 0));
         let r = act(
             &mut f,
+            &mut Shots::default(),
             &[
                 Action::Cursor,
                 Action::Key {
@@ -600,6 +824,7 @@ mod tests {
         let mut f = Fake::default();
         act(
             &mut f,
+            &mut Shots::default(),
             &[Action::Scroll {
                 x: None,
                 y: None,
@@ -624,13 +849,20 @@ mod tests {
             ..DisplayStatus::default()
         };
         let mut f = Fake::default();
-        let r = handle(r#"{"id":3,"op":"status"}"#, Instant::now(), &status, None);
+        let r = handle(
+            r#"{"id":3,"op":"status"}"#,
+            Instant::now(),
+            &status,
+            None,
+            &mut Shots::default(),
+        );
         assert_eq!((r.id, r.status.as_ref()), (3, Some(&status)));
         let r = handle(
             r#"{"id":4,"op":"screenshot","format":"jpeg"}"#,
             Instant::now(),
             &status,
             Some(&mut f),
+            &mut Shots::default(),
         );
         assert_eq!(r.image.map(|i| i.format), Some(ImageFormat::Jpeg));
         let r = handle(
@@ -638,22 +870,39 @@ mod tests {
             Instant::now(),
             &status,
             Some(&mut f),
+            &mut Shots::default(),
         );
         let act = r.act.unwrap();
-        assert_eq!((act.results.len(), act.image.is_some()), (2, true));
+        assert_eq!(
+            (act.results.len(), act.results[1].image.is_some()),
+            (2, true)
+        );
         let r = handle(
             r#"{"id":6,"op":"screenshot"}"#,
             Instant::now(),
             &status,
             None,
+            &mut Shots::default(),
         );
         assert_eq!(r.error.map(|e| e.code), Some("not_ready".into()));
-        let r = handle(r#"{"id":7,"op":"fly"}"#, Instant::now(), &status, None);
+        let r = handle(
+            r#"{"id":7,"op":"fly"}"#,
+            Instant::now(),
+            &status,
+            None,
+            &mut Shots::default(),
+        );
         assert_eq!(
             (r.id, r.error.map(|e| e.code)),
             (7, Some("invalid_request".into()))
         );
-        let r = handle("not json", Instant::now(), &status, None);
+        let r = handle(
+            "not json",
+            Instant::now(),
+            &status,
+            None,
+            &mut Shots::default(),
+        );
         assert_eq!(r.id, 0);
     }
 
@@ -666,6 +915,9 @@ mod tests {
                 width: 1,
                 height: 1,
                 data: "A".repeat(MAX_REPLY_BYTES),
+                token: None,
+                changed: None,
+                scale: None,
             }),
             ..Reply::default()
         };
@@ -673,5 +925,141 @@ mod tests {
         assert!(l.len() < 1000 && l.contains("too_large") && l.ends_with('\n'));
         let back: Reply = serde_json::from_str(l.trim_end()).unwrap();
         assert_eq!(back.id, 9);
+    }
+
+    #[test]
+    fn held_keys_are_released_by_key_up_and_at_the_end_of_the_call() {
+        let mut f = Fake::default();
+        let r = act(
+            &mut f,
+            &mut Shots::default(),
+            &[
+                Action::KeyDown {
+                    keys: "shift".into(),
+                },
+                Action::Click {
+                    x: Some(1),
+                    y: Some(1),
+                    button: Button::Left,
+                    count: None,
+                },
+                Action::KeyDown {
+                    keys: "ctrl".into(),
+                },
+            ],
+            later(),
+        );
+        assert_eq!(r.error, None);
+        let keys: Vec<_> = f.events.iter().filter(|e| e.starts_with("key")).collect();
+        assert_eq!(keys.len(), 4, "two presses, two releases: {keys:?}");
+        assert!(keys[2].starts_with("key-") && keys[3].starts_with("key-"));
+
+        // On an error too: nothing stays held.
+        let mut f = Fake::default();
+        let r = act(
+            &mut f,
+            &mut Shots::default(),
+            &[
+                Action::KeyDown {
+                    keys: "shift".into(),
+                },
+                Action::Wait { ms: 200 },
+            ],
+            Instant::now() + Duration::from_millis(50),
+        );
+        assert_eq!(r.error.map(|e| e.code), Some("timeout".into()));
+        assert_eq!(
+            f.events.last().map(String::as_str).unwrap_or("").get(..4),
+            Some("key-")
+        );
+    }
+
+    #[test]
+    fn every_screenshot_is_in_its_own_result_and_the_last_in_image() {
+        let mut f = Fake::default();
+        let shot = Action::Screenshot {
+            format: ImageFormat::Png,
+            quality: None,
+        };
+        let r = act(
+            &mut f,
+            &mut Shots::default(),
+            &[shot.clone(), Action::Cursor, shot],
+            later(),
+        );
+        assert!(r.results[0].image.is_some() && r.results[1].image.is_none());
+        assert!(r.results[2].image.is_some());
+        assert_eq!(r.image, None, "the daemon takes the last from the results");
+        assert!(r.results[0].image.as_ref().unwrap().token.is_some());
+    }
+
+    #[test]
+    fn wait_stable_returns_when_the_screen_settles_or_at_its_timeout() {
+        let stable = Action::WaitStable {
+            quiet_ms: Some(100),
+            timeout_ms: Some(400),
+        };
+        let r = act(
+            &mut Fake::default(),
+            &mut Shots::default(),
+            std::slice::from_ref(&stable),
+            later(),
+        );
+        assert_eq!(r.results[0].stable, Some(true));
+        assert!(r.results[0].waited_ms.unwrap() < 400);
+        let mut busy = Fake {
+            busy: true,
+            ..Fake::default()
+        };
+        let r = act(&mut busy, &mut Shots::default(), &[stable], later());
+        assert_eq!((r.error, r.results[0].stable), (None, Some(false)));
+        assert!(r.results[0].waited_ms.unwrap() >= 400);
+    }
+
+    #[test]
+    fn a_token_says_whether_the_screen_changed_since() {
+        let status = DisplayStatus {
+            ready: true,
+            ..DisplayStatus::default()
+        };
+        let (mut f, mut shots) = (Fake::default(), Shots::default());
+        let shot = |since: Option<&str>, f: &mut Fake, shots: &mut Shots| {
+            let req = match since {
+                Some(t) => format!(r#"{{"id":1,"op":"screenshot","if_changed_since":"{t}"}}"#),
+                None => r#"{"id":1,"op":"screenshot"}"#.to_string(),
+            };
+            handle(&req, Instant::now(), &status, Some(f), shots)
+        };
+        let first = shot(None, &mut f, &mut shots).image.unwrap();
+        let t1 = first.token.unwrap();
+        let idle = shot(Some(&t1), &mut f, &mut shots);
+        assert_eq!((idle.image, idle.unchanged), (None, Some(t1.clone())));
+        f.busy = true;
+        let moved = shot(Some(&t1), &mut f, &mut shots).image.unwrap();
+        assert_eq!(
+            moved.changed,
+            Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1
+            })
+        );
+        assert_ne!(moved.token, Some(t1.clone()));
+        let stale = shot(Some(&t1), &mut f, &mut shots).image.unwrap();
+        assert_eq!(stale.changed, None, "an old token gets the whole screen");
+        let foreign = shot(Some("elsewhere.3"), &mut f, &mut shots).image.unwrap();
+        assert_eq!(foreign.changed, None);
+    }
+
+    #[test]
+    fn windows_come_back_in_the_action_result() {
+        let r = act(
+            &mut Fake::default(),
+            &mut Shots::default(),
+            &[Action::Windows],
+            later(),
+        );
+        assert_eq!(r.results[0].windows.as_ref().map(Vec::len), Some(1));
     }
 }

@@ -124,8 +124,8 @@ impl FramedControl {
             .await
     }
 
-    /// Starts the display controller (RFC-0010): a command with piped stdin that may make its
-    /// own user and mount namespace.
+    /// Starts the display controller with piped stdin, which pid 1 runs chrooted into the
+    /// display bundle.
     pub async fn spawn_display(
         &self,
         argv: Vec<String>,

@@ -1,4 +1,4 @@
-//! Protocol 1 between the daemon and `basera-display` (RFC-0010), frozen. A controller restored
+//! Protocol 1 between the daemon and `basera-display`, frozen. A controller restored
 //! from a checkpoint keeps speaking the protocol it started with, so every later daemon must
 //! still write these requests and read these replies. Never edit a line here once released; a
 //! new protocol gets its own file.

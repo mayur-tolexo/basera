@@ -1,4 +1,4 @@
-//! An agent's display (RFC-0010): the bundle bound read-only into its sandbox, and the
+//! An agent's display: the bundle bound read-only into its sandbox, and the
 //! controller pid 1 starts from it, spoken to in JSON lines over the controller's stdin and
 //! stdout. The controller runs as the agent's user, so everything it writes is untrusted.
 
@@ -261,10 +261,20 @@ pub struct Parked {
 fn requires(op: &Op) -> u32 {
     use basera_api::display::Action;
     match op {
-        Op::Status | Op::Screenshot { .. } => 1,
+        Op::Status => 1,
+        Op::Screenshot {
+            if_changed_since, ..
+        } => {
+            if if_changed_since.is_some() {
+                2
+            } else {
+                1
+            }
+        }
         Op::Act { actions, .. } => actions
             .iter()
-            .map(|a| match a {
+            .enumerate()
+            .map(|(i, a)| match a {
                 Action::Move { .. }
                 | Action::Click { .. }
                 | Action::MouseDown { .. }
@@ -274,8 +284,19 @@ fn requires(op: &Op) -> u32 {
                 | Action::Type { .. }
                 | Action::Key { .. }
                 | Action::Wait { .. }
-                | Action::Cursor
-                | Action::Screenshot { .. } => 1,
+                | Action::Cursor => 1,
+                // Protocol 1 took a screenshot only as the last action.
+                Action::Screenshot { .. } => {
+                    if i + 1 == actions.len() {
+                        1
+                    } else {
+                        2
+                    }
+                }
+                Action::KeyDown { .. }
+                | Action::KeyUp { .. }
+                | Action::WaitStable { .. }
+                | Action::Windows => 2,
             })
             .max()
             .unwrap_or(1),
@@ -924,6 +945,25 @@ mod tests {
         };
         assert_eq!(requires(&all), 1);
         assert_eq!(requires(&Op::Status), 1);
+        let shot = Action::Screenshot {
+            format: Default::default(),
+            quality: None,
+        };
+        let act = |actions| Op::Act {
+            actions,
+            deadline_ms: 1,
+        };
+        assert_eq!(requires(&act(vec![Action::Cursor, shot.clone()])), 1);
+        assert_eq!(requires(&act(vec![shot.clone(), Action::Cursor])), 2);
+        assert_eq!(requires(&act(vec![Action::Windows])), 2);
+        assert_eq!(
+            requires(&Op::Screenshot {
+                format: Default::default(),
+                quality: None,
+                if_changed_since: Some("t".into())
+            }),
+            2
+        );
     }
 
     #[tokio::test]

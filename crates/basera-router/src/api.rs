@@ -102,6 +102,10 @@ pub fn api(r: Router) -> axum::Router {
             post(agent_call),
         )
         .route(&format!("{AGENTS}/{{name}}/display/vnc"), get(agent_call))
+        .route(
+            &format!("{AGENTS}/{{name}}/display/windows"),
+            get(agent_call),
+        )
         .route(&format!("{AGENTS}/{{name}}/ports"), get(crate::ports::list))
         .route(
             &format!("{AGENTS}/{{name}}/ports/{{port}}/connect"),

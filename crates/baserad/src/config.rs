@@ -378,7 +378,7 @@ pub struct GvisorSection {
     /// and checkpoints that don't say, come back from their files. Unset: every one restores.
     #[serde(default)]
     pub min_exec_version: Option<String>,
-    /// Where the display bundles are (RFC-0010): one directory per bundle, and `current`
+    /// Where the display bundles are: one directory per bundle, and `current`
     /// naming the one new agents get. Without one there, no agent can have a display.
     #[serde(default = "default_display")]
     pub display: PathBuf,

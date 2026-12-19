@@ -401,7 +401,7 @@ pub struct SandboxSpec {
     /// runtime whose `capabilities().accelerators` is true.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub accelerators: crate::accelerator::Held,
-    /// A display to start once the sandbox is up (RFC-0010). Only given to a runtime whose
+    /// A display to start once the sandbox is up. Only given to a runtime whose
     /// `capabilities().display` is true; a restore brings back the display its checkpoint has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<basera_api::display::DisplaySpec>,
@@ -480,7 +480,7 @@ pub struct RuntimeCapabilities {
     /// Can attach whole accelerator devices at sandbox start (`spec.resources.accelerators`).
     #[serde(default)]
     pub accelerators: bool,
-    /// Can give an agent a display it sees and drives (`spec.display`, RFC-0010).
+    /// Can give an agent a display it sees and drives (`spec.display`).
     #[serde(default)]
     pub display: bool,
     pub checkpoint: Checkpoint,

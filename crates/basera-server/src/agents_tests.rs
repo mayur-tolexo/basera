@@ -98,6 +98,8 @@ struct Fake {
     display_ops: Mutex<Vec<basera_api::display::Op>>,
     /// The next display reply, as a controller would write it, instead of a well-formed one.
     display_reply: Mutex<Option<basera_api::display::Reply>>,
+    /// Answers as a protocol-1 controller restored from 0.6.0 does.
+    display_v1: std::sync::atomic::AtomicBool,
 }
 
 /// [`Fake`]'s workspace changes: plain host writes, recorded. A path under `out` leads out of
@@ -687,19 +689,27 @@ impl Isolator for Fake {
                 },
             });
         };
+        // Real images, so the daemon can scale and cut them.
         let image = |format: ImageFormat| {
             use base64::Engine;
-            let mut b = match format {
-                ImageFormat::Png => b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec(),
-                ImageFormat::Jpeg => vec![0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0],
-            };
-            b.extend(d.width.to_be_bytes());
-            b.extend(d.height.to_be_bytes());
+            let b = crate::agents::display_shape::encode(
+                &crate::agents::display_shape::Rgb {
+                    width: d.width,
+                    height: d.height,
+                    px: vec![200; (d.width * d.height * 3) as usize],
+                },
+                format,
+                None,
+            )
+            .unwrap();
             Image {
                 format,
                 width: d.width,
                 height: d.height,
                 data: base64::engine::general_purpose::STANDARD.encode(b),
+                token: Some("t1".into()),
+                changed: None,
+                scale: None,
             }
         };
         Ok(match op {
@@ -713,6 +723,23 @@ impl Isolator for Fake {
                     error: None,
                     protocol: PROTOCOL,
                 }),
+                ..Default::default()
+            },
+            Op::Screenshot {
+                if_changed_since: Some(_),
+                ..
+            } if self.display_v1.load(std::sync::atomic::Ordering::SeqCst) => Reply {
+                error: Some(ControllerError {
+                    code: "not_supported".into(),
+                    message: "restart the agent to update it".into(),
+                }),
+                ..Default::default()
+            },
+            Op::Screenshot {
+                if_changed_since: Some(t),
+                ..
+            } if t == "t1" => Reply {
+                unchanged: Some(t),
                 ..Default::default()
             },
             Op::Screenshot { format, .. } => Reply {
@@ -730,10 +757,43 @@ impl Isolator for Fake {
                         });
                         break;
                     }
-                    act.results.push(ActionResult { x: 1, y: 2 });
-                    if let Action::Screenshot { format, .. } = a {
-                        act.image = Some(image(*format));
+                    let mut r = ActionResult {
+                        x: 1,
+                        y: 2,
+                        ..Default::default()
+                    };
+                    match a {
+                        Action::Move { x, y }
+                        | Action::Click {
+                            x: Some(x),
+                            y: Some(y),
+                            ..
+                        } => (r.x, r.y) = (*x, *y),
+                        // Protocol 1 put its one screenshot in `image`, protocol 2 in its result.
+                        Action::Screenshot { format, .. }
+                            if self.display_v1.load(std::sync::atomic::Ordering::SeqCst) =>
+                        {
+                            act.image = Some(image(*format));
+                        }
+                        Action::Screenshot { format, .. } => r.image = Some(image(*format)),
+                        Action::WaitStable { .. } => {
+                            r.stable = Some(true);
+                            r.waited_ms = Some(300);
+                        }
+                        Action::Windows => {
+                            r.windows = Some(vec![Window {
+                                id: 5,
+                                title: "Doc \u{1b}[31m".into(),
+                                x: 0,
+                                y: 0,
+                                width: 640,
+                                height: 480,
+                                focused: true,
+                            }])
+                        }
+                        _ => {}
                     }
+                    act.results.push(r);
                 }
                 Reply {
                     act: Some(act),
@@ -8691,7 +8751,7 @@ async fn a_tenant_quota_caps_the_devices_its_agents_hold() {
     assert_eq!(used(&inv), 1, "the second device stays free");
 }
 
-// ---- displays (RFC-0010) ----
+// ---- displays ----
 
 fn display_fake() -> Fake {
     Fake {
@@ -8810,6 +8870,203 @@ async fn an_agent_with_a_display_is_seen_and_driven() {
     );
 }
 
+/// A PNG's width and height, from its header.
+fn png_size(b: &[u8]) -> (u32, u32) {
+    let n = |r: std::ops::Range<usize>| u32::from_be_bytes(b[r].try_into().unwrap());
+    (n(16..20), n(20..24))
+}
+
+#[tokio::test]
+async fn screenshots_are_shaped_for_a_model_and_clicks_mapped_back() {
+    use base64::Engine;
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "display": {}})).await;
+    let shot = |q: &str| format!("{A}/a/display/screenshot{q}");
+    let get = |uri: String, tag: Option<&str>| {
+        let mut b = Request::builder().uri(uri);
+        if let Some(t) = tag {
+            b = b.header("if-none-match", t);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+
+    // Scaled to fit XGA, with the scale and the screen's token beside it.
+    let resp = e
+        .app
+        .clone()
+        .oneshot(get(shot("?scale_to=xga"), None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let h = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(png_size(&bytes), (1024, 576));
+    assert_eq!(h["basera-display-scale"], "1.25");
+    let etag = h["etag"].to_str().unwrap().to_owned();
+    assert!(
+        etag.ends_with(".t1\""),
+        "the sandbox's prefix, then the controller's: {etag}"
+    );
+
+    let (code, _, bytes) = call_raw(&e, &shot("?region=10,20,100,50")).await;
+    assert_eq!((code, png_size(&bytes)), (StatusCode::OK, (100, 50)));
+    for bad in ["?region=1200,0,100,10", "?region=4294967295,0,2,1"] {
+        let (code, _, body) = call_raw(&e, &shot(bad)).await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+    }
+
+    // A screen that hasn't changed since its token is 304, with no image; a token from another
+    // sandbox (a fork, a rollback) names no screen here.
+    let resp = e
+        .app
+        .clone()
+        .oneshot(get(shot(""), Some(&etag)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    let resp = e
+        .app
+        .clone()
+        .oneshot(get(shot(""), Some("\"0.t1\"")))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // A click in the scaled image's pixels lands on the display's, and comes back as sent.
+    let actions_uri = format!("{A}/a/display/actions");
+    let act = |body: Value| call(&e, "POST", &actions_uri, Some(body));
+    for (sx, sy, dx, dy) in [(512, 288, 640, 360), (5, 5, 6, 6), (1, 1, 1, 1)] {
+        let (code, r) = act(json!({
+            "actions": [{"type": "click", "x": sx, "y": sy}],
+            "scale_to": "xga",
+            "coordinate_space": "scaled",
+        }))
+        .await;
+        assert_eq!(code, StatusCode::OK, "{r}");
+        assert_eq!(
+            (r["results"][0]["x"].clone(), r["results"][0]["y"].clone()),
+            (json!(sx), json!(sy))
+        );
+        let sent = e.fake.display_ops.lock().unwrap().last().cloned();
+        let Some(basera_api::display::Op::Act { actions, .. }) = sent else {
+            panic!("no act sent: {sent:?}");
+        };
+        let basera_api::display::Action::Click { x, y, .. } = &actions[0] else {
+            panic!("{actions:?}");
+        };
+        assert_eq!((*x, *y), (Some(dx), Some(dy)));
+    }
+    let (code, err) = act(json!({
+        "actions": [{"type": "cursor"}, {"type": "move", "x": 1024, "y": 0}],
+        "scale_to": "xga",
+        "coordinate_space": "scaled",
+    }))
+    .await;
+    assert_eq!(
+        (code, err["code"].as_str(), err["index"].clone()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("out_of_bounds"),
+            json!(1)
+        )
+    );
+    let (code, _) = act(json!({"actions": [{"type": "cursor"}], "scale_to": 1})).await;
+    assert_eq!(
+        code,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a longest edge below 64"
+    );
+
+    // Screenshots anywhere in a list, each scaled and in the format asked for.
+    let (code, r) = act(json!({
+        "actions": [{"type": "screenshot", "format": "jpeg"}, {"type": "cursor"}, {"type": "screenshot"}],
+        "scale_to": 640,
+    }))
+    .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let first = &r["results"][0]["image"];
+    assert_eq!(
+        (first["format"].clone(), first["width"].clone()),
+        (json!("jpeg"), json!(640))
+    );
+    let jpeg = base64::engine::general_purpose::STANDARD
+        .decode(first["data"].as_str().unwrap())
+        .unwrap();
+    assert!(jpeg.starts_with(&[0xff, 0xd8, 0xff]));
+    assert!(r["results"][1]["image"].is_null());
+    assert_eq!(r["image"], r["results"][2]["image"]);
+
+    // Window titles are the agent's programs' text: control characters go. In scaled
+    // coordinates the windows are scaled too.
+    let (code, w) = call(&e, "GET", &format!("{A}/a/display/windows"), None).await;
+    assert_eq!(code, StatusCode::OK, "{w}");
+    assert_eq!(w["windows"][0]["title"], "Doc [31m");
+    let (_, r) = act(
+        json!({"actions": [{"type": "windows"}], "scale_to": "xga", "coordinate_space": "scaled"}),
+    )
+    .await;
+    assert_eq!(r["results"][0]["windows"][0]["width"], 512);
+
+    // A changed area the controller puts outside its image is refused, not cut out.
+    *e.fake.display_reply.lock().unwrap() = Some(basera_api::display::Reply {
+        image: Some(basera_api::display::Image {
+            format: basera_api::display::ImageFormat::Png,
+            width: 1280,
+            height: 720,
+            data: "iVBORw0KGgoAAAANSUhEUgAABQAAAALQCAIAAADe".into(),
+            token: Some("t2".into()),
+            changed: Some(basera_api::display::Rect {
+                x: u32::MAX,
+                y: 0,
+                width: 2,
+                height: 1,
+            }),
+            scale: None,
+        }),
+        ..Default::default()
+    });
+    let (code, _, _) = call_raw(&e, &shot("?scale_to=xga")).await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY);
+
+    // A display started by 0.6.0: a conditional screenshot is answered whole, its one
+    // screenshot in `image` lands in its action's result, and protocol-2 actions say why not.
+    e.fake
+        .display_v1
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let resp = e
+        .app
+        .clone()
+        .oneshot(get(shot(""), Some(&etag)))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "a condition it can't test is dropped"
+    );
+    let (code, r) = act(json!({
+        "actions": [{"type": "cursor"}, {"type": "screenshot", "format": "jpeg"}],
+        "scale_to": "xga",
+    }))
+    .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    assert_eq!(r["results"][1]["image"]["width"], 1024);
+    assert_eq!(r["image"], r["results"][1]["image"]);
+    *e.fake.display_reply.lock().unwrap() = Some(basera_api::display::Reply {
+        error: Some(basera_api::display::ControllerError {
+            code: "not_supported".into(),
+            message: "restart the agent to update it".into(),
+        }),
+        ..Default::default()
+    });
+    let (code, err) = call(&e, "GET", &format!("{A}/a/display/windows"), None).await;
+    assert_eq!(
+        (code, err["code"].as_str()),
+        (StatusCode::CONFLICT, Some("display_outdated"))
+    );
+}
+
 #[tokio::test]
 async fn display_calls_fail_with_the_reason() {
     let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
@@ -8836,7 +9093,7 @@ async fn display_calls_fail_with_the_reason() {
         &e,
         "POST",
         &format!("{A}/a/display/actions"),
-        actions(json!([{"type": "cursor"}, {"type": "screenshot"}, {"type": "cursor"}])),
+        actions(json!([{"type": "cursor"}, {"type": "wait_stable", "quiet_ms": 0}])),
     )
     .await;
     assert_eq!(
@@ -8897,6 +9154,9 @@ async fn display_calls_fail_with_the_reason() {
             width: 1280,
             height: 720,
             data: "PGh0bWw+".into(),
+            token: None,
+            changed: None,
+            scale: None,
         }),
         ..Default::default()
     });
@@ -9015,7 +9275,12 @@ async fn the_display_tools_are_listed_for_agents_with_one_and_journal_no_text() 
         &e,
         "a",
         "display_act",
-        json!({"actions": [{"type": "type", "text": "s3cret"}, {"type": "screenshot"}]}),
+        json!({"actions": [
+            {"type": "screenshot", "format": "jpeg"},
+            {"type": "key_down", "keys": "s3cretkey"},
+            {"type": "type", "text": "s3cret"},
+            {"type": "screenshot"}
+        ]}),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{r}");
@@ -9032,9 +9297,10 @@ async fn the_display_tools_are_listed_for_agents_with_one_and_journal_no_text() 
         .cloned()
         .unwrap();
     assert!(
-        result["payload"]["output"]["image"]["data"].is_null(),
-        "the image isn't journalled: {result}"
+        !result.to_string().contains("\"data\""),
+        "no screenshot is journalled, in any result: {result}"
     );
+    assert!(!text.contains("s3cretkey"), "held keys aren't either");
     let (code, err) = tool(&e, "plain", "display_screenshot", json!({})).await;
     assert_eq!(
         (code, err["code"].as_str()),

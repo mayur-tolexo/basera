@@ -56,7 +56,7 @@ RUN mkdir -p /out /previous && if [ "$GVISOR" = true ]; then \
       fi; \
     fi
 
-# The display bundle (RFC-0010), only for the gvisor variant: Xtigervnc, xkbcomp, the XKB data
+# The display bundle, only for the gvisor variant: Xtigervnc, xkbcomp, the XKB data
 # and dash with their libraries, from the same pinned Debian as the final stage, and
 # basera-display. Its id hashes its contents. Older bundles need no keeping here: the daemon
 # copies each one it uses into its state, and every checkpoint carries its own.

@@ -28,7 +28,7 @@ pub struct Stamp {
     /// The pid 1 binary the checkpoint keeps beside it. A restore never needs it to match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<Exec>,
-    /// The display bundle the sandbox's display ran from (RFC-0010), which a restore must
+    /// The display bundle the sandbox's display ran from, which a restore must
     /// bind again; `None` for a sandbox without a display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
