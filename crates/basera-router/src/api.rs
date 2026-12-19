@@ -189,6 +189,7 @@ pub fn api(r: Router) -> axum::Router {
             "/cluster/v1/snapshots/upload",
             post(crate::chunk_api::upload),
         )
+        .route("/cluster/v1/snapshots/warm", post(crate::chunk_api::warm))
         .route(
             "/cluster/v1/snapshots/record",
             post(crate::chunk_api::record),
@@ -464,7 +465,11 @@ pub(crate) async fn put_agent(
             Ok(_) => {
                 let selector = crate::place::selector_of(&v["spec"], class.as_ref());
                 let warm = warm_key_of(&p.tenant, &v, class.as_ref());
-                create(&r, &p, &name, &v, need, selector, warm, &path, &headers).await
+                let from_warm = from_warm_source(&v, class.as_ref());
+                create(
+                    &r, &p, &name, &v, need, selector, warm, from_warm, &path, &headers,
+                )
+                .await
             }
             Err(e) => store_error(e),
         },
@@ -507,6 +512,18 @@ fn warm_key_of(tenant: &str, v: &Value, class: Option<&Value>) -> Option<String>
         .then(|| basera_api::warm_key(tenant, &spec.class))
 }
 
+/// Whether the agent's `from` is its class's `warmFrom`: the chunk it lands on forks it from
+/// that snapshot itself, slot or none.
+fn from_warm_source(v: &Value, class: Option<&Value>) -> bool {
+    let class = class
+        .and_then(|c| serde_json::from_value::<basera_api::AgentClassSpec>(c["spec"].clone()).ok());
+    let spec = serde_json::from_value::<basera_api::AgentSpec>(v["spec"].clone()).ok();
+    match (spec, class) {
+        (Some(spec), Some(class)) => spec.from.is_some() && spec.from == class.warm_from,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn create(
     r: &Router,
@@ -516,6 +533,7 @@ async fn create(
     need: Need,
     selector: std::collections::BTreeMap<String, String>,
     warm: Option<String>,
+    from_warm: bool,
     path: &str,
     headers: &HeaderMap,
 ) -> Response {
@@ -532,6 +550,11 @@ async fn create(
     let Some(from) = v["spec"].get("from").filter(|f| !f.is_null()).cloned() else {
         return place_new(r, p, name, v, need, selector, warm, path, headers, None).await;
     };
+    // From its class's warmFrom: placed like a new agent, where a slot restored from that
+    // snapshot may wait.
+    if from_warm {
+        return place_new(r, p, name, v, need, selector, warm, path, headers, None).await;
+    }
     // A fork runs to its end even if the caller hangs up, so a snapshot it took is always
     // deleted.
     let (r, p, name, v, path, headers) = (

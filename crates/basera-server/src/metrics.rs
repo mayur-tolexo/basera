@@ -129,6 +129,7 @@ pub struct Metrics {
     pub restore_fallbacks: Family<RuntimeLabel, Counter>,
     pub warm_claims: Counter,
     pub warm_slots: Gauge,
+    pub warm_source_errors: Counter,
     pub checkpoint_duration: Hist<RuntimeLabel>,
     pub transitions: Family<TransitionLabels, Counter>,
     pub agents: Family<PhaseLabels, Gauge>,
@@ -165,6 +166,7 @@ impl Metrics {
             restore_fallbacks: Family::default(),
             warm_claims: Counter::default(),
             warm_slots: Gauge::default(),
+            warm_source_errors: Counter::default(),
             checkpoint_duration: Family::new_with_constructor(latency),
             transitions: Family::default(),
             agents: Family::default(),
@@ -220,6 +222,11 @@ impl Metrics {
             "warm_claims",
             "Agents that started on a warm slot instead of booting",
             m.warm_claims.clone(),
+        );
+        r.register(
+            "warm_source_errors",
+            "Refills of a class with warmFrom that couldn't find its snapshot: it restores no slots",
+            m.warm_source_errors.clone(),
         );
         r.register(
             "warm_slots",

@@ -9468,3 +9468,132 @@ async fn forks_make_copies_from_one_snapshot() {
     let (_, list) = call(&e, "GET", &format!("{A}/a/snapshots"), None).await;
     assert_eq!(list["items"][0]["snapshot"], "s1");
 }
+
+#[tokio::test]
+async fn a_class_keeps_warm_slots_restored_from_a_snapshot() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "src", json!({"class": "default", "state": "Running"})).await;
+    write(&e, "src", "session", "logged-in").await;
+    let (code, snap) = snapshot(&e, "src", "login").await;
+    assert_eq!(
+        (code, snap["memory"].clone()),
+        (StatusCode::CREATED, json!(true)),
+        "{snap}"
+    );
+
+    // warmFrom names a saved state, never the agent as it is.
+    let (code, _) = class_with(
+        &e,
+        "bad",
+        json!({"runtimeClass": "fake", "warmPool": 1, "warmFrom": {"agent": "src"}}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let from = json!({"agent": "src", "snapshot": "login"});
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "warmPool": 1, "warmFrom": from}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    let restored_slots = |e: &Env| {
+        e.fake
+            .restored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| n.starts_with("warm-"))
+            .count()
+    };
+    until("a slot restored from the snapshot", || {
+        restored_slots(&e) == 1
+    })
+    .await;
+    assert!(warm_slots(&e).is_empty(), "restored, not booted fresh");
+
+    // An agent asking for that state takes the slot: no sandbox of its own, the saved files.
+    agent(
+        &e,
+        "a",
+        json!({"class": "desk", "from": from, "state": "Running"}),
+    )
+    .await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(!e.fake.created.lock().unwrap().contains(&"a".to_string()));
+    assert!(!e.fake.restored.lock().unwrap().contains(&"a".to_string()));
+    assert_eq!(read(&e, "a", "session").await, "logged-in");
+    assert!(journal_types(&e, "a").await.contains(&"forked".to_string()));
+
+    // One that doesn't ask for it boots fresh, and never takes a restored slot.
+    until("a refill", || restored_slots(&e) == 2).await;
+    agent(&e, "fresh", json!({"class": "desk", "state": "Running"})).await;
+    wait_phase(&e, "fresh", "Running").await;
+    assert!(
+        e.fake
+            .created
+            .lock()
+            .unwrap()
+            .contains(&"fresh".to_string())
+    );
+    let (code, _) = tool(&e, "fresh", "fs_read", json!({"path": "session"})).await;
+    assert_ne!(code, StatusCode::OK, "nothing of the saved state");
+
+    // The snapshot saved again: the waiting slot from the old one is never handed out.
+    write(&e, "src", "session", "logged-in-again").await;
+    call(&e, "DELETE", &format!("{A}/src/snapshots/login"), None).await;
+    snapshot(&e, "src", "login").await;
+    until("a slot from the new snapshot", || restored_slots(&e) == 3).await;
+    agent(
+        &e,
+        "b",
+        json!({"class": "desk", "from": from, "state": "Running"}),
+    )
+    .await;
+    wait_phase(&e, "b", "Running").await;
+    assert_eq!(read(&e, "b", "session").await, "logged-in-again");
+
+    // The class restores no more: its restored slot goes and a fresh one boots.
+    until("a refill", || restored_slots(&e) == 4).await;
+    let booted = warm_slots(&e).len();
+    let (code, body) = class_with(&e, "desk", json!({"runtimeClass": "fake", "warmPool": 1})).await;
+    assert!(code.is_success(), "{body}");
+    until("a fresh slot", || warm_slots(&e).len() > booted).await;
+}
+
+#[tokio::test]
+async fn with_no_warm_slot_an_agent_is_forked_from_its_classs_snapshot() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "src", json!({"class": "default", "state": "Running"})).await;
+    write(&e, "src", "session", "logged-in").await;
+    snapshot(&e, "src", "login").await;
+    let from = json!({"agent": "src", "snapshot": "login"});
+    let (code, body) = class_with(
+        &e,
+        "cold",
+        json!({"runtimeClass": "fake", "warmFrom": from}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    agent(
+        &e,
+        "a",
+        json!({"class": "cold", "from": from, "state": "Running"}),
+    )
+    .await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(
+        e.fake.restored.lock().unwrap().contains(&"a".to_string()),
+        "restored from it"
+    );
+    assert_eq!(read(&e, "a", "session").await, "logged-in");
+}

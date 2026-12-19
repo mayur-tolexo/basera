@@ -1651,3 +1651,25 @@ RFC-0012 makes two uses of named snapshots easy for agents a model drives.
 Not chosen: a `fork` tool (an MCP session is bound to one agent, so copies are for whoever
 drives several), and a lock holding a named snapshot through the fan-out (that needs new cluster
 state; a snapshot the call takes is unknown to anything else meanwhile).
+
+## ADR-075 Warm slots restored from a saved state (2026-12-19)
+
+RFC-0012 lets a class keep warm slots restored from a named snapshot (`warmFrom`), so an agent
+that starts from that state, such as a logged-in desktop, gets it at warm-slot speed.
+
+- **Same path as a fork, done early.** A slot fetches the snapshot, installs it under its own
+  uid and restores it at the background CPU weight; its parked processes are followed again
+  when an agent claims it.
+- **Only for that state.** `takes_warm_slot` now also requires the agent's `from` to equal its
+  class's `warmFrom`, so fresh-boot classes and restored ones never trade slots. A create asking
+  for the state when no slot is free is forked from the same snapshot where it lands, on a chunk
+  too, so the router places it as a warm create and needs no fallback.
+- **Never a stale slot.** Each refill resolves the class's current snapshot reference; slots
+  restored from another are discarded, and a claim checks the reference again.
+- **Cluster.** A chunk gets the download from `POST /cluster/v1/snapshots/warm`, refused for a
+  tenant its pool doesn't run. The journal records `forked` with `warm: true`.
+
+Not chosen: restoring on claim (ADR-056 rejected it: every create waits for a restore), a
+`status` field on the class for a missing source (a metric and a log line, without a new write
+path for classes), and slots keyed by snapshot (one source per class keeps the router's warm key
+as it is).

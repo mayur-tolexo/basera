@@ -287,6 +287,12 @@ pub async fn put_one(
     if info.builtin == Some(Builtin::Agent) {
         check_env(&obj.spec)?;
     }
+    if info.builtin == Some(Builtin::AgentClass)
+        && let Ok(c) = serde_json::from_value::<basera_api::AgentClassSpec>(obj.spec.clone())
+        && let Some(why) = c.warm_from_error()
+    {
+        return Err(ApiErr::invalid(format!("spec.{why}"), vec![]));
+    }
     if matches!(
         info.builtin,
         Some(Builtin::Agent) | Some(Builtin::AgentClass)
@@ -332,9 +338,11 @@ pub async fn put_one(
     }
     // A fork's snapshot is fetched before the agent exists, so a missing one creates nothing.
     // A router places forks itself, so a chunk ignores `from`.
+    // A fork of its class's warmFrom takes a warm slot restored from that snapshot, else is
+    // forked from it here, on a cluster chunk too (the router gives it the download).
     let mut fork = None;
+    let mut warm_fork = None;
     if info.builtin == Some(Builtin::Agent)
-        && !p.cluster
         && let Some(from) = obj.spec.get("from").filter(|f| !f.is_null())
     {
         let from: basera_api::ForkFrom = serde_json::from_value(from.clone())
@@ -346,16 +354,24 @@ pub async fn put_one(
             info.clone(),
         );
         let exists = blocking(move || Ok(store.get(store_key(&i, &t, &n))?.is_some())).await?;
-        if !exists {
-            let mgr = s.agents.clone().ok_or_else(|| {
-                ApiErr::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "runtime_unavailable",
-                    "this daemon runs no sandboxes",
-                )
-            })?;
-            let src = mgr.fetch_fork_source(&tenant, &o.name, &from).await?;
-            fork = Some((mgr, src));
+        if !exists && let Some(mgr) = s.agents.clone() {
+            if let Some(uid) = mgr.promise_warm(&tenant, &obj.spec).await {
+                warm_fork = Some((
+                    uid,
+                    format!("{}/{}", from.agent, from.snapshot.unwrap_or_default()),
+                ));
+            } else if let Some(src) = mgr.warm_fork(&tenant, &obj.spec).await? {
+                fork = Some((mgr, src));
+            } else if !p.cluster {
+                let src = mgr.fetch_fork_source(&tenant, &o.name, &from).await?;
+                fork = Some((mgr, src));
+            }
+        } else if !exists && !p.cluster {
+            return Err(ApiErr::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "runtime_unavailable",
+                "this daemon runs no sandboxes",
+            ));
         }
     }
 
@@ -378,14 +394,16 @@ pub async fn put_one(
     };
 
     // A new agent of a class with a warm pool takes a booted slot's uid (RFC-0005).
-    let warm = match (&s.agents, info.builtin, &fork) {
-        (Some(m), Some(Builtin::Agent), None) => m.promise_warm(&tenant, &obj.spec).await,
+    let warm = match (&s.agents, info.builtin, &fork, &warm_fork) {
+        (_, _, _, Some((uid, _))) => Some(uid.clone()),
+        (Some(m), Some(Builtin::Agent), None, None) => m.promise_warm(&tenant, &obj.spec).await,
         _ => None,
     };
     let store = s.store.clone();
     let principal = p.name.clone();
     let info2 = info.clone();
     let (t2, n2) = (tenant.clone(), o.name.clone());
+    let (t3, n3) = (tenant.clone(), o.name.clone());
     let warm_uid = warm.clone();
     let applied = blocking(move || {
         Ok(store.apply(Apply {
@@ -428,6 +446,13 @@ pub async fn put_one(
         saved = blocking(move || Ok(store.get(store_key(&info2, &t2, &n2))?))
             .await?
             .unwrap_or(saved);
+    }
+    // An agent that took a slot restored from a snapshot records where its state came from.
+    if let (Some((uid, from)), Some(m)) = (&warm_fork, &s.agents)
+        && outcome == Outcome::Created
+        && saved.metadata.uid.as_deref() == Some(uid.as_str())
+    {
+        m.note_warm_fork(&t3, &n3, from, &p.name).await;
     }
     if info.builtin == Some(Builtin::Agent) {
         journal_ports(&s, &p, &saved, &old_spec).await;

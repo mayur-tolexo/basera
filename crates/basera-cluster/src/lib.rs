@@ -7,7 +7,7 @@ mod pg;
 mod schema;
 mod types;
 
-pub use client::{RouterClient, UploadUrl};
+pub use client::{RouterClient, UploadUrl, WarmUrl};
 pub use lease::{ChunkLease, LeaseHooks, OnAssigned, OnCutOff, Renew, StoreRenew, WarmCounts};
 pub use pg::PgStore;
 pub use types::*;

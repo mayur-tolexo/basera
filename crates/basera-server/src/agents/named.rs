@@ -951,6 +951,25 @@ impl AgentManager {
             .await
     }
 
+    /// Records that agent `name` starts from a warm slot restored from `from` (`agent/snapshot`):
+    /// the journal says it was forked, its status stays as created, so the slot is claimed.
+    pub async fn note_warm_fork(&self, tenant: &str, name: &str, from: &str, principal: &str) {
+        let Ok((_, uid)) = self.agent_named(tenant, name).await else {
+            return;
+        };
+        let (agent, snapshot) = from.split_once('/').unwrap_or((from, ""));
+        self.journal
+            .append(
+                tenant,
+                name,
+                &uid,
+                "forked",
+                principal,
+                json!({"agent": agent, "snapshot": snapshot, "warm": true}),
+            )
+            .await;
+    }
+
     /// Records a fork's origin after a cluster restore gave it the snapshot.
     pub async fn note_fork(&self, tenant: &str, name: &str, from: &str, principal: &str) {
         let Ok((_, uid)) = self.agent_named(tenant, name).await else {
@@ -972,6 +991,160 @@ impl AgentManager {
             )),
             None => Ok(url.to_owned()),
         }
+    }
+}
+
+/// Where a class's warm slots come from now: the snapshot's reference, which tells a slot from
+/// an older one, and how to fetch it.
+pub(super) struct WarmSource {
+    /// Which save of the snapshot: its reference and when it was saved.
+    pub sref: String,
+    agent: String,
+    snapshot: String,
+    fetch: WarmFetch,
+}
+
+enum WarmFetch {
+    /// This daemon's own store; the snapshot opens as its source agent.
+    Store { r: SnapshotRef, bound_to: String },
+    /// A router's download; a sealed snapshot opens as its source agent's uid.
+    Url {
+        url: String,
+        sealed_for: Option<String>,
+    },
+}
+
+impl AgentManager {
+    /// Class `class`'s warm source, `from`: through the routers on a cluster chunk, which holds
+    /// no store credentials, else from this daemon's store.
+    pub(super) async fn warm_source(
+        &self,
+        tenant: &str,
+        class: &str,
+        from: &ForkFrom,
+    ) -> Result<WarmSource, ApiErr> {
+        let snapshot = from
+            .snapshot
+            .clone()
+            .ok_or_else(|| ApiErr::invalid("warmFrom names a snapshot", vec![]))?;
+        if self.cfg.router.is_some() {
+            let sink = self.cfg.snapshot_sink.clone().ok_or_else(no_store)?;
+            let w = sink.warm_source(tenant, class).await.map_err(|e| {
+                ApiErr::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "warm_source_unavailable",
+                    e,
+                )
+            })?;
+            let w =
+                w.ok_or_else(|| ApiErr::not_found(format!("class {class} names no warm source")))?;
+            return Ok(WarmSource {
+                sref: w.snapshot,
+                agent: from.agent.clone(),
+                snapshot,
+                fetch: WarmFetch::Url {
+                    url: self.router_url(&w.url)?,
+                    sealed_for: w.sealed_for,
+                },
+            });
+        }
+        let (src, src_uid) = self
+            .agent_named(tenant, &from.agent)
+            .await
+            .map_err(|_| ApiErr::not_found(format!("warmFrom: agent {} not found", from.agent)))?;
+        let meta = self
+            .meta(tenant, &src_uid, &snapshot)
+            .await?
+            .ok_or_else(|| snapshot_not_found(&from.agent, &snapshot))?;
+        let sref = meta.spec["ref"].as_str().unwrap_or_default().to_owned();
+        // A save under the same name reuses the reference: the time tells the saves apart.
+        let saved = meta
+            .metadata
+            .created_at
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_default();
+        Ok(WarmSource {
+            sref: format!("{sref}@{saved}"),
+            agent: from.agent.clone(),
+            snapshot,
+            fetch: WarmFetch::Store {
+                r: SnapshotRef(sref),
+                bound_to: self.snapshot_binding(tenant, &src),
+            },
+        })
+    }
+
+    /// Downloads `w`, for a slot or a create that found none, to be installed under `uid`.
+    pub(super) async fn fetch_warm(
+        &self,
+        tenant: &str,
+        uid: &str,
+        w: &WarmSource,
+    ) -> Result<ForkSource, ApiErr> {
+        let tar = self.scratch("imports", "warm")?;
+        let bound_to = match &w.fetch {
+            WarmFetch::Store { r, bound_to } => {
+                self.named_store()?
+                    .get(r, &tar.0)
+                    .await
+                    .map_err(store_err)?;
+                bound_to.clone()
+            }
+            WarmFetch::Url { url, sealed_for } => {
+                basera_snapshot::presigned::get_file(
+                    &basera_snapshot::presigned::client(),
+                    url,
+                    &tar.0,
+                )
+                .await
+                .map_err(store_err)?;
+                super::housekeeping::sealed_for(tenant, sealed_for.as_deref().unwrap_or(uid))
+            }
+        };
+        Ok(ForkSource {
+            agent: w.agent.clone(),
+            snapshot: w.snapshot.clone(),
+            bound_to,
+            tar,
+        })
+    }
+
+    /// Puts `src` in place as `uid`'s files and checkpoint, for a warm slot about to restore.
+    pub(super) async fn install_warm(
+        &self,
+        tenant: &str,
+        uid: &str,
+        src: &ForkSource,
+    ) -> Result<(), ApiErr> {
+        let unpacked = self.scratch("imports", &format!("{uid}-warm"))?;
+        self.install(tenant, uid, &src.tar.0, &unpacked.0, &src.bound_to)
+            .await
+    }
+
+    /// For a new agent whose `from` is its class's `warmFrom` and that found no warm slot: the
+    /// same snapshot, fetched as a slot's is (through the routers on a cluster chunk). `None`
+    /// for any other agent.
+    pub async fn warm_fork(
+        &self,
+        tenant: &str,
+        spec: &Value,
+    ) -> Result<Option<ForkSource>, ApiErr> {
+        let Ok(spec) = serde_json::from_value::<AgentSpec>(spec.clone()) else {
+            return Ok(None);
+        };
+        let Some(from) = spec.from.as_ref() else {
+            return Ok(None);
+        };
+        let class = match self.get(tenant, "AgentClass", &spec.class).await? {
+            Some(c) => serde_json::from_value::<basera_api::AgentClassSpec>(c.spec)
+                .map_err(ApiErr::internal)?,
+            None => return Ok(None),
+        };
+        if class.warm_from.as_ref() != Some(from) {
+            return Ok(None);
+        }
+        let w = self.warm_source(tenant, &spec.class, from).await?;
+        self.fetch_warm(tenant, "", &w).await.map(Some)
     }
 }
 

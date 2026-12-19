@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Undo and branching built for 0.7.0 (ADR-074); warm slots from a snapshot to follow |
+| Status | Built for 0.7.0 (ADR-074, ADR-075) |
 | Builds on | RFC-0005 (warm pools), RFC-0010 (displays), ADR-049 (named snapshots), ADR-056 |
 
 ## Summary
@@ -34,7 +34,7 @@ it. This RFC makes three uses of that easy:
 | G2 | `POST .../agents/{name}/forks {count, snapshot?, prefix?}` creates `count` (1–32) agents named `<prefix>-1..N` from one snapshot. Without `snapshot`, it takes one memory snapshot of the source and forks all copies from it. The answer lists the copies, and `basera fork SRC NEW --count N` calls it |
 | G3 | Copies are forked from one snapshot. One the call takes is new, so nothing else knows to delete or evict it before the copies have it; the call then deletes it |
 | G4 | AgentClass `warmFrom: {agent, snapshot}` makes its warm slots restored from that snapshot of an agent in the same tenant. An agent of the class created with the same `from` takes such a slot |
-| G5 | A slot remembers which snapshot it came from: a slot from a snapshot since deleted or saved again is discarded, never handed out. A source that can't be restored shows on the class (`status.warm.error`) |
+| G5 | A slot remembers which snapshot it came from: a slot from a snapshot since deleted or saved again is discarded, never handed out. A source that can't be had is logged and counted (`basera_warm_source_errors_total`), and no slots are restored until it can |
 
 Non-goals: per-copy changes to what a fork holds (copies of a logged-in session share its cookies
 and tokens, see Security), snapshot storage quotas, and forks across tenants.
@@ -63,9 +63,10 @@ chunk downloads its copy. Sharing one download between copies on a host is left 
 A slot of a class with `warmFrom` is made by the restore path a fork takes: fetch the snapshot
 (bound to the source agent, so sealed snapshots open), install it under the slot's uid, restore
 it, and keep the slot paused at the background CPU weight. It is claimed like any slot, after
-checking that its source is still the class's and still the same snapshot. In a cluster, a chunk
-asks the router for the presigned download, and the router counts these slots under the key
-`tenant/class/from` so it places such forks on chunks that have one.
+checking that its source is still the class's and still the same snapshot. An agent that asks for
+the class's state when no slot is free is forked from the same snapshot where it lands. In a
+cluster, a chunk asks its router for the presigned download (only for a tenant its pool runs),
+and the router places such forks as warm creates of the class.
 
 ADR-056 rejected restoring on claim, which queues every create behind a restore. Here the
 restore happens ahead of time, while nobody waits.

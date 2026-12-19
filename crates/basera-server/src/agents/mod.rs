@@ -160,6 +160,25 @@ pub trait SnapshotSink: Send + Sync + std::fmt::Debug {
         let _ = (agent, taken_ms);
         Box::pin(async { BackupOutcome::Failed("this node keeps no backups".into()) })
     }
+    /// Where class `class`'s warm slots in `tenant` are restored from, through the cluster's
+    /// routers. Without an override there is none here: a single daemon reads its own store.
+    fn warm_source(
+        &self,
+        tenant: &str,
+        class: &str,
+    ) -> futures_util::future::BoxFuture<'static, Result<Option<WarmUrl>, String>> {
+        let _ = (tenant, class);
+        Box::pin(async { Ok(None) })
+    }
+}
+
+/// A download of a class's warm source: its URL (relative to the router), which save of the
+/// snapshot it is, and the source agent's uid when the snapshot is sealed for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmUrl {
+    pub url: String,
+    pub snapshot: String,
+    pub sealed_for: Option<String>,
 }
 
 /// How a backup upload ended.

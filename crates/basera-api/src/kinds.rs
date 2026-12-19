@@ -547,6 +547,9 @@ impl AgentSpec {
             && self.image_pull_secret.is_none()
             && self.state != basera_core::DesiredState::Suspended
             && same(&self.display, &class.display)
+            // A class's slots are either fresh boots or its saved state: an agent takes one only
+            // when it asks to start from that state, and only then.
+            && self.from == class.warm_from
     }
 
     /// The display this agent asks for: its own, else its class's.
@@ -622,6 +625,23 @@ pub struct AgentClassSpec {
     /// A display for this class's agents (see `AgentSpec.display`); its warm slots boot with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<crate::display::DisplaySpec>,
+    /// A named snapshot of an agent in the same tenant that this class's warm slots are restored
+    /// from, instead of booted fresh: its files, memory and, with a display, its open windows.
+    /// An agent of the class created with the same `from` starts from such a slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_from: Option<ForkFrom>,
+}
+
+impl AgentClassSpec {
+    /// Why `warm_from` can't be, if it can't: it names a snapshot, never the agent as it is.
+    pub fn warm_from_error(&self) -> Option<&'static str> {
+        match &self.warm_from {
+            Some(f) if f.snapshot.is_none() => {
+                Some("warmFrom names a snapshot: slots are restored from a saved state")
+            }
+            _ => None,
+        }
+    }
 }
 
 /// See [`AgentClassSpec::durability`].
