@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+basera-api.workspace = true
 basera-core.workspace = true
 basera-platform.workspace = true
 basera-policy.workspace = true

@@ -1563,3 +1563,44 @@ any chunk. At most 500 agents are released a minute, and a wake in progress is s
 Not chosen: dropping copies on the chunk by age (only the cluster knows the store copy is
 current), or releasing at suspend (a quick resume would then always pay the download).
 
+
+## ADR-072 A display in the agent (2026-12-19)
+
+Browser and desktop agents need a screen their programs draw on, and callers need to see it and
+drive it. RFC-0010 puts it inside the agent's own gVisor sandbox. It runs from a read-only bundle
+Basera ships, so any image works and a checkpoint keeps the screen with everything else.
+
+- **Spec.** `display: {width, height}` on an Agent or AgentClass, merged like `image`. It needs
+  a runtime that reports `display` (gVisor with a bundle under `gvisor.display`) and at least
+  512 MiB of memory, both checked on write by the daemon; the size and memory are checked by
+  routers too. A warm slot is taken only by an agent whose display is unset or the class's.
+- **Bundle.** Bound read-only at `/opt/basera/display`, with exec allowed, only into sandboxes
+  with a display. The daemon copies each bundle it uses into its state, and every checkpoint
+  keeps a hard-linked copy, as it keeps pid 1, so no upgrade, prune or move changes the files
+  under a restored X server. A snapshot with memory carries about 32 MiB more for it.
+- **Protocol.** Versioned: the controller reports `protocol` (1) and the checkpoint parks it.
+  Changes are additive, the daemon sends an op only to a controller that knows it, and frozen v1
+  transcripts are a test.
+- **Controller.** The daemon starts `basera-display` once a fresh sandbox is up, through pid 1's
+  `Spawn` with `root` set. pid 1 chroots it into the bundle in a user and mount namespace of its
+  own, as the agent's user, and then applies the usual seccomp filter. pid 1 writes a non-root
+  command's uid and gid maps itself, so the command is never dumpable, and so never reachable by
+  the agent's processes, before its filter is on. It is not started lazily,
+  so warm slots boot with the display up.
+- **Calls.** One JSON line per request on the controller's stdin, one reply per id on its stdout,
+  one call at a time, 30 s each. Its output is untrusted: lines over the cap are dropped, and the
+  daemon checks and re-encodes every reply before it leaves. If the controller exits, the next
+  call starts another.
+- **API.** `GET display`, `GET display/screenshot`, `POST display/actions` and `GET display/vnc`
+  (the port tunnel to RFB on the sandbox's loopback). Errors: `409 display_not_enabled`, `503
+  display_not_ready`, `422 invalid_action` with `index`, `504 display_timeout` with the results so
+  far, `501 unsupported`. API errors may now carry fields beside `code`, `message` and `details`.
+- **Tools.** `display_screenshot` and `display_act` (`Needs::Display`), listed only for agents
+  with a display; MCP returns screenshots as image content. The journal keeps action kinds and
+  counts, never typed text or key names.
+
+Not chosen: lifting pid 1's seccomp filter for the controller so it builds its own root (the
+filter would no longer cover every command pid 1 starts), keeping only the previous release's
+bundle in the image (an agent suspended across two upgrades would lose its desktop), starting the controller on the first call (a warm slot would boot without its
+desktop), one Isolator method per call (one `display(op)` keeps custom runtimes to one method),
+and controller replies passed through unchecked (they come from inside the tenant's sandbox).

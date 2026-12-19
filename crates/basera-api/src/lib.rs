@@ -1,5 +1,6 @@
 //! The public API's wire types (`basera.dev/v1alpha1`, RFC-0001).
 
+pub mod display;
 pub mod error;
 pub mod kinds;
 pub mod object;

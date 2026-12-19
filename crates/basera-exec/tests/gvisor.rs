@@ -58,6 +58,7 @@ fn config(state: &std::path::Path, runsc: PathBuf, runsc_previous: Vec<PathBuf>)
         cpu_features: None,
         accelerators: None,
         min_exec_version: None,
+        display: None,
     }
 }
 
@@ -100,6 +101,7 @@ fn spec(tenant: Option<Vec<FsRule>>) -> SandboxSpec {
         root: false,
         background: false,
         accelerators: Default::default(),
+        display: None,
     }
 }
 
@@ -1078,6 +1080,7 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
         cpu_features: None,
         accelerators: None,
         min_exec_version: None,
+        display: None,
     });
     if let Some(why) = rt.capabilities().unavailable {
         let _ = std::fs::remove_dir_all(&d);
@@ -2268,4 +2271,185 @@ async fn a_checkpoint_ends_pipe_commands_and_open_port_connections_dont_stop_it(
     s.read_to_string(&mut page).await.unwrap();
     assert!(page.starts_with("HTTP/1.0 200"), "{page}");
     rt.stop(&w2).await.unwrap();
+}
+
+/// Asks the display, failing the test on an error the runtime returns.
+async fn display(
+    rt: &GvisorRuntime,
+    w: &WorkerId,
+    op: basera_api::display::Op,
+) -> basera_api::display::Reply {
+    rt.display(w, op).await.unwrap()
+}
+
+/// Waits up to 30 s for the display to say it is ready.
+async fn display_ready(rt: &GvisorRuntime, w: &WorkerId) -> basera_api::display::DisplayStatus {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = display(rt, w, basera_api::display::Op::Status).await;
+        match r.status {
+            Some(s) if s.ready => return s,
+            _ if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(200)).await,
+            other => {
+                // What the controller says when run by hand, for the failure message.
+                let by_hand = sh(
+                    rt,
+                    w,
+                    &format!(
+                        "{}{} --width 320 --height 200 </dev/null 2>&1 | tail -5",
+                        basera_api::display::MOUNT,
+                        basera_api::display::CONTROLLER
+                    ),
+                )
+                .await;
+                panic!(
+                    "the display never came up: {other:?} {:?}; by hand: {}",
+                    r.error, by_hand.stdout
+                )
+            }
+        }
+    }
+}
+
+async fn pointer(rt: &GvisorRuntime, w: &WorkerId) -> (i32, i32) {
+    use basera_api::display::{Action, Op};
+    let r = display(
+        rt,
+        w,
+        Op::Act {
+            actions: vec![Action::Cursor],
+            deadline_ms: 5000,
+        },
+    )
+    .await;
+    let act = r.act.unwrap_or_else(|| panic!("no results: {:?}", r.error));
+    assert_eq!(act.error, None);
+    let last = act.results.last().unwrap();
+    (last.x, last.y)
+}
+
+/// An agent's display comes up from the bundle, is reached by its programs at `:1`, is seen and
+/// driven, and comes back from a checkpoint as it was. Needs `BASERA_TEST_DISPLAY_BUNDLE`: a
+/// directory of display bundles with `current` naming one (scripts/display-bundle.sh).
+#[tokio::test]
+async fn a_display_is_driven_and_survives_a_checkpoint() {
+    use base64::Engine;
+    use basera_api::display::{Action, DisplaySpec, ImageFormat, Op};
+    let Some(bundles) = std::env::var_os("BASERA_TEST_DISPLAY_BUNDLE") else {
+        return eprintln!("SKIP: set BASERA_TEST_DISPLAY_BUNDLE to a directory of display bundles");
+    };
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = start(GvisorConfig {
+        display: Some(PathBuf::from(bundles)),
+        ..config(state.path(), "runsc".into(), vec![])
+    }) else {
+        return;
+    };
+    assert!(rt.capabilities().display, "the bundle was found");
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("gvdisplay");
+    let sp = SandboxSpec {
+        display: Some(DisplaySpec {
+            width: 800,
+            height: 600,
+        }),
+        ..spec(None)
+    };
+    let started = Instant::now();
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    let s = display_ready(&rt, &w).await;
+    eprintln!(
+        "MEASURE gvisor display_ready_ms={}",
+        started.elapsed().as_millis()
+    );
+    assert_eq!((s.enabled, s.width, s.height), (true, 800, 600));
+
+    // The agent's programs reach X through the abstract socket the sandbox shares.
+    let unix = sh(&rt, &w, "cat /proc/net/unix").await.stdout;
+    assert!(unix.contains("@/tmp/.X11-unix/X1"), "{unix}");
+    // Only the controller may make namespaces: the agent's own commands still can't.
+    let ns = sh(
+        &rt,
+        &w,
+        "python3 -c 'import os; os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS)'",
+    )
+    .await;
+    assert!(ns.stderr.contains("Operation not permitted"), "{ns:?}");
+
+    let shot = display(
+        &rt,
+        &w,
+        Op::Screenshot {
+            format: ImageFormat::Png,
+            quality: None,
+        },
+    )
+    .await;
+    let image = shot.image.unwrap_or_else(|| panic!("{:?}", shot.error));
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(&image.data)
+        .unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    assert_eq!((image.width, image.height), (800, 600));
+
+    let moved = display(
+        &rt,
+        &w,
+        Op::Act {
+            actions: vec![
+                Action::Move { x: 100, y: 120 },
+                Action::Click {
+                    x: Some(300),
+                    y: Some(200),
+                    button: Default::default(),
+                    count: None,
+                },
+                Action::Key {
+                    keys: "Return".into(),
+                },
+                Action::Type { text: "hi".into() },
+                Action::Move { x: 123, y: 45 },
+                Action::Screenshot {
+                    format: ImageFormat::Jpeg,
+                    quality: Some(70),
+                },
+            ],
+            deadline_ms: 10_000,
+        },
+    )
+    .await;
+    let act = moved.act.unwrap_or_else(|| panic!("{:?}", moved.error));
+    assert_eq!((act.failed_at, act.error), (None, None));
+    assert_eq!(act.results.len(), 6);
+    assert_eq!((act.results[0].x, act.results[0].y), (100, 120));
+    assert_eq!(act.image.map(|i| i.format), Some(ImageFormat::Jpeg));
+
+    let img = state.path().join("img");
+    rt.checkpoint(&w, &img).await.unwrap();
+    // As on a host that never had this bundle, or after an upgrade pruned it: the checkpoint
+    // brings its own copy.
+    std::fs::remove_dir_all(state.path().join("display")).unwrap();
+    let restoring = Instant::now();
+    let w2 = rt.restore(&a, ws.path(), &sp, &img).await.unwrap();
+    let after = display_ready(&rt, &w2).await;
+    eprintln!(
+        "MEASURE gvisor display_restore_ready_ms={}",
+        restoring.elapsed().as_millis()
+    );
+    assert_eq!(after.restarts, s.restarts, "X was kept, not restarted");
+    assert_eq!(
+        pointer(&rt, &w2).await,
+        (123, 45),
+        "the X server came back with its state"
+    );
+    rt.stop(&w2).await.unwrap();
+
+    // A sandbox without a display says so.
+    let w3 = rt
+        .create(&agent("gvnodisplay"), ws.path(), &spec(None))
+        .await
+        .unwrap();
+    let none = display(&rt, &w3, Op::Status).await;
+    assert_eq!(none.status.map(|s| s.enabled), Some(false));
+    rt.stop(&w3).await.unwrap();
 }

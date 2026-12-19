@@ -42,6 +42,7 @@ Run code in an agent:
   logs           Show a background process's output
   kill           Signal a background process
   cp             Copy files in or out of an agent
+  display        See and drive an agent's display: screenshots, mouse and keyboard
   tool           Call any agent tool with JSON input
 
 Manage agents:
@@ -152,6 +153,41 @@ pub enum PortsAction {
         /// The port inside the agent.
         port: u16,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DisplayAction {
+    /// Whether the display is up, and its size (the default).
+    Status,
+    /// Save what the display shows as an image.
+    Screenshot {
+        /// The file to write, or - for stdout.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// png (the default) or jpeg.
+        #[arg(long, value_enum, default_value_t = ImageKind::Png)]
+        format: ImageKind,
+        /// JPEG quality, 1 to 100.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        quality: Option<u8>,
+    },
+    /// Run mouse and keyboard actions in order, given as JSON: a list, or {"actions": [...]}.
+    Act {
+        /// The actions; read from --file, or else stdin, when absent.
+        actions: Option<String>,
+        /// A file holding the actions.
+        #[arg(long, conflicts_with = "actions")]
+        file: Option<PathBuf>,
+        /// Where to write the image a last `screenshot` action takes.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ImageKind {
+    Png,
+    Jpeg,
 }
 
 #[derive(Debug, Subcommand)]
@@ -387,6 +423,25 @@ Use --context for separate sessions in one agent. Other languages run through `b
         agent: String,
         #[command(subcommand)]
         action: Option<PortsAction>,
+    },
+    /// See and drive an agent's display: its status, a screenshot, mouse and keyboard actions.
+    #[command(
+        long_about = "See and drive the display of an agent created with spec.display (RFC-0010): \
+its status, a screenshot, or mouse and keyboard actions run in order. Coordinates are display \
+pixels. Actions: move, click, mouse_down, mouse_up, drag, scroll, type, key, wait, cursor, and \
+screenshot as the last one.",
+        after_help = "Examples:
+  basera display desk                                   # status
+  basera display desk screenshot -o screen.png
+  basera display desk screenshot -o screen.jpg --format jpeg --quality 70
+  basera display desk act '[{\"type\":\"click\",\"x\":200,\"y\":120},{\"type\":\"type\",\"text\":\"hello\"}]'
+  basera display desk act --file steps.json -o after.png"
+    )]
+    Display {
+        /// The agent.
+        agent: String,
+        #[command(subcommand)]
+        action: Option<DisplayAction>,
     },
     /// Reach a port inside an agent from a local port, like `kubectl port-forward`.
     #[command(
@@ -1057,6 +1112,9 @@ async fn dispatch(
         } => agent::cp(&client, &source, &destination).await.map(|_| 0),
         Command::Ps { agent } => agent::ps(&client, &agent).await.map(|_| 0),
         Command::Ports { agent, action } => agent::ports(&client, &agent, action).await.map(|_| 0),
+        Command::Display { agent, action } => {
+            agent::display(&client, &agent, action).await.map(|_| 0)
+        }
         Command::Start { agent, command } => {
             agent::start(&client, &agent, command).await.map(|_| 0)
         }
@@ -1480,6 +1538,53 @@ mod tests {
         let c = Cli::try_parse_from(["basera", "ports", "web"]).unwrap();
         assert!(matches!(c.command, Command::Ports { action: None, .. }));
         assert!(Cli::try_parse_from(["basera", "ports", "web", "rm", "x"]).is_err());
+    }
+
+    #[test]
+    fn display_parses_with_status_as_the_default() {
+        let c = Cli::try_parse_from([
+            "basera",
+            "display",
+            "desk",
+            "screenshot",
+            "-o",
+            "s.jpg",
+            "--format",
+            "jpeg",
+        ])
+        .unwrap();
+        match c.command {
+            Command::Display {
+                agent,
+                action:
+                    Some(DisplayAction::Screenshot {
+                        format, quality, ..
+                    }),
+            } => assert_eq!(
+                (agent.as_str(), format, quality),
+                ("desk", ImageKind::Jpeg, None)
+            ),
+            other => panic!("{other:?}"),
+        }
+        let c = Cli::try_parse_from(["basera", "display", "desk"]).unwrap();
+        assert!(matches!(c.command, Command::Display { action: None, .. }));
+        assert!(
+            Cli::try_parse_from([
+                "basera",
+                "display",
+                "d",
+                "screenshot",
+                "-o",
+                "x",
+                "--quality",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["basera", "display", "d", "act", "[]", "--file", "f"]).is_err(),
+            "actions or a file, not both"
+        );
     }
 
     #[test]

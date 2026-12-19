@@ -333,6 +333,7 @@ fn wire_round_trip() {
         tty: None,
         streams: None,
         confirm: false,
+        root: None,
     };
     let text = serde_json::to_string(&spawn).unwrap();
     assert!(text.contains("\"op\":\"spawn\""), "{text}");
@@ -352,6 +353,7 @@ fn wire_round_trip() {
         tty: Some(wire::TtySize { cols: 80, rows: 24 }),
         streams: None,
         confirm: false,
+        root: None,
     };
     let text = serde_json::to_string(&pty).unwrap();
     assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), pty);
@@ -386,9 +388,33 @@ fn wire_round_trip() {
             nonce: format!("n{id}"),
         })),
         confirm: true,
+        root: None,
     };
     let text = serde_json::to_string(&piped).unwrap();
     assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), piped);
+    assert!(!text.contains("\"root\""), "left out unless set: {text}");
+    let chrooted = wire::ToInit::Spawn {
+        id: 10,
+        argv: vec!["/basera-display".into()],
+        env: vec![],
+        cwd: "/".into(),
+        stdin: true,
+        tty: None,
+        streams: None,
+        confirm: false,
+        root: Some("/opt/basera/display".into()),
+    };
+    let text = serde_json::to_string(&chrooted).unwrap();
+    assert_eq!(
+        serde_json::from_str::<wire::ToInit>(&text).unwrap(),
+        chrooted
+    );
+    // A pid 1 reads fields a newer daemon adds as absent rather than refusing the message.
+    let newer = text.replace("\"root\"", "\"from_the_future\":1,\"root\"");
+    assert!(
+        serde_json::from_str::<wire::ToInit>(&newer).is_ok(),
+        "{newer}"
+    );
     let killed = wire::FromInit::Exited {
         id: 9,
         code: 137,

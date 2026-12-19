@@ -7,10 +7,10 @@ target="$1"
 out="${2:-target/dist}"
 name="basera-${target}"
 
-cargo build --release --locked --target "$target" -p basera-cli -p baserad -p basera-exec
+cargo build --release --locked --target "$target" -p basera-cli -p baserad -p basera-exec -p basera-display
 stage="$out/$name"
 rm -rf "$stage" && mkdir -p "$stage/dist"
-for b in basera baserad basera-exec; do
+for b in basera baserad basera-exec basera-display; do
   cp "target/$target/release/$b" "$stage/"
 done
 strip "$stage"/basera* 2>/dev/null || true

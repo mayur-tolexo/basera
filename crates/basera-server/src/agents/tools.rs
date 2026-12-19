@@ -28,6 +28,7 @@ pub fn supported(caps: &RuntimeCapabilities, needs: Needs) -> bool {
         Needs::Exec => caps.exec,
         Needs::Processes => caps.exec,
         Needs::Interpreter => caps.interpreter,
+        Needs::Display => caps.display,
     }
 }
 
@@ -289,6 +290,10 @@ async fn call_inner(
     }
     let summary = match &result {
         Ok(v) => json!({"tool": tool, "ok": true, "output": summarize(tool, v)}),
+        // A display error can describe what was typed: the code is enough there.
+        Err(e) if tool.starts_with("display_") => {
+            json!({"tool": tool, "ok": false, "error": e.1.code})
+        }
         Err(e) => json!({"tool": tool, "ok": false, "error": e.1.code, "message": e.1.message}),
     };
     mgr.journal(&live, "tool_result", principal, summary).await;
@@ -490,6 +495,10 @@ pub async fn interpreter_stream(
 
 /// File contents and a program's input are not copied into the journal; their size is.
 fn redact(tool: &str, input: &Value) -> Value {
+    // Typed text and key chords may be passwords: action kinds and counts only.
+    if tool == "display_act" {
+        return super::display::redact_input(input);
+    }
     let mut v = input.clone();
     // A cell's environment may carry secrets, as an agent's env does: names only.
     if tool == "interpreter_run"
@@ -527,6 +536,14 @@ fn clip(s: &str) -> String {
 fn summarize(tool: &str, out: &Value) -> Value {
     match tool {
         "fs_read" => json!({"size": out["size"], "eof": out["eof"]}),
+        "display_screenshot" => image_summary(out),
+        "display_act" => {
+            let mut v = out.clone();
+            if !out["image"].is_null() {
+                v["image"] = image_summary(&out["image"]);
+            }
+            v
+        }
         "exec" | "interpreter_run" => {
             let mut v = out.clone();
             for k in ["stdout", "stderr"] {
@@ -538,6 +555,12 @@ fn summarize(tool: &str, out: &Value) -> Value {
         }
         _ => out.clone(),
     }
+}
+
+/// An image's format and size, without its bytes.
+fn image_summary(image: &Value) -> Value {
+    let bytes = image["data"].as_str().map_or(0, |d| d.len() / 4 * 3);
+    json!({"format": image["format"], "width": image["width"], "height": image["height"], "bytes": bytes})
 }
 
 pub(crate) async fn check_fs(
@@ -710,6 +733,25 @@ async fn dispatch(
             )
         }
         "interpreter_run" => interpreter_cell(live, input, None, true).await,
+        "display_screenshot" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                #[serde(default)]
+                format: basera_api::display::ImageFormat,
+                #[serde(default)]
+                quality: Option<u8>,
+            }
+            let i: In = parse(tool, input)?;
+            let (image, _) = super::display::screenshot_of(live, i.format, i.quality).await?;
+            serde_json::to_value(image).map_err(ApiErr::internal)
+        }
+        "display_act" => {
+            let body = serde_json::to_vec(&input).map_err(ApiErr::internal)?;
+            let actions = super::display::parse_actions(&body)?;
+            let r = super::display::act_on(live, actions).await?;
+            serde_json::to_value(r).map_err(ApiErr::internal)
+        }
         "fs_read" => {
             let i: PathIn = parse(tool, input)?;
             let rel = files::resolve(&i.path, i.cwd.as_deref()).map_err(fs_err)?;

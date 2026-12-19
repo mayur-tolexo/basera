@@ -445,8 +445,9 @@ flowchart LR
 ```
 
 1. **Catalogue.** Append a `Tool` to `catalog()` with its name, title, description and input
-   schema. `needs` says what the runtime must support (`Workspace`, `Exec`, `Processes` or
-   `Interpreter`). Tools that run in the daemon against the workspace work on every runtime.
+   schema. `needs` says what the runtime must support (`Workspace`, `Exec`, `Processes`,
+   `Interpreter` or `Display`). Tools that run in the daemon against the workspace work on every
+   runtime. A `Display` tool is listed only for an agent with a display.
 2. **Dispatch.** Add an arm to `dispatch()`. Parse input into a struct with
    `#[serde(deny_unknown_fields)]`, so typos are `422` and not silently ignored. Return JSON.
    - **Journal side effects.** Record anything the tool changes with `mgr.journal(...)`.
@@ -546,6 +547,15 @@ it at its lowest CPU priority in between (both default to doing nothing). `files
 daemon a `WorkspaceFiles` that writes, truncates, moves and removes workspace paths from inside a
 running sandbox, for a runtime whose kernel wouldn't otherwise notice changes made on the host
 (gVisor's file watchers); the default, `None`, has the daemon make them on the host.
+
+`display` serves the display calls and tools (RFC-0010) for a driver whose
+`capabilities().display` is true, which then honours `SandboxSpec.display`. It takes one
+`basera_api::display::Op` and returns the `Reply` the sandbox wrote. The daemon checks the reply
+and re-encodes it, so a driver passes it on as is. A sandbox without a display answers `Status`
+with `enabled: false`, and anything else with the error code `not_enabled`. A driver need not
+write its own: it can start `basera-display` (`--width`, `--height`, `--x-server`) anywhere it
+finds Xtigervnc and a private `/tmp`, and pass each `Op` to it as one JSON line
+(`basera_api::display::Request`), reading one `Reply` line back.
 
 `watch` serves `files/watch`. It streams a directory's changes, whether made inside the sandbox
 or through `files`. It ends with `Overflow` if changes were lost, `Stopped` if the directory went,

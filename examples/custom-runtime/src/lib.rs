@@ -81,6 +81,7 @@ impl Isolator for ExampleRuntime {
             ports: false,
             // false: agents asking for `resources.accelerators` are refused.
             accelerators: false,
+            display: false,
             checkpoint: Checkpoint::None,
             // YOUR ISOLATION (1 of 4): probe the host and return None once it works here.
             unavailable: Some(
@@ -185,6 +186,7 @@ mod tests {
             root: false,
             background: false,
             accelerators: Default::default(),
+            display: None,
         }
     }
 

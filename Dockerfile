@@ -19,8 +19,12 @@ ARG DEBIAN_SNAPSHOT=20261207T000000Z
 FROM rust:1.100-trixie AS build
 WORKDIR /src
 COPY . .
+# basera-display is static: it is started from the bundle inside images with no libc.
 RUN cargo build --release --locked -p basera-cli -p baserad -p basera-exec \
- && mkdir /out && cp target/release/basera target/release/baserad target/release/basera-exec /out/
+ && t="$(uname -m)-unknown-linux-musl" && rustup target add "$t" \
+ && cargo build --release --locked --target "$t" -p basera-display \
+ && mkdir /out && cp target/release/basera target/release/baserad target/release/basera-exec \
+      "target/$t/release/basera-display" /out/
 
 FROM scratch AS prebuilt
 ARG TARGETARCH
@@ -52,6 +56,25 @@ RUN mkdir -p /out /previous && if [ "$GVISOR" = true ]; then \
       fi; \
     fi
 
+# The display bundle (RFC-0010), only for the gvisor variant: Xtigervnc, xkbcomp, the XKB data
+# and dash with their libraries, from the same pinned Debian as the final stage, and
+# basera-display. Its id hashes its contents. Older bundles need no keeping here: the daemon
+# copies each one it uses into its state, and every checkpoint carries its own.
+FROM debian:trixie-slim@${DEBIAN_DIGEST} AS display
+ARG GVISOR=false
+ARG DEBIAN_SNAPSHOT
+COPY scripts/display-bundle.sh /usr/local/bin/
+COPY --from=bins /out/basera-display /tmp/basera-display
+RUN mkdir -p /out && if [ "$GVISOR" = true ]; then \
+      u=http://snapshot.debian.org/archive && rm -f /etc/apt/sources.list.d/debian.sources && \
+      { echo "deb $u/debian/$DEBIAN_SNAPSHOT trixie main"; \
+        echo "deb $u/debian/$DEBIAN_SNAPSHOT trixie-updates main"; \
+        echo "deb $u/debian-security/$DEBIAN_SNAPSHOT trixie-security main"; } >/etc/apt/sources.list && \
+      apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends \
+        tigervnc-standalone-server x11-xkb-utils xkb-data dash && \
+      display-bundle.sh / /tmp/basera-display /out; \
+    fi
+
 FROM debian:trixie-slim@${DEBIAN_DIGEST}
 ARG DEBIAN_DIGEST
 ARG DEBIAN_SNAPSHOT
@@ -72,6 +95,7 @@ RUN u=http://snapshot.debian.org/archive && rm -f /etc/apt/sources.list.d/debian
 COPY --from=bins /out/ /usr/local/bin/
 COPY --from=gvisor /out/ /usr/local/bin/
 COPY --from=gvisor /previous/ /usr/local/lib/basera/runsc/
+COPY --from=display /out/ /usr/share/basera/display/
 USER basera
 WORKDIR /home/basera
 # Must exist, owned by basera, before VOLUME, or a fresh volume is created owned by root.

@@ -40,6 +40,7 @@ impl Isolator for Unavailable {
             pipes: false,
             ports: false,
             accelerators: false,
+            display: false,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: Some(self.0.clone()),
         }
@@ -199,6 +200,7 @@ pub fn runtimes(
             .min_exec_version
             .clone()
             .filter(|v| !v.is_empty()),
+        display: Some(config.gvisor.display.clone()),
     });
     if let Some(why) = basera_platform::Isolator::capabilities(&gvisor).unavailable {
         tracing::info!(reason = %why, "the gVisor tier is unavailable on this host");

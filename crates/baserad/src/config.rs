@@ -378,6 +378,14 @@ pub struct GvisorSection {
     /// and checkpoints that don't say, come back from their files. Unset: every one restores.
     #[serde(default)]
     pub min_exec_version: Option<String>,
+    /// Where the display bundles are (RFC-0010): one directory per bundle, and `current`
+    /// naming the one new agents get. Without one there, no agent can have a display.
+    #[serde(default = "default_display")]
+    pub display: PathBuf,
+}
+
+fn default_display() -> PathBuf {
+    "/usr/share/basera/display".into()
 }
 
 /// Where the container image keeps the runsc releases it carries beside the current one.
@@ -411,6 +419,7 @@ impl Default for GvisorSection {
             runsc_previous: None,
             cpu_features: None,
             min_exec_version: None,
+            display: default_display(),
         }
     }
 }
