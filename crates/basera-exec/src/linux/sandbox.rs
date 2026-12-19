@@ -579,6 +579,11 @@ fn spawn(
         (None, None)
     };
     let (st_r, st_w) = pipe()?;
+    if let Some(root) = place.root
+        && ids.0 != 0
+    {
+        traversable(root);
+    }
     let sync = match place.root {
         Some(_) if ids.0 != 0 => Some(MapSync::new()?),
         _ => None,
@@ -862,6 +867,27 @@ fn mount(
         ));
     }
     Ok(())
+}
+
+/// Lets every user pass through the directories above `root`: the runtime creates a missing
+/// mount point's parents (`/opt/basera`) as 0700 root's, which the agent's user can't enter.
+/// Execute only, so their listings stay private.
+fn traversable(root: &Path) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for dir in root.ancestors().skip(1) {
+        if dir == Path::new("/") {
+            break;
+        }
+        let Ok(m) = std::fs::metadata(dir) else {
+            continue;
+        };
+        if m.uid() == 0 && m.is_dir() && m.mode() & 0o011 != 0o011 {
+            let _ = std::fs::set_permissions(
+                dir,
+                std::fs::Permissions::from_mode((m.mode() & 0o7777) | 0o011),
+            );
+        }
+    }
 }
 
 /// Moves this child into `root`: a user and mount namespace of its own (the user maps to
