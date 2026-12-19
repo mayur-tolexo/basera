@@ -588,7 +588,20 @@ fn clip(s: &str) -> String {
 fn summarize(tool: &str, out: &Value) -> Value {
     match tool {
         "fs_read" => json!({"size": out["size"], "eof": out["eof"]}),
-        "display_screenshot" => image_summary(out),
+        "display_screenshot" => {
+            let mut v = image_summary(out);
+            if let Some(m) = out["marks"].as_array() {
+                v["marks"] = json!(m.len());
+            }
+            v
+        }
+        // What is on the screen may be private: how much was found, not what.
+        "display_find" => {
+            json!({"nodes": out["nodes"].as_array().map_or(0, Vec::len), "walked": out["walked"]})
+        }
+        "display_read_text" => {
+            json!({"matches": out["matches"].as_array().map_or(0, Vec::len), "cpu_ms": out["cpu_ms"]})
+        }
         "display_act" => {
             let mut v = out.clone();
             if !out["image"].is_null() {
@@ -791,6 +804,35 @@ async fn dispatch(
             )
         }
         "interpreter_run" => interpreter_cell(live, input, None, true).await,
+        "display_screenshot" if input.get("marks").is_some() => {
+            let mut input = input.clone();
+            let from: super::display::MarksFrom = serde_json::from_value(input["marks"].take())
+                .map_err(|e| ApiErr::invalid(format!("marks: {e}"), vec![]))?;
+            if let Some(o) = input.as_object_mut() {
+                o.remove("marks");
+            }
+            let q: super::display::ShotQuery = parse(tool, input)?;
+            let img = super::display::marked_of(mgr, live, from, &q).await?;
+            serde_json::to_value(img).map_err(ApiErr::internal)
+        }
+        "display_find" => {
+            let q: basera_api::display::A11yQuery = parse(tool, input)?;
+            let t = super::display::a11y_of(live, q).await?;
+            serde_json::to_value(t).map_err(ApiErr::internal)
+        }
+        "display_read_text" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct In {
+                #[serde(default)]
+                find: Option<String>,
+                #[serde(default)]
+                region: Option<basera_api::display::Rect>,
+            }
+            let i: In = parse(tool, input)?;
+            let o = super::display::text_of(mgr, live, i.region, i.find).await?;
+            serde_json::to_value(o).map_err(ApiErr::internal)
+        }
         "display_screenshot" => {
             let q: super::display::ShotQuery = parse(tool, input)?;
             let shot = super::display::screenshot_of(live, &q).await?;

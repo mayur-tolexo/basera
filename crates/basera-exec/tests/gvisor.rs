@@ -2311,6 +2311,20 @@ async fn display_ready(rt: &GvisorRuntime, w: &WorkerId) -> basera_api::display:
     }
 }
 
+/// The accessibility tree: the bus answers, with or without programs on it.
+async fn a11y(rt: &GvisorRuntime, w: &WorkerId) -> basera_api::display::A11yTree {
+    let r = display(
+        rt,
+        w,
+        basera_api::display::Op::A11y {
+            query: Default::default(),
+            deadline_ms: 10_000,
+        },
+    )
+    .await;
+    r.a11y.unwrap_or_else(|| panic!("no tree: {:?}", r.error))
+}
+
 async fn pointer(rt: &GvisorRuntime, w: &WorkerId) -> (i32, i32) {
     use basera_api::display::{Action, Op};
     let r = display(
@@ -2405,6 +2419,7 @@ async fn a_display_is_driven_and_survives_a_checkpoint() {
                     y: Some(200),
                     button: Default::default(),
                     count: None,
+                    mark: None,
                 },
                 Action::Key {
                     keys: "Return".into(),
@@ -2476,6 +2491,35 @@ async fn a_display_is_driven_and_survives_a_checkpoint() {
         Some(ImageFormat::Jpeg)
     );
 
+    // Protocol 3: the accessibility bus and OCR, from a bundle that carries them. CI requires
+    // both with BASERA_TEST_DISPLAY_FEATURES=a11y,ocr.
+    let required = std::env::var("BASERA_TEST_DISPLAY_FEATURES").unwrap_or_default();
+    let has = |f: &str| s.features.iter().any(|x| x == f);
+    for f in required.split(',').filter(|f| !f.is_empty()) {
+        assert!(has(f), "the bundle lacks {f}: {:?}", s.features);
+    }
+    if has(basera_api::display::FEATURE_A11Y) {
+        let t = a11y(&rt, &w).await;
+        eprintln!("MEASURE gvisor a11y_ms={} walked={}", t.ms, t.walked);
+    }
+    if has(basera_api::display::FEATURE_OCR) {
+        let r = display(
+            &rt,
+            &w,
+            Op::Ocr {
+                region: None,
+                find: None,
+                deadline_ms: 20_000,
+            },
+        )
+        .await;
+        let o = r.ocr.unwrap_or_else(|| panic!("{:?}", r.error));
+        eprintln!(
+            "MEASURE gvisor ocr_800x600_cpu_ms={} ocr_ms={}",
+            o.cpu_ms, o.ms
+        );
+    }
+
     // An idle screen is unchanged since its token.
     let token = |r: &basera_api::display::Reply| r.image.as_ref().and_then(|i| i.token.clone());
     let first = display(
@@ -2519,6 +2563,13 @@ async fn a_display_is_driven_and_survives_a_checkpoint() {
         (123, 45),
         "the X server came back with its state"
     );
+    if after
+        .features
+        .iter()
+        .any(|f| f == basera_api::display::FEATURE_A11Y)
+    {
+        a11y(&rt, &w2).await;
+    }
     rt.stop(&w2).await.unwrap();
 
     // A sandbox without a display says so.

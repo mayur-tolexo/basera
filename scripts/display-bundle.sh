@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Builds the display bundle from a root filesystem with tigervnc-standalone-server,
-# x11-xkb-utils, xkb-data and dash installed. Libraries are resolved by that root's own loader
+# x11-xkb-utils, xkb-data and dash installed. With dbus-daemon and at-spi2-core installed it
+# also carries the accessibility bus; with tesseract-ocr and tesseract-ocr-eng, OCR. Libraries are resolved by that root's own loader
 # and must come from that root, so none is taken from the host by mistake.
 #   scripts/display-bundle.sh <root> <basera-display> <out-dir>
 # Writes <out-dir>/<id>/ and <out-dir>/current (the id). The id hashes the contents, so the same
@@ -35,9 +36,22 @@ put() {
   cp -L "$root$1" "$stage$1"
 }
 
+bins=(/usr/bin/Xtigervnc /usr/bin/xkbcomp /usr/bin/dash)
+a11y=false
+if [[ -x $root/usr/bin/dbus-daemon && -x $root/usr/libexec/at-spi2-registryd ]]; then
+  bins+=(/usr/bin/dbus-daemon /usr/libexec/at-spi2-registryd)
+  a11y=true
+fi
+tessdata=$(find "$root/usr/share/tesseract-ocr" -name eng.traineddata 2>/dev/null | head -n 1)
+ocr=false
+if [[ -x $root/usr/bin/tesseract && -n $tessdata ]]; then
+  bins+=(/usr/bin/tesseract)
+  ocr=true
+fi
+
 declare -A libs=()
 interp=
-for bin in /usr/bin/Xtigervnc /usr/bin/xkbcomp /usr/bin/dash; do
+for bin in "${bins[@]}"; do
   put "$bin"
   listing=$("$loader" --library-path "$libdir" --list "$root$bin")
   while read -r name arrow path _; do
@@ -72,6 +86,17 @@ ln -s dash "$stage/usr/bin/sh"
 mkdir -p "$stage/usr/share/X11"
 cp -a "$root/usr/share/X11/xkb" "$stage/usr/share/X11/"
 if [[ -f $root/usr/share/X11/XErrorDB ]]; then put /usr/share/X11/XErrorDB; fi
+if $a11y; then
+  # dbus-daemon looks up its own and each client's uid; agents run as root or as 1000.
+  mkdir -p "$stage/etc"
+  printf 'root:x:0:0:root:/tmp:/bin/sh\nagent:x:1000:1000:agent:/tmp:/bin/sh\n' >"$stage/etc/passwd"
+  printf 'root:x:0:\nagent:x:1000:\n' >"$stage/etc/group"
+  printf 'passwd: files\ngroup: files\n' >"$stage/etc/nsswitch.conf"
+fi
+if $ocr; then
+  mkdir -p "$stage/tessdata"
+  cp -L "$tessdata" "$stage/tessdata/eng.traineddata"
+fi
 cp "$ctl" "$stage/basera-display"
 mkdir "$stage/proc" "$stage/dev" "$stage/tmp"
 
@@ -96,4 +121,4 @@ else
   mv "$stage" "$out/$id"
 fi
 echo "$id" >"$out/current.tmp" && mv "$out/current.tmp" "$out/current"
-echo "$id $(du -sh "$out/$id" | cut -f1)"
+echo "$id $(du -sh "$out/$id" | cut -f1) a11y=$a11y ocr=$ocr"

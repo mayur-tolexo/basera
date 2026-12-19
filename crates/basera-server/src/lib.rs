@@ -223,6 +223,18 @@ fn api(
             get(handlers::display_windows),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/a11y",
+            get(handlers::display_a11y),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/text",
+            get(handlers::display_text),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/marks",
+            get(handlers::display_marks),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/display/actions",
             axum::routing::post(handlers::display_actions),
         )

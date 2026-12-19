@@ -114,6 +114,9 @@ pub fn api(r: Router) -> axum::Router {
             &format!("{AGENTS}/{{name}}/display/windows"),
             get(agent_call),
         )
+        .route(&format!("{AGENTS}/{{name}}/display/a11y"), get(agent_call))
+        .route(&format!("{AGENTS}/{{name}}/display/text"), get(agent_call))
+        .route(&format!("{AGENTS}/{{name}}/display/marks"), get(agent_call))
         .route(
             &format!("{AGENTS}/{{name}}/recording"),
             get(crate::recording::serve),

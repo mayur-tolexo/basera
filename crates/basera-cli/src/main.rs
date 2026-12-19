@@ -180,6 +180,44 @@ pub enum DisplayAction {
     },
     /// The open windows: title, position, size and focus, top first.
     Windows,
+    /// What the programs say is on the screen, from their accessibility tree: role, name, box
+    /// and the node id that act's a11y_invoke and a11y_focus take.
+    Find {
+        /// Only this role: button, link, entry, ...
+        #[arg(long)]
+        role: Option<String>,
+        /// Only names containing this, any case.
+        #[arg(long)]
+        name: Option<String>,
+        /// Only things a person acts on.
+        #[arg(long)]
+        interactive: bool,
+        /// Only what shows on the screen.
+        #[arg(long)]
+        visible: bool,
+    },
+    /// The text on the screen, read with OCR, each word with its box; with --find, where it is.
+    Text {
+        /// Text to find, any case.
+        #[arg(long)]
+        find: Option<String>,
+        /// Only this rectangle of the display: x,y,width,height.
+        #[arg(long)]
+        region: Option<String>,
+    },
+    /// Save a screenshot with numbered boxes on what to act on, and list the boxes; act's
+    /// {"type": "click", "mark": N} clicks one.
+    Marks {
+        /// The file to write, or - for stdout.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// all (the default), a11y or ocr.
+        #[arg(long, default_value = "all")]
+        from: String,
+        /// Fit inside xga (1024x768), wxga (1280x800) or a longest edge in pixels.
+        #[arg(long)]
+        scale_to: Option<String>,
+    },
     /// Run mouse and keyboard actions in order, given as JSON: a list, or {"actions": [...]}.
     Act {
         /// The actions; read from --file, or else stdin, when absent.

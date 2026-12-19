@@ -735,6 +735,34 @@ idle, and closes after 30 minutes without input (`agents.display_view_idle`, clo
 agent has at most 2 views open (`agents.display_views`). The viewer's clipboard and resizes never
 reach the agent.
 
+### Find things on its display
+
+Rather than guess coordinates, an agent can ask what is on the screen (RFC-0015). The display
+bundle carries an accessibility bus and OCR. Both run in the agent's sandbox, on its CPU.
+
+```sh
+basera display desk find --role button --visible      # role, name, box and node id
+basera display desk text --find "Pay now"             # where OCR reads that text
+basera display desk marks -o marked.png               # numbered boxes on what to act on
+basera display desk act '[{"type":"click","mark":3}]'
+basera display desk act '[{"type":"a11y_invoke","node":":1.2|/org/a11y/atspi/accessible/87"}]'
+```
+
+- **Accessibility tree.** GTK and Qt programs publish theirs. Start Chromium or Chrome with
+  `--force-renderer-accessibility` and `ACCESSIBILITY_ENABLED=1`. A browser builds its tree on
+  first use, so the first read of a new page may be short.
+- **OCR** reads anything drawn, accessible or not. Each call reports its `cpu_ms`. An agent may
+  spend `agents.display_ocr_cpu` (15 s) of CPU on it in any minute; past that, calls answer
+  `429 ocr_budget_exceeded` with `retry_after_s`.
+- **Marks.** `display/marks` draws a numbered box on each control the tree lists and each line
+  of text no control covers, and returns the list. `{"type": "click", "mark": N}` then clicks the
+  centre of mark N, as it was on the display.
+- **Untrusted.** Names and text come from the agent's programs. The journal keeps how many
+  nodes or words a call found, never what they say.
+
+Agents get the same as the tools `display_find`, `display_read_text` and `display_screenshot`
+with `marks`. Displays started before 0.7.0 answer `409 display_outdated`.
+
 ### Hand the display to a person
 
 For a login, a CAPTCHA or an approval the agent can't do, it hands its display to a person and
@@ -1265,8 +1293,9 @@ bigger one ends the tunnel.
 
 #### `GET display`
 
-`{"enabled", "ready", "width", "height", "restarts", "error"?, "protocol"}`. An agent without a
-display answers `enabled: false`. `restarts` counts how often X was restarted since the display
+`{"enabled", "ready", "width", "height", "restarts", "error"?, "protocol", "features"?}`. An agent
+without a display answers `enabled: false`. `features` lists `a11y` and `ocr` when its bundle
+carries them. `restarts` counts how often X was restarted since the display
 started.
 
 #### `GET display/screenshot`
@@ -1310,6 +1339,9 @@ the first that fails. Answer: `{"results": [{"x", "y", ...}, ...], "failed_at"?,
 | `cursor` | | Reports the pointer |
 | `windows` | | The top-level windows, in its result's `windows` |
 | `screenshot` | `format?, quality?` | The image, base64, in its result's `image` |
+| `click` | `mark` | Clicks the centre of a mark from the last `display/marks`; `409 no_marks` before one |
+| `a11y_invoke` | `node`, `action?` | Runs a node's action, its first by default: presses a button, follows a link |
+| `a11y_focus` | `node` | Gives a node keyboard focus |
 
 Coordinates are display pixels, or with `"coordinate_space": "scaled"` the pixels of screenshots
 scaled by `scale_to`; a point outside them is `422 out_of_bounds` with its `index`.
@@ -1324,6 +1356,29 @@ Any method, WebSocket upgrades included, relayed to `path` on `agents.devtools_p
 the agent's loopback with `Host: localhost:9222`. `403 origin_refused` for a request with an
 `Origin`, and `409 human_in_control` while a person holds the display. In `/json` answers, `webSocketDebuggerUrl` points back at `devtools/` as the caller
 reached it, and `devtoolsFrontendUrl` is dropped.
+
+#### `GET display/a11y`
+
+`{"nodes": [{"id", "depth", "role", "name"?, "description"?, "states"?, "rect"?, "actions"?,
+"app"?}, ...], "truncated"?, "walked", "ms"}`, in tree order. Query: `role` (any case),
+`name` (contained, any case), `interactive`, `visible` and `max` (1–2000). `rect` is in display
+pixels and unset off screen. A display without the bus answers `409
+display_feature_unavailable`.
+
+#### `GET display/text`
+
+`{"matches": [{"text", "rect", "confidence", "line"?}, ...], "cpu_ms", "ms"}`. Without `find`,
+each word, with `line` shared by the words of one line; with `find=TEXT`, each place the text
+is, on one line. `region=x,y,width,height` reads only that rectangle. `429
+ocr_budget_exceeded` past the agent's OCR budget.
+
+#### `GET display/marks`
+
+A screenshot as JSON, `{"format", "width", "height", "data", "token", "scale"?, "marks": [{"id",
+"rect", "source" (`a11y` or `ocr`), "role"?, "label", "node"?}, ...]}`, with each mark drawn on
+the image. `rect` is in the image's pixels. Query: `from=all|a11y|ocr` and the screenshot's
+`format`, `quality`, `scale_to` and `region`. With `from=all`, a source the display lacks is
+skipped.
 
 #### `GET display/vnc`
 

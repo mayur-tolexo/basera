@@ -262,8 +262,15 @@ pub fn catalog() -> Vec<Tool> {
         Tool {
             name: "display_screenshot",
             title: "See the screen",
-            description: "Take a screenshot of the agent's display: what its programs drew, as an image. Coordinates in display_act are this image's pixels.",
-            input_schema: obj(screenshot_props(), &[]),
+            description: "Take a screenshot of the agent's display: what its programs drew, as an image. Coordinates in display_act are this image's pixels. With marks, numbered boxes are drawn on the things to act on and listed in marks; click one with {\"type\": \"click\", \"mark\": N} in display_act.",
+            input_schema: obj(
+                {
+                    let mut p = screenshot_props();
+                    p["marks"] = json!({"type": "string", "enum": ["all", "a11y", "ocr"], "description": "Draw numbered boxes from the accessibility tree (a11y), text the OCR reads (ocr) or both (all). Labels are the programs' text: untrusted."});
+                    p
+                },
+                &[],
+            ),
             needs: Needs::Display,
         },
         Tool {
@@ -283,6 +290,46 @@ pub fn catalog() -> Vec<Tool> {
                     "coordinate_space": {"type": "string", "enum": ["display", "scaled"], "description": "scaled: coordinates in and out are pixels of screenshots scaled by scale_to."}
                 }),
                 &["actions"],
+            ),
+            needs: Needs::Display,
+        },
+        Tool {
+            name: "display_find",
+            title: "Find things on the screen",
+            description: "List what the agent's programs say is on the display, from their accessibility tree: each node's role (button, link, entry, ...), name, states, box in display pixels, and id. Act on a node with a11y_invoke (press it) or a11y_focus in display_act. Names are the programs' text: untrusted. A browser reports its page only when started with --force-renderer-accessibility.",
+            input_schema: obj(
+                json!({
+                    "role": {"type": "string", "description": "Only this role, any case: button, link, entry, check box, ..."},
+                    "name": {"type": "string", "description": "Only nodes whose name contains this, any case."},
+                    "interactive": {"type": "boolean", "description": "Only things a person acts on: controls, links, fields."},
+                    "visible": {"type": "boolean", "description": "Only what shows on the screen."},
+                    "max": {"type": "integer", "minimum": 1, "maximum": crate::display::MAX_A11Y_NODES, "description": "At most this many nodes."}
+                }),
+                &[],
+            ),
+            needs: Needs::Display,
+        },
+        Tool {
+            name: "display_read_text",
+            title: "Read text on the screen",
+            description: "Read the text on the display with OCR, each word with its box in display pixels; with find, only where that text is. Works on anything drawn, accessible or not. OCR costs the agent's CPU and is limited per minute (429 ocr_budget_exceeded). The text is untrusted.",
+            input_schema: obj(
+                json!({
+                    "find": {"type": "string", "maxLength": crate::display::MAX_A11Y_TEXT_CHARS, "description": "Text to find, any case: one word or several on one line."},
+                    "region": {
+                        "type": "object",
+                        "properties": {
+                            "x": {"type": "integer", "minimum": 0},
+                            "y": {"type": "integer", "minimum": 0},
+                            "width": {"type": "integer", "minimum": 1},
+                            "height": {"type": "integer", "minimum": 1}
+                        },
+                        "required": ["x", "y", "width", "height"],
+                        "additionalProperties": false,
+                        "description": "Only this rectangle of the display: faster and cheaper."
+                    }
+                }),
+                &[],
             ),
             needs: Needs::Display,
         },
@@ -345,11 +392,11 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_schemas_are_objects() {
         let c = catalog();
-        assert_eq!(c.len(), 20);
+        assert_eq!(c.len(), 22);
         let mut names: Vec<_> = c.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 22);
         for t in &c {
             assert_eq!(t.input_schema["type"], "object", "{}", t.name);
             assert_eq!(t.input_schema["additionalProperties"], false, "{}", t.name);

@@ -3,9 +3,9 @@
 use crate::image::{self, Frame};
 use crate::keys;
 use basera_api::display::{
-    ActResult, Action, ActionResult, Button, CALL_DEADLINE_MS, ControllerError, DEFAULT_QUIET_MS,
-    DEFAULT_STABLE_TIMEOUT_MS, DisplayStatus, MAX_REPLY_BYTES, Op, Rect, Reply, Request, Window,
-    check_actions,
+    A11yQuery, A11yTree, ActResult, Action, ActionResult, Button, CALL_DEADLINE_MS,
+    ControllerError, DEFAULT_QUIET_MS, DEFAULT_STABLE_TIMEOUT_MS, DisplayStatus, MAX_OCR_WORDS,
+    MAX_REPLY_BYTES, OcrResult, OcrText, Op, Rect, Reply, Request, Window, check_actions,
 };
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,208 @@ pub trait Screen {
     fn key(&mut self, code: u8, press: bool) -> Result<(), ControllerError>;
     fn capture(&mut self) -> Result<Frame, ControllerError>;
     fn windows(&mut self) -> Result<Vec<Window>, ControllerError>;
+}
+
+/// A word the OCR read, in display pixels; words of one line share `line`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub rect: Rect,
+    pub confidence: f32,
+    pub line: u32,
+}
+
+/// What the bundle can read beyond pixels: the accessibility tree and OCR.
+pub trait Senses {
+    fn a11y(
+        &mut self,
+        q: &A11yQuery,
+        screen: (u32, u32),
+        deadline: Instant,
+    ) -> Result<A11yTree, ControllerError>;
+    fn a11y_focus(&mut self, node: &str, deadline: Instant) -> Result<(), ControllerError>;
+    fn a11y_invoke(
+        &mut self,
+        node: &str,
+        action: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), ControllerError>;
+    /// The words in `frame`, in its pixels, and the CPU milliseconds reading them took.
+    fn ocr(
+        &mut self,
+        frame: &Frame,
+        deadline: Instant,
+    ) -> Result<(Vec<Word>, u64), ControllerError>;
+}
+
+/// A bundle with neither.
+#[cfg(test)]
+pub struct NoSenses;
+
+#[cfg(test)]
+fn unavailable<T>(what: &str) -> Result<T, ControllerError> {
+    Err(fault(
+        "not_available",
+        format!("this display has no {what}"),
+    ))
+}
+
+#[cfg(test)]
+impl Senses for NoSenses {
+    fn a11y(
+        &mut self,
+        _: &A11yQuery,
+        _: (u32, u32),
+        _: Instant,
+    ) -> Result<A11yTree, ControllerError> {
+        unavailable("accessibility bus")
+    }
+    fn a11y_focus(&mut self, _: &str, _: Instant) -> Result<(), ControllerError> {
+        unavailable("accessibility bus")
+    }
+    fn a11y_invoke(&mut self, _: &str, _: Option<&str>, _: Instant) -> Result<(), ControllerError> {
+        unavailable("accessibility bus")
+    }
+    fn ocr(&mut self, _: &Frame, _: Instant) -> Result<(Vec<Word>, u64), ControllerError> {
+        unavailable("OCR")
+    }
+}
+
+fn norm(s: &str) -> String {
+    s.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = (
+        (a.x + a.width).max(b.x + b.width),
+        (a.y + a.height).max(b.y + b.height),
+    );
+    Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+/// Where `find` occurs as consecutive words of one line, any case and ignoring punctuation at
+/// the words' edges; a single word may be part of a longer one.
+pub fn find_text(words: &[Word], find: &str) -> Vec<OcrText> {
+    let want: Vec<String> = find
+        .split_whitespace()
+        .map(norm)
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(first) = want.first() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let hit = if want.len() == 1 {
+            w.text.to_lowercase().contains(first.as_str())
+        } else {
+            norm(&w.text).ends_with(first.as_str())
+        };
+        if !hit {
+            continue;
+        }
+        let Some(run) = words.get(i..i + want.len()) else {
+            continue;
+        };
+        let last = want.len() - 1;
+        let ok = run.iter().all(|r| r.line == w.line)
+            && run.iter().enumerate().skip(1).all(|(j, r)| {
+                let n = norm(&r.text);
+                if j == last {
+                    n.starts_with(want[j].as_str())
+                } else {
+                    n == want[j]
+                }
+            });
+        if !ok {
+            continue;
+        }
+        out.push(OcrText {
+            text: run
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            rect: run.iter().skip(1).fold(w.rect, |a, r| union(a, r.rect)),
+            confidence: run.iter().map(|r| r.confidence).fold(100.0, f32::min),
+            line: None,
+        });
+    }
+    out
+}
+
+/// The part of `frame` inside `r`, which the caller has checked is inside it.
+fn crop(frame: &Frame, r: Rect) -> Frame {
+    let row = frame.width as usize * 4;
+    let mut bgrx = Vec::with_capacity(r.width as usize * r.height as usize * 4);
+    for y in r.y..r.y + r.height {
+        let start = y as usize * row + r.x as usize * 4;
+        bgrx.extend_from_slice(&frame.bgrx[start..start + r.width as usize * 4]);
+    }
+    Frame {
+        width: r.width,
+        height: r.height,
+        bgrx,
+    }
+}
+
+fn ocr(
+    s: &mut dyn Screen,
+    senses: &mut dyn Senses,
+    region: Option<Rect>,
+    find: Option<&str>,
+    deadline: Instant,
+) -> Result<OcrResult, ControllerError> {
+    let start = Instant::now();
+    let frame = s.capture()?;
+    let (w, h) = (frame.width, frame.height);
+    let frame = match region {
+        Some(r)
+            if r.width == 0
+                || r.height == 0
+                || u64::from(r.x) + u64::from(r.width) > u64::from(w)
+                || u64::from(r.y) + u64::from(r.height) > u64::from(h) =>
+        {
+            return Err(fault(
+                "invalid_action",
+                format!("region is outside the {w}x{h} display"),
+            ));
+        }
+        Some(r) => crop(&frame, r),
+        None => frame,
+    };
+    let (mut words, cpu_ms) = senses.ocr(&frame, deadline)?;
+    if let Some(r) = region {
+        for wd in &mut words {
+            wd.rect.x += r.x;
+            wd.rect.y += r.y;
+        }
+    }
+    let matches = match find {
+        Some(f) => find_text(&words, f),
+        None => words
+            .into_iter()
+            .take(MAX_OCR_WORDS)
+            .map(|w| OcrText {
+                text: w.text,
+                rect: w.rect,
+                confidence: w.confidence,
+                line: Some(w.line),
+            })
+            .collect(),
+    };
+    Ok(OcrResult {
+        matches,
+        cpu_ms,
+        ms: start.elapsed().as_millis() as u64,
+    })
 }
 
 /// The last frame captured, under a token unique to this controller, so a later screenshot can
@@ -102,6 +304,11 @@ impl Gate {
         self.0.saturating_duration_since(Instant::now()).min(wall)
     }
 
+    /// The deadline as an instant, for work that checks it itself.
+    fn until(&self) -> Instant {
+        Instant::now() + self.left()
+    }
+
     fn check(&self) -> Result<(), ControllerError> {
         if self.left().is_zero() {
             return Err(fault("timeout", "the call's deadline passed"));
@@ -147,6 +354,9 @@ fn plan(actions: &[Action], (w, h): (u32, u32)) -> Result<(), (usize, String)> {
                 ..
             } => points.push((*x, *y)),
             Action::Drag { path, .. } => points.extend(path.iter().map(|[x, y]| (*x, *y))),
+            Action::Click { mark: Some(_), .. } => {
+                return Err((i, "a mark is the daemon's to turn into x and y".into()));
+            }
             Action::Key { keys } => {
                 keys::chord(keys).map_err(|e| (i, e))?;
             }
@@ -296,6 +506,7 @@ fn wait_stable(
 
 fn run_one(
     s: &mut dyn Screen,
+    senses: &mut dyn Senses,
     gate: &Gate,
     held: &mut Held,
     shots: &mut Shots,
@@ -312,6 +523,7 @@ fn run_one(
             y,
             button,
             count,
+            ..
         } => {
             if let (Some(x), Some(y)) = (x, y) {
                 gate.check()?;
@@ -403,12 +615,21 @@ fn run_one(
             out.waited_ms = Some(waited);
         }
         Action::Windows => out.windows = Some(s.windows()?),
+        Action::A11yFocus { node } => {
+            gate.check()?;
+            senses.a11y_focus(node, gate.until())?;
+        }
+        Action::A11yInvoke { node, action } => {
+            gate.check()?;
+            senses.a11y_invoke(node, action.as_deref(), gate.until())?;
+        }
     }
     Ok(out)
 }
 
 pub fn act(
     s: &mut dyn Screen,
+    senses: &mut dyn Senses,
     shots: &mut Shots,
     actions: &[Action],
     deadline: Instant,
@@ -436,7 +657,7 @@ pub fn act(
     }
     let mut held = Held::default();
     for (i, a) in actions.iter().enumerate() {
-        match run_one(s, &gate, &mut held, shots, a).and_then(|r| Ok((r, s.pointer()?))) {
+        match run_one(s, senses, &gate, &mut held, shots, a).and_then(|r| Ok((r, s.pointer()?))) {
             // Each image only in its own result: the daemon derives `image` from the last, so
             // the reply line's 8 MiB isn't spent on a copy.
             Ok((mut r, (x, y))) => {
@@ -466,6 +687,7 @@ pub fn handle(
     received: Instant,
     status: &DisplayStatus,
     screen: Option<&mut dyn Screen>,
+    senses: &mut dyn Senses,
     shots: &mut Shots,
 ) -> Reply {
     let req: Request = match serde_json::from_str(line) {
@@ -525,7 +747,25 @@ pub fn handle(
             deadline_ms,
         } => {
             let deadline = received + Duration::from_millis(deadline_ms.min(CALL_DEADLINE_MS));
-            reply.act = Some(act(s, shots, &actions, deadline));
+            reply.act = Some(act(s, senses, shots, &actions, deadline));
+        }
+        Op::A11y { query, deadline_ms } => {
+            let deadline = received + Duration::from_millis(deadline_ms.min(CALL_DEADLINE_MS));
+            match senses.a11y(&query, s.size(), deadline) {
+                Ok(t) => reply.a11y = Some(t),
+                Err(e) => reply.error = Some(e),
+            }
+        }
+        Op::Ocr {
+            region,
+            find,
+            deadline_ms,
+        } => {
+            let deadline = received + Duration::from_millis(deadline_ms.min(CALL_DEADLINE_MS));
+            match ocr(s, senses, region, find.as_deref(), deadline) {
+                Ok(r) => reply.ocr = Some(r),
+                Err(e) => reply.error = Some(e),
+            }
         }
     }
     reply
@@ -646,12 +886,14 @@ mod tests {
         let mut f = Fake::default();
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[Action::Click {
                 x: Some(10),
                 y: Some(20),
                 button: Button::Right,
                 count: Some(2),
+                mark: None,
             }],
             later(),
         );
@@ -674,6 +916,7 @@ mod tests {
         let mut f = Fake::default();
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[
                 Action::Type {
@@ -714,6 +957,7 @@ mod tests {
         };
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[Action::Key {
                 keys: "ctrl+t".into(),
@@ -732,6 +976,7 @@ mod tests {
         };
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[
                 Action::Move { x: 1, y: 1 },
@@ -760,6 +1005,7 @@ mod tests {
         let path = (0..20).map(|i| [i, i]).collect();
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[Action::Drag {
                 path,
@@ -785,6 +1031,7 @@ mod tests {
         let t = Instant::now();
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[Action::Wait { ms: 5_000 }],
             Instant::now() + Duration::from_millis(50),
@@ -798,6 +1045,7 @@ mod tests {
         let mut f = Fake::default();
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[Action::Move { x: 1, y: 1 }, Action::Move { x: 100, y: 0 }],
             later(),
@@ -805,6 +1053,7 @@ mod tests {
         assert_eq!((r.failed_at, r.results.len()), (Some(1), 0));
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[
                 Action::Cursor,
@@ -824,6 +1073,7 @@ mod tests {
         let mut f = Fake::default();
         act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[Action::Scroll {
                 x: None,
@@ -854,6 +1104,7 @@ mod tests {
             Instant::now(),
             &status,
             None,
+            &mut NoSenses,
             &mut Shots::default(),
         );
         assert_eq!((r.id, r.status.as_ref()), (3, Some(&status)));
@@ -862,6 +1113,7 @@ mod tests {
             Instant::now(),
             &status,
             Some(&mut f),
+            &mut NoSenses,
             &mut Shots::default(),
         );
         assert_eq!(r.image.map(|i| i.format), Some(ImageFormat::Jpeg));
@@ -870,6 +1122,7 @@ mod tests {
             Instant::now(),
             &status,
             Some(&mut f),
+            &mut NoSenses,
             &mut Shots::default(),
         );
         let act = r.act.unwrap();
@@ -882,6 +1135,7 @@ mod tests {
             Instant::now(),
             &status,
             None,
+            &mut NoSenses,
             &mut Shots::default(),
         );
         assert_eq!(r.error.map(|e| e.code), Some("not_ready".into()));
@@ -890,6 +1144,7 @@ mod tests {
             Instant::now(),
             &status,
             None,
+            &mut NoSenses,
             &mut Shots::default(),
         );
         assert_eq!(
@@ -901,6 +1156,7 @@ mod tests {
             Instant::now(),
             &status,
             None,
+            &mut NoSenses,
             &mut Shots::default(),
         );
         assert_eq!(r.id, 0);
@@ -915,6 +1171,7 @@ mod tests {
                 width: 1,
                 height: 1,
                 data: "A".repeat(MAX_REPLY_BYTES),
+                marks: None,
                 token: None,
                 changed: None,
                 scale: None,
@@ -932,6 +1189,7 @@ mod tests {
         let mut f = Fake::default();
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[
                 Action::KeyDown {
@@ -942,6 +1200,7 @@ mod tests {
                     y: Some(1),
                     button: Button::Left,
                     count: None,
+                    mark: None,
                 },
                 Action::KeyDown {
                     keys: "ctrl".into(),
@@ -958,6 +1217,7 @@ mod tests {
         let mut f = Fake::default();
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[
                 Action::KeyDown {
@@ -983,6 +1243,7 @@ mod tests {
         };
         let r = act(
             &mut f,
+            &mut NoSenses,
             &mut Shots::default(),
             &[shot.clone(), Action::Cursor, shot],
             later(),
@@ -1001,6 +1262,7 @@ mod tests {
         };
         let r = act(
             &mut Fake::default(),
+            &mut NoSenses,
             &mut Shots::default(),
             std::slice::from_ref(&stable),
             later(),
@@ -1011,7 +1273,13 @@ mod tests {
             busy: true,
             ..Fake::default()
         };
-        let r = act(&mut busy, &mut Shots::default(), &[stable], later());
+        let r = act(
+            &mut busy,
+            &mut NoSenses,
+            &mut Shots::default(),
+            &[stable],
+            later(),
+        );
         assert_eq!((r.error, r.results[0].stable), (None, Some(false)));
         assert!(r.results[0].waited_ms.unwrap() >= 400);
     }
@@ -1028,7 +1296,7 @@ mod tests {
                 Some(t) => format!(r#"{{"id":1,"op":"screenshot","if_changed_since":"{t}"}}"#),
                 None => r#"{"id":1,"op":"screenshot"}"#.to_string(),
             };
-            handle(&req, Instant::now(), &status, Some(f), shots)
+            handle(&req, Instant::now(), &status, Some(f), &mut NoSenses, shots)
         };
         let first = shot(None, &mut f, &mut shots).image.unwrap();
         let t1 = first.token.unwrap();
@@ -1056,6 +1324,7 @@ mod tests {
     fn windows_come_back_in_the_action_result() {
         let r = act(
             &mut Fake::default(),
+            &mut NoSenses,
             &mut Shots::default(),
             &[Action::Windows],
             later(),

@@ -710,7 +710,16 @@ impl Isolator for Fake {
                 token: Some("t1".into()),
                 changed: None,
                 scale: None,
+                marks: None,
             }
+        };
+        let v1 = self.display_v1.load(std::sync::atomic::Ordering::SeqCst);
+        let outdated = || Reply {
+            error: Some(ControllerError {
+                code: "not_supported".into(),
+                message: "restart the agent to update it".into(),
+            }),
+            ..Default::default()
         };
         Ok(match op {
             Op::Status => Reply {
@@ -722,9 +731,70 @@ impl Isolator for Fake {
                     restarts: 0,
                     error: None,
                     protocol: PROTOCOL,
+                    features: vec![FEATURE_A11Y.into(), FEATURE_OCR.into()],
                 }),
                 ..Default::default()
             },
+            Op::A11y { .. } | Op::Ocr { .. } if v1 => outdated(),
+            // A button the OCR also reads, and a line of text nothing else covers.
+            Op::A11y { .. } => Reply {
+                a11y: Some(A11yTree {
+                    nodes: vec![A11yNode {
+                        id: ":1.2|/org/a11y/atspi/accessible/7".into(),
+                        depth: 4,
+                        role: "button".into(),
+                        name: "Pay now".into(),
+                        description: String::new(),
+                        states: vec!["showing".into(), "focusable".into()],
+                        rect: Some(Rect {
+                            x: 100,
+                            y: 50,
+                            width: 80,
+                            height: 30,
+                        }),
+                        actions: vec![],
+                        app: "Browser".into(),
+                    }],
+                    truncated: false,
+                    walked: 40,
+                    ms: 3,
+                }),
+                ..Default::default()
+            },
+            Op::Ocr { find, .. } => {
+                let word = |text: &str, x, y, line| OcrText {
+                    text: text.into(),
+                    rect: Rect {
+                        x,
+                        y,
+                        width: 30,
+                        height: 12,
+                    },
+                    confidence: 90.0,
+                    line: Some(line),
+                };
+                let words = vec![
+                    word("Pay", 110, 58, 1),
+                    word("now", 145, 58, 1),
+                    word("Terms", 100, 200, 2),
+                ];
+                let matches = match find {
+                    Some(f) => words
+                        .into_iter()
+                        .filter(|w| w.text.eq_ignore_ascii_case(&f))
+                        .map(|w| OcrText { line: None, ..w })
+                        .collect(),
+                    None => words,
+                };
+                Reply {
+                    ocr: Some(OcrResult {
+                        matches,
+                        cpu_ms: 4_000,
+                        ms: 4_100,
+                    }),
+                    ..Default::default()
+                }
+            }
             Op::Screenshot {
                 if_changed_since: Some(_),
                 ..
@@ -1037,6 +1107,7 @@ async fn env_build(
             display_views: TEST_DISPLAY_VIEWS,
             display_view_idle: TEST_VIEW_IDLE,
             devtools_port: crate::agents::DEVTOOLS_PORT,
+            display_ocr_cpu: crate::agents::DISPLAY_OCR_CPU,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators,
@@ -2337,6 +2408,7 @@ async fn restart_marks_running_agents_suspended() {
             display_views: TEST_DISPLAY_VIEWS,
             display_view_idle: TEST_VIEW_IDLE,
             devtools_port: crate::agents::DEVTOOLS_PORT,
+            display_ocr_cpu: crate::agents::DISPLAY_OCR_CPU,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators: None,
@@ -2458,6 +2530,7 @@ async fn restart_marks_frozen_agents_suspended() {
             display_views: TEST_DISPLAY_VIEWS,
             display_view_idle: TEST_VIEW_IDLE,
             devtools_port: crate::agents::DEVTOOLS_PORT,
+            display_ocr_cpu: crate::agents::DISPLAY_OCR_CPU,
             root_disk: 0,
             labels: Some(Default::default()),
             accelerators: None,
@@ -9047,6 +9120,7 @@ async fn screenshots_are_shaped_for_a_model_and_clicks_mapped_back() {
                 height: 1,
             }),
             scale: None,
+            marks: None,
         }),
         ..Default::default()
     });
@@ -9181,6 +9255,7 @@ async fn display_calls_fail_with_the_reason() {
             token: None,
             changed: None,
             scale: None,
+            marks: None,
         }),
         ..Default::default()
     });
@@ -9287,7 +9362,7 @@ async fn the_display_tools_are_listed_for_agents_with_one_and_journal_no_text() 
     let (_, plain) = call(&e, "GET", &format!("{A}/plain/tools"), None).await;
     assert!(!names(&plain).contains(&"display_act".to_owned()));
     let (_, with) = call(&e, "GET", &format!("{A}/a/tools"), None).await;
-    assert_eq!(names(&with).len(), 17, "{with}");
+    assert_eq!(names(&with).len(), 19, "{with}");
 
     let (code, shot) = tool(&e, "a", "display_screenshot", json!({"format": "jpeg"})).await;
     assert_eq!(code, StatusCode::OK, "{shot}");
@@ -10214,4 +10289,208 @@ async fn devtools_are_reached_through_the_api_and_never_from_a_page() {
     )
     .await;
     assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+}
+
+#[tokio::test]
+async fn marked_screenshots_number_what_to_act_on_and_clicks_hit_them() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    let act = |actions: Value| {
+        let uri = format!("{A}/a/display/actions");
+        let e = &e;
+        async move { call(e, "POST", &uri, Some(json!({"actions": actions}))).await }
+    };
+    let (code, err) = act(json!([{"type": "click", "mark": 1}])).await;
+    assert_eq!(
+        (code, err["code"].clone()),
+        (StatusCode::CONFLICT, json!("no_marks"))
+    );
+
+    let (code, img) = call(
+        &e,
+        "GET",
+        &format!("{A}/a/display/marks?scale_to=400"),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{img}");
+    assert_eq!(
+        (img["width"].clone(), img["height"].clone()),
+        (json!(400), json!(300))
+    );
+    let token = img["token"].as_str().unwrap();
+    assert_eq!(token.matches('.').count(), 1, "stamped once: {token}");
+    let marks = img["marks"].as_array().unwrap();
+    assert_eq!(
+        marks.len(),
+        2,
+        "the button's own label isn't marked twice: {marks:?}"
+    );
+    assert_eq!(
+        (
+            marks[0]["id"].clone(),
+            marks[0]["source"].clone(),
+            marks[0]["label"].clone()
+        ),
+        (json!(1), json!("a11y"), json!("Pay now"))
+    );
+    assert_eq!(
+        marks[0]["rect"],
+        json!({"x": 50, "y": 25, "width": 40, "height": 15}),
+        "in the scaled image's pixels"
+    );
+    assert_eq!(
+        (marks[1]["source"].clone(), marks[1]["label"].clone()),
+        (json!("ocr"), json!("Terms"))
+    );
+
+    let (code, r) = act(json!([{"type": "click", "mark": 1}])).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let sent = e.fake.display_ops.lock().unwrap().last().cloned();
+    let Some(basera_api::display::Op::Act { actions, .. }) = sent else {
+        panic!("{sent:?}");
+    };
+    assert!(
+        matches!(
+            actions[0],
+            basera_api::display::Action::Click {
+                x: Some(140),
+                y: Some(65),
+                mark: None,
+                ..
+            }
+        ),
+        "the mark's centre on the display: {actions:?}"
+    );
+    let (code, err) = act(json!([{"type": "wait", "ms": 1}, {"type": "click", "mark": 9}])).await;
+    assert_eq!(
+        (code, err["code"].clone(), err["index"].clone()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_action"),
+            json!(1)
+        )
+    );
+    let (code, _) = act(json!([{"type": "click", "mark": 1, "x": 1, "y": 1}])).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn find_and_read_text_answer_and_ocr_keeps_to_its_budget() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    let (code, t) = call(
+        &e,
+        "GET",
+        &format!("{A}/a/display/a11y?role=button&interactive=true"),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{t}");
+    assert_eq!(t["nodes"][0]["name"], "Pay now");
+    let sent = e.fake.display_ops.lock().unwrap().last().cloned();
+    assert!(
+        matches!(&sent, Some(basera_api::display::Op::A11y { query, .. })
+            if query.role.as_deref() == Some("button") && query.interactive),
+        "{sent:?}"
+    );
+    for bad in ["max=0", "max=99999", "colour=red", "visible=maybe"] {
+        let (code, _) = call(&e, "GET", &format!("{A}/a/display/a11y?{bad}"), None).await;
+        assert!(code.is_client_error(), "{bad}: {code}");
+    }
+
+    let text = |q: &'static str| {
+        let e = &e;
+        async move { call(e, "GET", &format!("{A}/a/display/text{q}"), None).await }
+    };
+    let (code, o) = text("?find=Terms").await;
+    assert_eq!(code, StatusCode::OK, "{o}");
+    assert_eq!(o["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(o["cpu_ms"], 4000);
+    let (code, _) = text("?region=0,0,900,10").await;
+    assert!(
+        code.is_client_error(),
+        "outside the 800x600 display: {code}"
+    );
+    // 4 s of CPU a call against 15 s a minute: the fifth is refused.
+    for _ in 0..3 {
+        assert_eq!(text("").await.0, StatusCode::OK);
+    }
+    let (code, err) = text("").await;
+    assert_eq!(
+        (code, err["code"].clone()),
+        (StatusCode::TOO_MANY_REQUESTS, json!("ocr_budget_exceeded"))
+    );
+    assert!(
+        err["retry_after_s"]
+            .as_u64()
+            .is_some_and(|s| (1..=60).contains(&s))
+    );
+    // Marks from the tree still work without OCR.
+    let (code, img) = call(&e, "GET", &format!("{A}/a/display/marks?from=a11y"), None).await;
+    assert_eq!(code, StatusCode::OK, "{img}");
+    assert_eq!(img["marks"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_display_started_before_protocol_3_says_it_is_outdated() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    e.fake
+        .display_v1
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    desk_agent(&e).await;
+    for path in ["a11y", "text", "marks"] {
+        let (code, err) = call(&e, "GET", &format!("{A}/a/display/{path}"), None).await;
+        assert_eq!(
+            (code, err["code"].clone()),
+            (StatusCode::CONFLICT, json!("display_outdated")),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_tools_find_read_and_mark_and_the_journal_keeps_no_screen_text() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    let (code, t) = tool(&e, "a", "display_find", json!({"name": "pay"})).await;
+    assert_eq!(code, StatusCode::OK, "{t}");
+    assert_eq!(t["nodes"][0]["id"], ":1.2|/org/a11y/atspi/accessible/7");
+    let (code, o) = tool(&e, "a", "display_read_text", json!({"find": "terms"})).await;
+    assert_eq!(
+        (code, o["matches"][0]["text"].clone()),
+        (StatusCode::OK, json!("Terms"))
+    );
+    let (code, img) = tool(&e, "a", "display_screenshot", json!({"marks": "all"})).await;
+    assert_eq!(code, StatusCode::OK, "{img}");
+    assert_eq!(img["marks"].as_array().unwrap().len(), 2);
+    let (code, _) = tool(&e, "a", "display_screenshot", json!({"marks": "pixels"})).await;
+    assert!(code.is_client_error());
+
+    let (code, _) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/control"),
+        Some(json!({"holder": "human"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, err) = tool(
+        &e,
+        "a",
+        "display_act",
+        json!({"actions": [{"type": "a11y_invoke", "node": ":1.2|/org/a11y/atspi/accessible/7"}]}),
+    )
+    .await;
+    assert_eq!(
+        (code, err["code"].clone()),
+        (StatusCode::CONFLICT, json!("human_in_control")),
+        "pressing a button is input"
+    );
+
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let journal = evs.to_string();
+    for secret in ["Pay now", "Terms"] {
+        assert!(!journal.contains(secret), "{secret} in the journal");
+    }
 }

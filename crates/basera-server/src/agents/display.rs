@@ -2,6 +2,7 @@
 //! comes from inside the sandbox, so it is checked and re-encoded before it goes anywhere. The
 //! journal records action kinds and counts, never typed text or key names.
 
+use super::display_marks;
 use super::display_shape as shape;
 use super::tools::sandbox_err;
 use super::{AgentManager, Live};
@@ -9,9 +10,11 @@ use crate::error::ApiErr;
 use axum::http::StatusCode;
 use base64::Engine;
 use basera_api::display::{
-    ActResult, Action, ActionResult, ControllerError, CoordinateSpace, DisplaySpec, DisplayStatus,
-    Image, ImageFormat, MAX_HEIGHT, MAX_REPLY_BYTES, MAX_TITLE_CHARS, MAX_WIDTH, MAX_WINDOWS,
-    MIN_MEMORY_BYTES, Op, Rect, Reply, ScaleTo, Window, check_actions,
+    A11yNode, A11yQuery, A11yTree, ActResult, Action, ActionResult, ControllerError,
+    CoordinateSpace, DisplaySpec, DisplayStatus, FEATURE_A11Y, FEATURE_OCR, Image, ImageFormat,
+    MAX_A11Y_NODES, MAX_A11Y_TEXT_CHARS, MAX_HEIGHT, MAX_NODE_ID_BYTES, MAX_OCR_WORDS,
+    MAX_REPLY_BYTES, MAX_TITLE_CHARS, MAX_WIDTH, MAX_WINDOWS, MIN_MEMORY_BYTES, Mark, OcrResult,
+    OcrText, Op, Rect, Reply, ScaleTo, Window, check_actions,
 };
 use basera_platform::{PlatformError, RuntimeCapabilities};
 use serde_json::{Value, json};
@@ -104,6 +107,11 @@ fn controller_err(name: &str, e: &ControllerError, fields: Option<Value>) -> Api
             "display_outdated",
             format!("agent {name}'s display was started by an older release: {message}"),
         ),
+        "not_available" => ApiErr::new(
+            StatusCode::CONFLICT,
+            "display_feature_unavailable",
+            format!("agent {name}'s display can't do that: {message}"),
+        ),
         "too_large" => ApiErr::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "screenshot_too_large",
@@ -171,6 +179,8 @@ fn checked_image(i: &Image, want: ImageFormat) -> Result<(Image, Vec<u8>), ApiEr
         token: i.token.as_deref().map(checked_token).transpose()?,
         changed,
         scale: None,
+        // Only the daemon marks a screenshot.
+        marks: None,
     };
     Ok((image, bytes))
 }
@@ -231,6 +241,7 @@ pub(crate) fn shaped(
     scale_to: Option<ScaleTo>,
     format: ImageFormat,
     quality: Option<u8>,
+    marks: &[Mark],
 ) -> Result<(Image, Vec<u8>), ApiErr> {
     let rgb = match img.format {
         ImageFormat::Png => shape::decode_png(bytes),
@@ -256,7 +267,16 @@ pub(crate) fn shaped(
         shape::crop(&rgb, region)
     };
     let factor = scale_to.map_or(1.0, |s| s.factor(cut.width, cut.height));
-    let out = shape::scale(&cut, factor);
+    let mut out = shape::scale(&cut, factor);
+    // Drawn after scaling, so the numbers stay readable however small the image.
+    let drawn: Vec<Mark> = marks
+        .iter()
+        .filter_map(|m| {
+            let rect = shape::map_rect(m.rect, region, factor, (out.width, out.height))?;
+            Some(Mark { rect, ..m.clone() })
+        })
+        .collect();
+    display_marks::draw(&mut out, &drawn);
     let data = shape::encode(&out, format, quality).map_err(ApiErr::internal)?;
     let image = Image {
         format,
@@ -268,6 +288,7 @@ pub(crate) fn shaped(
             .changed
             .and_then(|c| shape::map_rect(c, region, factor, (out.width, out.height))),
         scale: scale_to.map(|_| factor),
+        marks: (!marks.is_empty()).then_some(drawn),
     };
     Ok((image, data))
 }
@@ -281,10 +302,13 @@ async fn shaped_off(
     scale_to: Option<ScaleTo>,
     format: ImageFormat,
     quality: Option<u8>,
+    marks: Vec<Mark>,
 ) -> Result<(Image, Vec<u8>), ApiErr> {
-    tokio::task::spawn_blocking(move || shaped(&img, &bytes, region, scale_to, format, quality))
-        .await
-        .map_err(ApiErr::internal)?
+    tokio::task::spawn_blocking(move || {
+        shaped(&img, &bytes, region, scale_to, format, quality, &marks)
+    })
+    .await
+    .map_err(ApiErr::internal)?
 }
 
 /// The format asked of the controller for an image the daemon will reshape into `format`.
@@ -307,6 +331,12 @@ fn checked_status(s: &DisplayStatus) -> Result<DisplayStatus, ApiErr> {
         restarts: s.restarts,
         error: s.error.as_deref().map(clip),
         protocol: s.protocol,
+        features: s
+            .features
+            .iter()
+            .filter(|f| [FEATURE_A11Y, FEATURE_OCR].contains(&f.as_str()))
+            .cloned()
+            .collect(),
     })
 }
 
@@ -314,7 +344,7 @@ fn checked_status(s: &DisplayStatus) -> Result<DisplayStatus, ApiErr> {
 fn known(e: &ControllerError) -> ControllerError {
     let code = match e.code.as_str() {
         c @ ("not_ready" | "timeout" | "invalid_action" | "x_error" | "not_enabled"
-        | "too_large" | "not_supported") => c,
+        | "too_large" | "not_supported" | "not_available") => c,
         _ => "internal",
     };
     ControllerError {
@@ -488,7 +518,7 @@ pub(crate) async fn screenshot_of(live: &Live, q: &ShotQuery) -> Result<Shot, Ap
             Some(Crop::Changed) => img.changed.or(q.region),
             None => q.region,
         };
-        shaped_off(img, bytes, region, q.scale_to, q.format, q.quality).await?
+        shaped_off(img, bytes, region, q.scale_to, q.format, q.quality, vec![]).await?
     };
     stamp(live, &mut img);
     Ok(Shot::Image(img, bytes))
@@ -694,6 +724,7 @@ pub(crate) async fn act_on(
         }
         None => 1.0,
     };
+    resolve_marks(live, &mut actions)?;
     // A screenshot to be scaled comes in its format at a high quality, and is encoded as asked
     // once it is.
     let asked = actions.clone();
@@ -757,7 +788,7 @@ pub(crate) async fn act_on(
         let mut img = match opts.scale_to {
             Some(s) => {
                 let bytes = B64.decode(img.data.as_bytes()).map_err(ApiErr::internal)?;
-                shaped_off(img, bytes, None, Some(s), *format, *quality)
+                shaped_off(img, bytes, None, Some(s), *format, *quality, vec![])
                     .await?
                     .0
             }
@@ -814,6 +845,384 @@ pub async fn act(
     result
 }
 
+/// Turns each `click` on a mark into a click on its centre, in display pixels, from the last
+/// marked screenshot.
+fn resolve_marks(live: &Live, actions: &mut [Action]) -> Result<(), ApiErr> {
+    if !actions
+        .iter()
+        .any(|a| matches!(a, Action::Click { mark: Some(_), .. }))
+    {
+        return Ok(());
+    }
+    let marks = live.marks.lock().map_err(ApiErr::internal)?.clone();
+    let Some(marks) = marks else {
+        return Err(ApiErr::new(
+            StatusCode::CONFLICT,
+            "no_marks",
+            "take a marked screenshot (display/marks) before clicking a mark",
+        ));
+    };
+    for (i, a) in actions.iter_mut().enumerate() {
+        if let Action::Click { x, y, mark, .. } = a
+            && let Some(id) = mark.take()
+        {
+            let m = marks.iter().find(|m| m.id == id).ok_or_else(|| {
+                ApiErr::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_action",
+                    format!("actions[{i}]: no mark {id} on the last marked screenshot"),
+                )
+                .with_fields(json!({"index": i}))
+            })?;
+            let (cx, cy) = m.rect.centre();
+            (*x, *y) = (Some(cx), Some(cy));
+        }
+    }
+    Ok(())
+}
+
+/// What the agent's programs say is on the screen, checked: their text is clipped and their
+/// boxes must lie on the display.
+fn checked_tree(t: A11yTree, (w, h): (u32, u32)) -> Result<A11yTree, ApiErr> {
+    if t.nodes.len() > MAX_A11Y_NODES {
+        return Err(bad_reply("more nodes than asked for"));
+    }
+    let text = |s: &str| -> String { clip(s).chars().take(MAX_A11Y_TEXT_CHARS).collect() };
+    let nodes = t
+        .nodes
+        .into_iter()
+        .map(|n| {
+            if n.id.len() > MAX_NODE_ID_BYTES || n.rect.is_some_and(|r| !inside(r, w, h)) {
+                return Err(bad_reply("a node outside the display or with a long id"));
+            }
+            Ok(A11yNode {
+                role: text(&n.role),
+                name: text(&n.name),
+                description: text(&n.description),
+                app: text(&n.app),
+                states: n.states.iter().take(64).map(|s| text(s)).collect(),
+                actions: n.actions.iter().take(16).map(|s| text(s)).collect(),
+                ..n
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(A11yTree { nodes, ..t })
+}
+
+fn display_size(st: &Value) -> Result<(u32, u32), ApiErr> {
+    let st: DisplayStatus = serde_json::from_value(st.clone()).map_err(ApiErr::internal)?;
+    Ok((st.width, st.height))
+}
+
+pub(crate) async fn a11y_of(live: &Live, q: A11yQuery) -> Result<A11yTree, ApiErr> {
+    if q.max.is_some_and(|m| m == 0 || m as usize > MAX_A11Y_NODES) {
+        return Err(ApiErr::invalid(
+            format!("max is 1 to {MAX_A11Y_NODES}"),
+            vec![],
+        ));
+    }
+    let size = display_size(&status_of(live).await?)?;
+    let r = send(
+        live,
+        Op::A11y {
+            query: q,
+            deadline_ms: 0,
+        },
+    )
+    .await?;
+    if let Some(e) = &r.error {
+        return Err(controller_err(&live.name, &known(e), None));
+    }
+    checked_tree(r.a11y.ok_or_else(|| bad_reply("no tree"))?, size)
+}
+
+/// `GET display/a11y`: the accessibility nodes matching the query, in tree order.
+pub async fn a11y(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    q: A11yQuery,
+) -> Result<A11yTree, ApiErr> {
+    let live = mgr.live(tenant, name).await?;
+    let _busy = live.busy();
+    a11y_of(&live, q).await
+}
+
+/// Refuses OCR while the agent spent its budget in the last minute, answering when it may try.
+fn ocr_budget(mgr: &AgentManager, live: &Live) -> Result<(), ApiErr> {
+    let budget = mgr.cfg.display_ocr_cpu;
+    let window = std::time::Duration::from_secs(60);
+    let mut spent = live.ocr_cpu.lock().map_err(ApiErr::internal)?;
+    let now = std::time::Instant::now();
+    while spent
+        .front()
+        .is_some_and(|(t, _)| now.duration_since(*t) >= window)
+    {
+        spent.pop_front();
+    }
+    let used: u64 = spent.iter().map(|(_, ms)| ms).sum();
+    if used < budget.as_millis() as u64 {
+        return Ok(());
+    }
+    let retry = spent.front().map_or(window, |(t, _)| {
+        window.saturating_sub(now.duration_since(*t))
+    });
+    Err(ApiErr::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "ocr_budget_exceeded",
+        format!(
+            "agent {}'s display used {used} ms of CPU on OCR in the last minute, its budget is {} ms",
+            live.name,
+            budget.as_millis()
+        ),
+    )
+    .with_fields(json!({"retry_after_s": retry.as_secs().max(1)})))
+}
+
+pub(crate) async fn text_of(
+    mgr: &AgentManager,
+    live: &Live,
+    region: Option<Rect>,
+    find: Option<String>,
+) -> Result<OcrResult, ApiErr> {
+    if find
+        .as_deref()
+        .is_some_and(|f| f.trim().is_empty() || f.chars().count() > MAX_A11Y_TEXT_CHARS)
+    {
+        return Err(ApiErr::invalid(
+            format!("find is 1 to {MAX_A11Y_TEXT_CHARS} characters"),
+            vec![],
+        ));
+    }
+    ocr_budget(mgr, live)?;
+    let (w, h) = display_size(&status_of(live).await?)?;
+    if let Some(r) = region
+        && !inside(r, w, h)
+    {
+        return Err(out_of_bounds(
+            format!("region is outside the {w}x{h} display"),
+            None,
+        ));
+    }
+    let r = send(
+        live,
+        Op::Ocr {
+            region,
+            find,
+            deadline_ms: 0,
+        },
+    )
+    .await?;
+    if let Some(e) = &r.error {
+        return Err(controller_err(&live.name, &known(e), None));
+    }
+    let o = r.ocr.ok_or_else(|| bad_reply("no text"))?;
+    // Counted even when the answer is then refused: the CPU was spent.
+    if let Ok(mut spent) = live.ocr_cpu.lock() {
+        spent.push_back((std::time::Instant::now(), o.cpu_ms.min(60_000)));
+    }
+    if o.matches.len() > MAX_OCR_WORDS {
+        return Err(bad_reply("more words than the limit"));
+    }
+    let matches = o
+        .matches
+        .into_iter()
+        .map(|m| {
+            if !inside(m.rect, w, h) {
+                return Err(bad_reply("text outside the display"));
+            }
+            Ok(OcrText {
+                text: clip(&m.text).chars().take(MAX_A11Y_TEXT_CHARS).collect(),
+                confidence: if m.confidence.is_finite() {
+                    m.confidence.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                },
+                ..m
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(OcrResult { matches, ..o })
+}
+
+/// `GET display/text`: the words on the screen, or with `find`, where that text is.
+pub async fn text(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    region: Option<Rect>,
+    find: Option<String>,
+) -> Result<OcrResult, ApiErr> {
+    let live = mgr.live(tenant, name).await?;
+    let _busy = live.busy();
+    text_of(mgr, &live, region, find).await
+}
+
+/// Where a marked screenshot's marks come from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarksFrom {
+    #[default]
+    All,
+    A11y,
+    Ocr,
+}
+
+/// A screenshot with numbered boxes drawn on it, and the boxes in its pixels. Each source the
+/// display lacks is skipped; with neither, the call is refused.
+pub(crate) async fn marked_of(
+    mgr: &AgentManager,
+    live: &Live,
+    from: MarksFrom,
+    q: &ShotQuery,
+) -> Result<Image, ApiErr> {
+    if q.if_changed_since.is_some() || q.crop.is_some() {
+        return Err(ApiErr::invalid(
+            "a marked screenshot is always whole: no if_changed_since or crop",
+            vec![],
+        ));
+    }
+    let unavailable = |e: &ApiErr| e.1.code == "display_feature_unavailable";
+    let mut first_err = None;
+    let nodes = if from != MarksFrom::Ocr {
+        let q = A11yQuery {
+            interactive: true,
+            visible: true,
+            ..Default::default()
+        };
+        match a11y_of(live, q).await {
+            Ok(t) => t.nodes,
+            Err(e) if unavailable(&e) && from == MarksFrom::All => {
+                first_err = Some(e);
+                vec![]
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        vec![]
+    };
+    let words = if from != MarksFrom::A11y {
+        match text_of(mgr, live, None, None).await {
+            Ok(o) => o.matches,
+            Err(e) if unavailable(&e) && from == MarksFrom::All && first_err.is_none() => vec![],
+            Err(e) => return Err(e),
+        }
+    } else {
+        vec![]
+    };
+    let marks = display_marks::build(&nodes, &words);
+    let (format, quality) = reshape_source(q.format);
+    let plain = ShotQuery {
+        format,
+        quality,
+        ..Default::default()
+    };
+    let shot = screenshot_of(live, &plain).await?;
+    let Shot::Image(img, bytes) = shot else {
+        return Err(bad_reply("an unchanged answer to a whole screenshot"));
+    };
+    // screenshot_of stamped its token already.
+    let (img, _) = shaped_off(
+        img,
+        bytes,
+        q.region,
+        q.scale_to,
+        q.format,
+        q.quality,
+        marks.clone(),
+    )
+    .await?;
+    // Clicks by mark go where the mark was on the display, whatever the image's scale.
+    let drawn: Vec<u32> = img.marks.iter().flatten().map(|m| m.id).collect();
+    let kept = marks
+        .into_iter()
+        .filter(|m| drawn.contains(&m.id))
+        .collect();
+    *live.marks.lock().map_err(ApiErr::internal)? = Some(kept);
+    Ok(img)
+}
+
+/// `GET display/marks`: a marked screenshot as JSON.
+pub async fn marks(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    from: MarksFrom,
+    q: &ShotQuery,
+) -> Result<Image, ApiErr> {
+    let live = mgr.live(tenant, name).await?;
+    let _busy = live.busy();
+    marked_of(mgr, &live, from, q).await
+}
+
+/// `GET display/a11y`'s query: `role`, `name`, `interactive`, `visible` and `max`.
+pub fn a11y_query(raw: Option<&str>) -> Result<A11yQuery, ApiErr> {
+    let mut q = A11yQuery::default();
+    for (k, v) in form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
+        let flag = |v: &str| match v {
+            "" | "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(ApiErr::bad_request(format!("{k} is true or false"))),
+        };
+        match k.as_ref() {
+            "role" if !v.is_empty() => q.role = Some(v.into_owned()),
+            "name" if !v.is_empty() => q.name = Some(v.into_owned()),
+            "interactive" => q.interactive = flag(&v)?,
+            "visible" => q.visible = flag(&v)?,
+            "max" => {
+                q.max = Some(
+                    v.parse()
+                        .map_err(|_| ApiErr::bad_request("max is a number"))?,
+                )
+            }
+            _ => return Err(ApiErr::bad_request(format!("unknown option {k:?}"))),
+        }
+    }
+    Ok(q)
+}
+
+/// `GET display/text`'s query: `find` and `region=x,y,w,h`.
+pub fn text_query(raw: Option<&str>) -> Result<(Option<Rect>, Option<String>), ApiErr> {
+    let (mut region, mut find) = (None, None);
+    for (k, v) in form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
+        match k.as_ref() {
+            "find" => find = Some(v.into_owned()),
+            "region" => region = Some(parse_region(&v)?),
+            _ => return Err(ApiErr::bad_request(format!("unknown option {k:?}"))),
+        }
+    }
+    Ok((region, find))
+}
+
+/// `GET display/marks`'s query: `from` (`all`, `a11y` or `ocr`) and the screenshot's.
+pub fn marks_query(raw: Option<&str>) -> Result<(MarksFrom, ShotQuery), ApiErr> {
+    let mut from = MarksFrom::All;
+    let mut rest = Vec::new();
+    for pair in raw.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
+        match pair.split_once('=').unwrap_or((pair, "")) {
+            ("from", "all") => from = MarksFrom::All,
+            ("from", "a11y") => from = MarksFrom::A11y,
+            ("from", "ocr") => from = MarksFrom::Ocr,
+            ("from", _) => return Err(ApiErr::bad_request("from is all, a11y or ocr")),
+            _ => rest.push(pair),
+        }
+    }
+    Ok((from, screenshot_query(Some(&rest.join("&")))?))
+}
+
+fn parse_region(v: &str) -> Result<Rect, ApiErr> {
+    let n: Vec<u32> = v.split(',').filter_map(|n| n.parse().ok()).collect();
+    let [x, y, width, height] = n[..] else {
+        return Err(ApiErr::bad_request("region is x,y,width,height"));
+    };
+    Ok(Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 /// `GET display/screenshot`'s query: `format`, `quality`, `scale_to`, `region=x,y,w,h`,
 /// `if_changed_since` and `crop=changed`.
 pub fn screenshot_query(raw: Option<&str>) -> Result<ShotQuery, ApiErr> {
@@ -836,18 +1245,7 @@ pub fn screenshot_query(raw: Option<&str>) -> Result<ShotQuery, ApiErr> {
                     ApiErr::bad_request("scale_to is xga, wxga or a longest edge of 64 to 3840")
                 })?)
             }
-            ("region", v) => {
-                let n: Vec<u32> = v.split(',').filter_map(|n| n.parse().ok()).collect();
-                let [x, y, width, height] = n[..] else {
-                    return Err(ApiErr::bad_request("region is x,y,width,height"));
-                };
-                q.region = Some(Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                });
-            }
+            ("region", v) => q.region = Some(parse_region(v)?),
             ("if_changed_since", v) if !v.is_empty() => q.if_changed_since = Some(v.into()),
             ("crop", "changed") => q.crop = Some(Crop::Changed),
             ("crop", _) => return Err(ApiErr::bad_request("crop is changed")),
@@ -932,6 +1330,7 @@ mod tests {
             token: None,
             changed: None,
             scale: None,
+            marks: None,
         }
     }
 

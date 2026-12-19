@@ -458,6 +458,9 @@ YAML
     for _ in $(seq 60); do "$basera" display desk 2>/dev/null | grep -q '^640x480 ready' && break; sleep 0.5; done
     check   "display: ready"           "640x480 ready" "$basera" display desk
     check   "display: driven"          '"x": 12'   "$basera" display desk act '[{"type":"move","x":12,"y":34}]'
+    check   "display: tree read"       ""          "$basera" display desk find
+    check   "display: text read"       "ms of CPU" "$basera" display desk text
+    check   "display: marked"          ""          "$basera" display desk marks -o "$HOME/marked.png"
     "$basera" rm desk >/dev/null
   fi
 

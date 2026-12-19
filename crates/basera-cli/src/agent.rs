@@ -487,6 +487,86 @@ pub async fn display(
                 );
             }
         }
+        DisplayAction::Find {
+            role,
+            name,
+            interactive,
+            visible,
+        } => {
+            let mut q = format!("{path}/a11y?interactive={interactive}&visible={visible}");
+            for (k, v) in [("role", role), ("name", name)] {
+                if let Some(v) = v {
+                    q.push_str(&format!("&{k}={}", query_value(&v)));
+                }
+            }
+            let (_, t) = client.json(Method::GET, &q, None).await?;
+            for n in t["nodes"].as_array().into_iter().flatten() {
+                let r = &n["rect"];
+                let at = if r.is_null() {
+                    "-".to_owned()
+                } else {
+                    format!("{}x{}+{}+{}", r["width"], r["height"], r["x"], r["y"])
+                };
+                println!(
+                    "{:<14} {:<40} {:<16} {}",
+                    n["role"].as_str().unwrap_or_default(),
+                    n["name"].as_str().unwrap_or_default(),
+                    at,
+                    n["id"].as_str().unwrap_or_default()
+                );
+            }
+            if t["truncated"] == true {
+                eprintln!("(stopped at a limit; narrow the query)");
+            }
+        }
+        DisplayAction::Text { find, region } => {
+            let mut q = format!("{path}/text");
+            let mut sep = '?';
+            for (k, v) in [("find", find), ("region", region)] {
+                if let Some(v) = v {
+                    q.push_str(&format!("{sep}{k}={}", query_value(&v)));
+                    sep = '&';
+                }
+            }
+            let (_, o) = client.json(Method::GET, &q, None).await?;
+            for m in o["matches"].as_array().into_iter().flatten() {
+                let r = &m["rect"];
+                println!(
+                    "{}x{}+{}+{}  {}",
+                    r["width"],
+                    r["height"],
+                    r["x"],
+                    r["y"],
+                    m["text"].as_str().unwrap_or_default()
+                );
+            }
+            eprintln!("({} ms of CPU)", o["cpu_ms"]);
+        }
+        DisplayAction::Marks {
+            output,
+            from,
+            scale_to,
+        } => {
+            let mut q = format!("{path}/marks?from={}", query_value(&from));
+            if let Some(s) = scale_to {
+                q.push_str(&format!("&scale_to={}", query_value(&s)));
+            }
+            let (_, img) = client.json(Method::GET, &q, None).await?;
+            let data = img["data"].as_str().unwrap_or_default();
+            write_out(
+                &output,
+                &base64::engine::general_purpose::STANDARD.decode(data)?,
+            )?;
+            for m in img["marks"].as_array().into_iter().flatten() {
+                println!(
+                    "{:>3}  {:<5} {:<14} {}",
+                    m["id"],
+                    m["source"].as_str().unwrap_or_default(),
+                    m["role"].as_str().unwrap_or_default(),
+                    m["label"].as_str().unwrap_or_default()
+                );
+            }
+        }
         DisplayAction::Screenshot {
             output,
             format,
