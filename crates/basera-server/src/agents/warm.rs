@@ -315,6 +315,53 @@ fn refill_room(configured: usize, cpus: Option<usize>) -> usize {
     }
 }
 
+/// A pool short of slots at a refill.
+struct Want<K> {
+    key: K,
+    short: usize,
+    /// Its slots are restored from a snapshot.
+    restores: bool,
+}
+
+/// Which pools boot a slot now, one per pool in turn so none waits on another. Restored slots
+/// boot slowly, so while the node keeps any blank pool they hold at most half of `room` (at
+/// least one), and the blank pools still refill while a snapshot downloads.
+fn plan_boots<K: Clone>(
+    room: usize,
+    booting: usize,
+    restoring: usize,
+    wants: &[Want<K>],
+) -> Vec<K> {
+    let mut budget = room.saturating_sub(booting);
+    let mut restore_budget = if wants.iter().any(|w| !w.restores) {
+        (room / 2).max(1).saturating_sub(restoring)
+    } else {
+        budget
+    };
+    let mut short: Vec<usize> = wants.iter().map(|w| w.short).collect();
+    let mut plan = Vec::new();
+    let mut progressed = true;
+    while budget > 0 && progressed {
+        progressed = false;
+        for (w, n) in wants.iter().zip(short.iter_mut()) {
+            if budget == 0 {
+                break;
+            }
+            if *n == 0 || (w.restores && restore_budget == 0) {
+                continue;
+            }
+            *n -= 1;
+            budget -= 1;
+            if w.restores {
+                restore_budget -= 1;
+            }
+            plan.push(w.key.clone());
+            progressed = true;
+        }
+    }
+    plan
+}
+
 impl AgentManager {
     /// For a new agent with `spec` in `tenant`: the uid of a warm slot set aside for it, if its
     /// class keeps a pool and the agent can use one. The caller creates the agent with that uid,
@@ -534,54 +581,67 @@ impl AgentManager {
             .map(|c| (c.cpu_millis / 1000) as usize)
             .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()));
         let room = refill_room(self.cfg.warm_concurrency, cpus);
-        let booting: usize = self
+        let (booting, restoring) = self
             .warm
             .booting
             .lock()
-            .map(|b| b.values().sum())
-            .unwrap_or(0);
-        let mut budget = room.saturating_sub(booting);
-        for (key, (size, class)) in wanted {
-            while budget > 0 && self.warm.count(&key) < size {
-                budget -= 1;
-                if let Ok(mut b) = self.warm.booting.lock() {
-                    *b.entry(key.clone()).or_default() += 1;
-                }
-                let me = self.clone();
-                let (key, class) = (key.clone(), class.clone());
-                tokio::spawn(async move {
-                    match me.boot_slot(&key.0, &key.1, &class).await {
-                        Ok(slot) => {
-                            if let Some(sref) = slot.source.clone() {
-                                me.warm.with_source(&key, |s| {
-                                    s.booted(sref, std::time::Instant::now())
-                                });
-                            }
-                            if let Ok(mut f) = me.warm.free.lock() {
-                                f.entry(key.clone()).or_default().push(slot);
-                            }
-                        }
-                        // A slot from a snapshot that didn't restore waits before the next
-                        // download.
-                        Err(e) if class.warm_from.is_some() => {
-                            tracing::warn!(class = %key.1, error = %e.1.message, "warm slot not restored from its snapshot");
-                            crate::metrics::get().warm_source_errors.inc();
-                            me.warm
-                                .with_source(&key, |s| s.failed(std::time::Instant::now()));
-                        }
-                        Err(e) => {
-                            tracing::debug!(class = %key.1, error = %e.1.message, "warm slot did not boot")
-                        }
-                    }
-                    // Free before no longer booting, so a waiting start always finds one or the other.
-                    if let Ok(mut b) = me.warm.booting.lock()
-                        && let Some(n) = b.get_mut(&key)
-                    {
-                        *n = n.saturating_sub(1);
-                    }
-                    me.warm.booted.notify_waiters();
-                });
+            .map(|b| {
+                let restores = |k: &(String, String)| {
+                    wanted.get(k).is_some_and(|(_, c)| c.warm_from.is_some())
+                };
+                let all = b.values().sum();
+                let restoring = b.iter().filter(|(k, _)| restores(k)).map(|(_, n)| n).sum();
+                (all, restoring)
+            })
+            .unwrap_or((0, 0));
+        let wants: Vec<_> = wanted
+            .iter()
+            .map(|(key, (size, class))| Want {
+                key: key.clone(),
+                short: size.saturating_sub(self.warm.count(key)),
+                restores: class.warm_from.is_some(),
+            })
+            .collect();
+        for key in plan_boots(room, booting, restoring, &wants) {
+            let Some((_, class)) = wanted.get(&key) else {
+                continue;
+            };
+            if let Ok(mut b) = self.warm.booting.lock() {
+                *b.entry(key.clone()).or_default() += 1;
             }
+            let me = self.clone();
+            let class = class.clone();
+            tokio::spawn(async move {
+                match me.boot_slot(&key.0, &key.1, &class).await {
+                    Ok(slot) => {
+                        if let Some(sref) = slot.source.clone() {
+                            me.warm
+                                .with_source(&key, |s| s.booted(sref, std::time::Instant::now()));
+                        }
+                        if let Ok(mut f) = me.warm.free.lock() {
+                            f.entry(key.clone()).or_default().push(slot);
+                        }
+                    }
+                    // A slot from a snapshot that didn't restore waits before the next
+                    // download.
+                    Err(e) if class.warm_from.is_some() => {
+                        tracing::warn!(class = %key.1, error = %e.1.message, "warm slot not restored from its snapshot");
+                        crate::metrics::get().warm_source_errors.inc();
+                        me.warm
+                            .with_source(&key, |s| s.failed(std::time::Instant::now()));
+                    }
+                    Err(e) => {
+                        tracing::debug!(class = %key.1, error = %e.1.message, "warm slot did not boot")
+                    }
+                }
+                // Free before no longer booting, so a waiting start always finds one or the other.
+                if let Ok(mut b) = me.warm.booting.lock()
+                    && let Some(n) = b.get_mut(&key)
+                {
+                    *n = n.saturating_sub(1);
+                }
+                me.warm.booted.notify_waiters();
+            });
         }
     }
 
@@ -708,6 +768,45 @@ mod tests {
             Some("r@2"),
             "and its source is the current one"
         );
+    }
+
+    #[test]
+    fn restored_slots_take_at_most_half_the_refill_and_pools_take_turns() {
+        use super::{Want, plan_boots};
+        let want = |key: &'static str, short, restores| Want {
+            key,
+            short,
+            restores,
+        };
+        // A big restored pool listed first still leaves room for the blank ones.
+        let wants = [
+            want("desk", 8, true),
+            want("a", 3, false),
+            want("b", 1, false),
+        ];
+        assert_eq!(
+            plan_boots(4, 0, 0, &wants),
+            ["desk", "a", "b", "desk"],
+            "one each in turn; restores capped at 2 of 4"
+        );
+        // Restores in flight hold their half: the rest goes to blank pools only.
+        assert_eq!(plan_boots(4, 2, 2, &wants), ["a", "b"]);
+        // A full blank pool keeps its half, ready for when a claim empties it.
+        assert_eq!(
+            plan_boots(4, 0, 0, &[want("desk", 8, true), want("a", 0, false)]),
+            ["desk", "desk"]
+        );
+        // With no blank pool, restores use the whole room.
+        assert_eq!(
+            plan_boots(4, 0, 0, &[want("desk", 8, true)]),
+            ["desk", "desk", "desk", "desk"]
+        );
+        // A refill of one still restores.
+        assert_eq!(
+            plan_boots(1, 0, 0, &[want("desk", 2, true), want("a", 0, false)]),
+            ["desk"]
+        );
+        assert!(plan_boots(4, 4, 0, &wants).is_empty(), "no room");
     }
 
     #[test]
