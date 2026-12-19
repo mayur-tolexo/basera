@@ -204,6 +204,22 @@ fn api(
             get(handlers::stream_attach),
         )
         .route(
+            "/apis/{group}/{version}/{plural}/{name}/display",
+            get(handlers::display_status),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/screenshot",
+            get(handlers::display_screenshot),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/actions",
+            axum::routing::post(handlers::display_actions),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/vnc",
+            get(handlers::display_vnc),
+        )
+        .route(
             "/apis/{group}/{version}/{plural}/{name}/ports",
             get(handlers::ports_list),
         )

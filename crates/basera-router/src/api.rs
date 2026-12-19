@@ -92,6 +92,16 @@ pub fn api(r: Router) -> axum::Router {
         )
         .route(&format!("{AGENTS}/{{name}}/files/watch"), post(agent_call))
         .route(&format!("{AGENTS}/{{name}}/attach"), get(agent_call))
+        .route(&format!("{AGENTS}/{{name}}/display"), get(agent_call))
+        .route(
+            &format!("{AGENTS}/{{name}}/display/screenshot"),
+            get(agent_call),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/display/actions"),
+            post(agent_call),
+        )
+        .route(&format!("{AGENTS}/{{name}}/display/vnc"), get(agent_call))
         .route(&format!("{AGENTS}/{{name}}/ports"), get(crate::ports::list))
         .route(
             &format!("{AGENTS}/{{name}}/ports/{{port}}/connect"),
@@ -424,6 +434,9 @@ async fn put_agent(
         Ok(c) => c,
         Err(e) => return store_error(e),
     };
+    if let Some(why) = display_refused(&v, class.as_ref()) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", why);
+    }
     let need = need_of(&r, &v, class.as_ref());
     let path = format!("{AGENTS}/{name}");
     match r.route(&p.tenant, &name).await {
@@ -449,6 +462,32 @@ async fn put_agent(
         },
         Err(e) => store_error(e),
     }
+}
+
+/// Why the agent's display (its own, else its class's) can't be, if it can't: its size, or too
+/// little memory for it. A chunk checks its runtime has displays.
+fn display_refused(v: &Value, class: Option<&Value>) -> Option<String> {
+    use basera_api::display::{DisplaySpec, MIN_MEMORY_BYTES};
+    let set = |spec: &Value| spec.get("display").filter(|d| !d.is_null()).cloned();
+    let d = set(&v["spec"]).or_else(|| class.and_then(|c| set(&c["spec"])))?;
+    let d: DisplaySpec = match serde_json::from_value(d) {
+        Ok(d) => d,
+        Err(e) => return Some(format!("spec.display: {e}")),
+    };
+    if let Some(why) = d.error() {
+        return Some(format!("spec.display: {why}"));
+    }
+    let memory = v["spec"]["resources"]["memory"]
+        .as_str()
+        .or_else(|| class.and_then(|c| c["spec"]["resources"]["memory"].as_str()))
+        .and_then(basera_core::quantity::parse_memory);
+    memory.filter(|m| *m < MIN_MEMORY_BYTES).map(|m| {
+        format!(
+            "an agent with a display needs at least {} MiB of memory; it has {} MiB",
+            MIN_MEMORY_BYTES >> 20,
+            m >> 20
+        )
+    })
 }
 
 /// The warm slot key a new agent can claim under, when its class keeps a pool and the agent
@@ -1649,4 +1688,31 @@ pub(crate) async fn wake_for_call(
     crate::wake::move_and_start(r, p, row, None, &HeaderMap::new())
         .await
         .map(|(route, _)| route)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_display_is_checked_before_placement() {
+        let agent = |spec: Value| json!({ "spec": spec });
+        let class = json!({"spec": {"runtimeClass": "gvisor", "display": {}, "resources": {"memory": "256Mi"}}});
+        assert_eq!(display_refused(&agent(json!({"class": "c"})), None), None);
+        assert!(display_refused(&agent(json!({"display": {"width": 1}})), None).is_some());
+        assert!(display_refused(&agent(json!({"display": {"depth": 24}})), None).is_some());
+        assert!(
+            display_refused(&agent(json!({"class": "c"})), Some(&class))
+                .is_some_and(|w| w.contains("512 MiB")),
+            "the class's display and memory"
+        );
+        assert_eq!(
+            display_refused(
+                &agent(json!({"class": "c", "resources": {"memory": "1Gi"}})),
+                Some(&class)
+            ),
+            None,
+            "its own memory"
+        );
+    }
 }

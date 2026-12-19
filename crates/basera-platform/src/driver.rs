@@ -401,6 +401,10 @@ pub struct SandboxSpec {
     /// runtime whose `capabilities().accelerators` is true.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub accelerators: crate::accelerator::Held,
+    /// A display to start once the sandbox is up (RFC-0010). Only given to a runtime whose
+    /// `capabilities().display` is true; a restore brings back the display its checkpoint has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<basera_api::display::DisplaySpec>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,6 +480,9 @@ pub struct RuntimeCapabilities {
     /// Can attach whole accelerator devices at sandbox start (`spec.resources.accelerators`).
     #[serde(default)]
     pub accelerators: bool,
+    /// Can give an agent a display it sees and drives (`spec.display`, RFC-0010).
+    #[serde(default)]
+    pub display: bool,
     pub checkpoint: Checkpoint,
     /// Why the runtime cannot run on this host, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -646,6 +653,21 @@ pub trait Isolator: Send + Sync {
             what: "ports",
             platform: "this runtime",
             hint: "run the server elsewhere, or call it from inside with exec",
+        })
+    }
+    /// Sends `op` to the sandbox's display and answers its reply as the sandbox wrote it, which
+    /// the caller checks. A sandbox without a display answers `Status` with `enabled: false`
+    /// and anything else with the error `not_enabled`. Only called when
+    /// `capabilities().display`.
+    async fn display(
+        &self,
+        _worker: &WorkerId,
+        _op: basera_api::display::Op,
+    ) -> Result<basera_api::display::Reply, PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "displays",
+            platform: "this runtime",
+            hint: "use the gvisor runtime",
         })
     }
     /// Where `worker`'s workspace changes are made, when this runtime makes them inside the

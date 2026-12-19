@@ -122,6 +122,7 @@ impl Agent {
             root: false,
             background: false,
             accelerators: Default::default(),
+            display: None,
         };
         let id = rt
             .create(&agent_ref, workspace.path(), &spec)

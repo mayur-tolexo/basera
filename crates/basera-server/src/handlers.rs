@@ -292,6 +292,7 @@ pub async fn put_one(
         Some(Builtin::Agent) | Some(Builtin::AgentClass)
     ) {
         check_accelerators(&obj.spec)?;
+        check_display(&obj.spec)?;
     }
 
     let validator = info
@@ -309,6 +310,13 @@ pub async fn put_one(
         ));
     }
 
+    if matches!(
+        info.builtin,
+        Some(Builtin::Agent) | Some(Builtin::AgentClass)
+    ) && let Some(m) = &s.agents
+    {
+        m.admit_display(&tenant, &info.kind, &obj.spec).await?;
+    }
     if info.builtin == Some(Builtin::Quota) && !p.platform_admin {
         return Err(ApiErr::forbidden(
             "forbidden",
@@ -524,6 +532,21 @@ fn check_accelerators(spec: &Value) -> Result<(), ApiErr> {
         Ok(())
     } else {
         Err(ApiErr::invalid("invalid accelerators", errors))
+    }
+}
+
+/// `display` is a size a display can have.
+fn check_display(spec: &Value) -> Result<(), ApiErr> {
+    let Some(d) = spec
+        .get("display")
+        .filter(|d| !d.is_null())
+        .and_then(|d| serde_json::from_value::<basera_api::display::DisplaySpec>(d.clone()).ok())
+    else {
+        return Ok(());
+    };
+    match d.error() {
+        Some(why) => Err(ApiErr::invalid("invalid display", vec![why])),
+        None => Ok(()),
     }
 }
 
@@ -823,11 +846,15 @@ async fn list_tools_inner(
     let agent = blocking(move || Ok(store.get(store_key(&info, &t2, &n2))?))
         .await?
         .ok_or_else(|| ApiErr::not_found(format!("agent {} not found", o.name)))?;
-    let (runtime, _, _) = mgr.runtime_for(&tenant, &agent).await?;
+    let (runtime, class, _) = mgr.runtime_for(&tenant, &agent).await?;
     let caps = runtime.capabilities();
+    // The display tools only for an agent that has one.
+    let display = serde_json::from_value::<basera_api::AgentSpec>(agent.spec.clone())
+        .is_ok_and(|a| a.display(&class).is_some());
     let tools: Vec<_> = basera_api::tools::catalog()
         .into_iter()
         .filter(|t| crate::agents::tools::supported(&caps, t.needs))
+        .filter(|t| display || t.needs != basera_api::tools::Needs::Display)
         .collect();
     Ok(Json(json!({"tools": tools, "runtime": caps})))
 }
@@ -1272,6 +1299,63 @@ pub async fn stream_attach(
 ) -> Result<Response, ApiErr> {
     let q = crate::streams::attach_query(query.0.as_deref())?;
     crate::streams::attach(stream_target(&s, &p, &o).await?, q, ws).await
+}
+
+/// `GET .../display`: whether the agent has a display, and whether it is up.
+pub async fn display_status(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+) -> Result<Json<Value>, ApiErr> {
+    let t = stream_target(&s, &p, &o).await?;
+    crate::agents::display::status(&t.mgr, &t.tenant, &t.agent)
+        .await
+        .map(Json)
+}
+
+/// `GET .../display/screenshot?format=png|jpeg&quality=1..100`: the image itself.
+pub async fn display_screenshot(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    query: axum::extract::RawQuery,
+) -> Result<Response, ApiErr> {
+    let (format, quality) = crate::agents::display::screenshot_query(query.0.as_deref())?;
+    let t = stream_target(&s, &p, &o).await?;
+    let bytes =
+        crate::agents::display::screenshot(&t.mgr, &t.tenant, &t.agent, format, quality).await?;
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, format.content_type()),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// `POST .../display/actions`: `{"actions": [...]}`, run in order.
+pub async fn display_actions(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    body: Bytes,
+) -> Result<Json<basera_api::display::ActResult>, ApiErr> {
+    let t = stream_target(&s, &p, &o).await?;
+    let actions = crate::agents::display::parse_actions(&body)?;
+    crate::agents::display::act(&t.mgr, &t.tenant, &t.agent, &t.principal, actions)
+        .await
+        .map(Json)
+}
+
+/// `GET .../display/vnc`: the display's RFB over a WebSocket, for a live view.
+pub async fn display_vnc(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> Result<Response, ApiErr> {
+    crate::streams::display_view(stream_target(&s, &p, &o).await?, ws).await
 }
 
 /// Resolves a port call's agent the way tool calls do.

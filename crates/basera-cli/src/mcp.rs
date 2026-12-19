@@ -98,11 +98,78 @@ async fn call(client: &Client, agent_name: &str, params: &Value) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
     match agent::call(client, agent_name, name, &args).await {
-        Ok(out) => json!({
-            "content": [{"type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default()}],
-            "structuredContent": out,
-            "isError": false
-        }),
+        Ok(out) => result(name, out),
         Err(e) => json!({"content": [{"type": "text", "text": format!("{e:#}")}], "isError": true}),
+    }
+}
+
+/// A tool's output as MCP content. A screenshot is image content the model sees, and its
+/// bytes are left out of the text and structured content.
+fn result(tool: &str, mut out: Value) -> Value {
+    let image = match tool {
+        "display_screenshot" => Some(out.clone()),
+        "display_act" => out.get("image").filter(|i| !i.is_null()).cloned(),
+        _ => None,
+    };
+    let mut content = Vec::new();
+    if let Some(i) = &image {
+        let target = match tool {
+            "display_screenshot" => &mut out,
+            _ => &mut out["image"],
+        };
+        if let Some(o) = target.as_object_mut() {
+            o.remove("data");
+        }
+        let mime = match i["format"].as_str() {
+            Some("jpeg") => "image/jpeg",
+            _ => "image/png",
+        };
+        content.push(json!({"type": "image", "data": i["data"], "mimeType": mime}));
+    }
+    content.insert(
+        0,
+        json!({"type": "text", "text": serde_json::to_string_pretty(&out).unwrap_or_default()}),
+    );
+    json!({"content": content, "structuredContent": out, "isError": false})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshots_are_image_content() {
+        let r = result(
+            "display_screenshot",
+            json!({"format": "jpeg", "width": 2, "height": 1, "data": "/9j/"}),
+        );
+        assert_eq!(
+            r["content"][1],
+            json!({"type": "image", "data": "/9j/", "mimeType": "image/jpeg"})
+        );
+        assert!(r["structuredContent"].get("data").is_none());
+        assert!(
+            !r["content"][0]["text"]
+                .as_str()
+                .unwrap_or("/9j/")
+                .contains("/9j/")
+        );
+
+        let r = result(
+            "display_act",
+            json!({"results": [{"x": 1, "y": 2}], "image": {"format": "png", "width": 2, "height": 1, "data": "iVBO"}}),
+        );
+        assert_eq!(r["content"][1]["mimeType"], "image/png");
+        assert_eq!(r["structuredContent"]["image"]["width"], 2);
+        assert!(r["structuredContent"]["image"].get("data").is_none());
+
+        let r = result("display_act", json!({"results": []}));
+        assert_eq!(
+            r["content"].as_array().map(Vec::len),
+            Some(1),
+            "no image, text only"
+        );
+        let r = result("exec", json!({"stdout": "hi"}));
+        assert_eq!(r["structuredContent"]["stdout"], "hi");
     }
 }

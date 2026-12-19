@@ -31,7 +31,8 @@ router.
 | `basera start AGENT -- CMD...` | Start a background process; prints its id |
 | `basera ps AGENT`, `logs AGENT PROCESS [-f]`, `kill AGENT PROCESS [-s N]` | List, follow and signal background processes |
 | `basera cp SRC DST` | Copy files in or out: `app.py demo:app.py` or `demo:out.csv .`. What a copy in creates is 0644 (directories 0755) and the agent's; on a running gVisor agent it is written inside the sandbox, so its file watchers see it |
-| `basera tool AGENT TOOL [JSON]` | Call any of the 14 tools directly |
+| `basera display AGENT [screenshot -o FILE [--format jpeg] [--quality N] \| act JSON\|--file F [-o FILE]]` | An agent's display (`spec.display`): its status, a screenshot, or mouse and keyboard actions run in order |
+| `basera tool AGENT TOOL [JSON]` | Call any of the 14 tools directly (16 for an agent with a display) |
 
 `exec`, `shell`, `port-forward` and `logs -f` stream: output arrives as it is written (see
 [Working with a running agent](GUIDE.md#working-with-a-running-agent)). Ctrl-C ends the remote
@@ -238,6 +239,8 @@ cgroups = false               # true: each sandbox gets its own cgroup, so resou
 #                             # so checkpoints restore on any of them; unset: the host's own
 # min_exec_version = "0.4.8"  # the oldest release whose pid 1 a checkpoint restores with; older
 #                             # ones, and those that don't say, come back from their files
+display = "/usr/share/basera/display"   # the display bundles (RFC-0010), `current` naming the one
+#                             # new agents get; without one there, no agent can have a display
 
 [audit]                       # the audit trail; the journal always keeps it, GET /audit reads it
 # name = "node-1"             # source: basera://<name>/<tenant>/<agent>; the host name when unset

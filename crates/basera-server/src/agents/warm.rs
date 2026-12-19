@@ -252,8 +252,8 @@ impl AgentManager {
     }
 
     /// Makes `slot` agent `name`'s running sandbox. `None` when the slot can't serve this agent
-    /// any more (the tenant's policy changed since it booted, or it died): it is stopped, and the
-    /// caller starts the agent normally.
+    /// any more (the tenant's policy or the class's display changed since it booted, or it died):
+    /// it is stopped, and the caller starts the agent normally.
     pub(super) async fn claim_slot(
         &self,
         tenant: &str,
@@ -269,7 +269,9 @@ impl AgentManager {
             .runtime
             .exited(&slot.worker)
             .is_none_or(|rx| !*rx.borrow());
-        if current.as_ref() != Some(&slot.plan.layers) || !alive {
+        // A display is fixed at boot: a class that gained or resized one since needs a new slot.
+        let same_display = slot.plan.sandbox.display == spec.display(class);
+        if current.as_ref() != Some(&slot.plan.layers) || !alive || !same_display {
             self.discard_slot(slot).await;
             return None;
         }

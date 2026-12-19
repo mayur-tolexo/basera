@@ -92,6 +92,12 @@ struct Fake {
     pipe_specs: Mutex<Vec<ExecSpec>>,
     /// Refuse watches, as a host out of room for them does.
     no_watch_room: std::sync::atomic::AtomicBool,
+    /// Gives agents displays: each sandbox created with one, by worker, and every op sent.
+    can_display: bool,
+    displays: Mutex<HashMap<String, basera_api::display::DisplaySpec>>,
+    display_ops: Mutex<Vec<basera_api::display::Op>>,
+    /// The next display reply, as a controller would write it, instead of a well-formed one.
+    display_reply: Mutex<Option<basera_api::display::Reply>>,
 }
 
 /// [`Fake`]'s workspace changes: plain host writes, recorded. A path under `out` leads out of
@@ -271,6 +277,7 @@ impl Isolator for Fake {
             pipes: true,
             ports: true,
             accelerators: self.can_accelerate,
+            display: self.can_display,
             checkpoint: if self.can_checkpoint {
                 Checkpoint::Memory
             } else {
@@ -300,6 +307,12 @@ impl Isolator for Fake {
             .lock()
             .unwrap()
             .push((agent.name.to_string(), spec.clone()));
+        if let Some(d) = &spec.display {
+            self.displays
+                .lock()
+                .unwrap()
+                .insert(agent.uid.clone(), d.clone());
+        }
         while agent.name.to_string().starts_with("warm-")
             && self.hold_warm.load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -645,6 +658,88 @@ impl Isolator for Fake {
             stderr: Box::new(stderr),
             signals,
             exit,
+        })
+    }
+    /// A display that is always up: a PNG or JPEG header of its size for a screenshot, the
+    /// pointer at (1, 2) after each action, and a `wait` of 9 s or more past its deadline.
+    async fn display(
+        &self,
+        w: &WorkerId,
+        op: basera_api::display::Op,
+    ) -> Result<basera_api::display::Reply, PlatformError> {
+        use basera_api::display::*;
+        self.display_ops.lock().unwrap().push(op.clone());
+        if let Some(r) = self.display_reply.lock().unwrap().take() {
+            return Ok(r);
+        }
+        let Some(d) = self.displays.lock().unwrap().get(&w.0).cloned() else {
+            return Ok(match op {
+                Op::Status => Reply {
+                    status: Some(DisplayStatus::default()),
+                    ..Default::default()
+                },
+                _ => Reply {
+                    error: Some(ControllerError {
+                        code: "not_enabled".into(),
+                        message: "no display".into(),
+                    }),
+                    ..Default::default()
+                },
+            });
+        };
+        let image = |format: ImageFormat| {
+            use base64::Engine;
+            let mut b = match format {
+                ImageFormat::Png => b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec(),
+                ImageFormat::Jpeg => vec![0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0],
+            };
+            b.extend(d.width.to_be_bytes());
+            b.extend(d.height.to_be_bytes());
+            Image {
+                format,
+                width: d.width,
+                height: d.height,
+                data: base64::engine::general_purpose::STANDARD.encode(b),
+            }
+        };
+        Ok(match op {
+            Op::Status => Reply {
+                status: Some(DisplayStatus {
+                    enabled: true,
+                    ready: true,
+                    width: d.width,
+                    height: d.height,
+                    restarts: 0,
+                    error: None,
+                    protocol: PROTOCOL,
+                }),
+                ..Default::default()
+            },
+            Op::Screenshot { format, .. } => Reply {
+                image: Some(image(format)),
+                ..Default::default()
+            },
+            Op::Act { actions, .. } => {
+                let mut act = ActResult::default();
+                for (i, a) in actions.iter().enumerate() {
+                    if matches!(a, Action::Wait { ms } if *ms >= 9000) {
+                        act.failed_at = Some(i);
+                        act.error = Some(ControllerError {
+                            code: "timeout".into(),
+                            message: "deadline".into(),
+                        });
+                        break;
+                    }
+                    act.results.push(ActionResult { x: 1, y: 2 });
+                    if let Action::Screenshot { format, .. } = a {
+                        act.image = Some(image(*format));
+                    }
+                }
+                Reply {
+                    act: Some(act),
+                    ..Default::default()
+                }
+            }
         })
     }
     async fn connect_port(
@@ -8594,4 +8689,415 @@ async fn a_tenant_quota_caps_the_devices_its_agents_hold() {
     assert_eq!(code, StatusCode::TOO_MANY_REQUESTS, "{out}");
     assert_eq!(out["code"], "quota_exceeded");
     assert_eq!(used(&inv), 1, "the second device stays free");
+}
+
+// ---- displays (RFC-0010) ----
+
+fn display_fake() -> Fake {
+    Fake {
+        can_display: true,
+        ..Default::default()
+    }
+}
+
+async fn class_with(e: &Env, name: &str, spec: Value) -> (StatusCode, Value) {
+    put(e, &format!("/apis/basera.dev/v1alpha1/agentclasses/{name}"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": name}, "spec": spec})).await
+}
+
+/// The response's status, content type and raw body.
+async fn call_raw(e: &Env, uri: &str) -> (StatusCode, String, Vec<u8>) {
+    let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let resp = e.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let ctype = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, ctype, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn an_agent_with_a_display_is_seen_and_driven() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "display": {"width": 1024, "height": 768}}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    agent(
+        &e,
+        "a",
+        json!({"class": "desk", "env": [{"name": "DISPLAY", "value": ":7"}]}),
+    )
+    .await;
+
+    let (code, s) = call(&e, "GET", &format!("{A}/a/display"), None).await;
+    assert_eq!(code, StatusCode::OK, "{s}");
+    assert_eq!(
+        (s["enabled"].clone(), s["ready"].clone(), s["width"].clone()),
+        (json!(true), json!(true), json!(1024))
+    );
+    let spec = e.fake.specs.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(
+        spec.display.map(|d| d.height),
+        Some(768),
+        "the class's display"
+    );
+
+    // `DISPLAY=:1` comes first, so the agent's own value wins.
+    let (_, out) = tool(&e, "a", "exec", json!({"program": "env"})).await;
+    let env = out["stdout"].as_str().unwrap();
+    let (one, seven) = (
+        env.find("DISPLAY=:1").unwrap(),
+        env.find("DISPLAY=:7").unwrap(),
+    );
+    assert!(one < seven, "{env}");
+
+    let (code, ctype, png) = call_raw(&e, &format!("{A}/a/display/screenshot")).await;
+    assert_eq!((code, ctype.as_str()), (StatusCode::OK, "image/png"));
+    assert!(png.starts_with(b"\x89PNG"));
+    let (_, ctype, _) = call_raw(
+        &e,
+        &format!("{A}/a/display/screenshot?format=jpeg&quality=60"),
+    )
+    .await;
+    assert_eq!(ctype, "image/jpeg");
+    assert!(matches!(
+        e.fake.display_ops.lock().unwrap().last(),
+        Some(basera_api::display::Op::Screenshot {
+            quality: Some(60),
+            ..
+        })
+    ));
+
+    let (code, r) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/actions"),
+        Some(json!({"actions": [
+            {"type": "click", "x": 10, "y": 20},
+            {"type": "type", "text": "hunter2"},
+            {"type": "key", "keys": "Return"},
+            {"type": "screenshot"},
+        ]})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    assert_eq!(r["results"].as_array().unwrap().len(), 4);
+    assert_eq!(r["image"]["width"], 1024);
+
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let entry = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| ev["type"] == "display_actions")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        entry["payload"]["actions"],
+        json!({"click": 1, "type": 1, "key": 1, "screenshot": 1})
+    );
+    let text = evs.to_string();
+    assert!(
+        !text.contains("hunter2") && !text.contains("Return"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn display_calls_fail_with_the_reason() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "plain", json!({"class": "default"})).await;
+    let (code, s) = call(&e, "GET", &format!("{A}/plain/display"), None).await;
+    assert_eq!((code, s["enabled"].clone()), (StatusCode::OK, json!(false)));
+    let (code, err) = call(
+        &e,
+        "POST",
+        &format!("{A}/plain/display/actions"),
+        Some(json!({"actions": [{"type": "cursor"}]})),
+    )
+    .await;
+    assert_eq!(
+        (code, err["code"].as_str()),
+        (StatusCode::CONFLICT, Some("display_not_enabled"))
+    );
+    let (code, _, _) = call_raw(&e, &format!("{A}/plain/display/screenshot")).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+
+    agent(&e, "a", json!({"class": "default", "display": {}})).await;
+    let actions = |v: Value| Some(json!({"actions": v}));
+    let (code, err) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/actions"),
+        actions(json!([{"type": "cursor"}, {"type": "screenshot"}, {"type": "cursor"}])),
+    )
+    .await;
+    assert_eq!(
+        (code, err["code"].as_str(), err["index"].clone()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("invalid_action"),
+            json!(1)
+        )
+    );
+    let (code, err) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/actions"),
+        actions(json!([{"type": "cursor"}, {"type": "fly"}])),
+    )
+    .await;
+    assert_eq!(
+        (code, err["index"].clone()),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!(1))
+    );
+    let (code, _, _) = call_raw(&e, &format!("{A}/a/display/screenshot?format=gif")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    // Past the deadline: the results so far come with the error.
+    let (code, err) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/actions"),
+        actions(json!([{"type": "cursor"}, {"type": "wait", "ms": 9000}])),
+    )
+    .await;
+    assert_eq!(
+        (code, err["code"].as_str()),
+        (StatusCode::GATEWAY_TIMEOUT, Some("display_timeout"))
+    );
+    assert_eq!(err["results"].as_array().map(Vec::len), Some(1), "{err}");
+    assert_eq!(err["failed_at"], 1);
+
+    use basera_api::display::{ControllerError, Image, ImageFormat, Reply};
+    *e.fake.display_reply.lock().unwrap() = Some(Reply {
+        error: Some(ControllerError {
+            code: "not_ready".into(),
+            message: "X is starting".into(),
+        }),
+        ..Default::default()
+    });
+    let (code, err) = call(&e, "GET", &format!("{A}/a/display"), None).await;
+    assert_eq!(
+        (code, err["code"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("display_not_ready"))
+    );
+
+    // What the sandbox writes is checked: an image that isn't one is refused.
+    *e.fake.display_reply.lock().unwrap() = Some(Reply {
+        image: Some(Image {
+            format: ImageFormat::Png,
+            width: 1280,
+            height: 720,
+            data: "PGh0bWw+".into(),
+        }),
+        ..Default::default()
+    });
+    let (code, _, body) = call_raw(&e, &format!("{A}/a/display/screenshot")).await;
+    assert_eq!(
+        code,
+        StatusCode::BAD_GATEWAY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    *e.fake.display_reply.lock().unwrap() = Some(Reply {
+        act: Some(basera_api::display::ActResult {
+            results: vec![Default::default(); 5],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (code, err) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/actions"),
+        actions(json!([{"type": "cursor"}])),
+    )
+    .await;
+    assert_eq!(
+        (code, err["code"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("display_error")),
+        "more results than actions"
+    );
+}
+
+#[tokio::test]
+async fn a_display_is_refused_where_it_cant_run() {
+    let e = env().await;
+    let spec = |name: &str, s: Value| json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": name}, "spec": s});
+    let (code, err) = put(
+        &e,
+        &format!("{A}/a"),
+        spec("a", json!({"class": "default", "display": {}})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(
+        err["message"].as_str().unwrap().contains("runtime fake"),
+        "{err}"
+    );
+    let (code, err) = class_with(&e, "desk", json!({"runtimeClass": "fake", "display": {}})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "a class too: {err}");
+
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    let (code, err) = put(
+        &e,
+        &format!("{A}/a"),
+        spec("a", json!({"class": "default", "display": {"width": 100}})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    let (code, err) = put(
+        &e,
+        &format!("{A}/a"),
+        spec(
+            "a",
+            json!({"class": "default", "display": {}, "resources": {"memory": "256Mi"}}),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    assert!(
+        err["message"].as_str().unwrap().contains("512 MiB"),
+        "{err}"
+    );
+    let (code, err) = class_with(
+        &e,
+        "small",
+        json!({"runtimeClass": "fake", "display": {}, "resources": {"memory": "256Mi"}}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+    let (code, err) = put(
+        &e,
+        &format!("{A}/a"),
+        spec(
+            "a",
+            json!({"class": "default", "display": {}, "resources": {"memory": "1Gi"}}),
+        ),
+    )
+    .await;
+    assert!(code.is_success(), "{err}");
+}
+
+#[tokio::test]
+async fn the_display_tools_are_listed_for_agents_with_one_and_journal_no_text() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "plain", json!({"class": "default"})).await;
+    agent(&e, "a", json!({"class": "default", "display": {}})).await;
+    let names = |v: &Value| -> Vec<String> {
+        v["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (_, plain) = call(&e, "GET", &format!("{A}/plain/tools"), None).await;
+    assert!(!names(&plain).contains(&"display_act".to_owned()));
+    let (_, with) = call(&e, "GET", &format!("{A}/a/tools"), None).await;
+    assert_eq!(names(&with).len(), 16, "{with}");
+
+    let (code, shot) = tool(&e, "a", "display_screenshot", json!({"format": "jpeg"})).await;
+    assert_eq!(code, StatusCode::OK, "{shot}");
+    assert_eq!(
+        (shot["format"].as_str(), shot["width"].clone()),
+        (Some("jpeg"), json!(1280))
+    );
+    let (code, r) = tool(
+        &e,
+        "a",
+        "display_act",
+        json!({"actions": [{"type": "type", "text": "s3cret"}, {"type": "screenshot"}]}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    assert!(r["image"]["data"].as_str().is_some_and(|d| !d.is_empty()));
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let text = evs.to_string();
+    assert!(!text.contains("s3cret"), "{text}");
+    let result = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|ev| ev["type"] == "tool_result")
+        .cloned()
+        .unwrap();
+    assert!(
+        result["payload"]["output"]["image"]["data"].is_null(),
+        "the image isn't journalled: {result}"
+    );
+    let (code, err) = tool(&e, "plain", "display_screenshot", json!({})).await;
+    assert_eq!(
+        (code, err["code"].as_str()),
+        (StatusCode::CONFLICT, Some("display_not_enabled"))
+    );
+}
+
+#[tokio::test]
+async fn a_class_with_a_display_boots_its_warm_slots_with_it() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "warmPool": 1, "display": {"width": 800, "height": 600}}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    until("a slot", || warm_slots(&e).len() == 1).await;
+    let slot = e
+        .fake
+        .specs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(n, _)| n.starts_with("warm-"))
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        slot.1.display.map(|d| d.width),
+        Some(800),
+        "booted with the display up"
+    );
+
+    agent(&e, "a", json!({"class": "desk", "state": "Running"})).await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(
+        !e.fake.created.lock().unwrap().contains(&"a".to_string()),
+        "it took the slot"
+    );
+    let (_, s) = call(&e, "GET", &format!("{A}/a/display"), None).await;
+    assert_eq!(s["width"], 800);
+
+    agent(
+        &e,
+        "b",
+        json!({"class": "desk", "display": {"width": 640, "height": 480}}),
+    )
+    .await;
+    let (_, s) = call(&e, "GET", &format!("{A}/b/display"), None).await;
+    assert_eq!(s["width"], 640, "its own size boots its own sandbox");
+    assert!(e.fake.created.lock().unwrap().contains(&"b".to_string()));
+
+    // The class's display changes while a slot booted with the old one waits.
+    until("a refill", || warm_slots(&e).len() == 2).await;
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "warmPool": 1, "display": {"width": 1024, "height": 768}}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    agent(&e, "c", json!({"class": "desk", "state": "Running"})).await;
+    wait_phase(&e, "c", "Running").await;
+    let (_, s) = call(&e, "GET", &format!("{A}/c/display"), None).await;
+    assert_eq!(s["width"], 1024, "never a slot booted with the old display");
 }

@@ -7,6 +7,7 @@
 
 #[cfg(target_os = "linux")]
 mod disk;
+pub mod display;
 pub mod egress;
 pub mod files;
 mod housekeeping;
@@ -1514,6 +1515,56 @@ impl AgentManager {
         inv.check("", &want).map_err(accelerators_unavailable)
     }
 
+    /// Refuses an Agent or AgentClass (`kind`) whose display it couldn't have: too little
+    /// memory, or a runtime without displays. Left to the start when its class or runtime class
+    /// doesn't exist yet.
+    pub async fn admit_display(
+        &self,
+        tenant: &str,
+        kind: &str,
+        spec: &Value,
+    ) -> Result<(), ApiErr> {
+        let (class, own) = match kind {
+            AGENT => {
+                let Ok(spec) = serde_json::from_value::<AgentSpec>(spec.clone()) else {
+                    return Ok(());
+                };
+                let Some(class) = self.get(tenant, "AgentClass", &spec.class).await? else {
+                    return Ok(());
+                };
+                let class: AgentClassSpec =
+                    serde_json::from_value(class.spec).map_err(ApiErr::internal)?;
+                (class, Some(spec))
+            }
+            _ => match serde_json::from_value::<AgentClassSpec>(spec.clone()) {
+                Ok(class) => (class, None),
+                Err(_) => return Ok(()),
+            },
+        };
+        let display = match &own {
+            Some(a) => a.display(&class),
+            None => class.display.clone(),
+        };
+        if display.is_none() {
+            return Ok(());
+        }
+        let memory = limits(
+            class.resources.as_ref(),
+            own.as_ref().and_then(|a| a.resources.as_ref()),
+        )
+        .ok()
+        .and_then(|l| l.memory_bytes);
+        let Ok((runtime, _)) = self.runtime_of(&class).await else {
+            return Ok(());
+        };
+        display::check(
+            display.as_ref(),
+            memory,
+            &runtime.capabilities(),
+            &class.runtime_class,
+        )
+    }
+
     /// The inventory a runtime with `caps` attaches devices from, or why it can't.
     fn device_inventory(
         &self,
@@ -2114,6 +2165,13 @@ impl AgentManager {
                 vec![],
             ));
         }
+        let display = spec.display(class);
+        display::check(
+            display.as_ref(),
+            resources.memory_bytes,
+            caps,
+            &class.runtime_class,
+        )?;
         let own_image = spec.image.as_deref().or(class.image.as_deref());
         let image_ref = match (own_image, root) {
             (Some(r), _) => Some(r),
@@ -2181,9 +2239,13 @@ impl AgentManager {
         let image_status = image_ref
             .zip(image.as_ref())
             .map(|(r, i)| format!("{r}@{}", i.digest));
-        // The image's environment comes first so the class, the agent and the gateway can
-        // override it.
-        let mut base_env = image.as_ref().map(|i| i.env.clone()).unwrap_or_default();
+        // The display's and the image's environment come first so the class, the agent and the
+        // gateway can override it.
+        let mut base_env: Vec<String> = display
+            .iter()
+            .map(|_| format!("DISPLAY=:{}", basera_api::display::DISPLAY_NUMBER))
+            .collect();
+        base_env.extend(image.as_ref().map(|i| i.env.clone()).unwrap_or_default());
         if let Some(inv) = &devices.inventory {
             base_env.extend(inv.env(&devices.held));
         }
@@ -2299,6 +2361,7 @@ impl AgentManager {
             root,
             background: false,
             accelerators: devices.held.clone(),
+            display,
         };
         Ok(warm::Planned {
             layers,

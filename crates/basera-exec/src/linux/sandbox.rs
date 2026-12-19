@@ -263,6 +263,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 stdin,
                 tty,
                 streams,
+                root,
                 ..
             } => match match &streams {
                 Some(dials) => spawn_dialed(
@@ -270,7 +271,11 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                     (spec.uid, spec.gid),
                     &argv,
                     &env,
-                    &cwd,
+                    Place {
+                        root: root.as_deref(),
+                        cwd: &cwd,
+                        sync: None,
+                    },
                     (spec.ports.as_deref(), dials),
                 ),
                 None => start(
@@ -278,7 +283,11 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                     (spec.uid, spec.gid),
                     &argv,
                     &env,
-                    &cwd,
+                    Place {
+                        root: root.as_deref(),
+                        cwd: &cwd,
+                        sync: None,
+                    },
                     stdin,
                     tty,
                 ),
@@ -414,12 +423,12 @@ fn start(
     ids: (u32, u32),
     argv: &[String],
     env: &[(String, String)],
-    cwd: &Path,
+    place: Place<'_>,
     with_stdin: bool,
     tty: Option<wire::TtySize>,
 ) -> Result<Started> {
     if let Some(size) = tty {
-        let (pid, master, input) = spawn_tty(seccomp, ids, argv, env, cwd, size)?;
+        let (pid, master, input) = spawn_tty(seccomp, ids, argv, env, place, size)?;
         return Ok(Started {
             pid,
             outs: vec![(1, master)],
@@ -427,7 +436,7 @@ fn start(
             buffered: false,
         });
     }
-    let (pid, out, err, input) = spawn(seccomp, ids, argv, env, cwd, with_stdin)?;
+    let (pid, out, err, input) = spawn(seccomp, ids, argv, env, place, with_stdin)?;
     if let Some(fd) = &input {
         // SAFETY: sets a flag on a pipe end we own; the command's end keeps blocking reads.
         unsafe {
@@ -484,9 +493,12 @@ fn spawn_tty(
     ids: (u32, u32),
     argv: &[String],
     env: &[(String, String)],
-    cwd: &Path,
+    place: Place<'_>,
     size: wire::TtySize,
 ) -> Result<(i32, OwnedFd, OwnedFd)> {
+    if place.root.is_some() {
+        return Err(fail_msg("root", "a root is for commands with plain stdio"));
+    }
     if argv.is_empty() {
         return Err(fail_msg("request", "empty argv"));
     }
@@ -502,7 +514,7 @@ fn spawn_tty(
     }
     if pid == 0 {
         drop((master, input));
-        let f = child_tty(seccomp, ids, argv, env, cwd, &slave);
+        let f = child_tty(seccomp, ids, argv, env, place, &slave);
         report(&st_w, f);
     }
     drop(st_w);
@@ -552,7 +564,7 @@ fn spawn(
     ids: (u32, u32),
     argv: &[String],
     env: &[(String, String)],
-    cwd: &Path,
+    place: Place<'_>,
     with_stdin: bool,
 ) -> Result<(i32, OwnedFd, OwnedFd, Option<OwnedFd>)> {
     if argv.is_empty() {
@@ -567,6 +579,14 @@ fn spawn(
         (None, None)
     };
     let (st_r, st_w) = pipe()?;
+    let sync = match place.root {
+        Some(_) if ids.0 != 0 => Some(MapSync::new()?),
+        _ => None,
+    };
+    let place = Place {
+        sync: sync.as_ref().map(MapSync::child_ends),
+        ..place
+    };
     // SAFETY: this pid 1 is single-threaded (the relay is a separate process).
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -578,13 +598,16 @@ fn spawn(
             ids,
             argv,
             env,
-            cwd,
+            place,
             in_r.as_ref(),
             [&out_w, &err_w],
         );
         report(&st_w, f);
     }
     drop((out_w, err_w, in_r, st_w));
+    if let Some(sync) = sync {
+        sync.map(pid, ids);
+    }
     wait_started(st_r, pid)?;
     Ok((pid, out_r, err_r, in_w))
 }
@@ -597,9 +620,12 @@ fn spawn_dialed(
     ids: (u32, u32),
     argv: &[String],
     env: &[(String, String)],
-    cwd: &Path,
+    place: Place<'_>,
     (socket, dials): (Option<&Path>, &[wire::Dial; 3]),
 ) -> Result<Started> {
+    if place.root.is_some() {
+        return Err(fail_msg("root", "a root is for commands with plain stdio"));
+    }
     if argv.is_empty() {
         return Err(fail_msg("request", "empty argv"));
     }
@@ -616,7 +642,7 @@ fn spawn_dialed(
         return Err(last_err("fork"));
     }
     if pid == 0 {
-        let f = child_dialed(seccomp, ids, argv, env, cwd, socket, dials);
+        let f = child_dialed(seccomp, ids, argv, env, place, socket, dials);
         report(&st_w, f);
     }
     drop(st_w);
@@ -635,7 +661,7 @@ fn child_dialed(
     ids: (u32, u32),
     argv: &[String],
     env: &[(String, String)],
-    cwd: &Path,
+    place: Place<'_>,
     socket: &Path,
     dials: &[wire::Dial; 3],
 ) -> Failure {
@@ -669,7 +695,7 @@ fn child_dialed(
     }
     // SAFETY: plain process-group call in a single-threaded child.
     unsafe { libc::setpgid(0, 0) };
-    finish_child(seccomp, ids, argv, env, cwd)
+    finish_child(seccomp, ids, argv, env, place)
 }
 
 /// Setup failure stages are a handful of fixed words; keep them `'static` like local ones.
@@ -683,6 +709,7 @@ fn leak(s: String) -> &'static str {
         "setgid" => "setgid",
         "setuid" => "setuid",
         "connect" => "connect",
+        "root" => "root",
         _ => "spawn",
     }
 }
@@ -694,7 +721,7 @@ fn child_tty(
     ids: (u32, u32),
     argv: &[String],
     env: &[(String, String)],
-    cwd: &Path,
+    place: Place<'_>,
     slave: &std::ffi::CStr,
 ) -> Failure {
     // SAFETY: session, terminal and descriptor calls in a single-threaded child.
@@ -718,7 +745,7 @@ fn child_tty(
             libc::close(fd);
         }
     }
-    finish_child(seccomp, ids, argv, env, cwd)
+    finish_child(seccomp, ids, argv, env, place)
 }
 
 fn child(
@@ -726,7 +753,7 @@ fn child(
     (uid, gid): (u32, u32),
     argv: &[String],
     env: &[(String, String)],
-    cwd: &Path,
+    place: Place<'_>,
     stdin: Option<&OwnedFd>,
     [stdout, stderr]: [&OwnedFd; 2],
 ) -> Failure {
@@ -747,17 +774,175 @@ fn child(
         }
         libc::setpgid(0, 0);
     }
-    finish_child(seccomp, (uid, gid), argv, env, cwd)
+    finish_child(seccomp, (uid, gid), argv, env, place)
 }
 
-/// Everything after stdio: signal mask, the agent's identity, no new privileges, cwd, seccomp,
-/// execve. Returns only on failure.
+/// Where a command runs: `cwd`, inside `root` when the request gave it one (`ToInit::Spawn`).
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    root: Option<&'a Path>,
+    cwd: &'a Path,
+    /// The child's ends of [`MapSync`]: it says when its namespace exists, then waits for pid 1
+    /// to map its user.
+    sync: Option<(RawFd, RawFd)>,
+}
+
+/// pid 1 maps a non-root command's user into the namespace it made for `root`: from inside, that
+/// needs the child to be dumpable, which would let the agent's processes reach it before its
+/// seccomp filter is on.
+struct MapSync {
+    ready: (OwnedFd, OwnedFd),
+    go: (OwnedFd, OwnedFd),
+}
+
+impl MapSync {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            ready: pipe()?,
+            go: pipe()?,
+        })
+    }
+
+    fn child_ends(&self) -> (RawFd, RawFd) {
+        (self.ready.1.as_raw_fd(), self.go.0.as_raw_fd())
+    }
+
+    /// In pid 1, after the fork: waits for the child's namespace, writes its maps, lets it go.
+    /// A child that failed first closes its end, and reports why on its status pipe.
+    fn map(self, pid: i32, (uid, gid): (u32, u32)) {
+        let Self { ready, go } = self;
+        drop((ready.1, go.0));
+        let mut b = [0u8; 1];
+        // SAFETY: reads one byte into a local buffer from a pipe we own.
+        if unsafe { libc::read(ready.0.as_raw_fd(), b.as_mut_ptr().cast(), 1) } != 1 {
+            return;
+        }
+        // No setgroups "deny": that needs CAP_SYS_ADMIN, and pid 1's CAP_SETGID lets it write the
+        // gid map without; the map holds only the command's own gid anyway.
+        let ok = [
+            (format!("/proc/{pid}/uid_map"), format!("{uid} {uid} 1")),
+            (format!("/proc/{pid}/gid_map"), format!("{gid} {gid} 1")),
+        ]
+        .iter()
+        .all(|(f, body)| std::fs::write(f, body).is_ok());
+        let b = [u8::from(ok)];
+        // SAFETY: writes one byte from a local buffer to a pipe we own.
+        unsafe { libc::write(go.1.as_raw_fd(), b.as_ptr().cast(), 1) };
+    }
+}
+
+fn mount(
+    src: &str,
+    dst: &Path,
+    fstype: Option<&str>,
+    flags: libc::c_ulong,
+    data: Option<&str>,
+) -> Result<()> {
+    let c = |s: &str| std::ffi::CString::new(s).map_err(|_| fail_msg("root", "a path has a NUL"));
+    let (src_c, dst_c) = (c(src)?, c(&dst.to_string_lossy())?);
+    let fstype = fstype.map(c).transpose()?;
+    let data = data.map(c).transpose()?;
+    // SAFETY: valid C strings or null, as mount(2) takes them.
+    let r = unsafe {
+        libc::mount(
+            src_c.as_ptr(),
+            dst_c.as_ptr(),
+            fstype.as_ref().map_or(std::ptr::null(), |f| f.as_ptr()),
+            flags,
+            data.as_ref()
+                .map_or(std::ptr::null(), |d| d.as_ptr().cast()),
+        )
+    };
+    if r != 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(fail_at(
+            "root",
+            e,
+            format!("mount {src} on {}", dst.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Moves this child into `root`: a user and mount namespace of its own (the user maps to
+/// itself), `/proc` and `/dev` bound in, a private tmpfs at `/tmp`, then chroot. Runs as the
+/// command's user, before seccomp, which forbids all of it afterwards.
+fn enter_root(root: &Path, (uid, gid): (u32, u32), sync: Option<(RawFd, RawFd)>) -> Result<()> {
+    // SAFETY: unshare with namespace flags only.
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+        return Err(last_err("root"));
+    }
+    match sync {
+        // Undumpable since it dropped to the agent's user, so pid 1 writes its maps.
+        Some((ready, go)) => {
+            let mut b = [1u8];
+            // SAFETY: one byte to and from pipes this child holds.
+            let ok = unsafe {
+                libc::write(ready, b.as_ptr().cast(), 1) == 1
+                    && libc::read(go, b.as_mut_ptr().cast(), 1) == 1
+            };
+            if !ok || b[0] != 1 {
+                return Err(fail_msg("root", "pid 1 could not map the command's user"));
+            }
+        }
+        // A root agent's command: uid 0 to itself needs CAP_SETFCAP, which it has.
+        None => {
+            for (file, body) in [
+                ("/proc/self/setgroups", "deny".to_string()),
+                ("/proc/self/uid_map", format!("{uid} {uid} 1")),
+                ("/proc/self/gid_map", format!("{gid} {gid} 1")),
+            ] {
+                std::fs::write(file, body).map_err(|e| fail_at("root", e, file))?;
+            }
+        }
+    }
+    mount(
+        "none",
+        Path::new("/"),
+        None,
+        libc::MS_REC | libc::MS_PRIVATE,
+        None,
+    )?;
+    for dir in ["proc", "dev"] {
+        let to = root.join(dir);
+        mount(
+            &format!("/{dir}"),
+            &to,
+            None,
+            libc::MS_BIND | libc::MS_REC,
+            None,
+        )?;
+    }
+    let tmp = root.join("tmp");
+    let flags = libc::MS_NOSUID | libc::MS_NODEV;
+    mount(
+        "tmpfs",
+        &tmp,
+        Some("tmpfs"),
+        flags,
+        Some("mode=1777,size=64m"),
+    )?;
+    let c = std::ffi::CString::new(root.as_os_str().as_encoded_bytes())
+        .map_err(|_| fail_msg("root", "the root has a NUL"))?;
+    // SAFETY: a valid C string.
+    if unsafe { libc::chroot(c.as_ptr()) } != 0 {
+        return Err(fail_at(
+            "root",
+            std::io::Error::last_os_error(),
+            root.display(),
+        ));
+    }
+    Ok(())
+}
+
+/// Everything after stdio: signal mask, the agent's identity, no new privileges, root, cwd,
+/// seccomp, execve. Returns only on failure.
 fn finish_child(
     seccomp: &[seccompiler::BpfProgram],
     (uid, gid): (u32, u32),
     argv: &[String],
     env: &[(String, String)],
-    cwd: &Path,
+    place: Place<'_>,
 ) -> Failure {
     // SAFETY: signal-mask and identity calls in a single-threaded child.
     unsafe {
@@ -779,8 +964,13 @@ fn finish_child(
             return last_err("no_new_privs");
         }
     }
-    if let Err(e) = std::env::set_current_dir(cwd) {
-        return fail_at("chdir", e, cwd.display());
+    if let Some(root) = place.root
+        && let Err(f) = enter_root(root, (uid, gid), place.sync)
+    {
+        return f;
+    }
+    if let Err(e) = std::env::set_current_dir(place.cwd) {
+        return fail_at("chdir", e, place.cwd.display());
     }
     for p in seccomp {
         if let Err(e) = seccompiler::apply_filter(p) {

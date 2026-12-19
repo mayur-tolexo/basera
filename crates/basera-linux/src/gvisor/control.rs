@@ -120,7 +120,19 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         stdin: bool,
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, stdin, None, None).await
+        self.spawn_with(argv, env, cwd, stdin, None, None, false)
+            .await
+    }
+
+    /// Starts the display controller (RFC-0010): a command with piped stdin that may make its
+    /// own user and mount namespace.
+    pub async fn spawn_display(
+        &self,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+    ) -> io::Result<(u64, Events)> {
+        self.spawn_with(argv, env, "/".into(), true, None, None, true)
+            .await
     }
 
     /// Runs a command whose stdin, stdout and stderr are connections it dials back with
@@ -132,7 +144,7 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         streams: [wire::Dial; 3],
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, false, None, Some(streams))
+        self.spawn_with(argv, env, cwd, false, None, Some(streams), false)
             .await
     }
 
@@ -145,7 +157,7 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         size: TtySize,
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, false, Some(size), None)
+        self.spawn_with(argv, env, cwd, false, Some(size), None, false)
             .await
     }
 
@@ -159,6 +171,7 @@ impl FramedControl {
             .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_with(
         &self,
         argv: Vec<String>,
@@ -167,6 +180,7 @@ impl FramedControl {
         stdin: bool,
         tty: Option<TtySize>,
         streams: Option<[wire::Dial; 3]>,
+        display: bool,
     ) -> io::Result<(u64, Events)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let rx = self.subscribe(id)?;
@@ -180,6 +194,7 @@ impl FramedControl {
                 tty,
                 streams,
                 confirm: false,
+                root: display.then(|| basera_api::display::MOUNT.into()),
             })
             .await
         {

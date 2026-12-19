@@ -318,6 +318,7 @@ impl Isolator for LightRuntime {
             pipes: true,
             ports: true,
             accelerators: false,
+            display: false,
             checkpoint: Checkpoint::FilesystemOnly,
             unavailable: self.unavailable.clone(),
         }

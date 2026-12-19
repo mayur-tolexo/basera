@@ -28,6 +28,10 @@ pub struct Stamp {
     /// The pid 1 binary the checkpoint keeps beside it. A restore never needs it to match.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<Exec>,
+    /// The display bundle the sandbox's display ran from (RFC-0010), which a restore must
+    /// bind again; `None` for a sandbox without a display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
 }
 
 /// A pid 1 binary (`basera-exec`).
@@ -163,6 +167,7 @@ impl Stamp {
             oci: oci.to_owned(),
             root: None,
             exec: None,
+            display: None,
         })
     }
 
@@ -232,6 +237,7 @@ mod tests {
             oci: oci.into(),
             root: None,
             exec: None,
+            display: None,
         }
     }
 
@@ -241,6 +247,24 @@ mod tests {
         let s = stamp("runsc version release-20261123.2", "1.0.2");
         s.write(dir.path()).unwrap();
         assert_eq!(Stamp::read(dir.path()), Some(s));
+    }
+
+    #[test]
+    fn a_stamp_names_its_display_bundle_and_older_ones_have_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = stamp("runsc version release-1", "1.0.2");
+        s.display = Some("ab12".into());
+        s.write(dir.path()).unwrap();
+        assert_eq!(
+            Stamp::read(dir.path()).unwrap().display.as_deref(),
+            Some("ab12")
+        );
+        std::fs::write(
+            dir.path().join(STAMP_FILE),
+            r#"{"runsc":"runsc version release-1","oci":"1.0.2"}"#,
+        )
+        .unwrap();
+        assert_eq!(Stamp::read(dir.path()).unwrap().display, None);
     }
 
     #[test]

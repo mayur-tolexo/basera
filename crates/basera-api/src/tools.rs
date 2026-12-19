@@ -14,6 +14,8 @@ pub enum Needs {
     Exec,
     Processes,
     Interpreter,
+    /// An agent with a display, on a runtime that has them (RFC-0010).
+    Display,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +51,27 @@ fn argv_props() -> Value {
         "env": {"type": ["null", "array"], "items": {"type": "string"}, "description": "Extra environment as KEY=VALUE."},
         "cwd": {"type": "string", "description": "Working directory, relative to /workspace or absolute inside it."},
         "stdin": {"type": ["null", "string"], "maxLength": 524288, "description": "Fed to the program's standard input, which is then closed; at most 512 KiB. Without it the program reads end of input."}
+    })
+}
+
+/// `T`'s schema with every subschema inlined, so it can sit inside another tool's schema.
+fn inline_schema<T: schemars::JsonSchema>() -> Value {
+    let mut v = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("$schema");
+        o.remove("title");
+    }
+    v
+}
+
+fn screenshot_props() -> Value {
+    json!({
+        "format": {"type": "string", "enum": ["png", "jpeg"], "description": "png (the default) or jpeg."},
+        "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality; the controller's default when unset."}
     })
 }
 
@@ -209,6 +232,31 @@ pub fn catalog() -> Vec<Tool> {
             ),
             needs: Needs::Interpreter,
         },
+        Tool {
+            name: "display_screenshot",
+            title: "See the screen",
+            description: "Take a screenshot of the agent's display: what its programs drew, as an image. Coordinates in display_act are this image's pixels.",
+            input_schema: obj(screenshot_props(), &[]),
+            needs: Needs::Display,
+        },
+        Tool {
+            name: "display_act",
+            title: "Use the mouse and keyboard",
+            description: "Run mouse and keyboard actions on the agent's display, in order, stopping at the first that fails: move, click (which also focuses the window clicked), mouse_down, mouse_up, drag, scroll, type, key (a chord like ctrl+shift+t or Return), wait, cursor, and screenshot as the last action to see the result. Every result is the pointer's position after the action.",
+            input_schema: obj(
+                json!({
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": crate::display::MAX_ACTIONS,
+                        "items": inline_schema::<crate::display::Action>(),
+                        "description": "Actions, run in order: at most 64, 16 KiB of typed text and 10 s of wait in all."
+                    }
+                }),
+                &["actions"],
+            ),
+            needs: Needs::Display,
+        },
     ]
 }
 
@@ -223,14 +271,40 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_schemas_are_objects() {
         let c = catalog();
-        assert_eq!(c.len(), 14);
+        assert_eq!(c.len(), 16);
         let mut names: Vec<_> = c.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 16);
         for t in &c {
             assert_eq!(t.input_schema["type"], "object", "{}", t.name);
             assert_eq!(t.input_schema["additionalProperties"], false, "{}", t.name);
         }
+    }
+
+    #[test]
+    fn display_act_takes_the_actions_the_api_parses() {
+        let t = find("display_act")
+            .map(|t| t.input_schema)
+            .unwrap_or_default();
+        let items = &t["properties"]["actions"]["items"];
+        let text = items.to_string();
+        assert!(!text.contains("$ref"), "every subschema inline: {text}");
+        for kind in ["click", "type", "key", "drag", "screenshot"] {
+            assert!(text.contains(&format!("\"{kind}\"")), "{kind}: {text}");
+        }
+        let v = names_kind(items, &json!({"type": "click", "x": 1, "y": 2}));
+        assert!(v, "a click fits the schema");
+    }
+
+    /// The schema names the action's type among its variants' `const` or `enum` values.
+    fn names_kind(schema: &Value, action: &Value) -> bool {
+        let kind = action["type"].clone();
+        schema["oneOf"].as_array().is_some_and(|vs| {
+            vs.iter().any(|v| {
+                let t = &v["properties"]["type"];
+                t["const"] == kind || t["enum"].as_array().is_some_and(|e| e.contains(&kind))
+            })
+        })
     }
 }

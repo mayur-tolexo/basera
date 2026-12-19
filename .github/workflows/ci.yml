@@ -195,6 +195,14 @@ jobs:
           sha512sum -c gvisor.tar.zstd.sha512
           sudo mkdir -p /opt/gvisor && sudo tar --zstd -xf gvisor.tar.zstd -C /opt/gvisor
           sudo cp -r /opt/gvisor/* /usr/local/bin/ && runsc --version
+      - name: build a display bundle for the display test
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends \
+            tigervnc-standalone-server x11-xkb-utils xkb-data
+          t="$(uname -m)-unknown-linux-musl" && rustup target add "$t"
+          cargo build -q --release --target "$t" -p basera-display
+          mkdir -p /tmp/display-bundles
+          scripts/display-bundle.sh / "target/$t/release/basera-display" /tmp/display-bundles
       - name: gVisor tests as root
         run: |
           cargo build -q -p basera-cli -p basera-exec
@@ -204,7 +212,7 @@ jobs:
               try: m = json.loads(l)
               except ValueError: continue
               if m.get('reason') == 'compiler-artifact' and m.get('executable') and m['target']['name'] == 'gvisor': print(m['executable'])")
-          sudo "$bin" --nocapture --test-threads 1
+          sudo BASERA_TEST_DISPLAY_BUNDLE=/tmp/display-bundles "$bin" --nocapture --test-threads 1
       - name: end to end as root, with the gVisor tier
         # interval journal here, always (the default) in the linux job: both modes run end to end.
         # A transient scope with Delegate=yes gives the daemon its own cgroup to hand out

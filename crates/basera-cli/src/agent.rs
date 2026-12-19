@@ -327,6 +327,115 @@ pub async fn ports(client: &Client, agent: &str, action: Option<crate::PortsActi
     Ok(())
 }
 
+/// The actions `basera display act` was given: a JSON list, or an object holding one.
+fn display_actions(text: &str) -> Result<Value> {
+    let v: Value = serde_json::from_str(text).context("actions must be JSON")?;
+    match v {
+        Value::Array(_) => Ok(json!({ "actions": v })),
+        Value::Object(ref o) if o.contains_key("actions") => Ok(v),
+        _ => bail!("give a list of actions, or {{\"actions\": [...]}}"),
+    }
+}
+
+/// Writes `bytes` to `path`, or to stdout for `-`.
+fn write_out(path: &Path, bytes: &[u8]) -> Result<()> {
+    if path == Path::new("-") {
+        let mut out = std::io::stdout().lock();
+        out.write_all(bytes)?;
+        return Ok(out.flush()?);
+    }
+    std::fs::write(path, bytes).with_context(|| format!("write {}", path.display()))
+}
+
+pub async fn display(
+    client: &Client,
+    agent: &str,
+    action: Option<crate::DisplayAction>,
+) -> Result<()> {
+    use crate::DisplayAction;
+    let path = format!("{AGENTS}/{agent}/display");
+    match action.unwrap_or(DisplayAction::Status) {
+        DisplayAction::Status => {
+            let (_, s) = client.json(Method::GET, &path, None).await?;
+            if s["enabled"] != true {
+                println!("{agent} has no display");
+                return Ok(());
+            }
+            let ready = if s["ready"] == true {
+                "ready"
+            } else {
+                "not ready"
+            };
+            println!(
+                "{}x{} {ready}, {} restarts",
+                s["width"], s["height"], s["restarts"]
+            );
+            if let Some(e) = s["error"].as_str() {
+                println!("{e}");
+            }
+        }
+        DisplayAction::Screenshot {
+            output,
+            format,
+            quality,
+        } => {
+            let format = match format {
+                crate::ImageKind::Png => "png",
+                crate::ImageKind::Jpeg => "jpeg",
+            };
+            let mut q = format!("{path}/screenshot?format={format}");
+            if let Some(n) = quality {
+                q.push_str(&format!("&quality={n}"));
+            }
+            let resp = client.send(Method::GET, &q, None).await?;
+            let status = resp.status();
+            let bytes = http_body_util::BodyExt::collect(resp.into_body())
+                .await?
+                .to_bytes();
+            if !status.is_success() {
+                match serde_json::from_slice::<basera_api::ApiError>(&bytes) {
+                    Ok(e) => bail!("{} ({})", e.message, e.code),
+                    Err(_) => bail!("daemon returned {status}"),
+                }
+            }
+            write_out(&output, &bytes)?;
+        }
+        DisplayAction::Act {
+            actions,
+            file,
+            output,
+        } => {
+            let text = match (actions, file) {
+                (Some(a), _) => a,
+                (None, Some(f)) => {
+                    std::fs::read_to_string(&f).with_context(|| format!("read {}", f.display()))?
+                }
+                (None, None) => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s
+                }
+            };
+            let body = display_actions(&text)?;
+            let (_, mut r) = client
+                .json(Method::POST, &format!("{path}/actions"), Some(&body))
+                .await?;
+            if let Some(data) = r["image"]["data"].as_str() {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+                if let Some(out) = &output {
+                    write_out(out, &bytes)?;
+                }
+                r["image"]["data"] = json!(format!("<{} bytes>", bytes.len()));
+            }
+            println!("{}", serde_json::to_string_pretty(&r)?);
+            if let Some(e) = r["error"]["message"].as_str() {
+                bail!("action {} failed: {e}", r["failed_at"]);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn start(client: &Client, agent: &str, command: Vec<String>) -> Result<()> {
     ensure(client, agent).await?;
     let (program, args) = command
@@ -975,6 +1084,16 @@ mod tests {
     fn argv(file: &str, with: Option<&str>, args: &[&str]) -> Result<Vec<String>> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         command_for(file, with, &args)
+    }
+
+    #[test]
+    fn display_actions_are_a_list_or_an_object_holding_one() {
+        let list = display_actions(r#"[{"type":"cursor"}]"#).unwrap();
+        assert_eq!(list, json!({"actions": [{"type": "cursor"}]}));
+        let obj = display_actions(r#"{"actions":[{"type":"wait","ms":5}]}"#).unwrap();
+        assert_eq!(obj["actions"][0]["ms"], 5);
+        assert!(display_actions(r#"{"type":"cursor"}"#).is_err());
+        assert!(display_actions("click 10 20").is_err());
     }
 
     #[test]

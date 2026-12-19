@@ -61,6 +61,8 @@ pub struct Host<'a> {
     /// CPU features the sandbox may use, from `runsc cpu-features`: the same on every node, so
     /// its checkpoint restores on any of them.
     pub cpu_features: Option<&'a str>,
+    /// The display bundle to bind at `basera_api::display::MOUNT`, for an agent with a display.
+    pub display: Option<&'a Path>,
 }
 
 pub fn config(
@@ -79,6 +81,7 @@ pub fn config(
         hidden,
         empty_file,
         cpu_features,
+        display,
     } = host;
     let mut mounts = vec![
         json!({"destination": "/proc", "type": "proc", "source": "proc"}),
@@ -151,6 +154,10 @@ pub fn config(
         }
     }
     mounts.push(json!({"destination": wire::SANDBOX_RUN_DIR, "type": "bind", "source": run_dir, "options": ["rbind", "nosuid", "nodev"]}));
+    // Read-only with exec allowed: the controller and X run from it as the agent's user.
+    if let Some(dir) = display {
+        mounts.push(json!({"destination": basera_api::display::MOUNT, "type": "bind", "source": dir, "options": ["rbind", "ro", "nosuid", "nodev"]}));
+    }
     if let Some(sock) = egress_socket {
         mounts.push(json!({"destination": wire::EGRESS_SOCKET, "type": "bind", "source": sock, "options": ["bind"]}));
     }
@@ -348,6 +355,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn only_an_agent_with_a_display_gets_the_bundle() {
+        let spec = |display| {
+            config(
+                "a",
+                Path::new("/r"),
+                Path::new("/ws"),
+                Path::new("/run-a"),
+                None,
+                &Layer::default(),
+                Host {
+                    display,
+                    ..Default::default()
+                },
+            )
+        };
+        let mount = basera_api::display::MOUNT;
+        assert!(find(&spec(None), mount).is_none());
+        let c = spec(Some(Path::new("/usr/share/basera/display/ab12")));
+        let m = find(&c, mount).unwrap();
+        assert_eq!(m["source"], "/usr/share/basera/display/ab12");
+        let opts: Vec<_> = m["options"].as_array().unwrap().iter().collect();
+        for want in ["ro", "nosuid", "nodev"] {
+            assert!(opts.contains(&&json!(want)), "{want}: {opts:?}");
+        }
+        assert!(!opts.contains(&&json!("noexec")), "X runs from it");
     }
 
     #[test]

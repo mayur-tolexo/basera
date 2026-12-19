@@ -4,6 +4,7 @@
 
 mod control;
 mod cpu;
+mod display;
 pub(crate) mod files;
 pub mod nvidia;
 mod spec;
@@ -63,6 +64,9 @@ pub struct GvisorConfig {
     /// The oldest pid 1 (`basera-exec` release) a checkpoint may restore with; older ones, and
     /// checkpoints that don't say, come back from their files. `None` restores every one.
     pub min_exec_version: Option<String>,
+    /// Where the display bundles are, each in a directory named by its id, with `current`
+    /// naming the one new sandboxes get (RFC-0010); `None` gives no agent a display.
+    pub display: Option<PathBuf>,
 }
 
 struct Kernel {
@@ -103,6 +107,8 @@ struct Worker {
     exec: stamp::Exec,
     /// What its programs run from (`root_of`), stamped on each checkpoint.
     root: Option<String>,
+    /// Its display, if it has one; its bundle is stamped on each checkpoint.
+    display: Option<display::Display>,
 }
 
 /// Interpreters of a checkpointed agent: their processes live on in the checkpoint, so their
@@ -135,6 +141,9 @@ struct Parked {
     /// Commands from `exec` still running, to reattach after a restore.
     #[serde(default)]
     commands: Vec<u64>,
+    /// Its display's size and controller; the stamp names its bundle.
+    #[serde(default)]
+    display: Option<display::Parked>,
 }
 
 /// Streams a running command's output to `sink`, forwards `signals` to it, and returns when it
@@ -318,6 +327,10 @@ pub struct GvisorRuntime {
     previous: Vec<(PathBuf, stamp::Stamp)>,
     /// Per-sandbox cgroups under the daemon's; `None` runs runsc with `--ignore-cgroups`.
     cgroups: Option<Arc<Cgroups>>,
+    /// The display bundle new sandboxes get, found at start; `None`: no displays.
+    display: Option<display::Bundle>,
+    /// Copies of every bundle the agents here use.
+    bundles: display::Store,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
     parked: Mutex<HashMap<String, Parked>>,
 }
@@ -530,13 +543,30 @@ impl GvisorRuntime {
                 }
             })
             .collect();
+        let display = match (&unavailable, &cfg.display) {
+            (None, Some(root)) => {
+                let found = display::current(root);
+                if found.is_none() {
+                    tracing::info!(dir = %root.display(), "no display bundle: gVisor agents get no display");
+                }
+                found
+            }
+            _ => None,
+        };
+        let bundles = display::Store::new(cfg.state_dir.join("display"));
+        bundles.prune(
+            &cfg.state_dir.join("agents"),
+            display.as_ref().map(|b| b.id.as_str()),
+        );
         let rt = Self {
+            bundles,
             cfg,
             hidden,
             unavailable,
             stamp,
             previous,
             cgroups,
+            display,
             workers: Mutex::default(),
             parked: Mutex::default(),
         };
@@ -717,6 +747,7 @@ impl GvisorRuntime {
         agent: &AgentRef,
         workspace: &Path,
         spec: &SandboxSpec,
+        display: Option<&Path>,
     ) -> Result<(PathBuf, PathBuf, tokio::net::UnixListener, Vec<String>), PlatformError> {
         let dir = self.cfg.state_dir.join("agents").join(&agent.uid);
         let run = dir.join("run");
@@ -800,6 +831,7 @@ impl GvisorRuntime {
                 hidden: &self.hidden,
                 empty_file: Some(&empty),
                 cpu_features: self.cfg.cpu_features.as_deref(),
+                display,
             },
         );
         // Global runsc flags the devices need, such as `--nvproxy`.
@@ -824,6 +856,7 @@ impl GvisorRuntime {
         Ok((dir, run, listener, device_args))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         &self,
         agent: &AgentRef,
@@ -832,6 +865,7 @@ impl GvisorRuntime {
         image: Option<&Path>,
         bin: &Path,
         stamp: Option<stamp::Stamp>,
+        display: Option<(display::Bundle, display::Boot)>,
     ) -> Result<(Arc<Worker>, u64), PlatformError> {
         if let Some(why) = &self.unavailable {
             return Err(driver(format!(
@@ -840,7 +874,12 @@ impl GvisorRuntime {
         }
         std::fs::create_dir_all(self.root()).map_err(driver)?;
         let exec = self.stage_exec(&agent.uid, image)?;
-        let (dir, run, listener, device_args) = self.prepare(agent, workspace, spec)?;
+        let (dir, run, listener, device_args) = self.prepare(
+            agent,
+            workspace,
+            spec,
+            display.as_ref().map(|(b, _)| b.dir.as_path()),
+        )?;
         // In the run directory, which the sandbox sees at /run/basera.
         let ingress = crate::ingress::Ingress::bind(&run.join("ports.sock")).map_err(driver)?;
         let cid = format!("basera-{}", agent.uid);
@@ -924,6 +963,7 @@ impl GvisorRuntime {
         {
             tracing::warn!(agent = %agent.name, error = %e, "memory backstop not raised: the kernel limit stays at the agent's");
         }
+        let display = display.map(|(b, boot)| display::Display::boot(b.id, boot, &control));
         let w = Arc::new(Worker {
             cid,
             control,
@@ -942,6 +982,7 @@ impl GvisorRuntime {
             stamp,
             exec,
             root: root_of(spec),
+            display,
         });
         Ok((w, next_id))
     }
@@ -980,6 +1021,7 @@ impl Isolator for GvisorRuntime {
             pipes: true,
             ports: true,
             accelerators: self.cfg.accelerators.is_some(),
+            display: self.display.is_some(),
             checkpoint: Checkpoint::Memory,
             unavailable: self.unavailable.clone(),
         }
@@ -1014,9 +1056,34 @@ impl Isolator for GvisorRuntime {
             }
             None => (self.cfg.runsc.clone(), self.stamp.clone()),
         };
+        let display = match (&spec.display, &self.display) {
+            (None, _) => None,
+            (Some(d), Some(b)) => {
+                let agent_dir = self.cfg.state_dir.join("agents").join(&agent.uid);
+                std::fs::create_dir_all(&agent_dir).map_err(driver)?;
+                let dir = self.bundles.stage(b, &agent_dir).map_err(driver)?;
+                Some((
+                    display::Bundle {
+                        id: b.id.clone(),
+                        dir,
+                    },
+                    display::Boot::Fresh {
+                        width: d.width,
+                        height: d.height,
+                    },
+                ))
+            }
+            (Some(_), None) => return Err(driver("this host has no display bundle")),
+        };
         let (w, _) = self
-            .launch(agent, workspace, spec, None, &bin, stamp)
+            .launch(agent, workspace, spec, None, &bin, stamp, display)
             .await?;
+        // X starts while the agent's first call is on its way; a call waits for it.
+        if let Some(d) = &w.display
+            && let Err(e) = d.start(&w.control).await
+        {
+            tracing::warn!(agent = %agent.name, error = %e, "display not started; its first call starts it");
+        }
         self.register(&agent.uid, w)
     }
 
@@ -1435,6 +1502,29 @@ impl Isolator for GvisorRuntime {
         Ok(true)
     }
 
+    async fn display(
+        &self,
+        worker: &WorkerId,
+        op: basera_api::display::Op,
+    ) -> Result<basera_api::display::Reply, PlatformError> {
+        use basera_api::display::{ControllerError, DisplayStatus, Op, Reply};
+        let w = self.worker(worker)?;
+        match (&w.display, op) {
+            (Some(d), op) => d.call(&w.control, op).await,
+            (None, Op::Status) => Ok(Reply {
+                status: Some(DisplayStatus::default()),
+                ..Default::default()
+            }),
+            (None, _) => Ok(Reply {
+                error: Some(ControllerError {
+                    code: "not_enabled".into(),
+                    message: "this agent has no display".into(),
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+
     async fn connect_port(
         &self,
         worker: &WorkerId,
@@ -1641,6 +1731,11 @@ impl Isolator for GvisorRuntime {
             tokio::time::timeout(files::CHECKPOINT_WAIT, w.changes.clone().write_owned()).await;
         // Not mid-cell: a restored interpreter would finish that cell into the next one's reply.
         let quiet = w.kernels.quiesce().await;
+        // Nor mid-display-call: the restored controller would answer a request nobody awaits.
+        let parked_display = match &w.display {
+            Some(d) => Some(d.park(files::CHECKPOINT_WAIT).await),
+            None => None,
+        };
         // A pipe command's stdio are connections out of the sandbox: it can't be kept.
         end_piped(&w).await;
         let img = format!("--image-path={}", dir.display());
@@ -1678,16 +1773,25 @@ impl Isolator for GvisorRuntime {
             streams: w.streams.load(std::sync::atomic::Ordering::Relaxed),
             kernel_protocol: kernel::PROTOCOL,
             commands,
+            display: parked_display.map(|(p, _)| p),
         };
         if let Ok(json) = serde_json::to_vec(&parked) {
             std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
         }
         let bundle = self.cfg.state_dir.join("agents").join(&worker.0);
         copy_exec(&bundle.join(EXEC_FILE), &dir.join(EXEC_FILE)).map_err(driver)?;
+        // Like pid 1, the display's files travel with the checkpoint, so it restores on any
+        // host and after any upgrade; the store's copy covers a failure here.
+        if w.display.is_some()
+            && let Err(e) = self.bundles.keep(&bundle, dir)
+        {
+            tracing::warn!(error = %e, "display bundle not kept with the checkpoint");
+        }
         if let Some(s) = &w.stamp
             && let Err(e) = (stamp::Stamp {
                 exec: Some(w.exec.clone()),
                 root: w.root.clone(),
+                display: w.display.as_ref().map(|d| d.bundle.clone()),
                 ..s.clone()
             })
             .write(dir)
@@ -1729,6 +1833,22 @@ impl Isolator for GvisorRuntime {
         ) {
             return Err(driver(why));
         }
+        // The display comes back over the bundle it ran from, whatever the spec says now.
+        let bundle = match written.as_ref().and_then(|w| w.display.as_deref()) {
+            Some(id) => {
+                let agent_dir = self.cfg.state_dir.join("agents").join(&agent.uid);
+                std::fs::create_dir_all(&agent_dir).map_err(driver)?;
+                let dir = self
+                    .bundles
+                    .restage(id, dir, self.cfg.display.as_deref(), &agent_dir)
+                    .map_err(driver)?;
+                Some(display::Bundle {
+                    id: id.to_owned(),
+                    dir,
+                })
+            }
+            None => None,
+        };
         let (bin, with) = (bin.to_path_buf(), with.cloned());
         // After a daemon restart only the checkpoint knows its interpreters.
         if let Ok(mut p) = self.parked.lock()
@@ -1739,8 +1859,33 @@ impl Isolator for GvisorRuntime {
         {
             p.insert(agent.uid.clone(), saved);
         }
+        let parked_display = self
+            .parked
+            .lock()
+            .ok()
+            .and_then(|p| p.get(&agent.uid).and_then(|p| p.display.clone()));
+        let display = match (bundle, parked_display) {
+            (Some(b), Some(p)) => Some((b, display::Boot::Restored(p))),
+            (None, Some(_)) => {
+                return Err(driver(
+                    "the checkpoint has a display but doesn't say which bundle it ran from",
+                ));
+            }
+            // Its controller is unknown: the next display call starts one.
+            (Some(b), None) => Some((
+                b,
+                display::Boot::Restored(display::Parked {
+                    width: basera_api::display::DEFAULT_WIDTH,
+                    height: basera_api::display::DEFAULT_HEIGHT,
+                    controller: None,
+                    next: 1,
+                    protocol: 0,
+                }),
+            )),
+            (None, None) => None,
+        };
         let (w, _) = self
-            .launch(agent, workspace, spec, Some(dir), &bin, with)
+            .launch(agent, workspace, spec, Some(dir), &bin, with, display)
             .await?;
         // Interpreters live on inside the restored sandbox; route their replies again.
         let parked = self
@@ -1832,6 +1977,13 @@ mod tests {
             streams: true,
             kernel_protocol: kernel::PROTOCOL,
             commands: vec![7],
+            display: Some(display::Parked {
+                width: 800,
+                height: 600,
+                controller: Some(5),
+                next: 3,
+                protocol: 1,
+            }),
         };
         let round: Parked = serde_json::from_slice(&serde_json::to_vec(&new).unwrap()).unwrap();
         assert!(round.reattachable());
@@ -1857,6 +2009,8 @@ mod tests {
         );
         assert!(!old.watch, "nor serve watches, which are refused");
         assert!(!old.streams, "nor dial pipe commands' stdio back");
+        assert_eq!(old.display, None, "nor had a display");
+        assert_eq!(round.display.and_then(|d| d.controller), Some(5));
     }
 
     #[test]
@@ -1986,6 +2140,7 @@ mod tests {
                 cpu_features: None,
                 accelerators: None,
                 min_exec_version: min.map(str::to_owned),
+                display: None,
             })
         };
         let bundle = t.path().join("state/agents/u");
@@ -2037,6 +2192,7 @@ mod tests {
                 version: Some("0.4.8".into()),
                 sha256: sha256_of(&ck.join(EXEC_FILE)).unwrap(),
             }),
+            display: None,
         };
         s.write(&ck).unwrap();
         assert_eq!(
@@ -2073,6 +2229,7 @@ mod tests {
             cpu_features: None,
             accelerators: None,
             min_exec_version: None,
+            display: None,
         });
         let mut spec = SandboxSpec {
             layers: Default::default(),
@@ -2084,6 +2241,7 @@ mod tests {
             root: false,
             background: false,
             accelerators: Default::default(),
+            display: None,
         };
         let image = t.path().join("images/sha256-ab/rootfs");
         std::fs::create_dir_all(image.join("usr/share/basera")).unwrap();
@@ -2108,6 +2266,7 @@ mod tests {
             oci: "1".into(),
             root: Some("debian@old 20261101".into()),
             exec: None,
+            display: None,
         }
         .write(&ck)
         .unwrap();
@@ -2129,10 +2288,24 @@ mod tests {
             oci: "1".into(),
             root: Some("image sha256-cd".into()),
             exec: None,
+            display: None,
         }
         .write(&ck)
         .unwrap();
         let err = rt.restore(&a, t.path(), &spec, &ck).await.unwrap_err();
         assert!(!err.to_string().contains("ran from"), "{err}");
+
+        // A display's X server comes back only over the bundle it ran from.
+        stamp::Stamp {
+            runsc: "r".into(),
+            oci: "1".into(),
+            root: Some("image sha256-cd".into()),
+            exec: None,
+            display: Some("gone".into()),
+        }
+        .write(&ck)
+        .unwrap();
+        let err = rt.restore(&a, t.path(), &spec, &ck).await.unwrap_err();
+        assert!(err.to_string().contains("bundle gone"), "{err}");
     }
 }

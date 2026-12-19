@@ -1,0 +1,23 @@
+[package]
+name = "basera-display"
+description = "Basera's display controller: runs Xtigervnc inside an agent's sandbox and drives it over stdin and stdout (RFC-0010)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# Synchronous and small, like basera-exec: it runs inside every agent with a display.
+[dependencies]
+base64 = "0.23"
+basera-api.workspace = true
+jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+png = "0.18"
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+x11rb = { version = "0.14", default-features = false, features = ["xtest"] }
+
+[lints]
+workspace = true

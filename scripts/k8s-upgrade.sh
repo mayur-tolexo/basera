@@ -6,8 +6,9 @@
 # beside it and the pid 1 binary the checkpoint keeps).
 # Checkpoints from before MEMORY_FROM (0.4.0) named a Secret's timestamped file in their mounts,
 # and root agents' from before ROOT_MEMORY_FROM (0.4.1) had /tmp in memory, so they come back
-# from their files once; the test checks that instead. Then a pod restart on this checkout must
-# keep memory.
+# from their files once; the test checks that instead. From DISPLAY_FROM (0.6.0) on, a suspended
+# agent's display must come back as it was, over the bundle it ran from. Then a pod restart on
+# this checkout must keep memory.
 #
 #   scripts/k8s-upgrade.sh                     # from the latest release below this version
 #   FROM=0.3.18 scripts/k8s-upgrade.sh         # from a given release
@@ -25,6 +26,7 @@ IMAGE=basera:upgrade-gvisor
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 MEMORY_FROM=${MEMORY_FROM:-0.4.0}
 ROOT_MEMORY_FROM=${ROOT_MEMORY_FROM:-0.4.1}
+DISPLAY_FROM=${DISPLAY_FROM:-0.6.0}
 IMG=${IMG:-docker.io/library/python:3.12-slim}
 older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }
 
@@ -115,6 +117,25 @@ for a in imaged rooted; do
   in_pod basera suspend $a >/dev/null || fail "suspend $a on $FROM"
 done
 
+displayed=
+if ! older "$FROM" "$DISPLAY_FROM"; then
+  displayed=1
+  kubectl exec -i basera-0 -- basera apply -f - >/dev/null <<EOF || fail "display agent on $FROM"
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: desk}
+spec: {class: default, image: "$IMG", display: {width: 640, height: 480}, resources: {memory: 1Gi}}
+EOF
+  for _ in $(seq 60); do
+    in_pod basera display desk 2>/dev/null | grep -q '^640x480 ready' && break
+    sleep 1
+  done
+  in_pod basera display desk | grep -q '^640x480 ready' || fail "display not ready on $FROM"
+  in_pod basera display desk act '[{"type":"move","x":123,"y":45}]' >/dev/null \
+    || fail "display actions on $FROM"
+  in_pod basera suspend desk >/dev/null || fail "suspend desk on $FROM"
+fi
+
 step "helm upgrade to this checkout"
 helm upgrade basera "$ROOT/deploy/helm/basera" --reuse-values \
   --set image.repository=basera --set image.tag=upgrade --set image.pullPolicy=Never >/dev/null
@@ -138,6 +159,13 @@ out=$(in_pod basera exec rooted -- cat /workspace/f /usr/local/marker) || fail "
 [ "$out" = "$(printf 'kept-root\ninstalled')" ] || fail "root agent's files and install: $out"
 check_memory imaged "$MEMORY_FROM"
 check_memory rooted "$ROOT_MEMORY_FROM"
+if [ -n "$displayed" ]; then
+  in_pod basera resume desk >/dev/null || fail "resume desk after the upgrade"
+  out=$(in_pod basera display desk act '[{"type":"cursor"}]') || fail "display after the upgrade"
+  echo "$out" | tr -d ' \n' | grep -q '"x":123,"y":45' \
+    || fail "the display came back without its pointer: $out"
+  in_pod basera display desk screenshot -o /tmp/desk.png || fail "screenshot after the upgrade"
+fi
 if older "$FROM" "$MEMORY_FROM"; then
   memory="files kept; memory starts over, as checkpoints from before $MEMORY_FROM do"
 else

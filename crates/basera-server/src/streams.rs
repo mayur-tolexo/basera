@@ -1640,6 +1640,15 @@ fn signal_label(n: i32) -> String {
     basera_platform::signal_name(n).map_or_else(|| n.to_string(), str::to_owned)
 }
 
+/// `GET .../display/vnc` upgraded to a WebSocket: the display's RFB, through the port tunnel
+/// to its loopback-only VNC port. Refused before the upgrade unless the display is up.
+pub async fn display_view(t: Target, ws: WebSocketUpgrade) -> Result<Response, ApiErr> {
+    let live = t.live().await?;
+    crate::agents::display::ready_for_view(&live).await?;
+    // noVNC asks for `binary`; a client that asks for nothing gets none.
+    tunnel(t, basera_api::display::VNC_PORT, ws.protocols(["binary"])).await
+}
+
 /// `GET .../ports/{port}/connect` upgraded to a WebSocket: a TCP connection to the port on the
 /// agent's loopback, its bytes in binary frames both ways. The port needn't be exposed: like
 /// exec, this is the owner's own access. Nothing listening is `502 port_closed` before the

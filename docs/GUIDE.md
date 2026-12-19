@@ -502,6 +502,7 @@ Once an agent is running you can do these things with it besides calling its too
 - **Open a terminal** in it, with your keys going to the program (like `kubectl attach`).
 - **Pipe bytes through a program**: your stdin, stdout and stderr as its own, binary-safe.
 - **Reach a port inside it** from your machine (like `kubectl port-forward`).
+- **See and drive its display**: screenshots, mouse and keyboard, and a live view over VNC.
 - **Follow the logs** of a program running in the background.
 - **Move files in and out**, and pick up a large transfer where it stopped (like `kubectl cp`).
 - **Watch its files** for changes as they happen.
@@ -651,6 +652,55 @@ listening is `502 port_closed` before the upgrade.
 
 An open pipe attach or port tunnel keeps the agent from going idle, like a terminal. An agent has
 at most 64 of them open at once (`agents.max_streams`); one more is `429 too_many_streams`.
+
+### See and drive its display
+
+An agent created with `spec.display` has an X display its programs draw on (RFC-0010). It runs
+inside the agent's sandbox, from a read-only bundle Basera ships, so any image works. Its
+programs get `DISPLAY=:1`; an image, class or agent can still set its own.
+
+```yaml
+spec:
+  class: default
+  display: {width: 1280, height: 720}   # 320x200 to 3840x2160; {} is 1280x720
+  resources: {memory: 2Gi}              # at least 512Mi with a display
+```
+
+- **Runtime.** gVisor only, on a host with the display bundle (`gvisor.display`). Light refuses
+  `spec.display` with `422`.
+- **Changes.** A change to `display` applies at the next fresh start. A suspended agent's
+  checkpoint keeps the display it was taken with.
+- **Warm pools.** A class with a display boots its warm slots with the display up. An agent
+  takes a slot only if its `display` is unset or equal to the class's.
+- **Suspend.** Suspend, resume, forks, named snapshots and moves keep the screen and its windows.
+
+```sh
+basera display desk                                  # 1280x720 ready, 0 restarts
+basera display desk screenshot -o screen.png
+basera display desk act '[{"type":"click","x":200,"y":120},{"type":"type","text":"hello"},
+                          {"type":"key","keys":"Return"},{"type":"screenshot"}]' -o after.png
+```
+
+Over the API:
+
+```sh
+curl --unix-socket $S $A/desk/display
+# {"enabled":true,"ready":true,"width":1280,"height":720,"restarts":0,"protocol":1}
+curl --unix-socket $S "$A/desk/display/screenshot?format=jpeg&quality=70" -o screen.jpg
+curl --unix-socket $S $A/desk/display/actions \
+  -d '{"actions":[{"type":"click","x":200,"y":120},{"type":"type","text":"hello"}]}'
+# {"results":[{"x":200,"y":120},{"x":200,"y":120}]}
+```
+
+Actions run in order and stop at the first that fails. Every result is the pointer's position
+after its action. A failed action's index is `failed_at`, and its reason is `error`. The
+[reference](#post-displayactions) lists the actions. Agents get the same as the tools
+`display_screenshot` (an image, over MCP too) and `display_act`.
+
+For a live view, `GET display/vnc` is a WebSocket carrying RFB (VNC), so noVNC can connect to
+it with your token. Like a port tunnel, an open view keeps the agent from going idle.
+
+The journal records each call's action kinds and counts, never typed text or key names.
 
 ### Follow a background process
 
@@ -915,6 +965,7 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 404 | `not_found` | No such agent, process or file, or the agent was deleted while the call ran |
 | 409 | `agent_suspended`, `agent_failed` | The agent is suspended by its owner (or was suspended while the call ran), or its sandbox died and won't restart |
 | 503 | `agent_lost` | Cluster: the agent's chunk can't be reached; retry later ([REFERENCE](REFERENCE.md#when-a-chunk-is-lost)) |
+| 409 | `display_not_enabled` | A display call on an agent without `spec.display` |
 | 409 | `offset_mismatch` | An upload piece starts past what has arrived |
 | 409 | `conflict` | An interpreter context of that name exists |
 | 413 | `too_large` | A request body over 1 MiB (`files/raw` and ports stream instead), or a raw file upload over 4 GiB |
@@ -923,10 +974,14 @@ An error that happens before a stream starts is an ordinary JSON answer with an 
 | 429 | `too_many_contexts` | The agent has 16 interpreter contexts |
 | 429 | `too_many_watches` | The agent has as many open watches as it may (32 by default), or a Light host has (64) |
 | 429 | `too_many_streams` | The agent has `agents.max_streams` (64) pipe attaches and port tunnels open |
+| 422 | `invalid_action` | A display action that doesn't parse or breaks a limit; `index` names it |
 | 502 | `port_closed` | A port tunnel: nothing listens on the port in the agent |
+| 502 | `display_error` | The display answered with something that isn't a valid reply, or an X error |
+| 503 | `display_not_ready` | The display is starting or restarting X; retry |
 | 500 | `sandbox_error` | The sandbox stopped under the call; the message ends `out of memory (OOMKilled)` when memory was why |
-| 501 | `unsupported` | The agent's runtime has no terminals, pipe attach or port tunnels |
+| 501 | `unsupported` | The agent's runtime has no terminals, pipe attach, port tunnels or displays |
 | 504 | `deadline_exceeded` | A file change on a gVisor agent made no progress for 30 s |
+| 504 | `display_timeout` | Display actions ran past 30 s; `results` holds those that ran |
 
 #### `POST exec`
 
@@ -1058,6 +1113,45 @@ A WebSocket close from either side ends both directions at once.
 `502 port_closed` before the upgrade when nothing listens. Messages may be up to 64 KiB; a
 bigger one ends the tunnel.
 
+#### `GET display`
+
+`{"enabled", "ready", "width", "height", "restarts", "error"?, "protocol"}`. An agent without a
+display answers `enabled: false`. `restarts` counts how often X was restarted since the display
+started.
+
+#### `GET display/screenshot?format=png|jpeg&quality=1..100`
+
+The image itself, as `image/png` (the default) or `image/jpeg`. `quality` applies to JPEG.
+
+#### `POST display/actions`
+
+Request body: `{"actions": [...]}`, run in order, stopping at the first that fails. Answer:
+`{"results": [{"x", "y"}, ...], "failed_at"?, "error"?: {"code", "message"}, "image"?}`.
+
+| `type` | Fields | Does |
+|---|---|---|
+| `move` | `x, y` | Moves the pointer |
+| `click` | `x?, y?, button?` (`left`, `middle`, `right`), `count?` (1–3) | Moves if given, then clicks and focuses the window under the pointer |
+| `mouse_down`, `mouse_up` | `button?` | Holds or releases a button |
+| `drag` | `path: [[x, y], ...]` (2–64 points), `button?` | Presses at the first point and releases at the last |
+| `scroll` | `x?, y?, dx, dy` | Wheel steps; positive `dy` scrolls down, positive `dx` right |
+| `type` | `text` | Types the text |
+| `key` | `keys`, like `ctrl+shift+t` or `Return` | Presses the chord, then releases it in reverse |
+| `wait` | `ms` | Sleeps |
+| `cursor` | | Reports the pointer |
+| `screenshot` | `format?, quality?` | Last action only: the image, base64, in `image` |
+
+Coordinates are display pixels. A list that breaks a limit is `422 invalid_action` with the
+action's `index`, before anything runs. Past the call's 30 s deadline the answer is `504
+display_timeout` with `results` and `failed_at`; no input lands after it.
+
+#### `GET display/vnc`
+
+A WebSocket of RFB 3.8 bytes in binary frames, to the display's VNC server on the agent's
+loopback. It answers the `binary` subprotocol noVNC asks for. `409 display_not_enabled` or `503
+display_not_ready` before the upgrade. Otherwise it behaves as a [port
+tunnel](#get-portsportconnect).
+
 #### `POST processes/logs`
 
 Request body: `{"process_id": ID, "follow": BOOL, "since": CURSOR}`. Only `process_id` is
@@ -1100,6 +1194,13 @@ process does.
 | A watch's longest life | 1 h (`[agents] watch_timeout`) |
 | Directories one recursive watch follows | 8192, at most 256 deep (`[agents] watch_max_depth`) |
 | Open watches on a Light host, across agents | 64 (`[light] max_watches`) |
+| Display actions per call | 64 |
+| Typed text per display call | 16 KiB |
+| `wait` per display call | 10 s in total |
+| A display call | 30 s |
+| A screenshot | 8 MiB |
+| Display size | 320×200 to 3840×2160, default 1280×720 |
+| Agent memory with a display | at least 512 MiB |
 
 ### Protocol adapters
 

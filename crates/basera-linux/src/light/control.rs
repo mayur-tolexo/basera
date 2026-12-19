@@ -249,6 +249,7 @@ impl Control {
                     tty,
                     streams: None,
                     confirm,
+                    root: None,
                 },
                 &fds,
             )

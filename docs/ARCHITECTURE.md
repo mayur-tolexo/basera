@@ -87,7 +87,7 @@ flowchart LR
 | Crate | Role |
 |---|---|
 | `basera-core` | Validated names (`TenantId`, `AgentName`), `Phase` and its transition table, `DesiredState`, `Tier`, `Isolation`, and policy rule types. No I/O, and it builds everywhere. |
-| `basera-api` | Wire types: the object envelope, built-in kind specs, the 14-tool catalogue, and watch and journal events. JSON Schemas are generated from these types. |
+| `basera-api` | Wire types: the object envelope, built-in kind specs, the 16-tool catalogue, the display protocol, and watch and journal events. JSON Schemas are generated from these types. |
 | `basera-store` | SQLite: the `resources` table, the append-only `events` journal, migrations, and a live event broadcast. |
 | `basera-policy` | Validates policy layers, intersects them, answers "is this allowed", and defines the request format `basera-exec` reads. |
 | `basera-platform` | The driver traits (`Isolator`, `Snapshotter`, `NetPolicy`, `FsPolicy`), capability types, the Python interpreter protocol, and `HostReport`. |
@@ -322,7 +322,7 @@ flowchart LR
     CAP -->|"no"| E501["501 unsupported"]:::store
     CAP -->|"yes"| J1[("journal tool_call")]:::store
     J1 --> K{"which tool"}:::cp
-    K -->|"exec · process_* · interpreter_run"| SB["runtime<br/>inside the sandbox"]:::dp
+    K -->|"exec · process_* · interpreter_run · display_*"| SB["runtime<br/>inside the sandbox"]:::dp
     K -->|"fs_*"| FS["policy check"]:::cp
     FS -->|"reads · Light · no sandbox"| HOST["cap-std on the workspace"]:::cp
     FS -->|"changes on running gVisor"| P1["pid 1 inside<br/>as the agent's user"]:::dp
@@ -342,6 +342,7 @@ flowchart LR
 | `exec` | In the sandbox | Waits for the program. A non-zero exit is a result, not an error. Default timeout 300 s, after which the whole process group is killed. Output capped at 1 MiB. `stdin` up to 512 KiB, and program, arguments and environment up to 192 KiB together, since the sandbox's pid 1 reads them in one message; more is refused up front (`422`). |
 | `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process keeps its agent from being parked, and survives a suspend on gVisor (section 5c). |
 | `interpreter_run` | In the sandbox | A persistent `python3` per `context_id` running Basera's kernel (RFC-0006): results as MIME bundles, output from any process on fd 1 and 2, frames on the kernel's own stdout. Contexts run side by side, at most 16, each with its own directory; they can be listed, restarted and deleted. A timeout interrupts the cell and keeps the context; one that doesn't stop 5 s later is killed, which changes its `generation`. |
+| `display_screenshot`, `display_act` | In the sandbox, through its display controller | Only for an agent with `spec.display`, on a runtime with displays (RFC-0010, section 7b). One call at a time per display, 30 s each. Replies are checked and re-encoded by the daemon: an image must be the PNG or JPEG asked for, at most 8 MiB. `tool_call` journals the action kinds and counts, never typed text or key names. |
 | `fs_read`, `fs_write`, `fs_list`, `fs_stat`, `fs_exists`, `fs_remove`, `fs_move` | In the daemon; changes on running gVisor in the sandbox | Checked against the agent's effective policy first. On the host through a `cap-std` handle on the workspace, so `..`, absolute paths and symlinks can't leave it. A running gVisor agent's writes, moves and removals are made by its pid 1 (section 7b), so its file watchers see them. What a change creates is the workspace owner's, 0644 or 0755. |
 
 Beside the tools, a running agent serves exec, attach and file transfer (ADR-045, and
@@ -507,6 +508,28 @@ the stream ends `suspended`. On Light the daemon runs the same code on the host 
 `/proc/self/fd`), a thread per watch, ending when the agent's pid 1 does; a host has at most 64,
 each an inotify instance of the daemon's user. The daemon caps watches per agent (32) and their
 life (1 h).
+
+**Displays** (RFC-0010, ADR-072). An agent with `spec.display` gets the display bundle bound
+read-only, with exec allowed, at `/opt/basera/display`. The bundle is found at start under
+`gvisor.display` (`current` names its id); without one, the runtime reports `display: false`.
+- **Bundle copies.** The daemon copies each bundle it uses into `<state>/display/<id>`, and the
+  sandbox binds `<agent dir>/display`, a link to that id. Startup prunes ids no agent links to.
+- **Start.** Once a fresh sandbox is up (a warm slot too), the daemon sends pid 1 a `Spawn` with
+  `root` set. pid 1 runs `basera-display` chrooted into the bundle, as the agent's user, in a
+  user and mount namespace of its own, then applies the usual seccomp filter. The controller runs
+  Xtigervnc on `:1`, reachable by the agent's programs through the abstract socket
+  `@/tmp/.X11-unix/X1`, with RFB on `127.0.0.1:5901`.
+- **Calls.** The daemon writes one JSON line per request to the controller's stdin and reads
+  the reply with the same id from its stdout, one call at a time. Lines over the reply cap are
+  dropped and fail the call. The daemon checks every reply (sizes, image bytes, error codes) and
+  re-encodes it before passing it on. If the controller exits, the next call starts a new one.
+- **Checkpoint.** A checkpoint waits up to 5 s for a call in flight, then parks the controller's
+  command id, the next request id and its protocol in `parked.json`, stamps the bundle id in
+  `runtime.json`, and keeps a hard-linked copy of the bundle beside them, as it keeps pid 1. A
+  restore binds that bundle again, from the store or else the checkpoint's copy, so upgrades,
+  moves and named snapshots restore over the files X ran from. It routes the controller's
+  replies to the daemon again; X and the agent's windows come back in the checkpoint's memory.
+- **Live view.** `display/vnc` is the port tunnel to 5901.
 
 ## 7c. Images, root agents and sandbox death
 

@@ -94,6 +94,11 @@ pub struct AgentSpec {
     /// How the agent's named snapshots are kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<SnapshotRetention>,
+    /// An X display the agent's programs draw on (`DISPLAY=:1`), seen and driven through the
+    /// agent's `display` calls (RFC-0010), overriding the class. Needs a runtime with displays
+    /// (gvisor) and at least 512Mi of memory; applies at the next fresh start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<crate::display::DisplaySpec>,
 }
 
 /// One environment variable of an agent.
@@ -352,6 +357,10 @@ mod tests {
                 "asleep",
                 serde_json::json!({"class": "c", "state": "Suspended"}),
             ),
+            (
+                "display",
+                serde_json::json!({"class": "c", "display": {"width": 800, "height": 600}}),
+            ),
         ] {
             assert!(!agent(v).takes_warm_slot(&c), "{why}");
         }
@@ -406,6 +415,39 @@ mod tests {
     }
 
     #[test]
+    fn a_class_with_a_display_keeps_slots_for_agents_that_want_it() {
+        let c = class(serde_json::json!({
+            "runtimeClass": "gvisor", "warmPool": 1, "display": {"width": 1024, "height": 768},
+        }));
+        assert!(agent(serde_json::json!({"class": "c"})).takes_warm_slot(&c));
+        assert!(
+            agent(serde_json::json!({"class": "c", "display": {"width": 1024, "height": 768}}))
+                .takes_warm_slot(&c),
+            "the class's own size"
+        );
+        assert!(
+            !agent(serde_json::json!({"class": "c", "display": {}})).takes_warm_slot(&c),
+            "the default size differs"
+        );
+        let own = agent(serde_json::json!({"class": "c", "display": {"width": 640}}));
+        assert_eq!(
+            own.display(&c).map(|d| (d.width, d.height)),
+            Some((640, 720))
+        );
+        assert_eq!(
+            agent(serde_json::json!({"class": "c"}))
+                .display(&c)
+                .map(|d| d.width),
+            Some(1024)
+        );
+        let plain = class(serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1}));
+        assert!(
+            !agent(serde_json::json!({"class": "c", "display": {}})).takes_warm_slot(&plain),
+            "a slot booted without one"
+        );
+    }
+
+    #[test]
     fn root_false_matches_a_class_without_root() {
         let c = class(serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1}));
         assert!(agent(serde_json::json!({"class": "c", "root": false})).takes_warm_slot(&c));
@@ -438,6 +480,12 @@ impl AgentSpec {
             && self.root.unwrap_or(class.root.unwrap_or(false)) == class.root.unwrap_or(false)
             && self.image_pull_secret.is_none()
             && self.state != basera_core::DesiredState::Suspended
+            && same(&self.display, &class.display)
+    }
+
+    /// The display this agent asks for: its own, else its class's.
+    pub fn display(&self, class: &AgentClassSpec) -> Option<crate::display::DisplaySpec> {
+        self.display.clone().or_else(|| class.display.clone())
     }
 
     /// The devices this agent asks for: its own, else its class's.
@@ -505,6 +553,9 @@ pub struct AgentClassSpec {
     /// In a cluster, how this class's agents keep a durable copy while they run (RFC-0009).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durability: Option<Durability>,
+    /// A display for this class's agents (see `AgentSpec.display`); its warm slots boot with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<crate::display::DisplaySpec>,
 }
 
 /// See [`AgentClassSpec::durability`].
