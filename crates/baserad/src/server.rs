@@ -121,6 +121,13 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 )
             })?,
             devtools_port: config.agents.devtools_port,
+            display_ocr_cpu: basera_server::agents::parse_duration(&config.agents.display_ocr_cpu)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "agents.display_ocr_cpu {:?} is not a duration like 15s",
+                        config.agents.display_ocr_cpu
+                    )
+                })?,
             root_disk: basera_server::agents::parse_memory(&config.agents.root_disk).ok_or_else(
                 || anyhow::anyhow!("agents.root_disk {:?}: not a size", config.agents.root_disk),
             )?,

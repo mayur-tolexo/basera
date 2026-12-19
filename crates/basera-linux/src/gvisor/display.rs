@@ -258,6 +258,14 @@ pub struct Parked {
 /// The protocol version that added `op` and everything in it: a restored controller keeps the
 /// one it was started with, so it is sent only what it knows. Exhaustive, so a new op or action
 /// can't be added without saying.
+/// The controller's deadline: what is left of the call's, less the grace.
+fn left(deadline: tokio::time::Instant) -> u64 {
+    deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .saturating_sub(GRACE)
+        .as_millis() as u64
+}
+
 fn requires(op: &Op) -> u32 {
     use basera_api::display::Action;
     match op {
@@ -297,9 +305,11 @@ fn requires(op: &Op) -> u32 {
                 | Action::KeyUp { .. }
                 | Action::WaitStable { .. }
                 | Action::Windows => 2,
+                Action::A11yFocus { .. } | Action::A11yInvoke { .. } => 3,
             })
             .max()
             .unwrap_or(1),
+        Op::A11y { .. } | Op::Ocr { .. } => 3,
     }
 }
 
@@ -554,13 +564,18 @@ impl Display {
         }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let op = match op {
-            // The controller's deadline is what is left of the call's, less the grace.
             Op::Act { actions, .. } => Op::Act {
                 actions,
-                deadline_ms: deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .saturating_sub(GRACE)
-                    .as_millis() as u64,
+                deadline_ms: left(deadline),
+            },
+            Op::A11y { query, .. } => Op::A11y {
+                query,
+                deadline_ms: left(deadline),
+            },
+            Op::Ocr { region, find, .. } => Op::Ocr {
+                region,
+                find,
+                deadline_ms: left(deadline),
             },
             op => op,
         };
@@ -956,6 +971,30 @@ mod tests {
         assert_eq!(requires(&act(vec![Action::Cursor, shot.clone()])), 1);
         assert_eq!(requires(&act(vec![shot.clone(), Action::Cursor])), 2);
         assert_eq!(requires(&act(vec![Action::Windows])), 2);
+        let node = || "a|/p".to_string();
+        assert_eq!(
+            requires(&act(vec![Action::A11yInvoke {
+                node: node(),
+                action: None
+            }])),
+            3
+        );
+        assert_eq!(requires(&act(vec![Action::A11yFocus { node: node() }])), 3);
+        assert_eq!(
+            requires(&Op::A11y {
+                query: Default::default(),
+                deadline_ms: 1
+            }),
+            3
+        );
+        assert_eq!(
+            requires(&Op::Ocr {
+                region: None,
+                find: None,
+                deadline_ms: 1
+            }),
+            3
+        );
         assert_eq!(
             requires(&Op::Screenshot {
                 format: Default::default(),

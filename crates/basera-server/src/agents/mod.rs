@@ -9,6 +9,7 @@ pub(crate) mod control;
 #[cfg(target_os = "linux")]
 mod disk;
 pub mod display;
+pub(crate) mod display_marks;
 pub(crate) mod display_shape;
 pub mod egress;
 pub mod files;
@@ -109,6 +110,8 @@ pub struct AgentsConfig {
     pub display_view_idle: Duration,
     /// Where an agent's browser serves Chrome DevTools on its loopback (`devtools/...`).
     pub devtools_port: u16,
+    /// CPU one agent's display may spend on OCR in any minute; more answer `429`.
+    pub display_ocr_cpu: Duration,
     /// How deep under its directory a recursive watch follows directories.
     pub watch_max_depth: usize,
 }
@@ -128,6 +131,8 @@ pub const DISPLAY_VIEWS: usize = 2;
 pub const DISPLAY_VIEW_IDLE: Duration = Duration::from_secs(30 * 60);
 /// [`AgentsConfig::devtools_port`] in the daemon unless configured: Chrome's usual one.
 pub const DEVTOOLS_PORT: u16 = 9222;
+/// [`AgentsConfig::display_ocr_cpu`] in the daemon unless configured: a quarter of a core.
+pub const DISPLAY_OCR_CPU: Duration = Duration::from_secs(15);
 /// How long a suspend, delete or snapshot waits for the streams it ends to close.
 const STREAMS_WAIT: Duration = Duration::from_secs(3);
 
@@ -388,6 +393,10 @@ pub struct Live {
     streams: Streams,
     /// Who may give its display input.
     pub(crate) control: Mutex<control::ControlState>,
+    /// The last marked screenshot's marks, in display pixels, for clicks by mark.
+    pub(crate) marks: Mutex<Option<Vec<basera_api::display::Mark>>>,
+    /// OCR CPU spent in the last minute: (when, milliseconds).
+    pub(crate) ocr_cpu: Mutex<std::collections::VecDeque<(Instant, u64)>>,
     /// Its live views open now.
     pub(crate) views: AtomicUsize,
     /// Its display recording, when its spec asks for one.
@@ -2661,6 +2670,8 @@ impl AgentManager {
             watches: AtomicUsize::new(0),
             streams: Streams::default(),
             control: Default::default(),
+            marks: Default::default(),
+            ocr_cpu: Default::default(),
             views: AtomicUsize::new(0),
             recorder: Default::default(),
         });

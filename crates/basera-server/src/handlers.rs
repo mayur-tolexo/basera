@@ -1478,6 +1478,49 @@ pub async fn display_windows(
     Ok(Json(serde_json::json!({"windows": w})))
 }
 
+/// `GET .../display/a11y`: the accessibility nodes matching `role`, `name`, `interactive`,
+/// `visible` and `max`.
+pub async fn display_a11y(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    query: axum::extract::RawQuery,
+) -> Result<Json<basera_api::display::A11yTree>, ApiErr> {
+    let q = crate::agents::display::a11y_query(query.0.as_deref())?;
+    let t = stream_target(&s, &p, &o).await?;
+    crate::agents::display::a11y(&t.mgr, &t.tenant, &t.agent, q)
+        .await
+        .map(Json)
+}
+
+/// `GET .../display/text`: the words OCR reads on the screen, or where `find` is.
+pub async fn display_text(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    query: axum::extract::RawQuery,
+) -> Result<Json<basera_api::display::OcrResult>, ApiErr> {
+    let (region, find) = crate::agents::display::text_query(query.0.as_deref())?;
+    let t = stream_target(&s, &p, &o).await?;
+    crate::agents::display::text(&t.mgr, &t.tenant, &t.agent, region, find)
+        .await
+        .map(Json)
+}
+
+/// `GET .../display/marks`: a screenshot with numbered boxes, and the boxes, as JSON.
+pub async fn display_marks(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    query: axum::extract::RawQuery,
+) -> Result<Json<basera_api::display::Image>, ApiErr> {
+    let (from, q) = crate::agents::display::marks_query(query.0.as_deref())?;
+    let t = stream_target(&s, &p, &o).await?;
+    crate::agents::display::marks(&t.mgr, &t.tenant, &t.agent, from, &q)
+        .await
+        .map(Json)
+}
+
 /// `POST .../display/actions`: `{"actions": [...]}`, run in order.
 pub async fn display_actions(
     State(s): State<AppState>,

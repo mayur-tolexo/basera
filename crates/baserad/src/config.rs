@@ -818,6 +818,10 @@ pub struct AgentsSection {
     /// `agents/{name}/devtools/`.
     #[serde(default = "default_devtools_port")]
     pub devtools_port: u16,
+    /// CPU one agent's display may spend on OCR in any minute, e.g. `15s`; more answer
+    /// `429 ocr_budget_exceeded`.
+    #[serde(default = "default_display_ocr_cpu")]
+    pub display_ocr_cpu: String,
     /// How deep under its directory a recursive watch follows; deeper ends it with `overflow`.
     #[serde(default = "default_watch_max_depth")]
     pub watch_max_depth: usize,
@@ -849,6 +853,10 @@ fn default_display_view_idle() -> String {
 
 fn default_devtools_port() -> u16 {
     basera_server::agents::DEVTOOLS_PORT
+}
+
+fn default_display_ocr_cpu() -> String {
+    "15s".into()
 }
 
 fn default_backup_every() -> String {
@@ -892,6 +900,7 @@ impl Default for AgentsSection {
             display_views: default_display_views(),
             display_view_idle: default_display_view_idle(),
             devtools_port: default_devtools_port(),
+            display_ocr_cpu: default_display_ocr_cpu(),
             watch_max_depth: default_watch_max_depth(),
         }
     }

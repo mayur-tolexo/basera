@@ -17,6 +17,7 @@ use x11rb::errors::ReplyError;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::rust_connection::{DefaultStream, RustConnection};
+use x11rb::wrapper::ConnectionExt as _;
 
 const LOG: &str = "/tmp/x.log";
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -164,6 +165,29 @@ impl XScreen {
 }
 
 impl XScreen {
+    /// Sets a STRING property on the root window; false when X refused it.
+    pub fn set_root_text(&mut self, name: &str, value: &str) -> bool {
+        let r = self
+            .conn
+            .intern_atom(false, name.as_bytes())
+            .map_err(ReplyError::from)
+            .and_then(|c| c.reply());
+        let Ok(atom) = r.map(|a| a.atom) else {
+            return false;
+        };
+        self.conn
+            .change_property8(
+                xproto::PropMode::REPLACE,
+                self.root,
+                atom,
+                xproto::AtomEnum::STRING,
+                value.as_bytes(),
+            )
+            .map_err(ReplyError::from)
+            .and_then(|c| c.check())
+            .is_ok()
+    }
+
     fn atom(&mut self, name: &str) -> Option<xproto::Atom> {
         let r = self
             .conn

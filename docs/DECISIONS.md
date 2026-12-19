@@ -1764,3 +1764,25 @@ an agent's display already serves Chrome DevTools on its loopback.
 Not chosen: a DevTools port per agent in its spec (one convention per daemon is enough, and the
 browser is the owner's to start), and a public DevTools URL (it would hand the browser, cookies
 included, to anyone with the link).
+
+## ADR-080 Finding things on an agent's display (2026-12-19)
+
+RFC-0015 lets agents find what to act on by its accessibility node, its text or a numbered mark.
+
+- **In the agent's sandbox.** The accessibility bus and tesseract come in the display bundle and
+  run beside X, so their CPU and memory are the agent's. Each is optional; a display reports what
+  its bundle has in `features`.
+- **The bus is named on X's root window** (`AT_SPI_BUS`), the first place AT-SPI clients look,
+  so programs in any image find it without environment changes.
+- **A small D-Bus client** in the controller, method calls only, batched per tree level: no glib
+  in a static binary, and a 200-node page reads in about 25 ms.
+- **Interactive by role and state**, not by action names: browsers give every node unnamed
+  actions.
+- **OCR is budgeted per agent per minute** in the daemon, from the CPU each call reports, so one
+  agent can't spend its chunk's CPU on screenshots of text.
+- **Marks are the daemon's.** It joins the tree and OCR, draws after scaling, and keeps the marks
+  in display pixels, so `click` by mark needs no controller change.
+
+Not chosen: OCR on the host (unbounded, and not the agent's CPU), a vision model for marks, and
+libatspi in the controller.
+

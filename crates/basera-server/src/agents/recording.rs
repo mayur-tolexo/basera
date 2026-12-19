@@ -445,6 +445,7 @@ fn store_frame(dir: &Path, s: &Seen, spec: &RecordingSpec) -> Result<FrameRef, S
         token: None,
         changed: None,
         scale: None,
+        marks: None,
     };
     let scale = ScaleTo::LongEdge(spec.frame_size());
     let (out, data) = display::shaped(
@@ -454,6 +455,7 @@ fn store_frame(dir: &Path, s: &Seen, spec: &RecordingSpec) -> Result<FrameRef, S
         Some(scale),
         ImageFormat::Jpeg,
         Some(FRAME_QUALITY),
+        &[],
     )
     .map_err(|e| e.1.message)?;
     let hash = hex(&sha2::Sha256::digest(&data))[..FRAME_HASH_LEN].to_owned();

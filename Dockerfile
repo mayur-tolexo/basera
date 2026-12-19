@@ -56,10 +56,10 @@ RUN mkdir -p /out /previous && if [ "$GVISOR" = true ]; then \
       fi; \
     fi
 
-# The display bundle, only for the gvisor variant: Xtigervnc, xkbcomp, the XKB data
-# and dash with their libraries, from the same pinned Debian as the final stage, and
-# basera-display. Its id hashes its contents. Older bundles need no keeping here: the daemon
-# copies each one it uses into its state, and every checkpoint carries its own.
+# The display bundle, only for the gvisor variant: Xtigervnc, xkbcomp, the XKB data, dash,
+# the accessibility bus and tesseract with their libraries, from the same pinned Debian as the
+# final stage, and basera-display. Its id hashes its contents. Older bundles need no keeping
+# here: the daemon copies each one it uses into its state, and every checkpoint carries its own.
 FROM debian:trixie-slim@${DEBIAN_DIGEST} AS display
 ARG GVISOR=false
 ARG DEBIAN_SNAPSHOT
@@ -71,7 +71,8 @@ RUN mkdir -p /out && if [ "$GVISOR" = true ]; then \
         echo "deb $u/debian/$DEBIAN_SNAPSHOT trixie-updates main"; \
         echo "deb $u/debian-security/$DEBIAN_SNAPSHOT trixie-security main"; } >/etc/apt/sources.list && \
       apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends \
-        tigervnc-standalone-server x11-xkb-utils xkb-data dash && \
+        tigervnc-standalone-server x11-xkb-utils xkb-data dash \
+        dbus-daemon at-spi2-core tesseract-ocr tesseract-ocr-eng && \
       display-bundle.sh / /tmp/basera-display /out; \
     fi
 

@@ -227,6 +227,7 @@ max_streams = 64              # pipe attaches and port tunnels one agent may hav
 display_views = 2             # live views of its display one agent may have open; more answer 429 too_many_views
 display_view_idle = "30m"     # a live view without input closes after this (close code 4000)
 devtools_port = 9222          # where agents' browsers serve Chrome DevTools, at agents/{name}/devtools/; never public
+display_ocr_cpu = "15s"       # CPU one agent's display may spend on OCR in any minute; more answer 429 ocr_budget_exceeded
 watch_max_depth = 256         # how deep a recursive watch follows directories; deeper ends it with overflow
 
 [policy.presets]              # your own policy.net presets, beside the built-in ones

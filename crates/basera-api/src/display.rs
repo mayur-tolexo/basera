@@ -23,6 +23,19 @@ pub const DEFAULT_STABLE_TIMEOUT_MS: u64 = 3_000;
 pub const MAX_TITLE_CHARS: usize = 256;
 /// More windows than this is the agent's programs flooding the reply: the list stops there.
 pub const MAX_WINDOWS: usize = 512;
+/// Accessible names, descriptions and OCR text are the agent's programs' text: clipped to this.
+pub const MAX_A11Y_TEXT_CHARS: usize = 256;
+/// The most accessibility nodes one call returns; the walk stops there with `truncated`.
+pub const MAX_A11Y_NODES: usize = 2_000;
+/// The most OCR words one call returns.
+pub const MAX_OCR_WORDS: usize = 4_000;
+/// The most marks one screenshot draws: more numbers than a model can tell apart.
+pub const MAX_MARKS: usize = 300;
+/// Node ids are `<bus name>|<object path>`.
+pub const MAX_NODE_ID_BYTES: usize = 256;
+/// The capabilities a controller reports in [`DisplayStatus::features`].
+pub const FEATURE_A11Y: &str = "a11y";
+pub const FEATURE_OCR: &str = "ocr";
 pub const MAX_DRAG_POINTS: usize = 64;
 pub const CALL_DEADLINE_MS: u64 = 30_000;
 /// A 3840×2160 PNG of a photo is about 7 MiB; anything larger is refused, not relayed.
@@ -41,7 +54,7 @@ pub const CONTROLLER: &str = "/basera-display";
 /// the version it was started with, so changes are additive: a new op, action or field raises
 /// this, and the daemon sends it only to controllers that report at least the version that
 /// added it.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 
 /// `spec.display` on an Agent or AgentClass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -122,7 +135,8 @@ pub enum Action {
         y: i32,
     },
     /// Moves first when `x` and `y` are given, then clicks `count` times (1 to 3) and focuses
-    /// the window clicked.
+    /// the window clicked. `mark` clicks the centre of a mark from the last marked screenshot
+    /// instead; the daemon turns it into `x` and `y`.
     Click {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         x: Option<i32>,
@@ -132,6 +146,8 @@ pub enum Action {
         button: Button,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         count: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mark: Option<u32>,
     },
     MouseDown {
         #[serde(default)]
@@ -195,6 +211,17 @@ pub enum Action {
     },
     /// The top-level windows, in this action's result (protocol 2).
     Windows,
+    /// Gives keyboard focus to an accessibility node (protocol 3).
+    A11yFocus {
+        node: String,
+    },
+    /// Runs one of an accessibility node's actions, its first when `action` is unset: a button's
+    /// `click`, a link's `jump` (protocol 3).
+    A11yInvoke {
+        node: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+    },
 }
 
 impl Action {
@@ -215,6 +242,8 @@ impl Action {
             Self::KeyUp { .. } => "key_up",
             Self::WaitStable { .. } => "wait_stable",
             Self::Windows => "windows",
+            Self::A11yFocus { .. } => "a11y_focus",
+            Self::A11yInvoke { .. } => "a11y_invoke",
         }
     }
 
@@ -328,6 +357,19 @@ pub fn check_actions(actions: &[Action]) -> Result<(), (usize, String)> {
             Action::Click { count: Some(c), .. } if !(1..=3).contains(c) => {
                 return Err((i, "count is 1 to 3".into()));
             }
+            Action::Click {
+                mark: Some(_),
+                x,
+                y,
+                ..
+            } if x.is_some() || y.is_some() => {
+                return Err((i, "give a mark or x and y, not both".into()));
+            }
+            Action::A11yFocus { node } | Action::A11yInvoke { node, .. }
+                if node.is_empty() || node.len() > MAX_NODE_ID_BYTES =>
+            {
+                return Err((i, format!("node is 1 to {MAX_NODE_ID_BYTES} bytes")));
+            }
             Action::Click { x, y, .. } | Action::Scroll { x, y, .. }
                 if x.is_some() != y.is_some() =>
             {
@@ -390,6 +432,9 @@ pub struct DisplayStatus {
     /// The controller's [`PROTOCOL`]; 0 when the display isn't running.
     #[serde(default)]
     pub protocol: u32,
+    /// What its bundle can do beyond the screen: [`FEATURE_A11Y`], [`FEATURE_OCR`] (protocol 3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
 }
 
 /// A screenshot as JSON: in tool results and in the result of a `screenshot` action.
@@ -409,6 +454,117 @@ pub struct Image {
     /// Display pixels per image pixel when the image was scaled (`scale_to`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
+    /// The numbered boxes drawn on a marked screenshot, in this image's pixels. Only the daemon
+    /// sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<Vec<Mark>>,
+}
+
+/// Where a mark came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkSource {
+    A11y,
+    Ocr,
+}
+
+/// A numbered box on a marked screenshot: `{"type": "click", "mark": id}` clicks its centre.
+/// `label` is the agent's programs' text: untrusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Mark {
+    pub id: u32,
+    pub rect: Rect,
+    pub source: MarkSource,
+    /// The accessible role, for an `a11y` mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The accessible name, or the text read.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The accessibility node, for `a11y_invoke` and `a11y_focus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+}
+
+/// Which nodes `GET display/a11y` returns; every filter must match.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct A11yQuery {
+    /// An accessible role, such as `push button`, `link` or `entry`; any case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Text the name contains; any case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Only nodes with an action or that can take focus.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interactive: bool,
+    /// Only nodes showing on the screen, with a box.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visible: bool,
+    /// At most this many nodes, up to [`MAX_A11Y_NODES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+}
+
+/// An accessibility node, as the agent's programs describe it: its text is untrusted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct A11yNode {
+    /// For `a11y_focus` and `a11y_invoke`, while the program keeps the node.
+    pub id: String,
+    /// How deep in its program's tree; the program's root is 0.
+    pub depth: u32,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Such as `focused`, `focusable`, `checked`, `enabled`, `showing`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<String>,
+    /// Its box on the display, clipped to it; unset when off screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<Rect>,
+    /// What `a11y_invoke` can run on it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    /// The program's own name for itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app: String,
+}
+
+/// What `GET display/a11y` answers: matching nodes in tree order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct A11yTree {
+    pub nodes: Vec<A11yNode>,
+    /// The walk stopped at a limit: the node cap, or the call's deadline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// How many nodes were read, matching or not.
+    pub walked: u32,
+    pub ms: u64,
+}
+
+/// One run of text the OCR read, in display pixels. `text` is untrusted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OcrText {
+    pub text: String,
+    pub rect: Rect,
+    /// 0 to 100.
+    pub confidence: f32,
+    /// Words read on one line share it; unset on a `find` match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+/// What `GET display/text` answers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OcrResult {
+    /// Each word read, or with `find`, each place the text was found (words joined on a line).
+    pub matches: Vec<OcrText>,
+    /// CPU the OCR used, in the agent's sandbox.
+    pub cpu_ms: u64,
+    pub ms: u64,
 }
 
 /// Fit a screenshot inside a box, keeping its aspect ratio and never enlarging it:
@@ -509,6 +665,16 @@ pub struct ActionResult {
     pub windows: Option<Vec<Window>>,
 }
 
+impl Rect {
+    /// The centre, as a click target.
+    pub fn centre(&self) -> (i32, i32) {
+        (
+            (self.x + self.width / 2) as i32,
+            (self.y + self.height / 2) as i32,
+        )
+    }
+}
+
 /// What `POST display/actions` answers. `image` is the last screenshot's.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ActResult {
@@ -524,7 +690,8 @@ pub struct ActResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ControllerError {
     /// `not_ready`, `timeout`, `invalid_action`, `x_error`, `internal`, `invalid_request` (a
-    /// line that isn't a request) or `too_large` (a reply over [`MAX_REPLY_BYTES`]).
+    /// line that isn't a request), `too_large` (a reply over [`MAX_REPLY_BYTES`]) or
+    /// `not_available` (a feature its bundle lacks, or an a11y node or action that is gone).
     pub code: String,
     pub message: String,
 }
@@ -556,6 +723,20 @@ pub enum Op {
         actions: Vec<Action>,
         deadline_ms: u64,
     },
+    /// Protocol 3: the accessibility nodes matching the query.
+    A11y {
+        #[serde(flatten)]
+        query: A11yQuery,
+        deadline_ms: u64,
+    },
+    /// Protocol 3: the text on the screen, or in `region`; with `find`, only where that text is.
+    Ocr {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        find: Option<String>,
+        deadline_ms: u64,
+    },
 }
 
 /// A line from `basera-display` to the daemon. The first line it writes has `id` 0 and a
@@ -572,6 +753,10 @@ pub struct Reply {
     pub unchanged: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub act: Option<ActResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a11y: Option<A11yTree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<OcrResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ControllerError>,
 }
@@ -594,7 +779,8 @@ mod tests {
                 x: Some(10),
                 y: Some(20),
                 button: Button::Left,
-                count: None
+                count: None,
+                mark: None
             }
         );
         assert_eq!(check_actions(&a), Ok(()));
@@ -639,7 +825,8 @@ mod tests {
                     x: Some(1),
                     y: None,
                     button: Button::Left,
-                    count: None
+                    count: None,
+                    mark: None
                 }
             ])
             .map_err(|e| e.0),
