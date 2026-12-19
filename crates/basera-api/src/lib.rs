@@ -16,6 +16,7 @@ pub use kinds::{
     ResourceStatus, Resources, RestartPolicy, RuntimeClassSpec, Scope, SnapshotInfo,
     SnapshotRetention, warm_key,
 };
+pub use kinds::{ForksRequest, MAX_FORKS, fork_spec};
 pub use object::{Object, ObjectMeta};
 pub use watch::{JournalEvent, WatchEvent, WatchEventType};
 

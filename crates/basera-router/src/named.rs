@@ -375,16 +375,18 @@ pub async fn list(
     Extension(p): Extension<Principal>,
     Path(name): Path<String>,
 ) -> Response {
-    if let Err(resp) = snapshots(&r) {
-        return resp;
+    match list_of(&r, &p, &name).await {
+        Ok(v) => Json(v).into_response(),
+        Err(resp) => resp,
     }
-    let row = match row(&r, &p, &name).await {
-        Ok(row) => row,
-        Err(resp) => return resp,
-    };
+}
+
+async fn list_of(r: &Router, p: &Principal, name: &str) -> Result<Value, Response> {
+    snapshots(r)?;
+    let row = row(r, p, name).await?;
     match r.store().named_snapshots(&p.tenant, &row.uid).await {
-        Ok(all) => Json(json!({"items": all.iter().map(info).collect::<Vec<_>>()})).into_response(),
-        Err(e) => store_error(e),
+        Ok(all) => Ok(json!({"items": all.iter().map(info).collect::<Vec<_>>()})),
+        Err(e) => Err(store_error(e)),
     }
 }
 
@@ -457,25 +459,216 @@ pub async fn rollback(
     Path(name): Path<String>,
     Json(b): Json<RollbackBody>,
 ) -> Response {
-    let found = async {
-        let row = row(&r, &p, &name).await?;
-        let (_, url) = download(&r, &p, &row, &b.snapshot).await?;
-        let route = running_route(&r, &p, &name).await?;
-        let path = format!("/cluster/v1/agents/{name}/rollback");
-        post_chunk(
-            &r,
-            &p,
-            &route,
-            &path,
-            &json!({"snapshot": b.snapshot, "url": url}),
-        )
-        .await
-    }
-    .await;
-    match found {
+    match roll_back(&r, &p, &name, &b.snapshot).await {
         Ok(v) => Json(v).into_response(),
         Err(resp) => resp,
     }
+}
+
+async fn roll_back(
+    r: &Router,
+    p: &Principal,
+    name: &str,
+    snapshot: &str,
+) -> Result<Value, Response> {
+    let row = row(r, p, name).await?;
+    let (_, url) = download(r, p, &row, snapshot).await?;
+    let route = running_route(r, p, name).await?;
+    let path = format!("/cluster/v1/agents/{name}/rollback");
+    post_chunk(
+        r,
+        p,
+        &route,
+        &path,
+        &json!({"snapshot": snapshot, "url": url}),
+    )
+    .await
+}
+
+/// `POST agents/{name}/tools/{tool}`: the snapshot tools are answered here, with this router's
+/// store, as the snapshot routes are, since chunks hold no store credentials. Every other tool
+/// goes to the agent's chunk.
+pub async fn tool(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: axum::extract::Request,
+) -> Response {
+    let param = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let (Some(name), Some(tool)) = (param("name"), param("tool")) else {
+        return crate::api::agent_call(State(r), Extension(p), Path(params), req).await;
+    };
+    if !matches!(
+        tool.as_str(),
+        "snapshot_save" | "snapshot_rollback" | "snapshot_list"
+    ) {
+        return crate::api::agent_call(State(r), Extension(p), Path(params), req).await;
+    }
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 64 << 10).await else {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "the input is too large",
+        );
+    };
+    let input: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_input",
+                    format!("{tool}: {e}"),
+                );
+            }
+        }
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Save {
+        name: String,
+        #[serde(default = "with_memory")]
+        memory: bool,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Named {
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Nothing {}
+    fn input_of<T: serde::de::DeserializeOwned>(tool: &str, v: Value) -> Result<T, Response> {
+        serde_json::from_value(v).map_err(|e| {
+            error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_input",
+                format!("{tool}: {e}"),
+            )
+        })
+    }
+    let out = async {
+        match tool.as_str() {
+            "snapshot_save" => {
+                let i: Save = input_of(&tool, input)?;
+                let info = take(&r, &p, &name, &i.name, true, i.memory).await?;
+                Ok(json!(info))
+            }
+            "snapshot_rollback" => {
+                let i: Named = input_of(&tool, input)?;
+                roll_back(&r, &p, &name, &i.name).await
+            }
+            _ => {
+                let _: Nothing = input_of(&tool, input)?;
+                list_of(&r, &p, &name).await
+            }
+        }
+    }
+    .await;
+    match out {
+        Ok(v) => Json(v).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+/// `POST agents/{name}/forks`: `count` copies of the agent from one snapshot, each created and
+/// placed as one fork is. Answers each copy's outcome: one that fails leaves the others.
+pub async fn forks(
+    State(r): State<Router>,
+    Extension(p): Extension<Principal>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<basera_api::ForksRequest>,
+) -> Response {
+    let names = match b.names(&name) {
+        Ok(n) => n,
+        Err(why) => return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", why),
+    };
+    let source = match row(&r, &p, &name).await {
+        Ok(row) => row,
+        Err(resp) => return resp,
+    };
+    let mut taken = Vec::new();
+    for n in &names {
+        match r.store().agent(&p.tenant, n).await {
+            Ok(Some(_)) => taken.push(n.clone()),
+            Ok(None) => {}
+            Err(e) => return store_error(e),
+        }
+    }
+    // A PUT of an existing name would change that agent: none is touched.
+    if !taken.is_empty() {
+        return error(
+            StatusCode::CONFLICT,
+            "already_exists",
+            format!("agents already exist: {}", taken.join(", ")),
+        );
+    }
+    let own = b.snapshot.is_none();
+    let snapshot = match b.snapshot.clone() {
+        Some(s) => s,
+        None => {
+            let s = format!("forks-{}", chrono::Utc::now().format("%Y%m%d%H%M%S%3f"));
+            if let Err(resp) = take(&r, &p, &name, &s, true, true).await {
+                return resp;
+            }
+            s
+        }
+    };
+    let mut spec = basera_api::fork_spec(&source.spec, &name, Some(&snapshot));
+    if b.running {
+        spec["state"] = json!("Running");
+    }
+    let copies = names.iter().map(|n| {
+        let body = json!({
+            "apiVersion": basera_api::core_api_version(),
+            "kind": "Agent",
+            "metadata": {"name": n},
+            "spec": spec,
+        });
+        crate::api::put_agent(
+            State(r.clone()),
+            Extension(p.clone()),
+            Path(n.clone()),
+            headers.clone(),
+            axum::body::Bytes::from(body.to_string()),
+        )
+    });
+    let made = futures_util::future::join_all(copies).await;
+    if own {
+        let gone = delete(
+            State(r.clone()),
+            Extension(p.clone()),
+            Path((name.clone(), snapshot.clone())),
+        )
+        .await;
+        if !gone.status().is_success() {
+            tracing::warn!(agent = %name, snapshot, "the forks' snapshot was kept");
+        }
+    }
+    let mut agents = Vec::new();
+    for (n, resp) in names.iter().zip(made) {
+        let status = resp.status();
+        if status.is_success() {
+            agents.push(json!({"name": n}));
+            continue;
+        }
+        let body = axum::body::to_bytes(resp.into_body(), 64 << 10)
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .unwrap_or_default();
+        agents
+            .push(json!({"name": n, "error": {"code": body["code"], "message": body["message"]}}));
+    }
+    let snapshot = if own { None } else { Some(snapshot) };
+    (
+        StatusCode::CREATED,
+        Json(json!({"agents": agents, "snapshot": snapshot})),
+    )
+        .into_response()
 }
 
 /// Every named snapshot of a deleted agent goes with it: a cluster has no janitor.

@@ -855,6 +855,10 @@ async fn list_tools_inner(
         .into_iter()
         .filter(|t| crate::agents::tools::supported(&caps, t.needs))
         .filter(|t| display || t.needs != basera_api::tools::Needs::Display)
+        // In a cluster the router answers the snapshot tools, with its store.
+        .filter(|t| {
+            t.needs != basera_api::tools::Needs::Snapshots || p.cluster || mgr.has_snapshot_store()
+        })
         .collect();
     Ok(Json(json!({"tools": tools, "runtime": caps})))
 }
@@ -1501,6 +1505,96 @@ pub async fn create_snapshot(
         .create_snapshot(&tenant, &o.name, &b.name, b.memory)
         .await?;
     Ok((StatusCode::CREATED, Json(info)).into_response())
+}
+
+/// `POST agents/{name}/forks`: `count` copies of the agent from one snapshot, made by the
+/// same path as one fork each. Answers each copy's outcome: one that fails leaves the others.
+pub async fn forks(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<ObjectPath>,
+    Json(b): Json<basera_api::ForksRequest>,
+) -> Result<Response, ApiErr> {
+    let (mgr, tenant) = snapshot_call(&s, &p, &o.group, &o.version, &o.plural)?;
+    let names = b.names(&o.name).map_err(|e| ApiErr::invalid(e, vec![]))?;
+    let info = kind(&s, &o.group, &o.version, &o.plural)?;
+    let store = s.store.clone();
+    let (i2, t2, n2) = (info.clone(), tenant.clone(), names.clone());
+    let src = o.name.clone();
+    let (source, taken) = blocking(move || {
+        let source = store.get(store_key(&i2, &t2, &src))?;
+        let mut taken = Vec::new();
+        for n in &n2 {
+            if store.get(store_key(&i2, &t2, n))?.is_some() {
+                taken.push(n.clone());
+            }
+        }
+        Ok((source, taken))
+    })
+    .await?;
+    let source = source.ok_or_else(|| ApiErr::not_found(format!("agent {} not found", o.name)))?;
+    // A PUT of an existing name would change that agent: none is touched.
+    if !taken.is_empty() {
+        return Err(ApiErr::new(
+            StatusCode::CONFLICT,
+            "already_exists",
+            format!("agents already exist: {}", taken.join(", ")),
+        ));
+    }
+    let own = b.snapshot.is_none();
+    let snapshot = match b.snapshot.clone() {
+        Some(n) => n,
+        None => {
+            let n = format!("forks-{}", chrono::Utc::now().format("%Y%m%d%H%M%S%3f"));
+            mgr.create_snapshot(&tenant, &o.name, &n, true).await?;
+            n
+        }
+    };
+    let mut spec = basera_api::fork_spec(&source.spec, &o.name, Some(&snapshot));
+    if b.running {
+        spec["state"] = json!("Running");
+    }
+    let copies = names.iter().map(|n| {
+        let body = json!({
+            "apiVersion": basera_api::core_api_version(),
+            "kind": "Agent",
+            "metadata": {"name": n},
+            "spec": spec,
+        });
+        put_one(
+            State(s.clone()),
+            Extension(p.clone()),
+            Path(ObjectPath {
+                group: o.group.clone(),
+                version: o.version.clone(),
+                plural: o.plural.clone(),
+                name: n.clone(),
+            }),
+            Bytes::from(body.to_string()),
+        )
+    });
+    let made = futures_util::future::join_all(copies).await;
+    if own
+        && let Err(e) = mgr
+            .delete_snapshot(&tenant, &o.name, &snapshot, &p.name)
+            .await
+    {
+        tracing::warn!(agent = %o.name, snapshot, error = %e.1.message, "the forks' snapshot was kept");
+    }
+    let agents: Vec<Value> = names
+        .iter()
+        .zip(made)
+        .map(|(n, r)| match r {
+            Ok(_) => json!({"name": n}),
+            Err(e) => json!({"name": n, "error": {"code": e.1.code, "message": e.1.message}}),
+        })
+        .collect();
+    let snapshot = if own { None } else { Some(snapshot) };
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"agents": agents, "snapshot": snapshot})),
+    )
+        .into_response())
 }
 
 /// `GET agents/{name}/snapshots`: the agent's snapshots, oldest first.

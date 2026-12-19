@@ -463,3 +463,63 @@ async fn a_caller_hanging_up_mid_fork_leaves_no_snapshot_behind() {
     }
     panic!("the fork's snapshot of a outlived its caller");
 }
+
+#[tokio::test]
+async fn the_snapshot_tools_are_answered_by_the_router() {
+    let Some(h) = common::harness(&[("c1", 4)]).await else {
+        return;
+    };
+    assert_eq!(h.put("acme", "a", running("1Gi")).await.status(), 201);
+    let resp = post(&h, "a/tools/snapshot_save", json!({"name": "t1"})).await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    let chunk = h.where_is("acme", "a").await;
+    assert_eq!(
+        *h.chunk(&chunk).fake.snapshots.lock().unwrap(),
+        vec![("acme".to_string(), "a".to_string(), "t1".to_string())],
+        "taken through the router's store, as the snapshot route does"
+    );
+    let list: Value = post(&h, "a/tools/snapshot_list", json!({}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["items"][0]["snapshot"], "t1");
+    let resp = post(&h, "a/tools/snapshot_rollback", json!({"name": "t1"})).await;
+    assert_eq!(resp.status(), 200, "{:?}", resp.text().await);
+    assert_eq!(h.chunk(&chunk).fake.rollbacks.lock().unwrap().len(), 1);
+    let bad = post(
+        &h,
+        "a/tools/snapshot_save",
+        json!({"name": "t2", "extra": true}),
+    )
+    .await;
+    assert_eq!(bad.status(), 422);
+}
+
+#[tokio::test]
+async fn forks_make_copies_on_any_chunk_from_one_snapshot() {
+    let Some(h) = common::harness(&[("c1", 4), ("c2", 4)]).await else {
+        return;
+    };
+    assert_eq!(h.put("acme", "a", running("1Gi")).await.status(), 201);
+    let resp = post(&h, "a/forks", json!({"count": 3})).await;
+    assert_eq!(resp.status(), 201);
+    let out: Value = resp.json().await.unwrap();
+    for (i, a) in out["agents"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(a["name"], format!("a-{}", i + 1));
+        assert!(a["error"].is_null(), "{out}");
+        let row = h
+            .store
+            .agent("acme", &format!("a-{}", i + 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.phase, basera_cluster::Phase::Running);
+    }
+    assert!(
+        snapshots(&h, "a").await.is_empty(),
+        "its own snapshot is gone"
+    );
+    let again = post(&h, "a/forks", json!({"count": 2})).await;
+    assert_eq!(again.status(), 409);
+}

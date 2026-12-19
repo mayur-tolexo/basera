@@ -1634,3 +1634,20 @@ Not chosen: scaling in the controller (restored older controllers wouldn't have 
 per caller (one per screen is enough, and a stale or foreign token only costs a full image), and
 a window manager for the window list (the X tree's top-level windows are what an agent can act
 on).
+
+## ADR-074 Undo and branching for agents (2026-12-19)
+
+RFC-0012 makes two uses of named snapshots easy for agents a model drives.
+
+- **Undo tools.** `snapshot_save`, `snapshot_rollback` and `snapshot_list` are tools, listed where
+  a snapshot store is set up (in a cluster, always: the router answers them with its store, as it
+  answers the snapshot routes). They run before the tool path starts the agent, so saving a
+  suspended agent never wakes it. A rollback ends calls running on the agent.
+- **Forks in one call.** `POST agents/{name}/forks {count, snapshot?, prefix?, running?}` makes up
+  to 32 copies from one snapshot, each by the path one fork takes. Every name is checked free
+  first, the snapshot the call takes is deleted once the copies have it, and the answer gives
+  each copy's outcome.
+
+Not chosen: a `fork` tool (an MCP session is bound to one agent, so copies are for whoever
+drives several), and a lock holding a named snapshot through the fan-out (that needs new cluster
+state; a snapshot the call takes is unknown to anything else meanwhile).

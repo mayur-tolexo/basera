@@ -3,6 +3,7 @@
 use crate::client::{Client, for_each_line};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
+use basera_api::fork_spec;
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -1019,25 +1020,6 @@ pub async fn rollback(client: &Client, agent: &str, snapshot: &str) -> Result<()
 
 /// Creates `new` with `agent`'s spec, starting from one of its snapshots (a fresh one when none
 /// is named).
-/// The new agent's spec: the source's, with `from` set. Slugs are unique, so its ports get
-/// their own; the state is the default.
-fn fork_spec(src: &serde_json::Value, agent: &str, snapshot: Option<&str>) -> serde_json::Value {
-    let mut spec = src.clone();
-    if let Some(s) = spec.as_object_mut() {
-        s.remove("state");
-    }
-    if let Some(ports) = spec.get_mut("ports").and_then(|p| p.as_array_mut()) {
-        for p in ports.iter_mut().filter_map(|p| p.as_object_mut()) {
-            p.remove("slug");
-        }
-    }
-    spec["from"] = match snapshot {
-        Some(s) => json!({"agent": agent, "snapshot": s}),
-        None => json!({"agent": agent}),
-    };
-    spec
-}
-
 pub async fn fork(client: &Client, agent: &str, new: &str, snapshot: Option<&str>) -> Result<()> {
     let started = std::time::Instant::now();
     let (_, src) = client
@@ -1053,6 +1035,52 @@ pub async fn fork(client: &Client, agent: &str, new: &str, snapshot: Option<&str
         snapshot.map(|s| format!("/{s}")).unwrap_or_default(),
         started.elapsed().as_millis()
     );
+    Ok(())
+}
+
+/// `count` copies of `agent`, named `<prefix>-1` to `<prefix>-<count>`, in one call.
+pub async fn forks(
+    client: &Client,
+    agent: &str,
+    prefix: &str,
+    snapshot: Option<&str>,
+    count: u32,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let body = basera_api::ForksRequest {
+        count,
+        snapshot: snapshot.map(str::to_owned),
+        prefix: Some(prefix.to_owned()),
+        running: true,
+    };
+    let (_, out) = client
+        .json(
+            Method::POST,
+            &format!("{AGENTS}/{agent}/forks"),
+            Some(&serde_json::to_value(&body)?),
+        )
+        .await?;
+    let mut failed = 0;
+    for a in out["agents"].as_array().into_iter().flatten() {
+        match a["error"]["message"].as_str() {
+            Some(e) => {
+                failed += 1;
+                println!(
+                    "agent/{} failed: {e}",
+                    a["name"].as_str().unwrap_or_default()
+                );
+            }
+            None => println!("agent/{} forked", a["name"].as_str().unwrap_or_default()),
+        }
+    }
+    println!(
+        "{} of {count} copies of {agent} in {} ms",
+        count - failed,
+        started.elapsed().as_millis()
+    );
+    if failed > 0 {
+        bail!("{failed} of {count} copies failed");
+    }
     Ok(())
 }
 

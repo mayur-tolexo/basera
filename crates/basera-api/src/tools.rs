@@ -16,6 +16,8 @@ pub enum Needs {
     Interpreter,
     /// An agent with a display, on a runtime that has them.
     Display,
+    /// A snapshot store: the daemon's, or the router's in a cluster.
+    Snapshots,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -284,6 +286,38 @@ pub fn catalog() -> Vec<Tool> {
             ),
             needs: Needs::Display,
         },
+        Tool {
+            name: "snapshot_save",
+            title: "Save the agent's state",
+            description: "Save the agent as it is now under a name: its files and, where the runtime can, its memory, processes and screen. Save before a risky step, then snapshot_rollback to undo it. The agent keeps running.",
+            input_schema: obj(
+                json!({
+                    "name": {"type": "string", "description": "The snapshot's name, unique for this agent: 1 to 63 lower-case letters, digits and -, starting and ending with a letter or digit."},
+                    "memory": {"type": "boolean", "description": "Keep memory and processes too (the default where the runtime can); false keeps files only."}
+                }),
+                &["name"],
+            ),
+            needs: Needs::Snapshots,
+        },
+        Tool {
+            name: "snapshot_rollback",
+            title: "Undo back to a saved state",
+            description: "Put the agent back exactly as it was when snapshot name was saved: files, and memory, processes and screen when it kept them. Calls running on the agent end, and it continues from the snapshot.",
+            input_schema: obj(
+                json!({
+                    "name": {"type": "string", "description": "A snapshot of this agent, from snapshot_list."}
+                }),
+                &["name"],
+            ),
+            needs: Needs::Snapshots,
+        },
+        Tool {
+            name: "snapshot_list",
+            title: "List saved states",
+            description: "The agent's saved snapshots, oldest first: name, size, whether it kept memory, and when.",
+            input_schema: obj(json!({}), &[]),
+            needs: Needs::Snapshots,
+        },
     ]
 }
 
@@ -298,11 +332,11 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_schemas_are_objects() {
         let c = catalog();
-        assert_eq!(c.len(), 16);
+        assert_eq!(c.len(), 19);
         let mut names: Vec<_> = c.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 19);
         for t in &c {
             assert_eq!(t.input_schema["type"], "object", "{}", t.name);
             assert_eq!(t.input_schema["additionalProperties"], false, "{}", t.name);
