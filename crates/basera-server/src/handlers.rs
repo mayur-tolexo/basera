@@ -399,12 +399,19 @@ pub async fn put_one(
         (Some(m), Some(Builtin::Agent), None, None) => m.promise_warm(&tenant, &obj.spec).await,
         _ => None,
     };
+    // A fork's row is created under its start gate, so nothing starts it before its snapshot.
+    let mut reserved = match &fork {
+        Some((mgr, _)) => Some(mgr.reserve_fork().await?),
+        None => None,
+    };
     let store = s.store.clone();
     let principal = p.name.clone();
     let info2 = info.clone();
     let (t2, n2) = (tenant.clone(), o.name.clone());
     let (t3, n3) = (tenant.clone(), o.name.clone());
-    let warm_uid = warm.clone();
+    let warm_uid = warm
+        .clone()
+        .or_else(|| reserved.as_ref().map(|(u, _)| u.clone()));
     let applied = blocking(move || {
         Ok(store.apply(Apply {
             key: store_key(&info2, &tenant, &o.name),
@@ -425,17 +432,24 @@ pub async fn put_one(
             m.unpromise_warm(uid);
         }
     }
+    // So does the fork's reserved uid, unless it became this agent.
+    if !matches!(&applied, Ok((_, Outcome::Created)))
+        && let (Some((uid, held)), Some((mgr, _))) = (reserved.take(), &fork)
+    {
+        mgr.unreserve_fork(&uid, held);
+    }
     let (mut saved, outcome) = applied?;
     if let Some(k) = new_kind {
         s.registry.register(k).map_err(ApiErr::internal)?;
     }
     if let Some((mgr, src)) = fork
         && outcome == Outcome::Created
+        && let Some((_, held)) = reserved.take()
     {
         let uid = saved.metadata.uid.clone().unwrap_or_default();
         let store = s.store.clone();
         let info2 = info.clone();
-        if let Err(e) = mgr.start_fork(&t2, &n2, &uid, src, &p.name).await {
+        if let Err(e) = mgr.start_fork(&t2, &n2, &uid, src, &p.name, held).await {
             let principal = p.name.clone();
             let _ = blocking(move || {
                 Ok(store.delete(store_key(&info2, &t2, &n2), None, &principal)?)
