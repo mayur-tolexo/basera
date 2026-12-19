@@ -1699,6 +1699,27 @@ audit and debugging.
   forwards them only to a chunk that holds the agent.
 
 Not chosen: a capture before each step (5–12 ms on steps of 1–30 ms), video (large, and a step
-can't be found in it), and frames in snapshots (a rollback would rewrite the record). A
-recording that survives its chunk (frames in the snapshot store, served by routers) is the next
-step.
+can't be found in it), and frames in snapshots (a rollback would rewrite the record).
+
+## ADR-077 Recordings that outlive their chunk (2026-12-19)
+
+RFC-0013 in a cluster: an agent moves, sleeps on no chunk and is deleted, so its recording can't
+live only where it ran.
+
+- **Steps in the cluster journal.** Chunks already ship every entry; routers read an agent's
+  `display_step` rows (by cluster uid) and keep each until its frames expire, past the journal's
+  usual retention.
+- **Frames in the snapshot store.** After storing a frame, a chunk uploads it through a URL the
+  router signs (`POST /cluster/v1/recordings/upload`), fenced by uid and epoch like a backup; no
+  URL is given for a frame already expired. Keys start with the expiry day, so one sweep deletes
+  whole days and a bucket lifecycle rule can do the same.
+- **Routers serve it.** Steps, frames and the tar come from the journal and the store; a frame
+  not uploaded yet is read from the chunk holding the agent. A deleted agent's recording is read
+  with `?uid=`.
+- **Only where it can be kept.** Without the audit trail or a snapshot store, routers refuse
+  `spec.recording` rather than keep a recording that dies with its chunk.
+- **Store files.** `SnapshotStore` gained `presign_put_file`, `read_file`, `list_dirs` and
+  `delete_dir`, which default to refusing, so other stores still build.
+
+Not chosen: a table of steps (the journal already holds them, ordered and attributed), and
+redirecting frame reads to presigned URLs (the store may not be reachable from callers).

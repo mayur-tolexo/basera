@@ -52,6 +52,15 @@ fn remote(e: impl std::fmt::Display) -> SnapshotError {
     SnapshotError::Remote(e.to_string())
 }
 
+/// `path`, refused when it would leave the store's prefix.
+fn checked(path: &str) -> Result<&str, SnapshotError> {
+    if crate::plain_path(path) {
+        Ok(path)
+    } else {
+        Err(SnapshotError::Refused(format!("{path} leaves the store")))
+    }
+}
+
 async fn ok(resp: reqwest::Response, what: &str) -> Result<reqwest::Response, SnapshotError> {
     if resp.status().is_success() {
         return Ok(resp);
@@ -296,6 +305,78 @@ impl SnapshotStore for S3Store {
             }
         }
         Ok(Some(out))
+    }
+
+    fn presign_put_file(&self, path: &str, ttl: Duration) -> Result<String, SnapshotError> {
+        let object = format!("{}{}", self.prefix, checked(path)?);
+        Ok(PutObject::new(&self.bucket, Some(&self.creds), &object)
+            .sign(ttl)
+            .to_string())
+    }
+
+    async fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>, SnapshotError> {
+        let object = format!("{}{}", self.prefix, checked(path)?);
+        let url = GetObject::new(&self.bucket, Some(&self.creds), &object).sign(SIGNED_FOR);
+        match ok(self.http.get(url).send().await.map_err(remote)?, &object).await {
+            Ok(resp) => Ok(Some(resp.bytes().await.map_err(remote)?.to_vec())),
+            Err(SnapshotError::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, SnapshotError> {
+        let full = format!("{}{}", self.prefix, checked(prefix)?);
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut action = ListObjectsV2::new(&self.bucket, Some(&self.creds));
+            action.with_prefix(full.as_str());
+            action.with_delimiter("/");
+            action.with_max_keys(self.page);
+            if let Some(t) = &token {
+                action.with_continuation_token(t.as_str());
+            }
+            let url = action.sign(SIGNED_FOR);
+            let resp = ok(self.http.get(url).send().await.map_err(remote)?, &full).await?;
+            let page = ListObjectsV2::parse_response(&resp.text().await.map_err(remote)?)
+                .map_err(remote)?;
+            out.extend(page.common_prefixes.into_iter().filter_map(|p| {
+                let name = p.prefix.strip_prefix(&full)?.trim_end_matches('/');
+                (!name.is_empty()).then(|| name.to_owned())
+            }));
+            match page.next_continuation_token {
+                Some(t) if !t.is_empty() => token = Some(t),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete_dir(&self, prefix: &str) -> Result<u64, SnapshotError> {
+        let full = format!("{}{}", self.prefix, checked(prefix)?);
+        let mut deleted = 0;
+        loop {
+            // Each page is listed after the one before is deleted, so no token is kept.
+            let mut action = ListObjectsV2::new(&self.bucket, Some(&self.creds));
+            action.with_prefix(full.as_str());
+            action.with_max_keys(self.page);
+            let url = action.sign(SIGNED_FOR);
+            let resp = ok(self.http.get(url).send().await.map_err(remote)?, &full).await?;
+            let page = ListObjectsV2::parse_response(&resp.text().await.map_err(remote)?)
+                .map_err(remote)?;
+            if page.contents.is_empty() {
+                return Ok(deleted);
+            }
+            for c in page.contents {
+                let url =
+                    DeleteObject::new(&self.bucket, Some(&self.creds), &c.key).sign(SIGNED_FOR);
+                let resp = self.http.delete(url).send().await.map_err(remote)?;
+                match ok(resp, &c.key).await {
+                    Ok(_) | Err(SnapshotError::NotFound(_)) => deleted += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
     }
 
     async fn delete(&self, r: &SnapshotRef) -> Result<(), SnapshotError> {

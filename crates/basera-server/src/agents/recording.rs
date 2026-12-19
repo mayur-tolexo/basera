@@ -31,6 +31,8 @@ pub struct Recorder {
     queue: std::sync::OnceLock<tokio::sync::mpsc::Sender<Done>>,
     /// The last screen stored, so the next step's before frame, the same screen, isn't again.
     last_stored: Mutex<Option<(Arc<Vec<u8>>, FrameRef)>>,
+    /// Frames lately uploaded to the cluster's store, so the same one isn't again.
+    uploaded: Mutex<std::collections::VecDeque<String>>,
     /// The agent's recording spec, read at its first display call and on each spec change.
     spec: Mutex<Option<Option<RecordingSpec>>>,
     /// The last whole screen a caller saw: the next step's before frame.
@@ -318,6 +320,67 @@ async fn finish(d: Done) {
     let entry = serde_json::to_value(&step).unwrap_or_default();
     mgr.journal(&live, STEP_EVENT, &principal, entry).await;
     crate::metrics::get().recording_steps.inc();
+    // Off the queue: a slow store never holds the next step back.
+    if mgr.cfg.snapshot_sink.is_some() {
+        let frames = [step.before, step.after];
+        tokio::spawn(async move { upload(&mgr, &live, &dir, [&frames[0], &frames[1]]).await });
+    }
+}
+
+/// Frames the recorder last uploaded, at most.
+const UPLOADED_KEPT: usize = 64;
+
+/// On a cluster chunk, uploads a step's new frames to the cluster's store, so the recording
+/// outlives this chunk. A failure is logged and counted: the frame stays here, and the next step
+/// that names it tries again.
+async fn upload(mgr: &AgentManager, live: &Live, dir: &Path, frames: [&Option<FrameRef>; 2]) {
+    let Some(sink) = mgr.cfg.snapshot_sink.clone() else {
+        return;
+    };
+    let new: Vec<(String, PathBuf)> = {
+        let Ok(done) = live.recorder.uploaded.lock() else {
+            return;
+        };
+        let mut ids: Vec<&String> = frames
+            .iter()
+            .filter_map(|f| f.as_ref().map(|f| &f.id))
+            .collect();
+        ids.dedup();
+        ids.into_iter()
+            .filter(|id| !done.contains(id))
+            .filter_map(|id| {
+                let (day, hash) = id.split_once('.')?;
+                Some((id.clone(), dir.join(day).join(format!("{hash}.jpg"))))
+            })
+            .collect()
+    };
+    if new.is_empty() {
+        return;
+    }
+    let (epoch, uid) = mgr.placement_of(&live.tenant, &live.name).await;
+    let (Some(epoch), Some(uid)) = (epoch, uid) else {
+        return;
+    };
+    let ids: Vec<String> = new.iter().map(|(id, _)| id.clone()).collect();
+    match sink
+        .upload_frames(&live.tenant, &live.name, &uid, epoch, new)
+        .await
+    {
+        Ok(()) => {
+            if let Ok(mut done) = live.recorder.uploaded.lock() {
+                for id in ids {
+                    done.push_back(id);
+                }
+                while done.len() > UPLOADED_KEPT {
+                    done.pop_front();
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(agent = %live.name, error = %e, "recorded frames not uploaded");
+            crate::metrics::get().recording_frame_errors.inc();
+        }
+    }
 }
 
 /// An image a call returned, as a frame it saw.

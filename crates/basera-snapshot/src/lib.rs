@@ -94,6 +94,42 @@ pub trait SnapshotStore: Send + Sync + std::fmt::Debug {
         let _ = prefix;
         Ok(None)
     }
+    /// A URL that uploads the file at `path` beside the snapshots (a recorded frame), for `ttl`.
+    /// `path` is checked by the caller to stay under its own prefix.
+    fn presign_put_file(&self, path: &str, ttl: Duration) -> Result<String, SnapshotError> {
+        let _ = (path, ttl);
+        Err(unsupported())
+    }
+    /// The file at `path`, or `None` when there is none.
+    async fn read_file(&self, path: &str) -> Result<Option<Vec<u8>>, SnapshotError> {
+        let _ = path;
+        Err(unsupported())
+    }
+    /// The names one level below `prefix` (which ends in `/`), such as the days under
+    /// `recordings/`.
+    async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, SnapshotError> {
+        let _ = prefix;
+        Err(unsupported())
+    }
+    /// Deletes every file under `prefix` (which ends in `/`); answers how many.
+    async fn delete_dir(&self, prefix: &str) -> Result<u64, SnapshotError> {
+        let _ = prefix;
+        Err(unsupported())
+    }
+}
+
+fn unsupported() -> SnapshotError {
+    SnapshotError::Refused("this snapshot store keeps no files beside snapshots".into())
+}
+
+/// Whether `path` stays where it is put: relative, no `..`, no empty or `.` part.
+pub fn plain_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && path
+            .trim_end_matches('/')
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
 /// Access and secret key from an S3 credentials file: `access_key = ...` and `secret_key = ...`
