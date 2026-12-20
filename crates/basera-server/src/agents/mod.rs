@@ -1785,6 +1785,35 @@ impl AgentManager {
         self.live.lock().ok()?.get(uid).cloned()
     }
 
+    /// Agent `name` if it runs now, without starting or waking it.
+    pub(crate) fn running_live(&self, tenant: &str, name: &str) -> Option<Arc<Live>> {
+        let uid = self
+            .by_name
+            .lock()
+            .ok()?
+            .get(&(tenant.to_owned(), name.to_owned()))
+            .cloned()?;
+        self.get_live(&uid)
+    }
+
+    /// Agent `name`'s uid, from the store: what its handoff record is named by.
+    pub(crate) async fn uid_of(&self, tenant: &str, name: &str) -> Result<String, ApiErr> {
+        let agent = self
+            .get(tenant, AGENT, name)
+            .await?
+            .ok_or_else(|| ApiErr::not_found(format!("agent {name} not found")))?;
+        Ok(agent.metadata.uid.unwrap_or_default())
+    }
+
+    /// Where agent `uid`'s open handoff is kept.
+    pub(crate) fn handoff_record(&self, tenant: &str, uid: &str) -> PathBuf {
+        self.cfg
+            .state_dir
+            .join("handoffs")
+            .join(tenant)
+            .join(format!("{uid}.json"))
+    }
+
     async fn get(&self, tenant: &str, kind: &str, name: &str) -> Result<Option<Object>, ApiErr> {
         let (store, t, k, n) = (
             self.store.clone(),
@@ -2682,6 +2711,7 @@ impl AgentManager {
         if let Ok(mut m) = self.by_name.lock() {
             m.insert((tenant.to_owned(), name.to_owned()), uid.to_owned());
         }
+        control::restore(self, &live).await;
         self.set_phase(tenant, name, Phase::Running, Some(worker.0), None)
             .await;
         self.watch(&live);
@@ -3496,6 +3526,7 @@ impl AgentManager {
 
     /// Removes `uid`'s overlay, workspace and the disk images under them.
     async fn remove_files(&self, tenant: &str, uid: &str) {
+        let _ = std::fs::remove_file(self.handoff_record(tenant, uid));
         let overlay = self.overlay_dir(tenant, uid);
         #[cfg(target_os = "linux")]
         {

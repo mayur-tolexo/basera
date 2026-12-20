@@ -309,6 +309,21 @@ async fn call_inner(
     if def.needs == Needs::Snapshots {
         return snapshot_tool(mgr, tenant, name, principal, tool, input).await;
     }
+    // Neither starts the agent nor keeps it awake: it may suspend while a person helps.
+    if tool == "display_wait_control" {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct In {
+            #[serde(default)]
+            timeout_s: Option<u64>,
+        }
+        let i: In = parse(tool, input)?;
+        let timeout = i
+            .timeout_s
+            .unwrap_or(basera_api::display::MAX_CONTROL_WAIT_S);
+        let c = super::display::wait_control(mgr, tenant, name, timeout).await?;
+        return serde_json::to_value(c).map_err(ApiErr::internal);
+    }
     let live = mgr.live(tenant, name).await?;
     if !supported(&live.runtime.capabilities(), def.needs) {
         return Err(ApiErr::new(
@@ -588,6 +603,14 @@ fn clip(s: &str) -> String {
 fn summarize(tool: &str, out: &Value) -> Value {
     match tool {
         "fs_read" => json!({"size": out["size"], "eof": out["eof"]}),
+        // The link carries the handoff's secret.
+        "display_handoff" => {
+            let mut v = out.clone();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("link");
+            }
+            v
+        }
         "display_screenshot" => {
             let mut v = image_summary(out);
             if let Some(m) = out["marks"].as_array() {

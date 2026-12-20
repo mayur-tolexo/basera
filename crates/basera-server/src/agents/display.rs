@@ -380,8 +380,8 @@ pub async fn status(mgr: &Arc<AgentManager>, tenant: &str, name: &str) -> Result
     let live = mgr.live(tenant, name).await?;
     let _busy = live.busy();
     let mut s = status_of(&live).await?;
-    s["control"] = serde_json::to_value(super::control::current(mgr, &live).await)
-        .map_err(ApiErr::internal)?;
+    s["control"] =
+        serde_json::to_value(super::control::view(mgr, &live).await).map_err(ApiErr::internal)?;
     Ok(s)
 }
 
@@ -392,7 +392,35 @@ pub async fn control(
     name: &str,
 ) -> Result<basera_api::display::Control, ApiErr> {
     let live = mgr.live(tenant, name).await?;
-    Ok(super::control::current(mgr, &live).await)
+    Ok(super::control::view(mgr, &live).await)
+}
+
+/// `GET display/control/wait`: answers when the agent holds its display again, or at
+/// `timeout_s`, without waking or keeping awake a suspended agent.
+pub async fn wait_control(
+    mgr: &Arc<AgentManager>,
+    tenant: &str,
+    name: &str,
+    timeout_s: u64,
+) -> Result<basera_api::display::Control, ApiErr> {
+    if !(1..=basera_api::display::MAX_CONTROL_WAIT_S).contains(&timeout_s) {
+        return Err(ApiErr::invalid(
+            format!(
+                "timeout_s is 1 to {}",
+                basera_api::display::MAX_CONTROL_WAIT_S
+            ),
+            vec![],
+        ));
+    }
+    let uid = mgr.uid_of(tenant, name).await?;
+    Ok(super::control::wait(
+        mgr,
+        tenant,
+        name,
+        &uid,
+        std::time::Duration::from_secs(timeout_s),
+    )
+    .await)
 }
 
 /// `POST display/control`.

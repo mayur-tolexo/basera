@@ -1,0 +1,2 @@
+noVNC 1.7.0 (https://github.com/novnc/noVNC), its core and vendored pako, unmodified.
+MPL-2.0: see LICENSE.txt; pako is MIT: see vendor/pako/LICENSE.

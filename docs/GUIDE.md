@@ -765,25 +765,44 @@ with `marks`. Displays started before 0.7.0 answer `409 display_outdated`.
 
 ### Hand the display to a person
 
-For a login, a CAPTCHA or an approval the agent can't do, it hands its display to a person and
-waits; the person works in the live view and hands it back.
+For a login, a CAPTCHA or an approval the agent can't do, it hands its display to a person
+(RFC-0016). The handoff answers a link to a page with the agent's screen and a Done button. The
+agent sends the link however it reaches people, then waits.
 
 ```sh
-basera tool desk display_handoff '{"message": "solve the CAPTCHA", "timeout_s": 300}'
-basera display desk control              # human by token:ci until ...: solve the CAPTCHA
-basera display desk control agent        # the person hands it back
+basera tool desk display_handoff '{"message": "solve the CAPTCHA", "timeout_s": 3600}'
+# {"holder": "human", "message": "solve the CAPTCHA", "until": "...", "link": "https://.../handoffs/..."}
+basera tool desk display_wait_control '{}'   # returns on Done, a cancel or the timeout
+basera display desk wait --timeout 1h        # the same from a shell: "agent (done)"
 ```
+
+- **The link** needs no API token: its secret is the credential. It uses the URL the handoff
+  call came in on (`X-Forwarded-Host` and `-Proto` behind a proxy), so a daemon reached only over
+  its socket needs its network listener for the page to open. It opens for one person at a
+  time (a second gets `409 handoff_in_use`), and it stops working when the handoff ends. Treat
+  it like a password. The page sends no referrer and isn't cached.
+- **The end.** A handoff ends by `done` (the person pressed Done), `cancelled` (an owner set
+  another holder) or `timeout` (`timeout_s`, 1800 s by default, up to a day). Control and the
+  wait answer `end`.
+- **Waiting** (`GET display/control/wait?timeout_s=N`, up to 300 s, or the tool) neither wakes
+  the agent nor keeps it awake. Ask again to wait longer.
+- **Suspend.** The agent may go idle and suspend while it waits. The handoff is kept, and opening
+  the link wakes the agent once the secret checks out. On a cluster, an agent moved to another
+  chunk while asleep loses its handoff, and the link answers `404`.
+- **Notify.** Each change is journalled as `display_control`, with who made it, how long the last
+  holder held the display and how a handoff ended. The journal never carries the link. A
+  notifier that hears of a handoff reads the link from `GET display/control` with an owner's
+  token.
 
 | Holder (`GET`/`POST display/control`) | The agent's input actions | A live view's input |
 |---|---|---|
-| `shared` (the default, and after a restart) | run | reaches the display |
-| `agent` | run | dropped: the view is view only |
-| `human` | `409 human_in_control`, with the message | reaches the display |
+| `agent` (the default, and after a restart) | run | dropped: the view is view only |
+| `shared` | run | reaches the display |
+| `human` | `409 human_in_control`, with the message | dropped, except on the handoff's page |
 
-Screenshots, waits, the cursor and windows work for the agent whoever holds it, so it can watch
-for the person to finish. A handoff to a person returns to the agent after `timeout_s` (600 s by
-default). Each change is journalled as `display_control`, with who made it and how long the last
-holder held the display; platforms that notify people watch for it.
+An owner can take the display for a person at any time with `POST display/control {"holder":
+"human"}`, which answers a link the same way. Screenshots, waits, the cursor and windows work
+for the agent whoever holds it. Before 0.8.0 `shared` was the default.
 
 The journal records each call's action kinds and counts, never typed text or key names. To keep
 the screens too, record the agent (below).
@@ -1392,10 +1411,25 @@ After `agents.display_view_idle` without input it closes with `4000`.
 
 #### `GET`, `POST display/control`
 
-`GET` answers `{"holder", "by"?, "since"?, "message"?, "until"?}`. `POST {"holder": "shared" |
-"agent" | "human", "message"?, "timeout_s"?}` gives the display to the holder: `timeout_s` (10 to
-86400, 600 by default) is only for `human`, and `message` is at most 500 characters. While
-`human` holds it, display calls with input actions answer `409 human_in_control`.
+`GET` answers `{"holder", "by"?, "since"?, "message"?, "until"?, "link"?, "end"?}`. `POST
+{"holder": "agent" | "shared" | "human", "message"?, "timeout_s"?}` gives the display to the
+holder: `timeout_s` (10 to 86400, 1800 by default) is only for `human`, and `message` is at most
+500 characters. A handoff to `human` answers `link` while it is open, and `end` (`done`,
+`cancelled` or `timeout`) once the agent holds the display again. While `human` holds it,
+display calls with input actions answer `409 human_in_control`.
+
+#### `GET display/control/wait`
+
+`?timeout_s=N` (1 to 300, 300 by default) answers the control as soon as the holder isn't
+`human`, or as it is after `N` seconds. It doesn't start, wake or keep awake the agent.
+
+#### `/handoffs/{tenant}/{agent}/{secret}`
+
+A handoff's link, outside `/apis`, with no API token. `GET` is the page; `GET .../info` answers
+`{"agent", "holder", "message"?, "until"?}`; `GET .../vnc` is the page's live view, with input,
+for one person at a time (`409 handoff_in_use`); `POST .../done` hands the display back. A
+wrong secret, or a handoff that ended, is `404 handoff_over`, and a suspended agent wakes only
+for the right secret.
 
 #### `GET recording`
 

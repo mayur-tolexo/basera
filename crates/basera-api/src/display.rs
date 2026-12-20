@@ -265,9 +265,9 @@ impl Action {
 #[serde(rename_all = "snake_case")]
 pub enum Holder {
     /// The agent's calls and people in a live view.
-    #[default]
     Shared,
     /// The agent's calls only: live views are view only.
+    #[default]
     Agent,
     /// People in a live view only: the agent's input actions are refused.
     Human,
@@ -299,6 +299,34 @@ pub struct Control {
     /// When a handoff to a person lapses back to the agent (RFC 3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    /// While a person holds it: the page they use, with its secret. Shown to owners only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// How the last handoff ended, once the agent holds the display again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<HandoffEnd>,
+}
+
+/// How a handoff to a person ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffEnd {
+    /// The person pressed Done.
+    Done,
+    /// An owner took the display back.
+    Cancelled,
+    /// Its `timeout_s` passed.
+    Timeout,
+}
+
+impl HandoffEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+            Self::Timeout => "timeout",
+        }
+    }
 }
 
 /// `POST display/control`, and the `display_handoff` tool (with `holder` set to `human`).
@@ -309,15 +337,19 @@ pub struct ControlRequest {
     /// Why, shown to the person; at most 500 characters.
     #[serde(default)]
     pub message: Option<String>,
-    /// For `human`: seconds until it returns to the agent, 10 to 86400; 600 when unset.
+    /// For `human`: seconds until it returns to the agent, 10 to 86400; 1800 when unset.
     #[serde(default)]
     pub timeout_s: Option<u64>,
 }
 
 pub const MAX_CONTROL_MESSAGE_CHARS: usize = 500;
-pub const DEFAULT_HANDOFF_S: u64 = 600;
+pub const DEFAULT_HANDOFF_S: u64 = 1800;
 pub const MIN_HANDOFF_S: u64 = 10;
 pub const MAX_HANDOFF_S: u64 = 86_400;
+/// The longest `display/control/wait` holds a call.
+pub const MAX_CONTROL_WAIT_S: u64 = 300;
+/// Where a handoff's page and its routes live, ahead of `{tenant}/{agent}/{secret}`.
+pub const HANDOFF_PREFIX: &str = "/handoffs";
 
 impl ControlRequest {
     /// Why it is refused, if it is.

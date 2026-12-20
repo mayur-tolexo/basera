@@ -1643,13 +1643,33 @@ fn signal_label(n: i32) -> String {
 /// `GET .../display/vnc` upgraded to a WebSocket: the display's RFB, through the port tunnel
 /// to its loopback-only VNC port. Refused before the upgrade unless the display is up.
 pub async fn display_view(t: Target, ws: WebSocketUpgrade) -> Result<Response, ApiErr> {
+    view_of(t, ws, None).await
+}
+
+/// A live view; with `link`, the one opened through that handoff's link, whose input passes
+/// while that handoff is open, where an owner's passes only while the display is `shared`.
+pub(crate) async fn view_of(
+    t: Target,
+    ws: WebSocketUpgrade,
+    link: Option<&str>,
+) -> Result<Response, ApiErr> {
     let live = t.live().await?;
     crate::agents::display::ready_for_view(&live).await?;
     let (views, idle) = t.mgr.display_views();
     let slot = live.open_view(t.mgr.max_streams(), views)?;
+    let viewer = link
+        .map(|secret| crate::agents::control::LinkViewer::take(&live, secret))
+        .transpose()?;
     // noVNC asks for `binary`; a client that asks for nothing gets none.
     let ws = ws.protocols(["binary"]);
-    open_tunnel(t, basera_api::display::VNC_PORT, ws, slot, Some(idle)).await
+    open_tunnel(
+        t,
+        basera_api::display::VNC_PORT,
+        ws,
+        slot,
+        Some((idle, viewer)),
+    )
+    .await
 }
 
 /// `GET .../ports/{port}/connect` upgraded to a WebSocket: a TCP connection to the port on the
@@ -1674,7 +1694,10 @@ async fn open_tunnel(
     port: u16,
     ws: WebSocketUpgrade,
     slot: crate::agents::StreamSlot,
-    view_idle: Option<std::time::Duration>,
+    view_idle: Option<(
+        std::time::Duration,
+        Option<crate::agents::control::LinkViewer>,
+    )>,
 ) -> Result<Response, ApiErr> {
     let live = t.live().await?;
     if !live.runtime.capabilities().ports {
@@ -1712,6 +1735,8 @@ struct View {
     rfb: crate::rfb::ClientFilter,
     idle: std::time::Duration,
     last_input: tokio::time::Instant,
+    /// The handoff's person, when the view came through its link.
+    link: Option<crate::agents::control::LinkViewer>,
 }
 
 async fn serve_tunnel(
@@ -1720,15 +1745,19 @@ async fn serve_tunnel(
     port: u16,
     stream: Box<dyn basera_platform::PortStream>,
     slot: crate::agents::StreamSlot,
-    view_idle: Option<std::time::Duration>,
+    view_idle: Option<(
+        std::time::Duration,
+        Option<crate::agents::control::LinkViewer>,
+    )>,
     mut ws: WebSocket,
 ) {
     use tokio::io::AsyncReadExt;
     let opened = std::time::Instant::now();
-    let mut view = view_idle.map(|idle| View {
+    let mut view = view_idle.map(|(idle, link)| View {
         rfb: Default::default(),
         idle,
         last_input: tokio::time::Instant::now(),
+        link,
     });
     let idle_at = |v: &Option<View>| v.as_ref().map(|v| v.last_input + v.idle);
     let (mut rd, wr) = tokio::io::split(stream);
@@ -1769,8 +1798,10 @@ async fn serve_tunnel(
                         Sent::Done
                     }
                     Some(v) => {
-                        // People's input reaches the display unless the agent holds it.
-                        let allowed = live.holder() != basera_api::display::Holder::Agent;
+                        let allowed = match &v.link {
+                            Some(l) => l.holds(),
+                            None => live.holder() == basera_api::display::Holder::Shared,
+                        };
                         match v.rfb.feed(&b, allowed) {
                             Ok(f) => {
                                 if f.input {

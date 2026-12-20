@@ -1786,3 +1786,21 @@ RFC-0015 lets agents find what to act on by its accessibility node, its text or 
 Not chosen: OCR on the host (unbounded, and not the agent's CPU), a vision model for marks, and
 libatspi in the controller.
 
+## ADR-081 Handoff links (2026-12-20)
+
+RFC-0016 gives a handoff a link a person can just open, and lets the agent wait for it.
+
+- **A stored secret in the path.** 32 random bytes, kept with the handoff in the daemon's state
+  directory, so Done, a cancel or the timeout revokes it at once. Signed tokens would need the
+  same store to be revoked.
+- **One link, one person.** A second viewer is refused: two people on one CAPTCHA race.
+- **The daemon serves the page,** with noVNC embedded (about 0.7 MiB, MPL-2.0), so a handoff
+  needs nothing outside Basera and no third party learns of it.
+- **Kept on disk, checked before waking.** A suspended agent keeps its handoff, and a link wakes
+  it only for the right secret. Routers send links on to the agent's chunk without a token.
+- **Waiting doesn't keep the agent awake,** so an agent waiting hours for a person can suspend.
+- **`agent` is the default holder.** Live views are view only until someone takes the display.
+  This changes 0.7.0's default of `shared`, which let any viewer race the agent.
+
+Not chosen: several links per handoff, a CDN for the page, and keeping `shared` as the default.
+

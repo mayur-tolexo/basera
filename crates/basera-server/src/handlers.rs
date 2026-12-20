@@ -1535,6 +1535,30 @@ pub async fn display_actions(
         .map(Json)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WaitQuery {
+    #[serde(default = "default_wait_s")]
+    timeout_s: u64,
+}
+
+fn default_wait_s() -> u64 {
+    basera_api::display::MAX_CONTROL_WAIT_S
+}
+
+/// `GET .../display/control/wait?timeout_s=N`: the control once the agent holds its display
+/// again, or at `N` seconds (up to 300).
+pub async fn wait_display_control(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(o): Path<AgentPath>,
+    Query(q): Query<WaitQuery>,
+) -> Result<Json<basera_api::display::Control>, ApiErr> {
+    let t = stream_target(&s, &p, &o).await?;
+    crate::agents::display::wait_control(&t.mgr, &t.tenant, &t.agent, q.timeout_s)
+        .await
+        .map(Json)
+}
+
 /// `GET .../display/control`: who may give the display input.
 pub async fn display_control(
     State(s): State<AppState>,

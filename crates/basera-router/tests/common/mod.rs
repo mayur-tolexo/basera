@@ -280,6 +280,8 @@ pub struct Fake {
     /// The epoch label of the last PUT per agent.
     pub epochs: Mutex<HashMap<(String, String), String>>,
     pub requests: AtomicUsize,
+    /// The handoff paths this chunk was sent.
+    pub handoffs: Mutex<Vec<String>>,
     /// The router's base URL, which relative snapshot URLs are on.
     pub router: Mutex<Option<String>>,
     /// (tenant, name, snapshot) for every named snapshot this chunk uploaded.
@@ -896,6 +898,11 @@ async fn restore(
 }
 
 /// What a stand-in uploads as agent `name`'s named snapshot.
+async fn handoff(State(f): State<Arc<Fake>>, uri: axum::http::Uri) -> &'static str {
+    f.handoffs.lock().unwrap().push(uri.path().to_owned());
+    "page"
+}
+
 pub fn snapshot_bytes(name: &str, snapshot: &str) -> Vec<u8> {
     format!("{name} at {snapshot}").into_bytes()
 }
@@ -1062,6 +1069,7 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
             &format!("{g}/{{name}}/interpreters/{{*rest}}"),
             post(interpreters).delete(interpreters),
         )
+        .route("/handoffs/{*rest}", get(handoff).post(handoff))
         .route("/cluster/v1/agents/{name}/restore", post(restore))
         .route("/cluster/v1/agents/{name}/snapshots", post(take_snapshot))
         .route("/cluster/v1/agents/{name}/rollback", post(roll_back))

@@ -10,6 +10,7 @@ mod error;
 pub mod export;
 pub mod gateway;
 mod handlers;
+mod handoff;
 pub mod metrics;
 mod ports;
 mod principal;
@@ -79,12 +80,28 @@ pub fn routes_with_agents(
     ))
 }
 
-/// Serves `<slug>.<preview domain>` in front of `router` when the daemon runs agents.
+/// Serves `<slug>.<preview domain>` and handoff pages in front of `router`, whose token
+/// checks they don't take, when the daemon runs agents; and remembers each request's URL for
+/// the links it hands out.
 fn with_hosts(router: Router, hosts: Option<ports::Hosts>) -> Router {
+    let mgr = hosts.as_ref().map(|h| h.mgr.clone());
+    let router = router
+        .layer(axum::middleware::from_fn_with_state(mgr, handoff::by_path))
+        .layer(axum::middleware::from_fn(request_base));
     match hosts {
         Some(h) => router.layer(axum::middleware::from_fn_with_state(h, ports::by_host)),
         None => router,
     }
+}
+
+async fn request_base(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let base = agents::control::base_of(req.headers());
+    agents::control::REQUEST_BASE
+        .scope(base, next.run(req))
+        .await
 }
 
 /// The same routes for a network listener: every request must carry a bearer token, which
@@ -241,6 +258,10 @@ fn api(
         .route(
             "/apis/{group}/{version}/{plural}/{name}/display/vnc",
             get(handlers::display_vnc),
+        )
+        .route(
+            "/apis/{group}/{version}/{plural}/{name}/display/control/wait",
+            get(handlers::wait_display_control),
         )
         .route(
             "/apis/{group}/{version}/{plural}/{name}/display/control",

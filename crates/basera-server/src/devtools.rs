@@ -79,7 +79,7 @@ pub async fn devtools(
     Ok(Response::from_parts(parts, Body::from(out)))
 }
 
-fn host(h: &HeaderMap) -> String {
+pub(crate) fn host(h: &HeaderMap) -> String {
     h.get("x-forwarded-host")
         .or_else(|| h.get(header::HOST))
         .and_then(|v| v.to_str().ok())

@@ -9362,7 +9362,7 @@ async fn the_display_tools_are_listed_for_agents_with_one_and_journal_no_text() 
     let (_, plain) = call(&e, "GET", &format!("{A}/plain/tools"), None).await;
     assert!(!names(&plain).contains(&"display_act".to_owned()));
     let (_, with) = call(&e, "GET", &format!("{A}/a/tools"), None).await;
-    assert_eq!(names(&with).len(), 19, "{with}");
+    assert_eq!(names(&with).len(), 20, "{with}");
 
     let (code, shot) = tool(&e, "a", "display_screenshot", json!({"format": "jpeg"})).await;
     assert_eq!(code, StatusCode::OK, "{shot}");
@@ -10052,7 +10052,7 @@ async fn an_agent_hands_its_display_to_a_person_and_gets_it_back() {
     assert_eq!(changes.len(), 2, "{changes:?}");
     assert_eq!(
         (changes[0]["from"].clone(), changes[0]["to"].clone()),
-        (json!("shared"), json!("human"))
+        (json!("agent"), json!("human"))
     );
     assert_eq!(changes[1]["to"], "agent");
     assert!(
@@ -10493,4 +10493,263 @@ async fn the_tools_find_read_and_mark_and_the_journal_keeps_no_screen_text() {
     for secret in ["Pay now", "Terms"] {
         assert!(!journal.contains(secret), "{secret} in the journal");
     }
+}
+
+/// A request for a handoff's page or its routes: no API token, only the link.
+async fn link_call(
+    e: &Env,
+    method: &str,
+    path: &str,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let resp = e
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (code, headers) = (resp.status(), resp.headers().clone());
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    (code, headers, bytes)
+}
+
+async fn hand_off(e: &Env, message: &str) -> (Value, String) {
+    let (code, c) = call(
+        e,
+        "POST",
+        &format!("{A}/a/display/control"),
+        Some(json!({"holder": "human", "message": message})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{c}");
+    let link = c["link"].as_str().unwrap().to_owned();
+    let path = link[link.find("/handoffs/").unwrap()..].to_owned();
+    (c, path)
+}
+
+#[tokio::test]
+async fn a_handoff_link_opens_a_page_for_one_person_and_done_hands_back() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    let got = fake_vnc(&e).await;
+    let (c, path) = hand_off(&e, "log in to the bank").await;
+    assert_eq!(c["holder"], "human");
+    assert!(c["link"].as_str().unwrap().starts_with("http://"), "{c}");
+    let secret = path.rsplit('/').next().unwrap().to_owned();
+    assert!(secret.len() >= 43, "{secret}");
+
+    let (code, h, body) = link_call(&e, "GET", &path).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(h["referrer-policy"], "no-referrer");
+    assert_eq!(h["cache-control"], "no-store");
+    assert!(String::from_utf8(body).unwrap().contains("page.js"));
+    let (code, _, body) = link_call(&e, "GET", "/handoffs/_assets/novnc/core/rfb.js").await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(!body.is_empty());
+    let (code, _, info) = link_call(&e, "GET", &format!("{path}/info")).await;
+    assert_eq!(code, StatusCode::OK);
+    let info: Value = serde_json::from_slice(&info).unwrap();
+    assert_eq!(info["message"], "log in to the bank");
+
+    let wrong = format!("{}x", &path[..path.len() - 1]);
+    for p in [wrong.as_str(), "/handoffs/me/a", "/handoffs/me/nobody/s"] {
+        let (code, _, b) = link_call(&e, "GET", p).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{p}");
+        assert!(String::from_utf8_lossy(&b).contains("handoff_over"), "{p}");
+    }
+
+    // Owners see the open link; the journal never does.
+    let (_, now) = call(&e, "GET", &format!("{A}/a/display/control"), None).await;
+    assert_eq!(now["link"], c["link"]);
+
+    let base = listen(&e).await;
+    let (mut person, _) = tokio_tungstenite::connect_async(format!("{base}{path}/vnc"))
+        .await
+        .unwrap();
+    assert!(
+        tokio_tungstenite::connect_async(format!("{base}{path}/vnc"))
+            .await
+            .is_err(),
+        "one person at a time"
+    );
+    {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as M;
+        const KEY: [u8; 8] = [4, 1, 0, 0, 0, 0, 0, 0x61];
+        let hello = b"RFB 003.008\n\x01\x01".to_vec();
+        person
+            .send(M::Binary([hello.as_slice(), &KEY].concat().into()))
+            .await
+            .unwrap();
+        let want = hello.len() + KEY.len();
+        for _ in 0..300 {
+            if got.lock().unwrap().len() >= want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            got.lock().unwrap().ends_with(&KEY),
+            "the person's key reached the display"
+        );
+    }
+
+    let (code, _, done) = link_call(&e, "POST", &format!("{path}/done")).await;
+    assert_eq!(code, StatusCode::OK);
+    let done: Value = serde_json::from_slice(&done).unwrap();
+    assert_eq!(
+        (done["holder"].clone(), done["end"].clone()),
+        (json!("agent"), json!("done"))
+    );
+    let (code, _, _) = link_call(&e, "GET", &path).await;
+    assert_eq!(
+        code,
+        StatusCode::NOT_FOUND,
+        "the link dies with the handoff"
+    );
+    let (_, w) = call(
+        &e,
+        "GET",
+        &format!("{A}/a/display/control/wait?timeout_s=1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (w["holder"].clone(), w["end"].clone()),
+        (json!("agent"), json!("done"))
+    );
+
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    assert!(
+        !evs.to_string().contains(&secret),
+        "no secret in the journal"
+    );
+    let ends: Vec<Value> = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev["type"] == "display_control")
+        .map(|ev| ev["payload"]["end"].clone())
+        .collect();
+    assert_eq!(ends, [Value::Null, json!("done")]);
+}
+
+#[tokio::test]
+async fn a_waiting_agent_hears_a_cancel_and_live_views_are_view_only_by_default() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    let (_, s) = call(&e, "GET", &format!("{A}/a/display/control"), None).await;
+    assert_eq!(
+        s["holder"], "agent",
+        "the agent holds its display by default"
+    );
+    let (_, path) = hand_off(&e, "approve the payment").await;
+    let waiting = {
+        let e2 = e.app.clone();
+        tokio::spawn(async move {
+            let resp = e2
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{A}/a/display/control/wait?timeout_s=30"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&b).unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "still a person's");
+    let (code, _) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/display/control"),
+        Some(json!({"holder": "agent"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let w = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (w["holder"].clone(), w["end"].clone()),
+        (json!("agent"), json!("cancelled"))
+    );
+    let (code, _, _) = link_call(&e, "GET", &path).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    for bad in ["0", "301"] {
+        let (code, _) = call(
+            &e,
+            "GET",
+            &format!("{A}/a/display/control/wait?timeout_s={bad}"),
+            None,
+        )
+        .await;
+        assert!(code.is_client_error(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_handoff_outlives_a_suspend_and_its_link_wakes_the_agent() {
+    let e = env_with(display_fake(), owner("me"), Duration::from_secs(600)).await;
+    desk_agent(&e).await;
+    let (_, path) = hand_off(&e, "solve the captcha").await;
+    let uid = uid_of(&e, "a").await;
+    e.mgr.suspend(&uid, "idle").await;
+    reach(&e, "a", "Suspended").await;
+
+    // Waiting reads the kept handoff and leaves the agent asleep.
+    let (_, w) = call(
+        &e,
+        "GET",
+        &format!("{A}/a/display/control/wait?timeout_s=1"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (w["holder"].clone(), w["message"].clone()),
+        (json!("human"), json!("solve the captcha"))
+    );
+    let (code, _, _) = link_call(&e, "GET", &format!("{}x", &path[..path.len() - 1])).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert_eq!(
+        phase(&e, "a").await,
+        "Suspended",
+        "a wrong link wakes nothing"
+    );
+
+    let (code, _, info) = link_call(&e, "GET", &format!("{path}/info")).await;
+    assert_eq!(code, StatusCode::OK);
+    let info: Value = serde_json::from_slice(&info).unwrap();
+    assert_eq!(info["holder"], "human");
+    assert_eq!(
+        phase(&e, "a").await,
+        "Suspended",
+        "a page polling its info wakes nothing"
+    );
+    // Done wakes the agent, which takes the handoff back from disk before ending it.
+    let (code, _, _) = link_call(&e, "POST", &format!("{path}/done")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(
+        !e.state
+            .path()
+            .join("handoffs")
+            .join("me")
+            .join(format!("{uid}.json"))
+            .exists()
+    );
 }
