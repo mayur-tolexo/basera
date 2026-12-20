@@ -44,7 +44,7 @@ fn streams(path: &str) -> bool {
     call == "files/raw" || call.starts_with("ports/")
 }
 
-fn chunk_unavailable(endpoint: &str, e: impl std::fmt::Display) -> Response {
+pub(crate) fn chunk_unavailable(endpoint: &str, e: impl std::fmt::Display) -> Response {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         "chunk_unavailable",
@@ -105,6 +105,10 @@ pub fn api(r: Router) -> axum::Router {
         .route(
             &format!("{AGENTS}/{{name}}/display/control"),
             get(agent_call).post(agent_call),
+        )
+        .route(
+            &format!("{AGENTS}/{{name}}/display/control/wait"),
+            get(agent_call),
         )
         .route(
             &format!("{AGENTS}/{{name}}/devtools/{{*rest}}"),
@@ -259,6 +263,10 @@ pub fn api(r: Router) -> axum::Router {
         .route("/readyz", get(ready))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(r.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            r.clone(),
+            crate::handoff::by_path,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             crate::ports::Hosts { r },
             crate::ports::by_host,

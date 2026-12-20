@@ -336,13 +336,25 @@ pub fn catalog() -> Vec<Tool> {
         Tool {
             name: "display_handoff",
             title: "Ask a person to take over the display",
-            description: "Hand the display to a person for something the agent can't do itself: a login, a CAPTCHA, an approval. Until they hand it back, or timeout_s passes, the agent's mouse and keyboard actions are refused with human_in_control; screenshots still work, so the agent can watch for the result.",
+            description: "Hand the display to a person for something the agent can't do itself: a login, a CAPTCHA, an approval. Answers link: a page with the screen and a Done button, for one person, valid until the handoff ends. Send it to them however you reach people. Until they press Done, or timeout_s passes, the agent's mouse and keyboard actions are refused with human_in_control; screenshots still work. Wait with display_wait_control.",
             input_schema: obj(
                 json!({
                     "message": {"type": "string", "maxLength": crate::display::MAX_CONTROL_MESSAGE_CHARS, "description": "What the person should do, shown to them."},
-                    "timeout_s": {"type": "integer", "minimum": crate::display::MIN_HANDOFF_S, "maximum": crate::display::MAX_HANDOFF_S, "description": "Seconds until control returns to the agent if the person doesn't hand it back; 600 by default."}
+                    "timeout_s": {"type": "integer", "minimum": crate::display::MIN_HANDOFF_S, "maximum": crate::display::MAX_HANDOFF_S, "description": "Seconds until control returns to the agent if the person doesn't hand it back; 1800 by default, up to a day."}
                 }),
                 &["message"],
+            ),
+            needs: Needs::Display,
+        },
+        Tool {
+            name: "display_wait_control",
+            title: "Wait for the display back",
+            description: "Wait until the agent holds its display again after display_handoff: answers as soon as the person presses Done, an owner takes it back or the handoff times out (end says which), or with holder human at timeout_s. Call it again to keep waiting. Waiting doesn't keep the agent awake.",
+            input_schema: obj(
+                json!({
+                    "timeout_s": {"type": "integer", "minimum": 1, "maximum": crate::display::MAX_CONTROL_WAIT_S, "description": "Seconds to wait at most; 300 by default."}
+                }),
+                &[],
             ),
             needs: Needs::Display,
         },
@@ -392,11 +404,11 @@ mod tests {
     #[test]
     fn catalog_is_unique_and_schemas_are_objects() {
         let c = catalog();
-        assert_eq!(c.len(), 22);
+        assert_eq!(c.len(), 23);
         let mut names: Vec<_> = c.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 22);
+        assert_eq!(names.len(), 23);
         for t in &c {
             assert_eq!(t.input_schema["type"], "object", "{}", t.name);
             assert_eq!(t.input_schema["additionalProperties"], false, "{}", t.name);

@@ -623,7 +623,7 @@ pub async fn display(
                         .1
                 }
             };
-            let mut line = c["holder"].as_str().unwrap_or("shared").to_owned();
+            let mut line = c["holder"].as_str().unwrap_or("agent").to_owned();
             for (k, label) in [("by", "by"), ("until", "until"), ("message", "")] {
                 if let Some(v) = c[k].as_str() {
                     line.push_str(&if label.is_empty() {
@@ -634,6 +634,41 @@ pub async fn display(
                 }
             }
             println!("{line}");
+            if let Some(l) = c["link"].as_str() {
+                println!("link: {l}");
+            }
+        }
+        DisplayAction::Wait { timeout } => {
+            let total = humantime_secs(&timeout)
+                .with_context(|| format!("--timeout {timeout:?} is not a duration like 10m"))?;
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(total);
+            loop {
+                let left = until
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs()
+                    .clamp(1, 300);
+                let (_, c) = client
+                    .json(
+                        Method::GET,
+                        &format!("{path}/control/wait?timeout_s={left}"),
+                        None,
+                    )
+                    .await?;
+                if c["holder"] != "human" {
+                    println!(
+                        "{}{}",
+                        c["holder"].as_str().unwrap_or("agent"),
+                        c["end"]
+                            .as_str()
+                            .map(|e| format!(" ({e})"))
+                            .unwrap_or_default()
+                    );
+                    break;
+                }
+                if std::time::Instant::now() >= until {
+                    anyhow::bail!("a person still has the display");
+                }
+            }
         }
         DisplayAction::Act {
             actions,

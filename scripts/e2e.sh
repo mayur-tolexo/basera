@@ -461,6 +461,13 @@ YAML
     check   "display: tree read"       ""          "$basera" display desk find
     check   "display: text read"       "ms of CPU" "$basera" display desk text
     check   "display: marked"          ""          "$basera" display desk marks -o "$HOME/marked.png"
+    link=$("$basera" display desk control human --message "e2e" | sed -n 's/^link: //p')
+    path="/handoffs/${link#*/handoffs/}"
+    check   "handoff: link"            "/handoffs/" echo "$link"
+    check   "handoff: page, no token"  "page.js"   curl -fsSk "$api_url$path"
+    refuses "handoff: wrong secret"    curl -fsSk "$api_url${path%?}x"
+    check   "handoff: done"            '"end":"done"' curl -fsSk -X POST "$api_url$path/done"
+    check   "handoff: waited"          "agent (done)" "$basera" display desk wait --timeout 5s
     "$basera" rm desk >/dev/null
   fi
 

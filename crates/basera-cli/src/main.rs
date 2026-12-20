@@ -229,6 +229,12 @@ pub enum DisplayAction {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Wait until the agent holds its display again after a handoff: prints how it ended.
+    Wait {
+        /// How long to wait at most, e.g. 10m; waits on past 5 minutes by asking again.
+        #[arg(long, default_value = "30m")]
+        timeout: String,
+    },
     /// Who may give the display input; with a holder, give it to them.
     Control {
         /// shared (the agent and people in live views), agent, or human.

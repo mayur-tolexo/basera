@@ -55,6 +55,35 @@ async fn a_call_finds_an_agent_on_a_chunk_this_router_has_not_read_yet() {
 }
 
 #[tokio::test]
+async fn a_handoff_link_reaches_the_agents_chunk_without_a_token() {
+    let Some(h) = common::harness(&[("c1", 8), ("c2", 8)]).await else {
+        return;
+    };
+    h.put("acme", "a", json!({"spec": {"state": "Running"}}))
+        .await;
+    let on = h.where_is("acme", "a").await;
+    let r = h
+        .http
+        .get(format!("{}/handoffs/acme/a/s3cret/info", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        *h.chunk(&on).fake.handoffs.lock().unwrap(),
+        ["/handoffs/acme/a/s3cret/info"],
+        "sent on as asked, to the agent's chunk"
+    );
+    let r = h
+        .http
+        .get(format!("{}/handoffs/acme/nobody/s3cret", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+}
+
+#[tokio::test]
 async fn calls_follow_a_chunk_that_restarted_at_a_new_address() {
     // Keep the controller out: the restart must not be declared a loss meanwhile.
     let Some(h) =
