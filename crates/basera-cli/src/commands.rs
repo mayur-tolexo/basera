@@ -232,17 +232,22 @@ pub(crate) fn print_event(e: &JournalEvent) {
     println!("{}", event_line(e));
 }
 
-/// Paths and programs come from the agent: escaped, they can't forge a line or drive a terminal.
-fn printable(s: &str) -> String {
+/// Text an agent chose, made safe to print in a table: control characters can't break a line
+/// or drive the terminal, and direction overrides can't make it read as something else.
+pub(crate) fn printable(s: &str) -> String {
     s.chars()
         .map(|c| {
-            if c.is_control() {
+            if c.is_control() || bidi_override(c) {
                 c.escape_default().to_string()
             } else {
                 c.to_string()
             }
         })
         .collect()
+}
+
+fn bidi_override(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 fn event_line(e: &JournalEvent) -> String {
@@ -475,5 +480,12 @@ mod tests {
             line.contains(r"x\n    1  2001") && line.contains(r"\u{1b}[2J\u{7}"),
             "{line:?}"
         );
+    }
+
+    #[test]
+    fn direction_overrides_are_shown_not_obeyed() {
+        let shown = printable("report\u{202e}fdp.exe");
+        assert_eq!(shown, r"report\u{202e}fdp.exe");
+        assert_eq!(printable("ünïcode ok"), "ünïcode ok");
     }
 }

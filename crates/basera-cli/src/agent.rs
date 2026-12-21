@@ -1,6 +1,7 @@
 //! Commands that act on an agent through its tools.
 
 use crate::client::{Client, for_each_line};
+use crate::commands::printable;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use basera_api::fork_spec;
@@ -254,8 +255,8 @@ pub async fn ps(client: &Client, agent: &str) -> Result<()> {
                 .as_i64()
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "-".into()),
-            p["name"].as_str().unwrap_or(""),
-            args.join(" ")
+            printable(p["name"].as_str().unwrap_or("")),
+            printable(&args.join(" "))
         );
     }
     Ok(())
@@ -483,7 +484,7 @@ pub async fn display(
                     win["height"],
                     win["x"],
                     win["y"],
-                    win["title"].as_str().unwrap_or_default()
+                    printable(win["title"].as_str().unwrap_or_default())
                 );
             }
         }
@@ -509,8 +510,8 @@ pub async fn display(
                 };
                 println!(
                     "{:<14} {:<40} {:<16} {}",
-                    n["role"].as_str().unwrap_or_default(),
-                    n["name"].as_str().unwrap_or_default(),
+                    printable(n["role"].as_str().unwrap_or_default()),
+                    printable(n["name"].as_str().unwrap_or_default()),
                     at,
                     n["id"].as_str().unwrap_or_default()
                 );
@@ -537,7 +538,7 @@ pub async fn display(
                     r["height"],
                     r["x"],
                     r["y"],
-                    m["text"].as_str().unwrap_or_default()
+                    printable(m["text"].as_str().unwrap_or_default())
                 );
             }
             eprintln!("({} ms of CPU)", o["cpu_ms"]);
@@ -562,8 +563,8 @@ pub async fn display(
                     "{:>3}  {:<5} {:<14} {}",
                     m["id"],
                     m["source"].as_str().unwrap_or_default(),
-                    m["role"].as_str().unwrap_or_default(),
-                    m["label"].as_str().unwrap_or_default()
+                    printable(m["role"].as_str().unwrap_or_default()),
+                    printable(m["label"].as_str().unwrap_or_default())
                 );
             }
         }
