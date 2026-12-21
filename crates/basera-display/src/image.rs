@@ -91,6 +91,7 @@ pub fn encode(frame: &Frame, format: ImageFormat, quality: Option<u8>) -> Result
         token: None,
         changed: None,
         scale: None,
+        region: None,
         marks: None,
     })
 }

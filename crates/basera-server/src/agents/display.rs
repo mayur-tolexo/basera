@@ -179,6 +179,7 @@ fn checked_image(i: &Image, want: ImageFormat) -> Result<(Image, Vec<u8>), ApiEr
         token: i.token.as_deref().map(checked_token).transpose()?,
         changed,
         scale: None,
+        region: None,
         // Only the daemon marks a screenshot.
         marks: None,
     };
@@ -312,6 +313,7 @@ pub(crate) fn shaped(
             .changed
             .and_then(|c| shape::map_rect(c, region, factor, (out.width, out.height))),
         scale: scale_to.map(|_| factor),
+        region: (region != full).then_some(region),
         marks: (!marks.is_empty()).then_some(drawn),
     };
     Ok((image, data))
@@ -1374,6 +1376,7 @@ mod tests {
             token: None,
             changed: None,
             scale: None,
+            region: None,
             marks: None,
         }
     }

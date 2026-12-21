@@ -1180,6 +1180,7 @@ mod tests {
                 token: None,
                 changed: None,
                 scale: None,
+                region: None,
             }),
             ..Reply::default()
         };

@@ -98,7 +98,7 @@ fn screenshot_props() -> Value {
             "description": "Only this rectangle of the display, in display pixels: to zoom in."
         },
         "if_changed_since": {"type": "string", "description": "The token of an earlier screenshot: the answer is {unchanged: true} with no image when the screen hasn't changed, else the image with the area that changed."},
-        "crop": {"type": "string", "enum": ["changed"], "description": "With if_changed_since: only the area that changed."}
+        "crop": {"type": "string", "enum": ["changed"], "description": "With if_changed_since: only the area that changed, which the answer's region gives in display pixels."}
     })
 }
 

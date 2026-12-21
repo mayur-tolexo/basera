@@ -445,6 +445,7 @@ fn store_frame(dir: &Path, s: &Seen, spec: &RecordingSpec) -> Result<FrameRef, S
         token: None,
         changed: None,
         scale: None,
+        region: None,
         marks: None,
     };
     let scale = ScaleTo::LongEdge(spec.frame_size());
