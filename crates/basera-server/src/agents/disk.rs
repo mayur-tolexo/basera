@@ -104,6 +104,32 @@ fn mounted_from(dir: &Path) -> Option<String> {
     })
 }
 
+/// Switches the loop device on `dir` to direct I/O: a buffered one caches each write twice, both
+/// copies charged to the agent's memory limit, so sustained writes crawl in writeback.
+fn direct_io(dir: &Path) {
+    let Some(dev) = mounted_from(dir) else {
+        return;
+    };
+    // Only ever a loop device's path, so nothing else reaches losetup as an argument.
+    if !is_loop_device(&dev) {
+        tracing::warn!(device = %dev, "not a loop device; left as is");
+        return;
+    }
+    if let Err(e) = run(Command::new("losetup").arg("--direct-io=on").arg(&dev)) {
+        tracing::warn!(device = %dev, error = %e, "loop device stays buffered");
+    }
+}
+
+fn is_loop_device(dev: &str) -> bool {
+    let path = Path::new(dev);
+    path.is_absolute()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("loop"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn can_mount() -> Result<(), DiskError> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
@@ -166,6 +192,8 @@ pub fn ensure(workspace: &Path, image: &Path, bytes: u64) -> Result<(), DiskErro
             run(Command::new("losetup").arg("-c").arg(&dev))?;
             run(Command::new("resize2fs").arg(&dev))?;
         }
+        // Disks mounted before direct I/O switch over on the agent's next start.
+        direct_io(workspace);
         return Ok(());
     }
     let meta = std::fs::metadata(workspace)
@@ -208,6 +236,7 @@ pub fn ensure(workspace: &Path, image: &Path, bytes: u64) -> Result<(), DiskErro
     if fresh && empty {
         // A new agent: nothing to carry over, so mount it in place.
         mount(workspace)?;
+        direct_io(workspace);
         let _ = std::fs::remove_dir(workspace.join("lost+found"));
         return std::fs::set_permissions(
             workspace,
@@ -247,7 +276,9 @@ pub fn ensure(workspace: &Path, image: &Path, bytes: u64) -> Result<(), DiskErro
             std::fs::remove_file(&p)
         };
     }
-    mount(workspace)
+    mount(workspace)?;
+    direct_io(workspace);
+    Ok(())
 }
 
 /// Bytes in use on an agent's disk mounted on `dir`; `None` when none is mounted there.
@@ -323,6 +354,69 @@ mod tests {
             loop_nodes(Path::new(LOOP_CONTROL), dir.path()).unwrap(),
             first
         );
+    }
+
+    /// Whether the loop device mounted on `dir` does direct I/O.
+    fn loop_dio(dir: &Path) -> Option<bool> {
+        let dev = mounted_from(dir)?;
+        let name = Path::new(&dev).file_name()?.to_str()?.to_owned();
+        let v = std::fs::read_to_string(format!("/sys/block/{name}/loop/dio")).ok()?;
+        Some(v.trim() == "1")
+    }
+
+    /// Whether files in `dir` can be opened with O_DIRECT (tmpfs can't).
+    fn takes_o_direct(dir: &Path) -> bool {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(dir.join("probe"))
+            .is_ok()
+    }
+
+    #[test]
+    fn only_a_loop_device_path_reaches_losetup() {
+        assert!(is_loop_device("/dev/loop3"));
+        assert!(is_loop_device("/var/lib/basera/dev/loop12"));
+        for bad in [
+            "-D",
+            "/dev/loop",
+            "/dev/loop1x",
+            "loop3",
+            "/dev/sda1",
+            "/dev/loop3/../sda",
+        ] {
+            assert!(!is_loop_device(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_disk_writes_through_its_loop_device_directly() {
+        if !root_with_tools() {
+            eprintln!("skipped: needs root with e2fsprogs and util-linux");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        if !takes_o_direct(tmp.path()) {
+            eprintln!("skipped: the temporary directory takes no O_DIRECT");
+            return;
+        }
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let img = tmp.path().join("d.ext4");
+        ensure(&ws, &img, 32 << 20).unwrap();
+        assert_eq!(loop_dio(&ws), Some(true));
+        // One mounted buffered, as before, switches on the next ensure.
+        run(Command::new("losetup")
+            .arg("--direct-io=off")
+            .arg(mounted_from(&ws).unwrap()))
+        .unwrap();
+        assert_eq!(loop_dio(&ws), Some(false));
+        ensure(&ws, &img, 32 << 20).unwrap();
+        assert_eq!(loop_dio(&ws), Some(true));
+        remove(&ws, &img);
     }
 
     #[test]
