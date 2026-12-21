@@ -118,6 +118,8 @@ pub struct WebhookAdmission {
 impl WebhookAdmission {
     /// `actions` empty judges every action.
     pub fn new(url: &str, hook: HookConfig, actions: Vec<Action>) -> Result<Self, String> {
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(hook.timeout)
@@ -400,6 +402,8 @@ const ASYMMETRIC: &[jsonwebtoken::Algorithm] = &[
 
 impl OidcAuth {
     pub fn new(cfg: OidcConfig) -> Result<Self, String> {
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
@@ -583,6 +587,8 @@ pub struct WebhookAuth {
 
 impl WebhookAuth {
     pub fn new(url: &str, hook: HookConfig) -> Result<Self, String> {
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(hook.timeout)

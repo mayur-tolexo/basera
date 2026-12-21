@@ -987,6 +987,8 @@ fn tls_acceptor(
     .with_context(|| format!("key in {}", key.display()))?
     .ok_or_else(|| anyhow::anyhow!("no private key in {}", key.display()))?;
     let cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
@@ -1052,6 +1054,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stopping_listener_loses_no_call_a_router_sends_on_a_kept_connection() {
         let _one = NETWORK_TESTS.lock().await;
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/call", l.local_addr().unwrap());

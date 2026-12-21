@@ -61,6 +61,8 @@ impl Client {
                 }
             }
             let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+                #[allow(deprecated)]
                 rustls::crypto::ring::default_provider(),
             ))
             .with_safe_default_protocol_versions()?

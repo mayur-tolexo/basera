@@ -330,6 +330,8 @@ impl ImageStore {
     pub fn new(dir: PathBuf, policy: ImagePolicy, preserve_owners: bool) -> Self {
         // Registries are reached over rustls with ring, like the rest of Basera; installing it
         // as the process default is a no-op if something already did.
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = new_client();
         Self {

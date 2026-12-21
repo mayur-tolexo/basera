@@ -74,11 +74,13 @@ fn db(e: tokio_postgres::Error) -> StoreError {
 }
 
 fn tls_config() -> rustls::ClientConfig {
+    // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+    #[allow(deprecated)]
+    let builder = rustls::ClientConfig::builder();
+    builder.with_root_certificates(roots).with_no_client_auth()
 }
 
 fn wants_tls(dsn: &str) -> bool {

@@ -9,6 +9,8 @@ use tokio::io::AsyncWriteExt;
 
 /// A client for presigned transfers: a stalled store fails the transfer instead of hanging it.
 pub fn client() -> reqwest::Client {
+    // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))

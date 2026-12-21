@@ -115,6 +115,8 @@ impl KubeApi {
     }
 
     pub fn new(base: &str, token: &str, ca_pem: Option<&[u8]>) -> Result<Self, String> {
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut b = reqwest::Client::builder().timeout(Duration::from_secs(10));
         if let Some(pem) = ca_pem {

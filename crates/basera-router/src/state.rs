@@ -213,6 +213,8 @@ pub fn chunk_client() -> reqwest::Result<reqwest::Client> {
 
 impl Router {
     pub async fn new(store: Arc<dyn ClusterStore>, cfg: RouterConfig) -> Result<Self, StoreError> {
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = chunk_client().map_err(|e| StoreError::Other(e.to_string()))?;
         let classes = crate::classes::ClassCache::new(cfg.refresh);

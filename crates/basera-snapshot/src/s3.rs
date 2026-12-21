@@ -90,6 +90,8 @@ fn client(read: Duration) -> Result<reqwest::Client, SnapshotError> {
 
 impl S3Store {
     pub fn new(c: S3Config) -> Result<Self, SnapshotError> {
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let endpoint = url::Url::parse(&c.endpoint).map_err(remote)?;
         let style = if c.path_style {
