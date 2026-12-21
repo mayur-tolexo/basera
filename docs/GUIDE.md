@@ -1329,7 +1329,7 @@ The image itself, as `image/png` (the default) or `image/jpeg`. Query:
 | `format=png\|jpeg`, `quality=1..100` | The encoding; `quality` applies to JPEG |
 | `scale_to=xga\|wxga\|N` | Fit inside 1024×768, 1280×800 or a longest edge of N pixels (64–3840), never enlarging; `Basera-Display-Scale` says by how much |
 | `region=x,y,width,height` | Only that rectangle, in display pixels; one outside the display is `422 out_of_bounds` |
-| `if_changed_since=TOKEN` | Or `If-None-Match`: `304` when the screen is still the one the token names. Otherwise the image, with `Basera-Display-Changed: x,y,width,height` in its pixels |
+| `if_changed_since=TOKEN` | Or `If-None-Match`: `304` when the screen is still the one the token names; a change no larger than 4x64 pixels, a blinking caret, doesn't count. Otherwise the image, with `Basera-Display-Changed: x,y,width,height` in its pixels |
 | `crop=changed` | With a token: only the area that changed |
 
 An image that isn't the whole screen carries `Basera-Display-Region: x,y,width,height`, the area
@@ -1360,7 +1360,7 @@ the first that fails. Answer: `{"results": [{"x", "y", ...}, ...], "failed_at"?,
 | `key` | `keys`, like `ctrl+shift+t` or `Return` | Presses the chord, then releases it in reverse |
 | `key_down`, `key_up` | `keys` | Holds a chord's keys, or releases them; held keys are released when the call ends |
 | `wait` | `ms` | Sleeps |
-| `wait_stable` | `quiet_ms?` (300), `timeout_ms?` (3000) | Waits until the screen hasn't changed for `quiet_ms`: `stable` and `waited_ms` in its result |
+| `wait_stable` | `quiet_ms?` (300), `timeout_ms?` (3000) | Waits until the screen hasn't changed for `quiet_ms`: `stable` and `waited_ms` in its result. A change no larger than 4x64 pixels, a blinking caret, doesn't count |
 | `cursor` | | Reports the pointer |
 | `windows` | | The top-level windows, in its result's `windows` |
 | `screenshot` | `format?, quality?` | The image, base64, in its result's `image` |
