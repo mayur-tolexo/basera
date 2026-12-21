@@ -104,6 +104,8 @@ async fn resolves_to(name: &str, ip: IpAddr) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub mod icmp;
+#[cfg(target_os = "linux")]
 pub mod serve;
 
 /// The ports an agent's transparent listeners took, and their tasks.
@@ -111,18 +113,28 @@ pub type Started = (u16, u16, Vec<tokio::task::JoinHandle<()>>);
 
 /// Binds an agent's transparent TCP listener and UDP socket on free ports and serves them.
 #[cfg(target_os = "linux")]
-pub async fn start(ctx: Ctx) -> std::io::Result<Started> {
+pub async fn start(ctx: Ctx, uid: &str) -> std::io::Result<Started> {
     let (tcp, tcp_port, mark) = serve::bind_tcp()?;
     // TPROXY needs a fixed port: take a free one first.
     let udp_port = std::net::UdpSocket::bind("0.0.0.0:0")?.local_addr()?.port();
     let udp = serve::bind_udp(udp_port)?;
-    let t = tokio::spawn(serve::serve_tcp(tcp, ctx.clone(), mark));
-    let u = tokio::spawn(serve::serve_udp(udp, ctx, mark));
-    Ok((tcp_port, udp_port, vec![t, u]))
+    let mut tasks = vec![
+        tokio::spawn(serve::serve_tcp(tcp, ctx.clone(), mark)),
+        tokio::spawn(serve::serve_udp(udp, ctx.clone(), mark)),
+    ];
+    let link = basera_platform::TransparentNet::link_name(uid);
+    if let Some(guard) = icmp::register(link, ctx, mark) {
+        // Held by a task the gateway aborts with the rest.
+        tasks.push(tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        }));
+    }
+    Ok((tcp_port, udp_port, tasks))
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn start(_: Ctx) -> std::io::Result<Started> {
+pub async fn start(_: Ctx, _: &str) -> std::io::Result<Started> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "transparent egress needs Linux",

@@ -2515,8 +2515,9 @@ impl AgentManager {
                     traffic: gw.traffic.clone(),
                     upstream_dns: transparent::upstream_dns(),
                 };
-                let (tcp_port, udp_port, tasks) =
-                    transparent::start(ctx).await.map_err(ApiErr::internal)?;
+                let (tcp_port, udp_port, tasks) = transparent::start(ctx, uid)
+                    .await
+                    .map_err(ApiErr::internal)?;
                 gw.keep(tasks);
                 link = Some(basera_platform::TransparentNet {
                     address: basera_platform::TransparentNet::ADDRESS,

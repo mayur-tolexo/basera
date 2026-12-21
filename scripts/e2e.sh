@@ -426,6 +426,25 @@ r = s.recv(512); print("answers", struct.unpack(">H", r[6:8])[0])'
   refuses "transparent: a name outside the policy" "$basera" exec gvtp -- python3 -c 'import socket; socket.getaddrinfo("example.com", 443)'
   refuses "transparent: a port outside the policy" "$basera" exec gvtp -- python3 -c 'import socket; s = socket.create_connection(("github.com", 80), 10); s.sendall(b"GET / HTTP/1.0\r\n\r\n"); assert s.recv(16)'
   refuses "transparent: an internal address"  "$basera" exec gvtp -- python3 -c 'import socket; s = socket.create_connection(("10.0.0.1", 80), 5); s.sendall(b"x"); assert s.recv(1)'
+  # ICMP echo over a datagram socket, as unprivileged ping sends it.
+  echo4='import socket, struct, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP); s.settimeout(5)
+s.sendto(struct.pack(">BBHHH", 8, 0, 0, 0, 1) + b"basera", (sys.argv[1], 0))
+print("echo reply type", s.recv(64)[0])'
+  # Some CI hosts can't ping out at all; the sandbox can't do better than its host.
+  if ping -c 1 -W 3 github.com >/dev/null 2>&1; then
+    check "transparent: ping a granted host"   "echo reply type 0" "$basera" exec gvtp -- python3 -c "$echo4" github.com
+  else
+    echo "  skip  transparent: ping a granted host (this host can't ping out)"
+  fi
+  check   "transparent: ping the gateway"      "echo reply type 0" "$basera" exec gvtp -- python3 -c "$echo4" 10.64.0.1
+  refuses "transparent: ping an ungranted host" "$basera" exec gvtp -- python3 -c "$echo4" 9.9.9.9
+  refuses "transparent: ping an internal address" "$basera" exec gvtp -- python3 -c "$echo4" 10.0.0.1
+  check   "transparent: denied UDP is refused at once" "ConnectionRefused" "$basera" exec gvtp -- python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5); s.connect(("9.9.9.9", 9999)); s.send(b"x")
+try:
+    s.recv(8)
+except Exception as e:
+    print(type(e).__name__)'
   # An address resolved before a suspend or a fork is still named after it: SSH sends no name.
   cached='import socket; s = socket.create_connection((open("gh.ip").read(), 22), 10); print(s.recv(64).decode())'
   "$basera" exec gvtp -- python3 -c 'import socket; open("gh.ip", "w").write(socket.gethostbyname("github.com"))' >/dev/null

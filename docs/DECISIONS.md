@@ -1861,6 +1861,10 @@ policy allowed them ([RFC-0017](rfcs/0017-transparent-egress.md)).
   HTTP `Host` counts only if the gateway's own lookup returns the dialled address. The map
   goes into the agent's checkpoints (never its workspace, which the agent could write), so a
   restore or a fork on any chunk keeps it.
+- **Ping like a host.** An echo request from a link is delivered to the chunk, where one
+  responder decides it by the same grants (any grant reaching the host), echoes from the
+  chunk, and returns the reply on the link by its mark. A denied datagram gets a port
+  unreachable. Other ICMP is dropped; `traceroute` can't work, as hops never see the agent.
 - **Not an eBPF datapath, not a userspace TCP/IP stack.** Both were weighed: the kernel's own
   stack with one redirect per agent is enough at agent traffic, keeps every decision in one place
   that plugins can extend, and needs only `CAP_NET_ADMIN`, which a gVisor chunk already has.
