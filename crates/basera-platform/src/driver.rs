@@ -393,6 +393,14 @@ impl TransparentNet {
 
     /// The chunk-side interface of agent `uid`'s link: at most 15 bytes, as the kernel allows.
     pub fn link_name(uid: &str) -> String {
+        // The tail: a UUIDv7's head is its timestamp, shared by agents made in the same millisecond.
+        let alnum: Vec<char> = uid.chars().filter(char::is_ascii_alphanumeric).collect();
+        let short: String = alnum[alnum.len().saturating_sub(12)..].iter().collect();
+        format!("bx{short}")
+    }
+
+    /// The name 0.10.1 and earlier gave agent `uid`'s link, so its leftovers can be found.
+    pub fn legacy_link_name(uid: &str) -> String {
         let short: String = uid
             .chars()
             .filter(char::is_ascii_alphanumeric)

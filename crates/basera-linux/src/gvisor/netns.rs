@@ -140,6 +140,9 @@ pub async fn setup(cid: &str, net: &TransparentNet) -> Result<(), String> {
     let gw = GATEWAY.to_string();
     let (mark, table) = link_mark(net.tcp_port);
     local_routing().await?;
+    if link_exists(&veth).await {
+        return Err(format!("link {veth} is another agent's"));
+    }
     run(&["ip", "netns", "add", &ns]).await?;
     run(&[
         "ip", "link", "add", &veth, "type", "veth", "peer", "name", "eth0", "netns", &ns,
@@ -185,6 +188,25 @@ pub async fn setup(cid: &str, net: &TransparentNet) -> Result<(), String> {
 /// by port, so a link left by an earlier daemon goes too.
 pub async fn teardown(cid: &str) {
     let (ns, veth) = names(cid);
+    // Deleting the namespace deletes the pair. Never a link by name: one may be another agent's.
+    let _ = run(&["ip", "netns", "del", &ns]).await;
+    let legacy = TransparentNet::legacy_link_name(cid.trim_start_matches("basera-"));
+    for name in [veth, legacy] {
+        if !link_exists(&name).await {
+            remove_rules(&name).await;
+        }
+    }
+    sweep_rules().await;
+}
+
+async fn link_exists(name: &str) -> bool {
+    tokio::fs::try_exists(format!("/sys/class/net/{name}"))
+        .await
+        .unwrap_or(false)
+}
+
+/// Removes the iptables rules naming `veth`.
+async fn remove_rules(veth: &str) {
     for table in ["raw", "mangle", "filter"] {
         let Ok(out) = Command::new("iptables")
             .args(["-w", "-t", table, "-S"])
@@ -194,17 +216,13 @@ pub async fn teardown(cid: &str) {
             continue;
         };
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some(rule) = ours(line, &veth) {
+            if let Some(rule) = ours(line, veth) {
                 let mut a = vec!["iptables", "-w", "-t", table, "-D"];
                 a.extend(rule.split_whitespace());
                 let _ = run(&a).await;
             }
         }
     }
-    // The link's route goes with the veth; its rule is then one naming an empty table.
-    let _ = run(&["ip", "link", "del", &veth]).await;
-    let _ = run(&["ip", "netns", "del", &ns]).await;
-    sweep_rules().await;
 }
 
 /// Removes link rules whose table has no route left, whichever link they were for.
@@ -253,6 +271,9 @@ fn ours<'a>(line: &'a str, veth: &str) -> Option<&'a str> {
 
 /// Delivers TPROXY-marked packets locally, once per chunk.
 async fn local_routing() -> Result<(), String> {
+    // Links start in parallel (a warm pool refilling); a check-then-add must not race itself.
+    static ONCE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _held = ONCE_AT_A_TIME.lock().await;
     let rules = Command::new("ip")
         .args(["rule", "show"])
         .output()
@@ -314,11 +335,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_fit_the_kernel_limit() {
+    fn names_fit_the_kernel_limit_and_differ_for_agents_made_together() {
         let (ns, veth) = names("basera-01a2994f-f49a-74d2-84d6-9c4d04c06a73");
         assert_eq!(ns, "basera-01a2994f-f49a-74d2-84d6-9c4d04c06a73");
         assert!(veth.len() <= 15, "{veth}");
-        assert_eq!(veth, "bx01a2994ff49a");
+        assert_eq!(veth, "bx9c4d04c06a73");
+        // Two agents a cluster made in the same millisecond: their heads collided.
+        let (a, b) = (
+            "01a29a3e-1467-7203-aa75-0a1779741a61",
+            "01a29a3e-1467-7a01-9b2c-5d4e3f2a1b0c",
+        );
+        assert_eq!(
+            TransparentNet::legacy_link_name(a),
+            TransparentNet::legacy_link_name(b)
+        );
+        assert_ne!(TransparentNet::link_name(a), TransparentNet::link_name(b));
+        assert_eq!(
+            TransparentNet::legacy_link_name("01a2994f-f49a-74d2-84d6-9c4d04c06a73"),
+            "bx01a2994ff49a"
+        );
     }
 
     #[test]
