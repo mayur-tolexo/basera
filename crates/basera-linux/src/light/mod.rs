@@ -380,7 +380,10 @@ impl Isolator for LightRuntime {
                 workspace: workspace.to_path_buf(),
                 ro_binds: self.cfg.ro_binds.clone(),
                 cgroup: cgroup.clone(),
-                hostname: agent.name.to_string(),
+                hostname: spec
+                    .hostname
+                    .clone()
+                    .unwrap_or_else(|| agent.name.to_string()),
                 layers,
                 min_landlock_abi: spec.min_landlock_abi,
                 egress_socket: spec.egress_socket.clone(),

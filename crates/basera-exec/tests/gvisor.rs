@@ -103,6 +103,7 @@ fn spec(tenant: Option<Vec<FsRule>>) -> SandboxSpec {
         background: false,
         accelerators: Default::default(),
         display: None,
+        hostname: None,
     }
 }
 

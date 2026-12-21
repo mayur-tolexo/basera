@@ -356,6 +356,21 @@ pub struct InterpreterError {
     pub traceback: String,
 }
 
+/// A UUID's last group (its random bits), else `name`: short enough for a prompt.
+pub fn short_hostname(name: &str) -> String {
+    let b = name.as_bytes();
+    let uuid = b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    if uuid {
+        name[24..].to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
 /// An agent's transparent egress link: its address and the gateway ports its TCP and UDP go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransparentNet {
@@ -430,6 +445,9 @@ pub struct SandboxSpec {
     /// `capabilities().display` is true; a restore brings back the display its checkpoint has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<basera_api::display::DisplaySpec>,
+    /// The hostname inside the sandbox; the agent's name when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,4 +869,25 @@ pub trait FsPolicy: Send + Sync {
     async fn mount_workspace(&self, agent: &AgentRef) -> Result<PathBuf, PlatformError>;
     /// Must leave nothing of the previous agent before the worker hosts another.
     async fn scrub(&self, worker: &WorkerId) -> Result<(), PlatformError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_hostname;
+
+    #[test]
+    fn a_uuid_hostname_is_its_last_group() {
+        assert_eq!(
+            short_hostname("0190f3a2-7b1c-7d4e-8f00-123456789abc"),
+            "123456789abc"
+        );
+        for name in [
+            "demo",
+            "gva",
+            "warm-123456789abc",
+            "0190f3a2-7b1c-7d4e-8f00",
+        ] {
+            assert_eq!(short_hostname(name), name);
+        }
+    }
 }

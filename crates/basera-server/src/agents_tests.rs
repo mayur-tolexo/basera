@@ -7981,6 +7981,82 @@ async fn a_warm_pool_hands_new_agents_a_booted_sandbox_and_refills() {
     until("the pool refilled", || warm_slots(&e).len() == 3).await;
 }
 
+/// A hostname is fixed for life: a claimed slot's random id, a fork's own, a cold start's name.
+#[tokio::test]
+async fn a_hostname_is_kept_for_life_and_a_fork_names_itself() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    let booted = e
+        .fake
+        .specs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(n, _)| n.starts_with("warm-"))
+        .and_then(|(_, s)| s.hostname.clone())
+        .unwrap();
+    assert!(
+        booted.len() == 12 && booted.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{booted}"
+    );
+
+    agent(&e, "a", json!({"class": "warm", "state": "Running"})).await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(uid_of(&e, "a").await.ends_with(&booted), "it took the slot");
+    agent(&e, "a", json!({"class": "warm", "state": "Suspended"})).await;
+    wait_phase(&e, "a", "Suspended").await;
+    agent(&e, "a", json!({"class": "warm", "state": "Running"})).await;
+    wait_phase(&e, "a", "Running").await;
+    let last_restored = || {
+        e.fake
+            .restored_specs
+            .lock()
+            .unwrap()
+            .last()
+            .and_then(|s| s.hostname.clone())
+    };
+    assert_eq!(
+        last_restored(),
+        Some(booted.clone()),
+        "kept through a suspend"
+    );
+
+    let (code, snap) = snapshot(&e, "a", "s1").await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    assert_eq!(last_restored(), Some(booted), "and a snapshot in place");
+    agent(
+        &e,
+        "b",
+        json!({"class": "warm", "from": {"agent": "a", "snapshot": "s1"}}),
+    )
+    .await;
+    let (code, out) = tool(&e, "b", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(last_restored().as_deref(), Some("b"), "a fork names itself");
+
+    agent(&e, "c", json!({"class": "default", "state": "Running"})).await;
+    wait_phase(&e, "c", "Running").await;
+    let specs = e.fake.specs.lock().unwrap().clone();
+    let (_, cold) = specs.iter().find(|(n, _)| n == "c").unwrap();
+    assert_eq!(cold.hostname.as_deref(), Some("c"));
+
+    let id = "0190f3a2-7b1c-7d4e-8f00-123456789abc";
+    agent(&e, id, json!({"class": "default", "state": "Running"})).await;
+    wait_phase(&e, id, "Running").await;
+    let specs = e.fake.specs.lock().unwrap().clone();
+    let (_, named) = specs.iter().find(|(n, _)| n == id).unwrap();
+    assert_eq!(
+        named.hostname.as_deref(),
+        Some("123456789abc"),
+        "an id, shortened"
+    );
+}
+
 /// Boots started mid-burst would take the CPU the new agents' first commands need.
 /// A refill must not take the CPU the agents that just claimed slots need.
 #[tokio::test]

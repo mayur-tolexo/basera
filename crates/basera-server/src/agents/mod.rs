@@ -1185,6 +1185,35 @@ fn read_names(dir: &std::path::Path, gateway: Option<&egress::Gateway>) {
     }
 }
 
+/// The hostname a checkpoint's agent comes back with (a claimed slot's, not its own name).
+const HOSTNAME: &str = "hostname.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedHostname {
+    uid: String,
+    hostname: String,
+}
+
+fn write_hostname(dir: &std::path::Path, uid: &str, sandbox: &SandboxSpec) -> std::io::Result<()> {
+    let Some(hostname) = sandbox.hostname.clone() else {
+        return Ok(());
+    };
+    let saved = SavedHostname {
+        uid: uid.to_owned(),
+        hostname,
+    };
+    std::fs::write(dir.join(HOSTNAME), serde_json::to_vec(&saved)?)
+}
+
+/// None for another agent's checkpoint: a fork names itself.
+fn read_hostname(dir: &std::path::Path, uid: &str) -> Option<String> {
+    let f = std::fs::File::open(dir.join(HOSTNAME)).ok()?;
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, 4 << 10), &mut buf).ok()?;
+    let saved: SavedHostname = serde_json::from_slice(&buf).ok()?;
+    (saved.uid == uid && AgentName::new(&saved.hostname).is_ok()).then_some(saved.hostname)
+}
+
 fn write_parked(dir: &std::path::Path, parked: &[procs::Saved]) -> std::io::Result<()> {
     if parked.is_empty() {
         return Ok(());
@@ -2178,6 +2207,9 @@ impl AgentManager {
                 self.fit_checkpoint(&uid, &mut plan, m);
             }
             read_names(&dir, plan.gateway.as_ref());
+            if let Some(h) = read_hostname(&dir, &uid) {
+                plan.sandbox.hostname = Some(h);
+            }
             let restoring = Instant::now();
             let restored = tokio::time::timeout(
                 START_TIMEOUT,
@@ -2598,6 +2630,7 @@ impl AgentManager {
             background: false,
             accelerators: devices.held.clone(),
             display,
+            hostname: Some(basera_platform::short_hostname(name)),
         };
         Ok(warm::Planned {
             layers,
@@ -3064,6 +3097,8 @@ impl AgentManager {
             let saved = saved.and_then(|()| write_parked(&dir, &parked).map_err(driver_err));
             let saved =
                 saved.and_then(|()| write_names(&dir, live._gateway.as_ref()).map_err(driver_err));
+            let saved = saved
+                .and_then(|()| write_hostname(&dir, &live.uid, &live.sandbox).map_err(driver_err));
             let saved = saved.and_then(|()| {
                 serde_json::to_vec(&footprint)
                     .map_err(std::io::Error::other)
@@ -3913,5 +3948,45 @@ mod tests {
         assert_eq!(parse_duration("45"), Some(Duration::from_secs(45)));
         assert_eq!(parse_duration("1h"), Some(Duration::from_secs(3600)));
         assert_eq!(parse_duration("soon"), None);
+    }
+
+    #[test]
+    fn a_checkpoints_hostname_comes_back_only_for_its_own_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = |hostname: Option<&str>| SandboxSpec {
+            layers: Default::default(),
+            resources: Default::default(),
+            min_landlock_abi: 1,
+            egress_socket: None,
+            transparent: None,
+            ports_socket: None,
+            image: None,
+            root: false,
+            background: false,
+            accelerators: Default::default(),
+            display: None,
+            hostname: hostname.map(str::to_owned),
+        };
+        let id = "123456789abc";
+        write_hostname(dir.path(), "u1", &spec(Some(id))).unwrap();
+        assert_eq!(read_hostname(dir.path(), "u1").as_deref(), Some(id));
+        assert_eq!(read_hostname(dir.path(), "u2"), None, "a fork names itself");
+        for junk in [
+            r#"{"uid":"u1","hostname":"Not A Label"}"#,
+            r#"{"uid":"u1","hostname":"a.b"}"#,
+            "not json",
+        ] {
+            std::fs::write(dir.path().join(HOSTNAME), junk).unwrap();
+            assert_eq!(read_hostname(dir.path(), "u1"), None, "{junk}");
+        }
+        let long = format!(
+            r#"{{"uid":"u1","hostname":"a","pad":"{}"}}"#,
+            "x".repeat(8 << 10)
+        );
+        std::fs::write(dir.path().join(HOSTNAME), long).unwrap();
+        assert_eq!(read_hostname(dir.path(), "u1"), None, "read is bounded");
+        let empty = tempfile::tempdir().unwrap();
+        write_hostname(empty.path(), "u1", &spec(None)).unwrap();
+        assert_eq!(read_hostname(empty.path(), "u1"), None);
     }
 }

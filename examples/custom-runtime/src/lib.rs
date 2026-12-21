@@ -189,6 +189,7 @@ mod tests {
             background: false,
             accelerators: Default::default(),
             display: None,
+            hostname: None,
         }
     }
 

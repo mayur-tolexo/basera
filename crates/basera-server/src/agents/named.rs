@@ -527,6 +527,9 @@ impl AgentManager {
         let saved = saved.and_then(|()| {
             super::write_names(&dir.0, l._gateway.as_ref()).map_err(super::driver_err)
         });
+        let saved = saved.and_then(|()| {
+            super::write_hostname(&dir.0, &l.uid, &l.sandbox).map_err(super::driver_err)
+        });
         if let Err(e) = saved {
             // A checkpoint that failed may still have stopped it; the new watcher sees that.
             super::unpark_procs(l, &parked, false);

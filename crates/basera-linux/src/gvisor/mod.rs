@@ -849,8 +849,9 @@ impl GvisorRuntime {
                 }
             }
         }
+        let name = agent.name.to_string();
         let mut config = spec::config(
-            &agent.name.to_string(),
+            spec.hostname.as_deref().unwrap_or(&name),
             &rootfs,
             workspace,
             &run,
@@ -2297,6 +2298,7 @@ mod tests {
             background: false,
             accelerators: Default::default(),
             display: None,
+            hostname: None,
         };
         let image = t.path().join("images/sha256-ab/rootfs");
         std::fs::create_dir_all(image.join("usr/share/basera")).unwrap();

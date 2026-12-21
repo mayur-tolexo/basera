@@ -681,6 +681,8 @@ impl AgentManager {
                 .plan_sandbox(tenant, &name, &uid, &spec, class, &rc, &caps, false)
                 .await?;
             plan.sandbox.background = true;
+            // The claimer keeps it, so not the placeholder name.
+            plan.sandbox.hostname = Some(basera_platform::short_hostname(&uid));
             let ckpt = self.checkpoint_dir(tenant, &uid);
             let restore = source.is_some()
                 && ckpt.exists()

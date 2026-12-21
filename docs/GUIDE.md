@@ -211,6 +211,9 @@ spec:
 - **Slots don't compete.** An unclaimed slot runs at the lowest CPU priority (cgroup
   `cpu.weight` 1) and is raised to normal when an agent claims it, so refills don't slow the
   agents just created.
+- **Hostnames are fixed for life.** An agent's hostname is its name, shortened to the id's last
+  12 digits when the name is an id; one claimed from a warm pool gets a random id the same way.
+  A suspend, a restore or a move keeps it; a fork gets its own.
 - Slots refill `[agents] warm_concurrency` at a time (default one per CPU), once claims pause.
   [EXTENDING.md](EXTENDING.md#extension-points) (`warmPool`) has the rest.
 
