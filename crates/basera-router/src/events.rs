@@ -89,6 +89,8 @@ impl std::fmt::Debug for WebhookSink {
 
 impl WebhookSink {
     pub fn new(name: &str, url: &str, secret: Option<String>) -> Result<Self, String> {
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))

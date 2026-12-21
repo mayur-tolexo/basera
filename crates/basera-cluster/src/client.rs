@@ -47,6 +47,8 @@ pub struct WarmUrl {
 impl RouterClient {
     /// `base` like `http://basera-router:7878`.
     pub fn new(base: &str, pool: &str, secret: &str) -> Result<Self, StoreError> {
+        // ring has no post-quantum key exchange yet; moving providers is a change of its own.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))

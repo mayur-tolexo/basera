@@ -12,7 +12,7 @@ basera-policy.workspace = true
 flate2 = "1.1.11"
 futures = "0.3.34"
 hex = "0.4.3"
-oci-client = { version = "0.18", default-features = false, features = ["rustls-tls-no-provider"] }
+oci-client = { version = "0.19", default-features = false, features = ["rustls-tls-no-provider"] }
 rustls = { workspace = true, default-features = false, features = ["ring", "std"] }
 ruzstd = "0.9.1"
 serde = { workspace = true, features = ["derive"] }
