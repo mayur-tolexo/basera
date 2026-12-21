@@ -9,6 +9,7 @@ static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn reg(id: &str) -> ChunkRegistration {
     ChunkRegistration {
+        stopping: false,
         id: id.into(),
         pool: "default".into(),
         endpoint: "x:1".into(),
@@ -273,4 +274,43 @@ async fn a_chunk_back_after_a_cut_off_hears_what_it_still_holds() {
     let back = back.lock().unwrap();
     assert_eq!(back.len(), 1, "once, on the first renewal back");
     assert_eq!(back[0][0].name, "a");
+}
+
+/// Records whether each renewal said the chunk was stopping.
+#[derive(Debug, Default)]
+struct Recording(std::sync::Mutex<Vec<bool>>);
+
+#[async_trait::async_trait]
+impl Renew for Recording {
+    async fn renew(
+        &self,
+        reg: &ChunkRegistration,
+        _: Duration,
+    ) -> Result<Vec<Assignment>, StoreError> {
+        self.0.lock().unwrap().push(reg.stopping);
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_stopping_chunk_says_so_at_once() {
+    let store = Arc::new(Recording::default());
+    let stop = Arc::new(StopSignal::default());
+    // A long interval: only the stop signal can bring a renewal sooner.
+    ChunkLease::start_hooked(
+        store.clone(),
+        reg("stop-1"),
+        Duration::from_secs(60),
+        Duration::from_secs(120),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        LeaseHooks {
+            stop: Some(stop.clone()),
+            ..Default::default()
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*store.0.lock().unwrap(), [false]);
+    stop.stop();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*store.0.lock().unwrap(), [false, true]);
 }

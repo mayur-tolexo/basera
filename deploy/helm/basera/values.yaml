@@ -173,6 +173,13 @@ chunk:
   # One chunk on every node that nodeSelector, tolerations and affinity admit (a DaemonSet),
   # instead of `replicas` chunks: the pool grows with the nodes. Pool scaling must be off.
   daemonSet: false
+  # Seconds a stopping chunk (a rollout, a drain) gets, at least 30: 15 for calls under way, the rest to
+  # suspend its agents and upload their snapshots. A Deployment chunk hands each agent on as its
+  # snapshot is recorded; one not uploaded in time moves only once the chunk is lost, from an
+  # older copy. Size it for the chunk's agents' disks over the snapshot store's bandwidth.
+  terminationGracePeriodSeconds: 45
+  # Deployment chunks only: a new chunk starts before an old one stops.
+  rollingUpdate: {maxSurge: 1, maxUnavailable: 1}
 
 # mode: pool only.
 pool:

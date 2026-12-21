@@ -11,6 +11,7 @@ async fn report(h: &common::Harness, free: i64) {
     h.store
         .renew_chunk(
             &ChunkRegistration {
+                stopping: false,
                 id: "c1".into(),
                 pool: "default".into(),
                 endpoint: h.chunk("c1").endpoint.clone(),

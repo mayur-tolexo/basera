@@ -31,6 +31,7 @@ async fn store() -> Option<Db> {
 
 fn reg(id: &str, mem_gib: i64) -> ChunkRegistration {
     ChunkRegistration {
+        stopping: false,
         id: id.into(),
         pool: "default".into(),
         endpoint: format!("{id}:7878"),
@@ -2541,4 +2542,185 @@ async fn recorded_steps_are_kept_until_their_frames_expire_and_read_per_agent() 
         .await
         .unwrap();
     assert_eq!(old.len(), 1, "another incarnation's steps are its own");
+}
+
+#[tokio::test]
+async fn a_stopping_chunk_hands_on_an_agent_whose_final_state_is_recorded() {
+    let Some(s) = store().await else { return };
+    let ttl = Duration::from_secs(10);
+    s.renew_chunk(&reg("c1", 8), ttl).await.unwrap();
+    // The chunk suspends on its own: the store still says Running.
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    let b = running(&s, "acme", "b", "c1", 1).await;
+    assert!(snapshot(&s, &a, 5, "local:a/5").await.recorded);
+    assert!(snapshot(&s, &b, 5, "local:b/5").await.recorded);
+    s.want_snapshot(&fence(&b, 6), &b.pool).await.unwrap();
+    assert!(
+        !s.release_stopped(&fence(&a, 5), &a.pool).await.unwrap(),
+        "only from a stopping chunk"
+    );
+    let stopping = ChunkRegistration {
+        stopping: true,
+        ..reg("c1", 8)
+    };
+    let assigned = s.renew_chunk(&stopping, ttl).await.unwrap();
+    assert_eq!(assigned.len(), 2, "the lease alone hands nothing on");
+    let c1 = &s.chunks().await.unwrap()[0];
+    assert!(c1.stopping);
+    assert_eq!(
+        c1.state, "active",
+        "routers that predate stopping still route to it"
+    );
+    assert_eq!(
+        s.place(&agent("acme", "new", 1), "c1").await.unwrap(),
+        Placed::NoRoom,
+        "nothing new lands on a stopping chunk"
+    );
+
+    assert!(
+        !s.release_stopped(&fence(&a, 4), &a.pool).await.unwrap(),
+        "an older snapshot is never its final state"
+    );
+    assert!(
+        !s.release_stopped(&fence(&b, 5), &b.pool).await.unwrap(),
+        "a newer upload is still under way"
+    );
+    assert!(s.release_stopped(&fence(&a, 5), &a.pool).await.unwrap());
+    let got = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(
+        got.chunk_id, None,
+        "wakes on another chunk at its next call"
+    );
+    assert_eq!(got.phase, Phase::Suspended);
+    assert_eq!(
+        got.epoch,
+        a.epoch + 1,
+        "the stopping chunk's copy is fenced off"
+    );
+    assert_eq!(got.snapshot_ref.as_deref(), Some("local:a/5"));
+    assert!(
+        !s.release_stopped(&fence(&a, 5), &a.pool).await.unwrap(),
+        "once"
+    );
+    assert_eq!(
+        s.agent("acme", "b")
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk_id
+            .as_deref(),
+        Some("c1")
+    );
+
+    // The same id back, not stopping (a chunk that rejoins as itself), takes placements again.
+    s.renew_chunk(&reg("c1", 8), ttl).await.unwrap();
+    assert!(!s.chunks().await.unwrap()[0].stopping);
+    assert!(matches!(
+        s.place(&agent("acme", "new", 1), "c1").await.unwrap(),
+        Placed::Created(_)
+    ));
+}
+
+#[tokio::test]
+async fn release_takes_only_the_exact_current_snapshot_of_the_placement() {
+    let Some(s) = store().await else { return };
+    let ttl = Duration::from_secs(10);
+    s.renew_chunk(&reg("c1", 8), ttl).await.unwrap();
+    let stopping = ChunkRegistration {
+        stopping: true,
+        ..reg("c1", 8)
+    };
+    let a = running(&s, "acme", "a", "c1", 1).await;
+    let lost = running(&s, "acme", "l", "c1", 1).await;
+    // A backup at the seq a suspend would have: not the agent's state, so never a release.
+    let b = fence(&a, 7);
+    assert!(
+        s.record_snapshot(&b, &a.pool, "local:a/7", false)
+            .await
+            .unwrap()
+            .recorded
+    );
+    s.renew_chunk(&stopping, ttl).await.unwrap();
+    assert!(!s.release_stopped(&b, &a.pool).await.unwrap(), "a backup");
+    assert!(snapshot(&s, &a, 8, "local:a/8").await.recorded);
+    let wrong_uid = SnapshotFence {
+        uid: "someone-else".into(),
+        ..fence(&a, 8)
+    };
+    assert!(
+        !s.release_stopped(&wrong_uid, &a.pool).await.unwrap(),
+        "another uid"
+    );
+    let wrong_epoch = SnapshotFence {
+        epoch: a.epoch + 1,
+        ..fence(&a, 8)
+    };
+    assert!(
+        !s.release_stopped(&wrong_epoch, &a.pool).await.unwrap(),
+        "another epoch"
+    );
+    assert!(
+        !s.release_stopped(&fence(&a, 8), "other-pool")
+            .await
+            .unwrap(),
+        "another pool"
+    );
+    assert!(snapshot(&s, &lost, 8, "local:l/8").await.recorded);
+    s.exec_for_tests("update agents set phase = 'Lost' where name = 'l'", &[])
+        .await
+        .unwrap();
+    assert!(
+        !s.release_stopped(&fence(&lost, 8), &lost.pool)
+            .await
+            .unwrap(),
+        "a Lost agent"
+    );
+    assert!(s.release_stopped(&fence(&a, 8), &a.pool).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_draining_chunk_stays_draining_through_a_stopping_renewal() {
+    let Some(s) = store().await else { return };
+    let ttl = Duration::from_secs(10);
+    s.renew_chunk(&reg("c1", 8), ttl).await.unwrap();
+    assert!(s.drain_chunk("c1").await.unwrap());
+    let stopping = ChunkRegistration {
+        stopping: true,
+        ..reg("c1", 8)
+    };
+    s.renew_chunk(&stopping, ttl).await.unwrap();
+    assert_eq!(s.chunks().await.unwrap()[0].state, "draining");
+    s.renew_chunk(&reg("c1", 8), ttl).await.unwrap();
+    assert_eq!(
+        s.chunks().await.unwrap()[0].state,
+        "draining",
+        "a renewal never undoes a scaler's drain"
+    );
+}
+
+#[tokio::test]
+async fn a_stopping_chunk_that_runs_out_of_time_is_lost_like_any_other() {
+    let Some(s) = store().await else { return };
+    let stopping = ChunkRegistration {
+        stopping: true,
+        ..reg("c1", 8)
+    };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    running(&s, "acme", "a", "c1", 1).await;
+    s.renew_chunk(&stopping, Duration::from_millis(1))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        s.lapsed_chunks(Duration::from_millis(10)).await.unwrap(),
+        vec!["c1".to_string()]
+    );
+    let report = s.mark_chunk_lost("c1", NOW).await.unwrap();
+    assert_eq!(
+        report.lost, 1,
+        "its unsnapshotted agent waits as Lost, as before"
+    );
+    assert_eq!(s.chunks().await.unwrap()[0].state, "lost");
 }

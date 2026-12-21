@@ -23,6 +23,8 @@ x-chunk-env: &chunk-env
   BASERA_CLUSTER__MEMORY: 2Gi
   BASERA_CLUSTER__ROUTER: http://router:7878
   BASERA_AGENTS__JOURNAL_SYNC: interval
+  # Room for scripts/cluster-e2e.sh's slow-upload stop; `docker compose stop -t` gives the grace.
+  BASERA_CLUSTER__STOP_BUDGET_SECONDS: "300"
 
 services:
   # Any S3-compatible store works; this one has an image anyone can pull.

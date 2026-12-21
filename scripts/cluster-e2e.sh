@@ -350,4 +350,94 @@ code=$(api POST "$agents/$backed/tools/exec" -d '{"program":"cat","args":["note.
 [ "$code" = 200 ] && body | jq -e '.stdout == "v2\n"' >/dev/null || fail "$rescued lacks the newer file: $code $(body)"
 echo "$victim returned: $la and $quiet back, $backed's newer copy kept as $rescued"
 
+echo "== a chunk stopping cleanly hands its agents on, even when their uploads outlast 45 s"
+# A rollout replaces a chunk with one under a new id: its agents must wake elsewhere from what
+# they had at the stop, never from an older copy, however long the uploads take.
+for n in r1 r2 r3 r4; do
+  [ "$(api PUT "$agents/$n" -d "$(agent "$n" Running)")" = 201 ] || fail "create $n: $(body)"
+done
+stopping=$(chunk_of r1)
+case "$stopping" in shared-1) taker=shared-2 ;; shared-2) taker=shared-1 ;; *) fail "r1 on $stopping" ;; esac
+moving=()
+for n in r1 r2 r3 r4; do [ "$(chunk_of "$n")" = "$stopping" ] && moving+=("$n"); done
+# At least two, so a small one can wake while the big one still uploads.
+i=5
+while [ "${#moving[@]}" -lt 2 ] && [ "$i" -le 12 ]; do
+  [ "$(api PUT "$agents/r$i" -d "$(agent "r$i" Running)")" = 201 ] || fail "create r$i: $(body)"
+  [ "$(chunk_of "r$i")" = "$stopping" ] && moving+=("r$i")
+  i=$((i + 1))
+done
+[ "${#moving[@]}" -ge 2 ] || fail "only ${#moving[@]} agents landed on $stopping"
+declare -A sums
+for n in "${moving[@]}"; do
+  # Random bytes don't compress: the first agent's upload carries all 24 MiB, the others' little.
+  size=65536
+  [ "$n" = "${moving[0]}" ] && size=25165824
+  [ "$(api POST "$agents/$n/tools/exec" -d '{"program":"sh","args":["-c","head -c '"$size"' /dev/urandom > big && echo at-stop > note.txt && sha256sum big | cut -d\" \" -f1"]}')" = 200 ] \
+    || fail "write in $n: $(body)"
+  sums[$n]=$(body | jq -r .stdout | tr -d '\n')
+done
+cid=$("${compose[@]}" ps -q "$stopping")
+s3ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$("${compose[@]}" ps -q s3)")
+# 2 Mbit/s from the stopping chunk to object storage only: its snapshots take well over 45 s
+# to upload, while its lease and calls go as fast as ever.
+docker run --rm --net "container:$cid" --cap-add NET_ADMIN -e S3IP="$s3ip" alpine:3 sh -c '
+  apk add -q iproute2-tc >/dev/null &&
+  tc qdisc add dev eth0 root handle 1: htb default 10 &&
+  tc class add dev eth0 parent 1: classid 1:10 htb rate 10gbit &&
+  tc class add dev eth0 parent 1: classid 1:20 htb rate 2mbit ceil 2mbit &&
+  tc filter add dev eth0 parent 1: protocol ip prio 1 u32 match ip dst "$S3IP"/32 flowid 1:20' \
+  || fail "could not slow $stopping's uploads"
+start=$(date +%s)
+"${compose[@]}" stop -t 600 "$stopping" >/dev/null &
+stopper=$!
+# The routers stop placing on it once its lease says it is stopping.
+for _ in $(seq 1 40); do
+  api GET /capacity >/dev/null
+  body | jq -e --arg c "$stopping" 'all(.chunks[]; .id != $c)' >/dev/null && break
+  sleep 0.5
+done
+body | jq -e --arg c "$stopping" 'all(.chunks[]; .id != $c)' >/dev/null || fail "$stopping still takes placements while stopping"
+# A create during the stop lands on the live chunk, and its first call works.
+[ "$(api PUT "$agents/during" -d "$(agent during Running)")" = 201 ] || fail "create during the stop: $(body)"
+[ "$(chunk_of during)" = "$taker" ] || fail "a create during the stop landed on $(chunk_of during)"
+[ "$(api POST "$agents/during/tools/exec" -d '{"program":"sh","args":["-c","echo hi > first.txt"]}')" = 200 ] \
+  || fail "first call of an agent created during the stop: $(body)"
+woke_during_stop=0
+declare -A woke
+for _ in $(seq 1 600); do
+  left=0
+  for n in "${moving[@]}"; do
+    [ -n "${woke[$n]:-}" ] && continue
+    code=$(api POST "$agents/$n/tools/exec" -d '{"program":"cat","args":["note.txt"]}')
+    if [ "$code" = 200 ]; then
+      body | jq -e '.stdout == "at-stop\n"' >/dev/null || fail "$n after the stop: $(body)"
+      woke[$n]=1
+      kill -0 "$stopper" 2>/dev/null && woke_during_stop=$((woke_during_stop + 1))
+    else
+      # Until its chunk hands it on the call is refused, as retryable, never answered from an older copy.
+      [ "$code" = 503 ] || fail "$n while its chunk stops: $code $(body)"
+      left=1
+    fi
+  done
+  [ "$left" = 0 ] && break
+  sleep 1
+done
+for n in "${moving[@]}"; do
+  [ -n "${woke[$n]:-}" ] || fail "$n never woke"
+  [ "$(chunk_of "$n")" = "$taker" ] || fail "$n woke on $(chunk_of "$n"), not $taker"
+  [ "$(api POST "$agents/$n/tools/exec" -d '{"program":"sh","args":["-c","sha256sum big | cut -d\" \" -f1"]}')" = 200 ] \
+    && [ "$(body | jq -r .stdout | tr -d '\n')" = "${sums[$n]}" ] || fail "$n's file changed: $(body)"
+done
+wait "$stopper"
+took=$(( $(date +%s) - start ))
+[ "$took" -gt 45 ] || fail "the stop took ${took} s: the uploads weren't slow enough to test past 45 s"
+[ "$woke_during_stop" -ge 1 ] || fail "no agent woke before its whole chunk had stopped"
+for n in "${moving[@]}"; do
+  kinds=$(jq -rs "$lifecycle"' | map(select(.tenant == "default" and .name == "'"$n"'")) | map(.kind) | join(",")' "$hooks/events.ndjson")
+  case "$kinds" in *lost*|*backup*|*failed*) fail "$n went through $kinds" ;; esac
+done
+"${compose[@]}" start "$stopping" >/dev/null
+echo "$stopping stopped in ${took} s; ${#moving[@]} agents woke on $taker with their files, $woke_during_stop before it finished"
+
 echo "PASS"

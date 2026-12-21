@@ -158,6 +158,13 @@ impl RouterClient {
         }))
     }
 
+    /// Stopping, hands the agent on to wake elsewhere from snapshot `f`; false when the cluster
+    /// doesn't take `f` as its final state here.
+    pub async fn release(&self, f: &SnapshotFence) -> Result<bool, StoreError> {
+        let v = self.post("/cluster/v1/snapshots/release", json!(f)).await?;
+        Ok(v["released"].as_bool().unwrap_or(false))
+    }
+
     /// Gives up on upload `f`, so the agent stops waiting for it.
     pub async fn abandon(&self, f: &SnapshotFence) -> Result<bool, StoreError> {
         let v = self.post("/cluster/v1/snapshots/abandon", json!(f)).await?;
@@ -276,7 +283,8 @@ impl Renew for RouterClient {
             .post(
                 "/cluster/v1/lease",
                 json!({"id": reg.id, "endpoint": reg.endpoint, "labels": reg.labels,
-                       "capacity": reg.capacity, "warm": reg.warm, "ttlSeconds": ttl.as_secs().max(1)}),
+                       "capacity": reg.capacity, "warm": reg.warm, "ttlSeconds": ttl.as_secs().max(1),
+                       "stopping": reg.stopping}),
             )
             .await?;
         // Routers older than RFC-0009 don't say; the chunk then never stops its agents.

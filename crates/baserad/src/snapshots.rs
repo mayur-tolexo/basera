@@ -5,6 +5,7 @@
 
 use basera_cluster::{RouterClient, SnapshotFence};
 use basera_server::agents::{BackupOutcome, SnapshotSink, SuspendedAgent};
+use futures_util::StreamExt as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,39 +21,75 @@ const BACKUP_ATTEMPTS: u32 = 3;
 /// Backups pack and upload one at a time, on permits of their own, so they never delay a
 /// suspend's upload.
 const BACKUP_PARALLEL: usize = 1;
+/// Agents handed on at once in a stopping chunk's sweep.
+const RELEASE_PARALLEL: usize = 8;
 
 /// Uploads not yet finished, in this process: a stopping chunk waits for them.
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+/// "tenant/name" of each suspend whose upload hasn't finished, with how many are in flight.
+static UPLOADING: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
 /// Waits up to `timeout` for every started upload to finish, so the snapshots a stopping chunk
-/// just took reach object storage before it exits.
-pub async fn drain(timeout: Duration) {
+/// just took reach object storage before it exits. Returns the agents whose uploads didn't.
+pub async fn drain(timeout: Duration) -> Vec<String> {
     let started = Instant::now();
     while IN_FLIGHT.load(Ordering::SeqCst) > 0 {
         if started.elapsed() >= timeout {
-            tracing::warn!(
+            let mut left = uploading();
+            left.sort();
+            tracing::error!(
                 uploads = IN_FLIGHT.load(Ordering::SeqCst),
-                "stopping with snapshot uploads unfinished"
+                agents = ?left,
+                "stopping with snapshot uploads unfinished: these agents move only once this chunk is lost"
             );
-            return;
+            basera_server::metrics::get()
+                .snapshot_uploads
+                .get_or_create(&basera_server::metrics::OutcomeLabel {
+                    outcome: "unfinished_at_stop".into(),
+                })
+                .inc_by(left.len() as u64);
+            return left;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    Vec::new()
 }
 
-/// Counts an upload in flight while it lives.
-struct Flight;
+fn uploading() -> Vec<String> {
+    UPLOADING
+        .lock()
+        .map(|m| m.iter().flatten().map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// Counts an upload in flight while it lives; a suspend's also names its agent.
+struct Flight(Option<String>);
 
 impl Flight {
-    fn start() -> Self {
+    fn start(agent: Option<String>) -> Self {
         IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-        Flight
+        if let (Some(a), Ok(mut m)) = (&agent, UPLOADING.lock()) {
+            *m.get_or_insert_with(HashMap::new)
+                .entry(a.clone())
+                .or_default() += 1;
+        }
+        Flight(agent)
     }
 }
 
 impl Drop for Flight {
     fn drop(&mut self) {
         IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        if let (Some(a), Ok(mut m)) = (&self.0, UPLOADING.lock())
+            && let Some(m) = m.as_mut()
+            && let Some(n) = m.get_mut(a)
+        {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(a);
+            }
+        }
     }
 }
 
@@ -84,6 +121,34 @@ struct Inner {
     /// The newest snapshot sequence per agent: an older upload stops retrying.
     latest: Mutex<HashMap<(String, String), i64>>,
     recorded: Hook,
+    hand_on: Mutex<HandOn>,
+    /// Set once this chunk stops: each agent whose state is recorded is handed on.
+    stopping: std::sync::atomic::AtomicBool,
+    /// Whether an agent runs here now; one that does is never handed on.
+    live: LiveHook,
+}
+
+/// Told (tenant, name), whether the agent runs on this chunk now.
+pub type IsLive = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// One lock for all three, so a start and a release can't interleave.
+#[derive(Debug, Default)]
+struct HandOn {
+    /// Each agent's last suspend here, until it starts again.
+    suspends: HashMap<(String, String), i64>,
+    /// Each agent's last recorded suspend: its state here when it matches `suspends`.
+    kept: HashMap<(String, String), SnapshotFence>,
+    /// Handed on, or being: it may not start here again.
+    released: std::collections::HashSet<(String, String)>,
+}
+
+#[derive(Default)]
+struct LiveHook(Mutex<Option<IsLive>>);
+
+impl std::fmt::Debug for LiveHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveHook")
+    }
 }
 
 /// A suspend's snapshot, which a move waits for, or a running agent's backup, which nothing
@@ -127,7 +192,7 @@ impl Uploader {
         let _ = std::fs::remove_dir_all(&exports);
         Self(Arc::new(Inner {
             router,
-            http: basera_snapshot::presigned::client(),
+            http: basera_snapshot::presigned::transfer_client(),
             exports,
             keys,
             backoff: Duration::from_secs(1),
@@ -135,6 +200,9 @@ impl Uploader {
             backup_permits: tokio::sync::Semaphore::new(BACKUP_PARALLEL),
             latest: Mutex::default(),
             recorded: Hook::default(),
+            hand_on: Mutex::default(),
+            stopping: Default::default(),
+            live: LiveHook::default(),
         }))
     }
 
@@ -180,12 +248,29 @@ impl Uploader {
 }
 
 impl SnapshotSink for Uploader {
+    fn starting(&self, tenant: &str, name: &str) -> bool {
+        let key = (tenant.to_owned(), name.to_owned());
+        let Ok(mut h) = self.0.hand_on.lock() else {
+            return true;
+        };
+        if h.released.contains(&key) {
+            return false;
+        }
+        // It runs on past its last suspend: no snapshot taken so far is its state here.
+        h.suspends.remove(&key);
+        h.kept.remove(&key);
+        true
+    }
+
     fn suspended(&self, a: SuspendedAgent) {
         let Some((fence, key)) = self.fence(&a, None) else {
             return;
         };
+        if let Ok(mut h) = self.0.hand_on.lock() {
+            h.suspends.insert(key.clone(), fence.seq);
+        }
         let up = self.clone();
-        let flight = Flight::start();
+        let flight = Flight::start(Some(format!("{}/{}", a.tenant, a.name)));
         tokio::spawn(async move {
             up.upload(a, fence, key, Kind::Suspend).await;
             drop(flight);
@@ -258,7 +343,7 @@ impl SnapshotSink for Uploader {
             let Some((fence, key)) = up.fence(&a, Some(taken_ms)) else {
                 return BackupOutcome::Skipped;
             };
-            let _flight = Flight::start();
+            let _flight = Flight::start(None);
             up.upload(a, fence, key, Kind::Backup).await
         })
     }
@@ -388,6 +473,9 @@ impl Uploader {
                 match result {
                     Ok(Done::Recorded) => {
                         outcome = BackupOutcome::Recorded;
+                        if kind == Kind::Suspend {
+                            self.kept(&key, &f).await;
+                        }
                         let on = self.0.recorded.0.lock().ok().and_then(|h| h.clone());
                         if let Some(on) = on {
                             on(&f.tenant, &f.name);
@@ -430,6 +518,94 @@ impl Uploader {
         outcome
     }
 
+    /// Notes `f` as the agent's recorded state, and hands the agent on if this chunk is stopping.
+    async fn kept(&self, key: &(String, String), f: &SnapshotFence) {
+        if let Ok(mut h) = self.0.hand_on.lock() {
+            h.kept.insert(key.clone(), f.clone());
+        }
+        if self.0.stopping.load(Ordering::SeqCst) {
+            self.release(key).await;
+        }
+    }
+
+    /// Calls `live` to tell whether an agent runs here now.
+    pub fn on_live(&self, live: IsLive) {
+        if let Ok(mut l) = self.0.live.0.lock() {
+            *l = Some(live);
+        }
+    }
+
+    /// From now on each agent is handed on as soon as its state is recorded. Call it once no
+    /// more calls arrive, so none can start an agent after its last suspend.
+    pub fn begin_stop(&self) {
+        self.0.stopping.store(true, Ordering::SeqCst);
+    }
+
+    /// Hands on every agent whose last suspend is recorded; the rest follow as their uploads
+    /// finish.
+    pub async fn release_settled(&self) {
+        let keys: Vec<(String, String)> = self
+            .0
+            .hand_on
+            .lock()
+            .map(|h| h.kept.keys().cloned().collect())
+            .unwrap_or_default();
+        futures_util::stream::iter(keys)
+            .for_each_concurrent(
+                RELEASE_PARALLEL,
+                |key| async move { self.release(&key).await },
+            )
+            .await;
+    }
+
+    /// Releases the agent if its last suspend here is the snapshot the cluster recorded and it
+    /// doesn't run here; from then on it may not start here.
+    async fn release(&self, key: &(String, String)) {
+        let f = {
+            let Ok(mut h) = self.0.hand_on.lock() else {
+                return;
+            };
+            let Some(f) = h.kept.get(key).cloned() else {
+                return;
+            };
+            if h.released.contains(key) || h.suspends.get(key) != Some(&f.seq) {
+                return;
+            }
+            h.released.insert(key.clone());
+            f
+        };
+        let live = self.0.live.0.lock().ok().and_then(|l| l.clone());
+        if live.is_some_and(|live| live(&key.0, &key.1)) {
+            self.settle(key, false);
+            return;
+        }
+        match self.0.router.release(&f).await {
+            Ok(true) => {
+                tracing::info!(agent = %f.name, "handed on to wake on another chunk");
+                self.settle(key, true);
+            }
+            // The cluster has moved on from this copy (deleted, moved, newer): nothing to track.
+            Ok(false) => self.settle(key, false),
+            Err(e) => {
+                tracing::warn!(agent = %f.name, error = %e, "could not hand the agent on");
+                if let Ok(mut h) = self.0.hand_on.lock() {
+                    h.released.remove(key);
+                }
+            }
+        }
+    }
+
+    /// Drops what was tracked for `key`; `released` keeps it from starting here again.
+    fn settle(&self, key: &(String, String), released: bool) {
+        if let Ok(mut h) = self.0.hand_on.lock() {
+            h.suspends.remove(key);
+            h.kept.remove(key);
+            if !released {
+                h.released.remove(key);
+            }
+        }
+    }
+
     fn forget(&self, key: &(String, String), seq: i64) {
         if let Ok(mut m) = self.0.latest.lock()
             && m.get(key) == Some(&seq)
@@ -462,5 +638,20 @@ impl Uploader {
             true => Ok(Done::Recorded),
             false => Ok(Done::Dropped),
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_names_the_agents_whose_uploads_did_not_finish() {
+        let slow = Flight::start(Some("acme/slow".into()));
+        let backup = Flight::start(None);
+        assert_eq!(drain(Duration::from_millis(50)).await, ["acme/slow"]);
+        drop(slow);
+        drop(backup);
+        assert!(drain(Duration::from_millis(50)).await.is_empty());
     }
 }

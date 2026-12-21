@@ -230,6 +230,10 @@ pub fn api(r: Router) -> axum::Router {
             post(crate::chunk_api::abandon),
         )
         .route(
+            "/cluster/v1/snapshots/release",
+            post(crate::chunk_api::release),
+        )
+        .route(
             "/cluster/v1/backups/upload",
             post(crate::chunk_api::upload_backup),
         )

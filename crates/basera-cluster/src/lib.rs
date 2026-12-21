@@ -8,7 +8,9 @@ mod schema;
 mod types;
 
 pub use client::{RouterClient, UploadUrl, WarmUrl};
-pub use lease::{ChunkLease, LeaseHooks, OnAssigned, OnCutOff, Renew, StoreRenew, WarmCounts};
+pub use lease::{
+    ChunkLease, LeaseHooks, OnAssigned, OnCutOff, Renew, StopSignal, StoreRenew, WarmCounts,
+};
 pub use pg::PgStore;
 pub use types::*;
 
@@ -105,6 +107,10 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     ) -> Result<Option<AgentRow>, StoreError>;
     /// The chunk gave up on upload `f`: the agent stops waiting for it if it was the newest.
     async fn abandon_snapshot(&self, f: &SnapshotFence, pool: &str) -> Result<bool, StoreError>;
+    /// A stopping chunk says snapshot `f` is the agent's final state there: the agent is
+    /// unlinked to wake on another chunk, if `f` is its current recorded snapshot and nothing
+    /// newer is pending.
+    async fn release_stopped(&self, f: &SnapshotFence, pool: &str) -> Result<bool, StoreError>;
     /// Records an uploaded snapshot only while uid, epoch and pool still match and no newer
     /// sequence is recorded. `current` says it holds the agent's latest state (a suspend's);
     /// a running agent's backup is recorded with false.

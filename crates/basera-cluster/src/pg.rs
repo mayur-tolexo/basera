@@ -9,7 +9,7 @@ use tokio_postgres::{Row, error::SqlState};
 const RESERVE: &str = "
 update chunks set res_cpu_millis = res_cpu_millis + $2, res_memory_bytes = res_memory_bytes + $3,
                   res_devices = basera_devices_add(res_devices, $5, 1)
-where id = $1 and pool = $4 and state = 'active' and lease_until > now()
+where id = $1 and pool = $4 and state = 'active' and not stopping and lease_until > now()
   and res_cpu_millis + $2 <= (cap_cpu_millis * cpu_overcommit)::bigint
   and res_memory_bytes + $3 <= cap_memory_bytes
   and basera_devices_fit(cap_devices, res_devices, $5)
@@ -140,6 +140,7 @@ fn chunk_row(r: &Row) -> Result<ChunkRow, StoreError> {
         lease_until: r.try_get("lease_until").map_err(db)?,
         state: r.try_get("state").map_err(db)?,
         warm: r.try_get("warm").map_err(db)?,
+        stopping: r.try_get("stopping").map_err(db)?,
     })
 }
 
@@ -365,14 +366,15 @@ impl ClusterStore for PgStore {
         // A lost chunk that renews (one restarted under its id) takes agents again; those moved
         // off it stay moved, as the assignments below tell it.
         let sql =
-            "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until, warm, cap_devices)
-             values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9, $10)
+            "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until, warm, cap_devices, stopping)
+             values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9, $10, $11)
              on conflict (id) do update set endpoint = excluded.endpoint,
                labels = excluded.labels, warm = excluded.warm, cap_cpu_millis = excluded.cap_cpu_millis,
                cap_memory_bytes = excluded.cap_memory_bytes, cpu_overcommit = excluded.cpu_overcommit,
                cap_devices = excluded.cap_devices,
                lease_until = excluded.lease_until,
                lost_at = null,
+               stopping = excluded.stopping,
                state = case when chunks.state = 'draining' then chunks.state else 'active' end
              where chunks.pool = excluded.pool";
         let st = tx.prepare_cached(sql).await.map_err(db)?;
@@ -390,6 +392,7 @@ impl ClusterStore for PgStore {
                     &ttl.as_secs_f64(),
                     &c.warm,
                     &devices_json(&c.capacity.devices),
+                    &c.stopping,
                 ],
             )
             .await
@@ -589,7 +592,8 @@ impl ClusterStore for PgStore {
         let fits: bool = tx
             .query_one(
                 "select exists (select 1 from chunks
-                   where id = $1 and pool = $4 and state = 'active' and lease_until > now()
+                   where id = $1 and pool = $4 and state = 'active' and not stopping
+                     and lease_until > now()
                      and res_cpu_millis + $2 <= (cap_cpu_millis * cpu_overcommit)::bigint
                      and res_memory_bytes + $3 <= cap_memory_bytes
                      and basera_devices_fit(cap_devices, res_devices, $5))",
@@ -1079,6 +1083,26 @@ impl ClusterStore for PgStore {
             superseded: a.snapshot_ref.filter(|r| r != snapshot),
             outdated: false,
         })
+    }
+
+    async fn release_stopped(&self, f: &SnapshotFence, pool: &str) -> Result<bool, StoreError> {
+        let c = self.client().await?;
+        // The row may say Running: a chunk suspends idle agents on its own without telling the
+        // store, so the chunk's word that `f` is its last suspend is what this rests on.
+        let n = c
+            .execute(
+                "update agents set chunk_id = null, epoch = epoch + 1, version = version + 1,
+                   phase = 'Suspended', phase_since = now()
+                 where tenant = $1 and name = $2 and uid = $3 and epoch = $4 and pool_id = $5
+                   and snapshot_seq = $6 and snapshot_epoch = epoch and snapshot_current
+                   and not snapshot_pending and snapshot_ref is not null
+                   and phase in ('Running', 'Suspended')
+                   and chunk_id in (select id from chunks where stopping and state <> 'lost')",
+                &[&f.tenant, &f.name, &f.uid, &f.epoch, &pool, &f.seq],
+            )
+            .await
+            .map_err(db)?;
+        Ok(n > 0)
     }
 
     async fn abandon_snapshot(&self, f: &SnapshotFence, pool: &str) -> Result<bool, StoreError> {

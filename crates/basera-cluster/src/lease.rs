@@ -49,6 +49,25 @@ pub type OnCutOff = Arc<dyn Fn() + Send + Sync>;
 /// elsewhere.
 const SUSPEND_BUDGET: Duration = Duration::from_secs(30);
 
+/// Tells the lease its chunk is stopping, and wakes it for an early renewal.
+#[derive(Debug, Default)]
+pub struct StopSignal {
+    stopping: AtomicBool,
+    renew: tokio::sync::Notify,
+}
+
+impl StopSignal {
+    /// Every renewal from now on says the chunk is stopping; the next one starts at once.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.renew.notify_one();
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+}
+
 /// What a lease tells its chunk about, beyond the fence.
 #[derive(Default, Clone)]
 pub struct LeaseHooks {
@@ -57,6 +76,7 @@ pub struct LeaseHooks {
     pub on_cut_off: Option<OnCutOff>,
     /// Called with the assignments of the first renewal after `on_cut_off`.
     pub on_back: Option<OnAssigned>,
+    pub stop: Option<Arc<StopSignal>>,
 }
 
 impl std::fmt::Debug for LeaseHooks {
@@ -138,6 +158,7 @@ impl ChunkLease {
             warm,
             on_cut_off,
             on_back,
+            stop,
         } = hooks;
         let f = fenced.clone();
         // Fence two renewals early: one because the store's clock started the lease before we
@@ -148,7 +169,18 @@ impl ChunkLease {
             let mut cut_off = false;
             let mut tick = tokio::time::interval(every);
             loop {
-                tick.tick().await;
+                match &stop {
+                    Some(s) => tokio::select! {
+                        _ = tick.tick() => {}
+                        _ = s.renew.notified() => {}
+                    },
+                    None => {
+                        tick.tick().await;
+                    }
+                }
+                if let Some(s) = &stop {
+                    reg.stopping = s.is_stopping();
+                }
                 if let Some(w) = &warm {
                     reg.warm = w();
                 }

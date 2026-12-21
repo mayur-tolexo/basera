@@ -66,6 +66,8 @@ pub struct LeaseBody {
     /// Free warm slots by tenant/class (RFC-0005); older chunks send none.
     #[serde(default)]
     warm: Value,
+    #[serde(default)]
+    stopping: bool,
 }
 
 /// `POST /cluster/v1/lease`: registers or renews the chunk; answers what it holds.
@@ -75,6 +77,7 @@ pub async fn lease(
     Json(b): Json<LeaseBody>,
 ) -> Response {
     let reg = ChunkRegistration {
+        stopping: b.stopping,
         id: b.id,
         pool,
         endpoint: b.endpoint,
@@ -534,6 +537,18 @@ pub async fn rescued(
         .await
     {
         Ok(_) => Json(json!({"recorded": true})).into_response(),
+        Err(e) => store_error(e),
+    }
+}
+
+/// `POST /cluster/v1/snapshots/release`: a stopping chunk hands the agent on.
+pub async fn release(
+    State(r): State<Router>,
+    Extension(ChunkPool(pool)): Extension<ChunkPool>,
+    Json(f): Json<SnapshotFence>,
+) -> Response {
+    match r.store().release_stopped(&f, &pool).await {
+        Ok(done) => Json(json!({"released": done})).into_response(),
         Err(e) => store_error(e),
     }
 }
