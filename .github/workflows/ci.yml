@@ -43,6 +43,8 @@ jobs:
       BASERA_TEST_S3_SECRET: basera-secret-key
     steps:
       - uses: actions/checkout@v7
+      # The Rust build and the kind images outgrow a stock runner's free disk.
+      - uses: ./.github/actions/free-disk
       # rustup reads rust-toolchain.toml, so CI uses the same compiler as developers.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -97,6 +99,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      # The Rust build and the kind images outgrow a stock runner's free disk.
+      - uses: ./.github/actions/free-disk
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -124,6 +128,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      # The Rust build and the kind images outgrow a stock runner's free disk.
+      - uses: ./.github/actions/free-disk
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: azure/setup-helm@v4
@@ -147,6 +153,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      # The Rust build and the kind images outgrow a stock runner's free disk.
+      - uses: ./.github/actions/free-disk
       - uses: azure/setup-helm@v4
       - uses: helm/kind-action@v1
         with:
@@ -162,6 +170,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      # The Rust build and the kind images outgrow a stock runner's free disk.
+      - uses: ./.github/actions/free-disk
       - uses: azure/setup-helm@v4
       - uses: helm/kind-action@v1
         with:
@@ -175,6 +185,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      # The Rust build and the kind images outgrow a stock runner's free disk.
+      - uses: ./.github/actions/free-disk
       # Chunks run Light sandboxes in privileged containers, under the host's userns policy.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: end to end, and the router's overhead
@@ -185,6 +197,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      # The Rust build and the kind images outgrow a stock runner's free disk.
+      - uses: ./.github/actions/free-disk
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: install runsc (checksum verified)

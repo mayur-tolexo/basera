@@ -71,6 +71,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+      # The gVisor image's display bundle outgrows a stock runner's free disk.
+      - uses: ./.github/actions/free-disk
       - uses: actions/download-artifact@v8
         with:
           pattern: image-bin-*
