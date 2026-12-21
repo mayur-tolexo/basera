@@ -375,6 +375,16 @@ impl TransparentNet {
     pub fn mark(tcp_port: u16) -> u32 {
         u32::from(tcp_port) << 16
     }
+
+    /// The chunk-side interface of agent `uid`'s link: at most 15 bytes, as the kernel allows.
+    pub fn link_name(uid: &str) -> String {
+        let short: String = uid
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(12)
+            .collect();
+        format!("bx{short}")
+    }
 }
 
 /// A pulled image, ready to be a sandbox's root.

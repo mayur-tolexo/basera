@@ -444,8 +444,10 @@ spec: {runtimeClass: gvisor, egress: transparent}
   it dialled; otherwise only a grant for the bare address lets it through.
 - **The protocol counts.** `{proto: udp, port: 53, host: 1.1.1.1}` lets DNS reach that server; a
   TCP grant doesn't cover UDP.
-- **A denied connection is reset** after it opens, not refused outright; ICMP (`ping`) never gets
-  out.
+- **A denied connection is reset** after it opens, not refused outright; a denied UDP datagram
+  is answered with a port unreachable, so the client fails at once.
+- **`ping` works** to any host a grant reaches, and to the gateway (`10.64.0.1`). The gateway
+  sends the echo from the chunk and hands the reply back; other ICMP never leaves.
 - The proxy variables stay set, so proxy-aware clients still go through the gateway the old way.
 
 ## Run agents on GPUs

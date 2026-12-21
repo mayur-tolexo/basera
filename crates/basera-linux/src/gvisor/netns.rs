@@ -30,14 +30,8 @@ fn link_mark(tcp_port: u16) -> (String, String) {
 
 /// The namespace (under /run/netns) and the chunk-side veth for container `cid`.
 pub fn names(cid: &str) -> (String, String) {
-    // Interface names are at most 15 bytes.
-    let short: String = cid
-        .trim_start_matches("basera-")
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(12)
-        .collect();
-    (cid.to_owned(), format!("bx{short}"))
+    let uid = cid.trim_start_matches("basera-");
+    (cid.to_owned(), TransparentNet::link_name(uid))
 }
 
 /// The namespace's path, for the sandbox's OCI spec.
@@ -107,6 +101,23 @@ fn rules(veth: &str, net: &TransparentNet) -> Vec<(&'static str, &'static str, V
                 "--on-port",
                 &udp,
                 "--tproxy-mark",
+                &tproxy,
+            ]),
+        ),
+        // Echo requests are delivered to the chunk, where the gateway answers them.
+        (
+            "mangle",
+            "PREROUTING",
+            v(&[
+                "-i",
+                veth,
+                "-p",
+                "icmp",
+                "--icmp-type",
+                "echo-request",
+                "-j",
+                "MARK",
+                "--set-xmark",
                 &tproxy,
             ]),
         ),
@@ -274,6 +285,27 @@ async fn local_routing() -> Result<(), String> {
         LOCAL_TABLE,
     ])
     .await;
+    // The kernel answers a delivered echo too, unmarked: only the gateway's reply may go out.
+    let stray = [
+        "OUTPUT",
+        "-d",
+        "10.64.0.2/32",
+        "-p",
+        "icmp",
+        "-m",
+        "mark",
+        "--mark",
+        "0x0/0xffff0000",
+        "-j",
+        "DROP",
+    ];
+    let mut check = vec!["iptables", "-w", "-C"];
+    check.extend(stray);
+    if run(&check).await.is_err() {
+        let mut add = vec!["iptables", "-w", "-A"];
+        add.extend(stray);
+        run(&add).await?;
+    }
     Ok(())
 }
 

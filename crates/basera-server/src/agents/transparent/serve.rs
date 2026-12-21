@@ -365,6 +365,8 @@ async fn datagram(
                 .unwrap_or_else(|| dst.ip().to_string());
             ctx.record(&host, dst.port(), &verdict).await;
             if verdict.is_err() {
+                // As a host refusing it would: a client fails at once instead of waiting.
+                super::icmp::unreachable(mark, dst, src, &data);
                 return;
             }
             let Ok(out) = UdpSocket::bind("0.0.0.0:0").await else {

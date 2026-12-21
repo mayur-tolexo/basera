@@ -37,7 +37,7 @@ An agent allowed `db.example.com:5432` can't use it.
 | G5 | Suspend, restore and moving to another chunk keep working |
 | G6 | Opt-in per AgentClass (`egress.mode: transparent`), proxy mode unchanged |
 
-Non-goals: ingress, bandwidth limits, ICMP, IPv6 inside the agent.
+Non-goals: ingress, bandwidth limits, ICMP other than echo, IPv6 inside the agent.
 
 ## Design
 
