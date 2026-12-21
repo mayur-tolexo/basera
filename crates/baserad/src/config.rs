@@ -554,6 +554,18 @@ pub struct ClusterSection {
     /// agents everywhere; off, a partitioned chunk's agents may run in two places for a while.
     #[serde(default = "default_true")]
     pub suspend_when_cut_off: bool,
+    /// Seconds a stopping chunk has to suspend its agents and upload their snapshots; keep it
+    /// under the pod's grace period less the few seconds calls under way take to finish.
+    #[serde(default = "default_stop_budget")]
+    pub stop_budget_seconds: u64,
+    /// Stopping, hand each agent to the cluster once its snapshot is recorded, so it wakes on
+    /// another chunk. Off for a chunk that comes back under its own id with its disk.
+    #[serde(default = "default_true")]
+    pub release_on_stop: bool,
+}
+
+fn default_stop_budget() -> u64 {
+    30
 }
 
 fn default_true() -> bool {
@@ -626,6 +638,8 @@ impl Default for ClusterSection {
             default_memory: default_agent_memory(),
             reserved_memory: default_reserved_memory(),
             suspend_when_cut_off: true,
+            stop_budget_seconds: default_stop_budget(),
+            release_on_stop: true,
         }
     }
 }

@@ -169,6 +169,11 @@ pub struct SuspendedAgent {
 /// Receives suspends. Must not block: the suspend has already happened and won't wait.
 pub trait SnapshotSink: Send + Sync + std::fmt::Debug {
     fn suspended(&self, agent: SuspendedAgent);
+    /// Agent `name` is about to start here; false refuses it (it was handed to another chunk).
+    fn starting(&self, tenant: &str, name: &str) -> bool {
+        let _ = (tenant, name);
+        true
+    }
     /// Uploads a backup of a running agent's files (RFC-0009), ranked as taken at `taken_ms`
     /// (Unix milliseconds), before its files were read. Without an override none is kept.
     fn backup(
@@ -1881,6 +1886,15 @@ impl AgentManager {
         Ok((runtime, rc))
     }
 
+    /// Whether agent `name` runs here now (frozen counts).
+    pub fn is_live(&self, tenant: &str, name: &str) -> bool {
+        self.by_name
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(tenant.to_owned(), name.to_owned())).cloned())
+            .is_some_and(|uid| self.get_live(&uid).is_some())
+    }
+
     /// The running agent, starting its sandbox if needed (Created or Suspended → Running).
     pub async fn live(&self, tenant: &str, name: &str) -> Result<Arc<Live>, ApiErr> {
         // Fast path: a running agent. An owner suspend or a delete removes it from the table
@@ -1997,6 +2011,15 @@ impl AgentManager {
     ) -> Result<Arc<Live>, ApiErr> {
         let name = agent.metadata.name.clone();
         let uid = agent.metadata.uid.clone().unwrap_or_default();
+        if let Some(sink) = &self.cfg.snapshot_sink
+            && !sink.starting(tenant, &name)
+        {
+            return Err(ApiErr::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent_moved",
+                format!("agent {name} is waking on another chunk as this one stops; try again"),
+            ));
+        }
         self.note_start(&uid);
         let (runtime, class, rc) = self.runtime_for(tenant, &agent).await?;
         let caps = runtime.capabilities();

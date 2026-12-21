@@ -1805,3 +1805,39 @@ RFC-0016 gives a handoff a link a person can just open, and lets the agent wait 
 
 Not chosen: several links per handoff, a CDN for the page, and keeping `shared` as the default.
 
+## ADR-082 A rollout hands agents on instead of losing them (2026-12-21)
+
+A Deployment chunk comes back from a rollout under a new id with an empty disk, so its agents
+survive only through their snapshots. The stop had a fixed 35 s inside a fixed 45 s grace period,
+an upload over 60 s always failed (the client's read timeout also ran while it sent), and agents
+whose uploads did finish still waited for the chunk to be declared lost before they could wake.
+
+- **The lease says the chunk is stopping,** kept in a column of its own (`chunks.stopping`), so
+  the chunk's state is untouched: routers that predate it still see it as active and route to
+  it, a lost chunk is found as before, and a scaler's drain survives the renewal. New routers
+  and the store's reservation place nothing there.
+- **The chunk hands each agent on itself,** once the snapshot of its last suspend there is
+  recorded and the agent doesn't run here: the store unlinks it only for that exact snapshot,
+  current (not a backup), at its uid, epoch and pool, from a stopping chunk. Only the chunk knows
+  the snapshot is the agent's final state; the store's phase doesn't, since a chunk suspends idle
+  agents without telling it. A start drops what the chunk knew of the agent's suspends, and once
+  an agent is handed on it may not start here again, so a resume never races a release. Handing
+  on begins only after calls under way end.
+- **Uploads fail once they stall** (no byte out for 60 s, or no answer 120 s after the last),
+  with an overall limit of 2 min plus 1 MiB/s; the read timeout that also ran while sending is
+  gone.
+- **The grace period is the chart's**, at least 30 s, and the stop's budget is it less 15 s.
+  What isn't uploaded in time takes the lost path, as before, and is logged and counted.
+- **DaemonSet chunks keep their agents** (`release_on_stop` off): they come back as themselves,
+  and a local resume beats a download.
+- **Rolling updates default to `maxSurge: 1, maxUnavailable: 1`**, absolute: the Kubernetes
+  default (25%) rounds to no unavailable chunk on a small pool, so the rollout waits for room for
+  an extra chunk that a full pool doesn't have.
+- Old routers have no release call: during a mixed rollout a chunk's agents take the lost path
+  as before. Any holder of a pool's secret can release that pool's agents on a stopping chunk,
+  the same trust it already has for leases and snapshots.
+
+Not chosen: releasing every agent with a current recorded snapshot from the lease (stale after a
+local resume), stable chunk ids for Deployment pods (a StatefulSet pins a pod to a name, not to
+the node holding its disk), and a separate drain call (the lease already reaches a router every
+2 s).

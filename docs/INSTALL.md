@@ -403,6 +403,8 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `images.registries` | Basera's list | The registries agents may pull from; naming any replaces the default list, and `"*"` adds any public registry |
 | `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait |
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
+| `chunk.terminationGracePeriodSeconds` | `45` | Seconds a stopping chunk has, at least 30; 15 go to calls under way, the rest to suspending agents and uploading their snapshots |
+| `chunk.rollingUpdate` | `{maxSurge: 1, maxUnavailable: 1}` | How a rollout replaces Deployment chunks |
 | `chunk.stateDir` | | A node directory for chunks' workspaces and image cache, instead of an `emptyDir`; a Light chunk's own directory in it is made its user's (1000) by an init container |
 | `chunk.resources` | 4 CPU, 16 GiB | Requests equal limits; a chunk offers its limits to agents |
 | `cluster.defaultCpu`, `cluster.defaultMemory` | `250m`, `256Mi` | What an agent without `resources` counts as on its chunk |
@@ -552,7 +554,15 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   it to record the snapshot. The router records it only for the agent's current uid and epoch,
   and deletes snapshots that no longer count. A suspend never waits for the upload; a move waits
   for it rather than restore an older snapshot. A chunk that stops cleanly (a rollout, a drain)
-  suspends every agent and waits for the uploads first. With `cluster.snapshots.keySecretName`
+  tells the cluster it is stopping, so nothing new is placed on it, suspends every agent and
+  waits for the uploads, renewing its lease throughout. A Deployment chunk hands each agent on as
+  its snapshot is recorded: its next call wakes it on another chunk at once, and until then calls
+  answer a retryable 503. `chunk.terminationGracePeriodSeconds` (45) bounds the stop; size it for
+  the chunk's agents' disks over the snapshot store's bandwidth, since an agent whose upload
+  doesn't finish moves only once the chunk is lost, from an older copy (the chunk logs which, and
+  counts them as `basera_snapshot_uploads_total{outcome="unfinished_at_stop"}`). An upload that
+  sends nothing for 60 s fails and is retried. Routers older than this release don't hand agents
+  on, so while they run a stopping chunk's agents move as from a lost chunk. With `cluster.snapshots.keySecretName`
   (a Secret with key `key`), chunks encrypt every snapshot they upload. Set it only once the
   routers, then every pool, run a release that reads encrypted snapshots, and use the same Secret
   for every pool a tenant can reach.
@@ -686,6 +696,8 @@ What to do:
 - **A node reboots or is drained.** Nothing, if its chunk comes back with its disk
   (`chunk.daemonSet` with `chunk.stateDir`) within `moveAfter`. Raise `moveAfter` above your
   longest maintenance window.
+- **A rollout or a drain of Deployment chunks.** Nothing, if `chunk.terminationGracePeriodSeconds`
+  covers uploading the chunk's agents: each wakes on another chunk as its snapshot is recorded.
 - **A node is gone for good.** Its agents with a copy wake elsewhere after `moveAfter`. To move
   them sooner, lower `cluster.router.moveAfter`; to give up on a Failed agent, delete it.
 - **A chunk came back after its agents moved.** Compare the agent with its `rescued-*` snapshot

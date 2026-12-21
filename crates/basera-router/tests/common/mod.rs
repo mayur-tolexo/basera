@@ -123,6 +123,7 @@ pub async fn register_with(
     store
         .renew_chunk(
             &ChunkRegistration {
+                stopping: false,
                 id: id.into(),
                 pool: pool.into(),
                 endpoint: endpoint.into(),
@@ -1372,6 +1373,9 @@ impl ClusterStore for ToggleStore {
     }
     async fn abandon_snapshot(&self, f: &SnapshotFence, p: &str) -> Result<bool, StoreError> {
         fwd!(self, self.inner.abandon_snapshot(f, p))
+    }
+    async fn release_stopped(&self, f: &SnapshotFence, p: &str) -> Result<bool, StoreError> {
+        fwd!(self, self.inner.release_stopped(f, p))
     }
     async fn record_snapshot(
         &self,

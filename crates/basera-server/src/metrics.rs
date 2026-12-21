@@ -67,7 +67,7 @@ pub struct HttpLabels {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct OutcomeLabel {
-    /// `saved`, `failed` or `skipped`.
+    /// `saved`, `failed`, `skipped`, or `unfinished_at_stop` for a stopping chunk's.
     pub outcome: String,
 }
 

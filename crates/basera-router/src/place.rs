@@ -186,6 +186,7 @@ mod tests {
 
     fn chunk(id: &str, mem_gib: i64, used_gib: i64, live: bool) -> ChunkView {
         ChunkView {
+            stopping: false,
             id: id.into(),
             pool: "p".into(),
             endpoint: format!("{id}:1"),

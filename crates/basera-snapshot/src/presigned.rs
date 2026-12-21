@@ -20,6 +20,24 @@ pub fn client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
+/// A client for snapshot transfers: no read timeout, which on an upload also runs while the body
+/// is sent, so a snapshot that takes longer than it to upload could never be kept.
+pub fn transfer_client() -> reqwest::Client {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .tcp_keepalive(Duration::from_secs(15))
+        .build()
+        .unwrap_or_default()
+}
+
+/// The most a transfer of `size` bytes may take, at 1 MiB/s; a stalled one fails much sooner
+/// (`put_file_within`).
+pub fn transfer_timeout(size: u64) -> Duration {
+    Duration::from_secs(120 + size / (1 << 20))
+}
+
 /// `url` as an absolute URL: a router answers its own blob URLs as paths.
 pub fn resolve(base: &str, url: &str) -> String {
     if url.starts_with('/') {
@@ -55,17 +73,67 @@ async fn ok(resp: reqwest::Response, what: &str) -> Result<reqwest::Response, Sn
 
 /// Streams `file` to a presigned PUT.
 pub async fn put_file(http: &reqwest::Client, url: &str, file: &Path) -> Result<(), SnapshotError> {
+    put_file_within(http, url, file, STALL, ANSWER).await
+}
+
+/// Seconds an upload may send nothing before it fails.
+const STALL: Duration = Duration::from_secs(60);
+/// Seconds the store may take to answer once it has every byte.
+const ANSWER: Duration = Duration::from_secs(120);
+
+/// `put_file`, failing once no byte has gone out for `stall`, or no answer has come `answer`
+/// after the last.
+pub async fn put_file_within(
+    http: &reqwest::Client,
+    url: &str,
+    file: &Path,
+    stall: Duration,
+    answer: Duration,
+) -> Result<(), SnapshotError> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     let size = tokio::fs::metadata(file).await?.len();
     let f = tokio::fs::File::open(file).await?;
-    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(f));
-    let resp = http
+    let start = tokio::time::Instant::now();
+    // Milliseconds since `start` of the last byte handed to the connection, and how many.
+    let (last, sent) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (l, n) = (last.clone(), sent.clone());
+    let stream = tokio_util::io::ReaderStream::new(f).inspect(move |chunk| {
+        if let Ok(c) = chunk {
+            n.fetch_add(c.len() as u64, Ordering::SeqCst);
+            l.store(start.elapsed().as_millis() as u64, Ordering::SeqCst);
+        }
+    });
+    let send = http
         .put(url)
         .header(reqwest::header::CONTENT_LENGTH, size)
-        .body(body)
-        .send()
-        .await
-        .map_err(remote)?;
-    ok(resp, "upload").await.map(drop)
+        .timeout(transfer_timeout(size))
+        .body(reqwest::Body::wrap_stream(stream))
+        .send();
+    let watch = async {
+        let tick = (stall.min(answer) / 4).max(Duration::from_millis(50));
+        loop {
+            tokio::time::sleep(tick).await;
+            let quiet = start
+                .elapsed()
+                .saturating_sub(Duration::from_millis(last.load(Ordering::SeqCst)));
+            let limit = if sent.load(Ordering::SeqCst) >= size {
+                answer
+            } else {
+                stall
+            };
+            if quiet >= limit {
+                return SnapshotError::Remote(format!(
+                    "upload made no progress for {}s",
+                    quiet.as_secs()
+                ));
+            }
+        }
+    };
+    tokio::select! {
+        resp = send => ok(resp.map_err(remote)?, "upload").await.map(drop),
+        e = watch => Err(e),
+    }
 }
 
 /// Streams a presigned GET into `into`, which appears only once complete.

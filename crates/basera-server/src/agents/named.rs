@@ -934,14 +934,18 @@ impl AgentManager {
         let (size, memory) = self
             .capture(tenant, name, &uid, &tar.0, bound_to, memory)
             .await?;
-        basera_snapshot::presigned::put_file(&basera_snapshot::presigned::client(), &url, &tar.0)
-            .await
-            .map_err(|e| match e {
-                SnapshotError::Refused(m) if m.contains("413") || m.contains("507") => {
-                    ApiErr::new(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage", m)
-                }
-                other => store_err(other),
-            })?;
+        basera_snapshot::presigned::put_file(
+            &basera_snapshot::presigned::transfer_client(),
+            &url,
+            &tar.0,
+        )
+        .await
+        .map_err(|e| match e {
+            SnapshotError::Refused(m) if m.contains("413") || m.contains("507") => {
+                ApiErr::new(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage", m)
+            }
+            other => store_err(other),
+        })?;
         // The router sends a fork of a sealed snapshot its source's uid, which only it can open.
         Ok(json!({"size": size, "memory": memory, "sealed": sealed}))
     }

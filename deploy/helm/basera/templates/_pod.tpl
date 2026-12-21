@@ -69,6 +69,12 @@ containers:
         valueFrom: {fieldRef: {fieldPath: metadata.name}}
       {{- end }}
       - {name: BASERA_CLUSTER__ENDPOINT, value: "$(POD_IP):{{ .Values.api.port }}"}
+      {{- $grace := int .Values.chunk.terminationGracePeriodSeconds }}
+      {{- if lt $grace 30 }}{{ fail "chunk.terminationGracePeriodSeconds must be at least 30: calls under way take up to 8 s of it" }}{{ end }}
+      # Less the calls under way (8 s) and a margin for the last uploads to be recorded.
+      - {name: BASERA_CLUSTER__STOP_BUDGET_SECONDS, value: {{ sub $grace 15 | quote }}}
+      # A DaemonSet chunk comes back as itself with its agents; a Deployment one hands them on.
+      - {name: BASERA_CLUSTER__RELEASE_ON_STOP, value: {{ not .Values.chunk.daemonSet | quote }}}
       - {name: BASERA_CLUSTER__CAPACITY_DIR, value: /run/basera/capacity}
       - {name: BASERA_CLUSTER__CPU_OVERCOMMIT, value: {{ .Values.cluster.cpuOvercommit | quote }}}
       - {name: BASERA_CLUSTER__DEFAULT_CPU, value: {{ .Values.cluster.defaultCpu | quote }}}

@@ -24,6 +24,7 @@ async fn placed(store: &PgStore) -> AgentRow {
     store
         .renew_chunk(
             &ChunkRegistration {
+                stopping: false,
                 id: "c1".into(),
                 pool: "default".into(),
                 endpoint: "c1:1".into(),
@@ -377,4 +378,198 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+async fn chunk_of(store: &PgStore) -> Option<String> {
+    store.agent("acme", "a").await.unwrap().unwrap().chunk_id
+}
+
+/// Placed and started, as a running agent's row is.
+async fn running(store: &PgStore) -> AgentRow {
+    placed(store).await;
+    store
+        .set_phase("acme", "a", &[Phase::Starting], Phase::Running, false)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_stopping_chunk_hands_an_agent_on_once_its_last_suspend_is_recorded() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = running(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router(store.clone(), &dir.path().join("snaps"), l).await;
+    let c = client(&base);
+    let up = Uploader::new(c.clone(), dir.path().join("exports"), None);
+
+    // Suspended and recorded before the stop: handed on by the sweep after the stop's suspends.
+    up.suspended(suspended(&ws, &row, &row.uid));
+    wait_for_ref(&store).await.expect("recorded");
+    baserad::snapshots::drain(Duration::from_secs(5)).await;
+    let stopping = ChunkRegistration {
+        stopping: true,
+        id: "c1".into(),
+        pool: "default".into(),
+        endpoint: "c1:1".into(),
+        labels: serde_json::json!({}),
+        capacity: ChunkCapacity {
+            cpu_millis: 4000,
+            memory_bytes: 8 << 30,
+            cpu_overcommit: 1.0,
+            devices: Default::default(),
+        },
+        warm: serde_json::json!({}),
+    };
+    c.renew(&stopping, Duration::from_secs(30)).await.unwrap();
+    up.begin_stop();
+    assert_eq!(
+        chunk_of(&store).await.as_deref(),
+        Some("c1"),
+        "not before the sweep"
+    );
+    up.release_settled().await;
+    assert_eq!(chunk_of(&store).await, None);
+}
+
+#[tokio::test]
+async fn a_stopping_chunk_hands_an_agent_on_as_its_upload_is_recorded() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = running(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router(store.clone(), &dir.path().join("snaps"), l).await;
+    let c = client(&base);
+    let reg = |stopping| ChunkRegistration {
+        stopping,
+        id: "c1".into(),
+        pool: "default".into(),
+        endpoint: "c1:1".into(),
+        labels: serde_json::json!({}),
+        capacity: ChunkCapacity {
+            cpu_millis: 4000,
+            memory_bytes: 8 << 30,
+            cpu_overcommit: 1.0,
+            devices: Default::default(),
+        },
+        warm: serde_json::json!({}),
+    };
+    c.renew(&reg(true), Duration::from_secs(30)).await.unwrap();
+    let up = Uploader::new(c.clone(), dir.path().join("exports"), None);
+    up.begin_stop();
+    // The stop's suspend: once recorded, the agent is handed on without waiting for the rest.
+    up.suspended(suspended(&ws, &row, &row.uid));
+    for _ in 0..100 {
+        if chunk_of(&store).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let a = store.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(a.chunk_id, None);
+    assert_eq!(a.epoch, row.epoch + 1);
+    assert!(a.snapshot_ref.is_some());
+}
+
+fn stopping_reg() -> ChunkRegistration {
+    ChunkRegistration {
+        stopping: true,
+        id: "c1".into(),
+        pool: "default".into(),
+        endpoint: "c1:1".into(),
+        labels: serde_json::json!({}),
+        capacity: ChunkCapacity {
+            cpu_millis: 4000,
+            memory_bytes: 8 << 30,
+            cpu_overcommit: 1.0,
+            devices: Default::default(),
+        },
+        warm: serde_json::json!({}),
+    }
+}
+
+/// An uploader on a running agent whose suspend is recorded, its chunk stopping.
+async fn recorded_then_stopping(
+    store: &Arc<PgStore>,
+    dir: &Path,
+    resume_between: bool,
+) -> (Uploader, AgentRow) {
+    let row = running(store).await;
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router(store.clone(), &dir.join("snaps"), l).await;
+    let c = client(&base);
+    let up = Uploader::new(c.clone(), dir.join("exports"), None);
+    up.suspended(suspended(&ws, &row, &row.uid));
+    if resume_between {
+        // A call resumes it here while its upload is still under way.
+        assert!(up.starting("acme", "a"));
+    }
+    wait_for_ref(store).await.expect("recorded");
+    baserad::snapshots::drain(Duration::from_secs(5)).await;
+    c.renew(&stopping_reg(), Duration::from_secs(30))
+        .await
+        .unwrap();
+    up.begin_stop();
+    (up, row)
+}
+
+#[tokio::test]
+async fn an_agent_resumed_after_its_suspend_is_never_handed_on_from_it() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (up, _) = recorded_then_stopping(&store, dir.path(), true).await;
+    up.release_settled().await;
+    assert_eq!(
+        chunk_of(&store).await.as_deref(),
+        Some("c1"),
+        "its writes after that suspend would be lost"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_still_running_here_is_never_handed_on() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (up, row) = recorded_then_stopping(&store, dir.path(), false).await;
+    // A shutdown that timed out: the agent runs although its last suspend here is recorded.
+    up.on_live(Arc::new(|_, _| true));
+    up.release_settled().await;
+    assert_eq!(chunk_of(&store).await.as_deref(), Some("c1"));
+    // The stop suspends it after all: that suspend, once recorded, hands it on.
+    up.on_live(Arc::new(|_, _| false));
+    let ws = dir.path().join("ws");
+    up.suspended(suspended(&ws, &row, &row.uid));
+    for _ in 0..100 {
+        if chunk_of(&store).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(chunk_of(&store).await, None);
+}
+
+#[tokio::test]
+async fn a_handed_on_agent_may_not_start_here_again() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (up, _) = recorded_then_stopping(&store, dir.path(), false).await;
+    up.release_settled().await;
+    assert_eq!(chunk_of(&store).await, None);
+    assert!(!up.starting("acme", "a"));
+    assert!(up.starting("acme", "other"));
 }

@@ -180,8 +180,12 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
             agents.clone(),
             uploader.clone(),
             config.cluster.suspend_when_cut_off,
+            config.cluster.release_on_stop,
         );
     }
+    let _ = STOP_BUDGET.set(std::time::Duration::from_secs(
+        config.cluster.stop_budget_seconds,
+    ));
     if let Some(file) = &config.api.admin_token_file {
         let token = std::fs::read_to_string(file)
             .map_err(|e| anyhow::anyhow!("api.admin_token_file {}: {e}", file.display()))?;
@@ -457,15 +461,22 @@ fn start_chunk_lease(
     agents: Arc<basera_server::agents::AgentManager>,
     uploader: Option<crate::snapshots::Uploader>,
     suspend_when_cut_off: bool,
+    release_on_stop: bool,
 ) {
     tracing::info!(chunk = %reg.id, pool = %reg.pool, router = %router.base(), "joining the cluster");
     let reporting = agents.clone();
     let pause = crate::cutoff::CutOff::new(agents.clone());
+    let stop: Arc<basera_cluster::StopSignal> = Default::default();
+    if release_on_stop {
+        let _ = STOP.set((stop.clone(), uploader.clone()));
+    }
     // A copy recorded since the last renewal (through a router this chunk still reaches) may let
     // the agent wake elsewhere.
     if let Some(u) = &uploader {
         let p = pause.clone();
         u.on_recorded(Arc::new(move |tenant, name| p.recorded(tenant, name)));
+        let a = agents.clone();
+        u.on_live(Arc::new(move |tenant, name| a.is_live(tenant, name)));
     }
     let copies = crate::copies::Copies::new(router.clone(), reg.id.clone(), agents);
     let tracking = pause.clone();
@@ -494,9 +505,21 @@ fn start_chunk_lease(
                     p.back(assigned);
                 }) as basera_cluster::OnAssigned
             }),
+            stop: Some(stop),
         },
     );
 }
+
+/// Set on a cluster chunk that hands its agents on when it stops: its lease and its uploader.
+type Stopper = (
+    Arc<basera_cluster::StopSignal>,
+    Option<crate::snapshots::Uploader>,
+);
+static STOP: std::sync::OnceLock<Stopper> = std::sync::OnceLock::new();
+
+/// How long a stop may take to suspend agents and upload their snapshots (`[cluster]
+/// stop_budget_seconds`).
+static STOP_BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
 
 /// The label saying whether a chunk runs in a virtual machine: placement can keep agents on
 /// bare metal, where gVisor's syscalls and page faults cost several times less.
@@ -558,6 +581,7 @@ fn registration(
         .ok_or_else(|| anyhow::anyhow!("set [cluster] chunk_id"))?;
     let labels = chunk_labels(c, accelerators);
     Ok(Some(basera_cluster::ChunkRegistration {
+        stopping: false,
         id,
         pool: c.pool.clone(),
         endpoint,
@@ -741,6 +765,10 @@ pub async fn serve_unix(
     let (taken, network) = tokio::sync::oneshot::channel();
     let shutdown = async move {
         shutdown.await;
+        // First, so routers place nothing more here while calls under way finish.
+        if let Some((lease, _)) = STOP.get() {
+            lease.stop();
+        }
         let _ = taken.send(stop_network());
     };
     let result = axum::serve(
@@ -754,11 +782,24 @@ pub async fn serve_unix(
     if let Ok(handles) = network.await {
         calls_done(handles, CALLS_GRACE).await;
     }
+    // Only now: a call could still have started an agent after its last suspend.
+    if let Some((_, Some(u))) = STOP.get() {
+        u.begin_stop();
+    }
     // Running gVisor agents are checkpointed so they come back with their memory, and an
-    // interval journal is flushed.
-    basera_server::agents::shutdown_all(std::time::Duration::from_secs(20)).await;
+    // interval journal is flushed. The lease keeps renewing throughout, so the cluster releases
+    // each agent as its snapshot is recorded instead of declaring the chunk lost.
+    let budget = STOP_BUDGET
+        .get()
+        .copied()
+        .unwrap_or(std::time::Duration::from_secs(30));
+    let deadline = tokio::time::Instant::now() + budget;
+    basera_server::agents::shutdown_all(budget).await;
+    if let Some((_, Some(u))) = STOP.get() {
+        u.release_settled().await;
+    }
     // A chunk's last snapshots must reach object storage before it goes.
-    crate::snapshots::drain(std::time::Duration::from_secs(15)).await;
+    crate::snapshots::drain(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
     result
 }
 

@@ -82,6 +82,8 @@ pub struct ChunkView {
     /// Free warm slots by `basera_api::warm_key`, from the chunk's last renewal, less those this
     /// router has placed agents on since it read them.
     pub warm: HashMap<String, i64>,
+    /// Stopping: still routed to for the agents it holds, never placed on.
+    pub stopping: bool,
 }
 
 impl ChunkView {
@@ -395,6 +397,7 @@ impl Router {
                         reserved: c.reserved,
                         pending: Need::default(),
                         lease_until: c.lease_until,
+                        stopping: c.stopping,
                         warm: c
                             .warm
                             .as_object()
@@ -504,10 +507,18 @@ impl Router {
             })
     }
 
-    /// Whether one of `pools` is scaled and has room to grow, so a placement with no room may
-    /// wait for a new chunk.
+    /// Whether one of `pools` is scaled and has room to grow, or has a chunk stopping, so a
+    /// placement with no room may wait for a new chunk.
     pub fn may_grow(&self, pools: &[String]) -> bool {
         let now = Utc::now();
+        // A stopping chunk's replacement is on its way, scaled or not.
+        let replacing = self.0.chunks.read().is_ok_and(|c| {
+            c.values()
+                .any(|c| c.stopping && c.live(now) && pools.contains(&c.pool))
+        });
+        if replacing {
+            return true;
+        }
         let chunks = self.chunks();
         pools.iter().any(|p| {
             self.scaling(p).is_some_and(|s| {
@@ -551,11 +562,12 @@ impl Router {
         Some(self.0.chunks.read().ok()?.get(id)?.endpoint.clone())
     }
 
+    /// The chunks that take placements; `chunk` also finds stopping ones, for their agents.
     pub fn chunks(&self) -> Vec<ChunkView> {
         self.0
             .chunks
             .read()
-            .map(|c| c.values().cloned().collect())
+            .map(|c| c.values().filter(|c| !c.stopping).cloned().collect())
             .unwrap_or_default()
     }
 
