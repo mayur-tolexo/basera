@@ -7152,6 +7152,65 @@ async fn an_unreadable_snapshot_changes_nothing() {
     assert_eq!(read(&e, "a", "f").await, "kept");
 }
 
+// Snapshots only unpack links on Unix.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_snapshot_with_a_linked_part_leaves_the_agents_disk_images() {
+    use std::os::unix::fs::MetadataExt;
+    let (e, _store, dir) = env_snapshots(Fake::default()).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    write(&e, "a", "f", "kept").await;
+    assert_eq!(snapshot(&e, "a", "s").await.0, StatusCode::CREATED);
+    let uid = uid_of(&e, "a").await;
+    // The layer part is given its recorded owner: this user's, so the test needn't run as root.
+    let me = std::fs::metadata(e.state.path()).unwrap();
+    let mut b = tar::Builder::new(Vec::new());
+    for part in ["workspace", basera_snapshot::LAYER] {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Symlink);
+        h.set_size(0);
+        h.set_mode(0o777);
+        h.set_uid(u64::from(me.uid()));
+        h.set_gid(u64::from(me.gid()));
+        b.append_link(&mut h, part, e.state.path()).unwrap();
+    }
+    std::fs::write(
+        dir.path().join(format!("named/me/{uid}/s.tar")),
+        b.into_inner().unwrap(),
+    )
+    .unwrap();
+    let disks = e.state.path().join("disks/me");
+    std::fs::create_dir_all(&disks).unwrap();
+    let images = [
+        disks.join(format!("{uid}.ext4")),
+        disks.join(format!("{uid}.root.ext4")),
+    ];
+    for i in &images {
+        std::fs::write(i, "image").unwrap();
+    }
+    let (code, out) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/rollback"),
+        Some(json!({"snapshot": "s"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+    assert_eq!(out["code"], "bad_snapshot");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("is not a directory"),
+        "{out}"
+    );
+    for i in &images {
+        assert!(i.exists(), "{} removed by a refused rollback", i.display());
+    }
+    agent(&e, "a", json!({"class": "default"})).await;
+    assert_eq!(read(&e, "a", "f").await, "kept");
+}
+
 #[tokio::test]
 async fn a_fork_keeps_env_values_its_spec_leaves_out() {
     let (e, _store, _dir) = env_snapshots(Fake::default()).await;

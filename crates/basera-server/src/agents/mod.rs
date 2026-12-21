@@ -3380,6 +3380,23 @@ impl AgentManager {
                 self.layer_dir(tenant, uid),
             ),
         ];
+        // The tar is tenant data: each part must be a real directory, never a link, checked
+        // before anything of the agent's is removed.
+        for (from, _) in &parts {
+            match std::fs::symlink_metadata(from) {
+                Ok(m) if !m.is_dir() => {
+                    return Err(ApiErr::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "bad_snapshot",
+                        format!(
+                            "{} in the snapshot is not a directory",
+                            from.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
         // An old layer's overlay work directory, and the image it lived on, belong to the layer
         // being replaced: the next start makes a fresh image and moves the restored layer in.
         if layer.exists() {
@@ -3409,22 +3426,6 @@ impl AgentManager {
             .await?;
             #[cfg(not(target_os = "linux"))]
             let _ = (ws, img);
-        }
-        // The tar is tenant data: each part must be a real directory, never a link.
-        for (from, _) in &parts {
-            match std::fs::symlink_metadata(from) {
-                Ok(m) if !m.is_dir() => {
-                    return Err(ApiErr::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "bad_snapshot",
-                        format!(
-                            "{} in the snapshot is not a directory",
-                            from.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                    ));
-                }
-                _ => {}
-            }
         }
         for (from, to) in &parts {
             let _ = std::fs::remove_dir_all(to);

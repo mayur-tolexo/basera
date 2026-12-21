@@ -602,6 +602,8 @@ source "$(dirname "$0")/e2e-security.sh"
 source "$(dirname "$0")/e2e-files.sh"
 # shellcheck source=e2e-net.sh
 source "$(dirname "$0")/e2e-net.sh"
+# shellcheck source=e2e-images.sh
+source "$(dirname "$0")/e2e-images.sh"
 # shellcheck source=e2e-leaks.sh
 source "$(dirname "$0")/e2e-leaks.sh"
 
