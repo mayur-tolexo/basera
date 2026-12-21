@@ -1624,8 +1624,9 @@ list.
   transcripts join the protocol-1 ones.
 - **HTTP.** The token is the screenshot's `ETag`, and `If-None-Match` gets `304`. The scale and
   the changed area travel as headers, so `GET display/screenshot` stays a plain image. The daemon
-  prefixes each token with its sandbox's id, since forks and restores share the controller's
-  memory, and drops a condition an older controller can't test.
+  hands out a digest of the controller's token salted with its sandbox's id, since forks and
+  restores share the controller's memory, and drops a condition an older controller can't test.
+  Every token is 16 URL-safe characters.
 - **Untrusted pixels.** Rectangles are checked without overflow, a JPEG's header must say the
   size its reply did before it is decoded, and reshaping runs off the async workers. The
   journal keeps each screenshot's format and size, never its bytes.

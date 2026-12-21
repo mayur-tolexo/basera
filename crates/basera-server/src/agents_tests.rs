@@ -9027,6 +9027,12 @@ async fn an_agent_with_a_display_is_seen_and_driven() {
 }
 
 /// A PNG's width and height, from its header.
+fn screen_token(t: &str) -> bool {
+    t.len() == 16
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn png_size(b: &[u8]) -> (u32, u32) {
     let n = |r: std::ops::Range<usize>| u32::from_be_bytes(b[r].try_into().unwrap());
     (n(16..20), n(20..24))
@@ -9059,10 +9065,7 @@ async fn screenshots_are_shaped_for_a_model_and_clicks_mapped_back() {
     assert_eq!(png_size(&bytes), (1024, 576));
     assert_eq!(h["basera-display-scale"], "1.25");
     let etag = h["etag"].to_str().unwrap().to_owned();
-    assert!(
-        etag.ends_with(".t1\""),
-        "the sandbox's prefix, then the controller's: {etag}"
-    );
+    assert!(screen_token(etag.trim_matches('"')), "{etag}");
 
     let (code, _, bytes) = call_raw(&e, &shot("?region=10,20,100,50")).await;
     assert_eq!((code, png_size(&bytes)), (StatusCode::OK, (100, 50)));
@@ -9081,10 +9084,24 @@ async fn screenshots_are_shaped_for_a_model_and_clicks_mapped_back() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    for foreign in ["\"AAAAAAAAAAAAAAAA\"", "\"0.t1\"", "\"t1\""] {
+        let resp = e
+            .app
+            .clone()
+            .oneshot(get(shot(""), Some(foreign)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{foreign}");
+    }
+    agent(&e, "b", json!({"class": "default", "display": {}})).await;
+    let theirs = format!("{A}/b/display/screenshot");
+    let resp = e.app.clone().oneshot(get(theirs, None)).await.unwrap();
+    let theirs = resp.headers()["etag"].to_str().unwrap().to_owned();
+    assert_ne!(theirs, etag, "the same controller token, another agent");
     let resp = e
         .app
         .clone()
-        .oneshot(get(shot(""), Some("\"0.t1\"")))
+        .oneshot(get(shot(""), Some(&theirs)))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -10378,7 +10395,13 @@ async fn marked_screenshots_number_what_to_act_on_and_clicks_hit_them() {
         (json!(400), json!(300))
     );
     let token = img["token"].as_str().unwrap();
-    assert_eq!(token.matches('.').count(), 1, "stamped once: {token}");
+    assert!(screen_token(token), "{token}");
+    let (code, _, _) = call_raw(
+        &e,
+        &format!("{A}/a/display/screenshot?if_changed_since={token}"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_MODIFIED, "stamped once: {token}");
     let marks = img["marks"].as_array().unwrap();
     assert_eq!(
         marks.len(),

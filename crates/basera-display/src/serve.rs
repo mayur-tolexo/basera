@@ -247,8 +247,8 @@ fn ocr(
 /// say whether the screen changed since.
 #[derive(Debug)]
 pub struct Shots {
-    nonce: String,
-    seq: u64,
+    nonce: [u8; 8],
+    seq: u32,
     last: Option<Frame>,
 }
 
@@ -258,7 +258,7 @@ impl Default for Shots {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         Self {
-            nonce: format!("{:x}{:x}", t.as_nanos(), std::process::id()),
+            nonce: ((t.as_nanos() as u64) ^ (u64::from(std::process::id()) << 32)).to_be_bytes(),
             seq: 0,
             last: None,
         }
@@ -266,8 +266,13 @@ impl Default for Shots {
 }
 
 impl Shots {
+    // 12 bytes make 16 URL-safe characters: fixed-length, so it fits any URL or header as is.
     fn token(&self) -> String {
-        format!("{}.{}", self.nonce, self.seq)
+        use base64::Engine;
+        let mut raw = [0u8; 12];
+        raw[..8].copy_from_slice(&self.nonce);
+        raw[8..].copy_from_slice(&self.seq.to_be_bytes());
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
     }
 
     /// Keeps `frame` as the screen the next token names; answers that token and, when `since`
@@ -279,7 +284,7 @@ impl Shots {
             _ => None,
         };
         if !matches!(changed, Some(None)) {
-            self.seq += 1;
+            self.seq = self.seq.wrapping_add(1);
             self.last = Some(frame.clone());
         }
         (self.token(), changed)
@@ -1314,6 +1319,14 @@ mod tests {
             })
         );
         assert_ne!(moved.token, Some(t1.clone()));
+        for t in [&t1, moved.token.as_ref().unwrap()] {
+            assert_eq!(t.len(), 16, "{t}");
+            assert!(
+                t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "{t}"
+            );
+        }
         let stale = shot(Some(&t1), &mut f, &mut shots).image.unwrap();
         assert_eq!(stale.changed, None, "an old token gets the whole screen");
         let foreign = shot(Some("elsewhere.3"), &mut f, &mut shots).image.unwrap();

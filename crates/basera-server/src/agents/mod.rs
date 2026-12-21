@@ -395,6 +395,8 @@ pub struct Live {
     pub(crate) control: Mutex<control::ControlState>,
     /// The last marked screenshot's marks, in display pixels, for clicks by mark.
     pub(crate) marks: Mutex<Option<Vec<basera_api::display::Mark>>>,
+    /// The controller's token for the last screen shown; callers get a digest of it instead.
+    pub(crate) shot_token: Mutex<Option<String>>,
     /// OCR CPU spent in the last minute: (when, milliseconds).
     pub(crate) ocr_cpu: Mutex<std::collections::VecDeque<(Instant, u64)>>,
     /// Its live views open now.
@@ -2700,6 +2702,7 @@ impl AgentManager {
             streams: Streams::default(),
             control: Default::default(),
             marks: Default::default(),
+            shot_token: Default::default(),
             ocr_cpu: Default::default(),
             views: AtomicUsize::new(0),
             recorder: Default::default(),
