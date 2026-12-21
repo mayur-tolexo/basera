@@ -185,7 +185,7 @@ fn checked_image(i: &Image, want: ImageFormat) -> Result<(Image, Vec<u8>), ApiEr
     Ok((image, bytes))
 }
 
-/// A screen token is the controller's: short, and only letters, digits and dots.
+/// A screen token is the controller's: short, and only letters, digits, dots, `-` and `_`.
 fn checked_token(t: &str) -> Result<String, ApiErr> {
     if !well_formed(t, 64) {
         return Err(bad_reply("a malformed screen token"));
@@ -194,11 +194,14 @@ fn checked_token(t: &str) -> Result<String, ApiErr> {
 }
 
 fn well_formed(t: &str, max: usize) -> bool {
-    !t.is_empty() && t.len() <= max && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+    !t.is_empty()
+        && t.len() <= max
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
-/// This sandbox's prefix for screen tokens. The controller's own token is part of its memory, so
-/// every fork and every restore of one checkpoint starts from the same one: the prefix tells
+/// This sandbox's salt for screen tokens. The controller's own token is part of its memory, so
+/// every fork and every restore of one checkpoint starts from the same one: the salt tells
 /// their screens apart.
 fn incarnation(live: &Live) -> String {
     use std::hash::{Hash, Hasher};
@@ -212,15 +215,36 @@ fn incarnation(live: &Live) -> String {
     format!("{:x}", h.finish())
 }
 
-/// A caller's token, if this sandbox gave it: the controller's part of it.
-fn ours<'a>(live: &Live, token: &'a str) -> Option<&'a str> {
-    let rest = token.strip_prefix(&incarnation(live))?.strip_prefix('.')?;
-    well_formed(rest, 64).then_some(rest)
+/// The token callers see for the controller's token `t`: 16 URL-safe characters, whatever
+/// shape the controller's own takes.
+fn public_token(live: &Live, t: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::new()
+        .chain_update(incarnation(live))
+        .chain_update([0])
+        .chain_update(t)
+        .finalize();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&h[..12])
+}
+
+/// The controller's token a caller's token stands for, if it names the last screen shown here.
+fn ours(live: &Live, token: &str) -> Option<String> {
+    let last = live.shot_token.lock().ok()?.clone()?;
+    (public_token(live, &last) == token).then_some(last)
+}
+
+/// Remembers the controller's token `t` as the last screen shown and answers its public one.
+fn shown(live: &Live, t: String) -> String {
+    let public = public_token(live, &t);
+    if let Ok(mut last) = live.shot_token.lock() {
+        *last = Some(t);
+    }
+    public
 }
 
 fn stamp(live: &Live, img: &mut Image) {
     if let Some(t) = img.token.take() {
-        img.token = Some(format!("{}.{t}", incarnation(live)));
+        img.token = Some(shown(live, t));
     }
 }
 
@@ -510,11 +534,7 @@ pub(crate) async fn screenshot_of(live: &Live, q: &ShotQuery) -> Result<Shot, Ap
         reshape_source(q.format)
     };
     // A token from another sandbox, or from before this one started, names no screen here.
-    let since = q
-        .if_changed_since
-        .as_deref()
-        .and_then(|t| ours(live, t))
-        .map(str::to_owned);
+    let since = q.if_changed_since.as_deref().and_then(|t| ours(live, t));
     let ask = |since| Op::Screenshot {
         format: want,
         quality,
@@ -530,11 +550,7 @@ pub(crate) async fn screenshot_of(live: &Live, q: &ShotQuery) -> Result<Shot, Ap
         return Err(controller_err(&live.name, &known(e), None));
     }
     if let Some(t) = &r.unchanged {
-        return Ok(Shot::Unchanged(format!(
-            "{}.{}",
-            incarnation(live),
-            checked_token(t)?
-        )));
+        return Ok(Shot::Unchanged(shown(live, checked_token(t)?)));
     }
     let image = r.image.ok_or_else(|| bad_reply("no image"))?;
     let (img, bytes) = checked_image(&image, want)?;
@@ -1473,6 +1489,16 @@ mod tests {
             (o.scale_to, o.coordinate_space),
             (ScaleTo::parse("wxga"), CoordinateSpace::Scaled)
         );
+    }
+
+    #[test]
+    fn screen_tokens_from_old_and_new_controllers_pass() {
+        for t in ["Xk3-_9aZ0bQ1rT2u", "18a2f.4"] {
+            assert_eq!(checked_token(t).unwrap(), t);
+        }
+        for bad in ["", "a/b", "a b", "a\"b", &"a".repeat(65)] {
+            assert!(checked_token(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

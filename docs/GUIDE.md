@@ -1329,8 +1329,8 @@ The image itself, as `image/png` (the default) or `image/jpeg`. Query:
 | `if_changed_since=TOKEN` | Or `If-None-Match`: `304` when the screen is still the one the token names. Otherwise the image, with `Basera-Display-Changed: x,y,width,height` in its pixels |
 | `crop=changed` | With a token: only the area that changed |
 
-Every image has an `ETag`, its token. A token from an earlier controller or another agent gets
-the whole screen.
+Every image has an `ETag`, its token: 16 URL-safe characters (`A-Z`, `a-z`, `0-9`, `-`, `_`).
+A token from an earlier controller or another agent gets the whole screen.
 
 #### `GET display/windows`
 
