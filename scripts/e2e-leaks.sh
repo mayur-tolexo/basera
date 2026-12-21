@@ -16,6 +16,8 @@ descendants() {
           printf "%d %d\n", n, z }'
 }
 fds() { ls "/proc/$daemon/fd" 2>/dev/null | wc -l; }
+# gVisor's sandboxes are reparented away from the daemon: count them host-wide.
+sandboxes() { pgrep -c -f 'runsc-sandbox|runsc-gofer|runsc boot' 2>/dev/null || true; }
 rss_kib() { awk '/^VmRSS/ {print $2}' "/proc/$daemon/status"; }
 mounts() { grep -c -F "$state" /proc/self/mountinfo || true; }
 
@@ -46,8 +48,12 @@ lifecycle leak-warm
 : >"$HOME/leak-uids"
 sleep 2
 read -r procs0 zombies0 <<<"$(descendants)"
-fds0=$(fds); rss0=$(rss_kib); mounts0=$(mounts)
-for i in $(seq "$rounds"); do lifecycle "leak-$i"; done
+fds0=$(fds); rss0=$(rss_kib); mounts0=$(mounts); sandboxes0=$(sandboxes)
+half=$((rounds / 2))
+for i in $(seq "$rounds"); do
+  lifecycle "leak-$i"
+  [[ "$i" -eq "$half" ]] && rss_half=$(rss_kib)
+done
 mapfile -t uids <"$HOME/leak-uids"
 # Deletes finish in the background: give stragglers a moment to go.
 for _ in $(seq 50); do
@@ -57,7 +63,9 @@ for _ in $(seq 50); do
 done
 read -r procs zombies <<<"$(descendants)"
 fds1=$(fds); rss1=$(rss_kib); mounts1=$(mounts)
-echo "MEASURE leaks rounds=$rounds processes=$procs0->$procs zombies=$zombies0->$zombies fds=$fds0->$fds1 rss_kib=$rss0->$rss1 mounts=$mounts0->$mounts1"
+for _ in $(seq 50); do [[ "$(sandboxes)" -le "$sandboxes0" ]] && break; sleep 0.2; done
+sandboxes1=$(sandboxes)
+echo "MEASURE leaks rounds=$rounds processes=$procs0->$procs zombies=$zombies0->$zombies fds=$fds0->$fds1 rss_kib=$rss0->${rss_half:-?}->$rss1 mounts=$mounts0->$mounts1 sandboxes=$sandboxes0->$sandboxes1"
 within() { # within NAME BEFORE AFTER SLACK
   if [[ "$3" -le $(($2 + $4)) ]]; then echo "  ok    $1 ($2 -> $3)"; pass=$((pass + 1));
   else echo "  FAIL  $1 grew: $2 -> $3"; fail=$((fail + 1)); fi
@@ -65,9 +73,12 @@ within() { # within NAME BEFORE AFTER SLACK
 within "no processes left"       "$procs0"   "$procs"   0
 within "no zombies"              "$zombies0" "$zombies" 0
 within "no mounts left"          "$mounts0"  "$mounts1" 0
+within "no sandboxes left"       "$sandboxes0" "$sandboxes1" 0
 within "daemon file descriptors" "$fds0"     "$fds1"    8
 # Memory settles slowly; a leak of a sandbox's worth per round is what this catches.
 within "daemon memory (KiB)"     "$rss0"     "$rss1"    $((rounds * 1024 + 20480))
+# A steady leak keeps climbing in the second half; warm-up growth doesn't.
+within "daemon memory, second half (KiB)" "${rss_half:-$rss1}" "$rss1" $((half * 512 + 4096))
 left=()
 for uid in "${uids[@]}"; do
   [[ -n "$uid" ]] || continue
