@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed (ADR-081) |
+| Status | Built for 0.8.0 (ADR-081) |
 | Builds on | RFC-0014 (people on an agent's display) |
 
 ## Summary
