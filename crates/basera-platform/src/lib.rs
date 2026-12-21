@@ -18,6 +18,6 @@ pub use driver::{
     PipeHandle, PlatformError, PortStream, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits,
     RuntimeCapabilities, SandboxImage, SandboxSpec, SandboxStats, SetupFailure, Signal,
     SnapshotRef, Snapshotter, TraceEvent, TransparentNet, WorkerId, WorkspaceFiles, WriteAt,
-    default_shell, signal_name,
+    default_shell, short_hostname, signal_name,
 };
 pub use probe::{HostReport, Probe, ProbeStatus};

@@ -327,6 +327,7 @@ spec:
 YAML
   "$basera" apply -f "$HOME/gv.yaml" >/dev/null
   check   "runs behind gVisor"      "gvisor-ok"   "$basera" exec gva -- sh -c 'echo gvisor-ok'
+  check   "hostname is the agent's name" "gva"    "$basera" exec gva -- hostname
   refuses "host home absent"        "$basera" exec gva -- ls /home/
   check   "runs unprivileged"       "1000"        "$basera" exec gva -- id -u
   check   "workspace is the agent user's" "1000:1000 755" "$basera" exec gva -- stat -c '%u:%g %a' /workspace
@@ -365,6 +366,7 @@ print("CLOSE_WRITE app.js")'
   for _ in $(seq 100); do "$basera" get agents gva -o json | grep -q '"snapshot"' && break; sleep 0.2; done
   check   "suspended to a checkpoint" '"snapshot"' "$basera" get agents gva -o json
   check   "memory restored"         "survives checkpoints" "$basera" python gva -c 'print(secret)'
+  check   "hostname kept by a restore" "gva"      "$basera" exec gva -- hostname
   check   "terminal in gVisor"      "/dev/pts/"   sh -c "printf 'tty\nstty size\nexit\n' | $basera shell gva"
   "$basera" start gva -- python3 -m http.server 8000 --bind 127.0.0.1 >/dev/null
   "$basera" ports gva expose 8000 --slug gv-site >/dev/null
@@ -378,6 +380,7 @@ print("CLOSE_WRITE app.js")'
   check   "snapshot with memory"    "files+memory" "$basera" snapshot gva warm
   check   "fork"                    "forked from gva/warm" "$basera" fork gva gva-fork --snapshot warm
   check   "fork keeps memory"       "copied with memory" "$basera" python gva-fork -c 'print(forked)'
+  check   "a fork's hostname is its own name" "gva-fork" "$basera" exec gva-fork -- hostname
   check   "source keeps memory"     "copied with memory" "$basera" python gva -c 'print(forked)'
   "$basera" python gva -c 'forked = "changed"' >/dev/null
   check   "rollback with memory"    "files+memory" "$basera" rollback gva warm
@@ -442,7 +445,7 @@ r = s.recv(512); print("answers", struct.unpack(">H", r[6:8])[0])'
 apiVersion: basera.dev/v1alpha1
 kind: AgentClass
 metadata: {name: warm}
-spec: {runtimeClass: gvisor, warmPool: 1}
+spec: {runtimeClass: gvisor, warmPool: 1, idleTimeout: 1s, suspendAfter: 2s}
 YAML
   "$basera" apply -f "$HOME/warm.yaml" >/dev/null
   for _ in $(seq 150); do "$basera" metrics warm_slots | grep -q 'basera_warm_slots 1' && break; sleep 0.2; done
@@ -450,7 +453,21 @@ YAML
   printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: warmed}\nspec: {class: warm, state: Running}\n' | "$basera" apply -f - >/dev/null
   check   "warm: claimed and runs"   "warm-ok"     "$basera" exec warmed -- echo warm-ok
   check   "warm: counted as a claim" "basera_warm_claims_total 1" "$basera" metrics warm_claims
-  "$basera" rm warmed >/dev/null
+  # The slot's hostname, kept for life: a random id, nothing that says it was pooled.
+  wh=$("$basera" exec warmed -- hostname)
+  check   "warm: hostname is a random id" "random-id" bash -c "[[ '$wh' =~ ^[0-9a-f]{12}\$ ]] && echo random-id"
+  check   "warm: a fork's hostname is its own name" "forked from warmed " "$basera" fork warmed warmed-fork
+  check   "warm: the fork's hostname"  "warmed-fork" "$basera" exec warmed-fork -- hostname
+  check   "warm: hostname kept by a snapshot" "$wh" "$basera" exec warmed -- hostname
+  for _ in $(seq 100); do "$basera" get agents warmed -o json | grep -q '"snapshot"' && break; sleep 0.2; done
+  check   "warm: suspended"          '"snapshot"'  "$basera" get agents warmed -o json
+  check   "warm: hostname kept by a restore" "$wh" "$basera" exec warmed -- hostname
+  "$basera" rm warmed warmed-fork >/dev/null
+  # An agent named with an id gets the id's random part, as a slot does.
+  printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: 0190f3a2-7b1c-7d4e-8f00-123456789abc}\nspec: {class: gv-awake}\n' | "$basera" apply -f - >/dev/null
+  check   "an id's hostname is short" "123456789abc" "$basera" exec 0190f3a2-7b1c-7d4e-8f00-123456789abc -- hostname
+  refuses "an id's hostname is not the whole id" sh -c "\"$basera\" exec 0190f3a2-7b1c-7d4e-8f00-123456789abc -- hostname | grep -q 0190f3a2"
+  "$basera" rm 0190f3a2-7b1c-7d4e-8f00-123456789abc >/dev/null
   printf 'apiVersion: basera.dev/v1alpha1\nkind: AgentClass\nmetadata: {name: warm}\nspec: {runtimeClass: gvisor}\n' | "$basera" apply -f - >/dev/null
 
   echo "== gVisor tier: per-sandbox limits, OCI images"

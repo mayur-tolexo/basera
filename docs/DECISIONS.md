@@ -1865,3 +1865,18 @@ policy allowed them ([RFC-0017](rfcs/0017-transparent-egress.md)).
   stack with one redirect per agent is enough at agent traffic, keeps every decision in one place
   that plugins can extend, and needs only `CAP_NET_ADMIN`, which a gVisor chunk already has.
 
+## ADR-084 An agent's hostname is fixed for its life (2026-12-22)
+
+A warm slot boots before its agent exists, under a placeholder name that was also its hostname,
+and a restore set the hostname from the agent's name: a claimed agent's hostname changed on its
+first suspend.
+
+- **Set once, at boot.** The hostname is the agent's name, or a warm slot's random id, shortened
+  to an id's last 12 digits. A claim keeps it, so nothing in the sandbox changes and pid 1 needs
+  no new privilege; it says nothing about the pool.
+- **Kept with checkpoints.** It goes into each checkpoint beside the agent's uid, and a restore
+  for that uid takes it back, on any chunk. A fork or a slot restored from another agent's
+  snapshot gets its own.
+
+Not chosen: renaming a claimed slot's sandbox, which needs `CAP_SYS_ADMIN` in pid 1 and a new
+control message, and a hostname field in the agent's spec.
