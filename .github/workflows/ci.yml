@@ -219,4 +219,4 @@ jobs:
         # interval journal here, always (the default) in the linux job: both modes run end to end.
         # A transient scope with Delegate=yes gives the daemon its own cgroup to hand out
         # per-sandbox limits from, as basera-gvisor.service does.
-        run: sudo systemd-run --scope --quiet -p Delegate=yes env E2E_HOME=/tmp/root-e2e E2E_GVISOR=1 BASERA_GVISOR__DISPLAY=/tmp/display-bundles BASERA_LIGHT__ALLOW_ROOT=true BASERA_GVISOR__CGROUPS=true BASERA_AGENTS__JOURNAL_SYNC=interval PATH="$PATH" scripts/e2e.sh target/debug
+        run: sudo systemd-run --scope --quiet -p Delegate=yes env E2E_HOME=/tmp/root-e2e E2E_GVISOR=1 E2E_LEAK_ROUNDS=24 BASERA_GVISOR__DISPLAY=/tmp/display-bundles BASERA_LIGHT__ALLOW_ROOT=true BASERA_GVISOR__CGROUPS=true BASERA_AGENTS__JOURNAL_SYNC=interval PATH="$PATH" scripts/e2e.sh target/debug
