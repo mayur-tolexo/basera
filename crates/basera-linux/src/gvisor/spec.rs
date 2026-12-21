@@ -63,6 +63,8 @@ pub struct Host<'a> {
     pub cpu_features: Option<&'a str>,
     /// The display bundle to bind at `basera_api::display::MOUNT`, for an agent with a display.
     pub display: Option<&'a Path>,
+    /// The network namespace to join, for an agent with a transparent link; else a new empty one.
+    pub netns: Option<&'a str>,
 }
 
 pub fn config(
@@ -82,6 +84,7 @@ pub fn config(
         empty_file,
         cpu_features,
         display,
+        netns,
     } = host;
     let mut mounts = vec![
         json!({"destination": "/proc", "type": "proc", "source": "proc"}),
@@ -166,6 +169,11 @@ pub fn config(
     } else {
         &["CAP_SETUID", "CAP_SETGID", "CAP_KILL"]
     };
+    // A linked agent resolves through its gateway, which answers only names its grants allow.
+    if netns.is_some() {
+        mounts.push(json!({"destination": "/etc/resolv.conf", "type": "bind",
+            "source": run_dir.join("resolv.conf"), "options": ["ro", "rbind"]}));
+    }
     let mut config = json!({
         "ociVersion": OCI_VERSION,
         "process": {
@@ -187,7 +195,7 @@ pub fn config(
         "root": {"path": rootfs, "readonly": false},
         "hostname": hostname,
         "mounts": mounts,
-        "linux": linux(cgroups_path),
+        "linux": linux(cgroups_path, netns),
     });
     if let Some(f) = cpu_features {
         config["annotations"] = json!({"dev.gvisor.internal.cpufeatures": f});
@@ -197,8 +205,12 @@ pub fn config(
 
 /// The sandbox's namespaces, and its own cgroup when the daemon has one to give: runsc puts
 /// the Sentry and gofer there, so the kernel enforces the agent's limits on all of it.
-fn linux(cgroups_path: Option<&str>) -> Value {
-    let mut l = json!({"namespaces": [{"type": "pid"}, {"type": "network"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}]});
+fn linux(cgroups_path: Option<&str>, netns: Option<&str>) -> Value {
+    let network = match netns {
+        Some(p) => json!({"type": "network", "path": p}),
+        None => json!({"type": "network"}),
+    };
+    let mut l = json!({"namespaces": [{"type": "pid"}, network, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}]});
     if let Some(p) = cgroups_path {
         l["cgroupsPath"] = json!(p);
     }

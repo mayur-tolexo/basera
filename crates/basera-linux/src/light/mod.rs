@@ -312,6 +312,7 @@ impl Isolator for LightRuntime {
             processes: false,
             interpreter: true,
             egress: true,
+            transparent_egress: false,
             freeze: true,
             images: false,
             pty: true,

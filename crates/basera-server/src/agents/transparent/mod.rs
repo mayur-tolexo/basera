@@ -1,0 +1,239 @@
+//! Transparent egress (RFC-0017): the host kernel redirects every TCP connection and UDP datagram
+//! an agent sends to its gateway, which names it, decides it against the agent's grants, and
+//! connects out.
+
+pub mod dns;
+pub mod names;
+
+use super::egress::{Decision, Grants, internal};
+use basera_core::NetProto;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+pub use names::NameMap;
+
+/// The chunk's side of every agent's link, and the agent's resolver.
+pub const GATEWAY_V4: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 64, 0, 1);
+
+/// What an agent's transparent gateway decides with.
+#[derive(Clone)]
+pub struct Ctx {
+    pub grants: Grants,
+    pub names: Arc<NameMap>,
+    pub decisions: tokio::sync::mpsc::Sender<Decision>,
+    pub traffic: Arc<super::egress::Traffic>,
+    /// The resolver the gateway asks, from the chunk's own configuration.
+    pub upstream_dns: SocketAddr,
+}
+
+impl std::fmt::Debug for Ctx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ctx")
+            .field("upstream_dns", &self.upstream_dns)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An allowed flow: the name it was allowed by (the address when none), or why it wasn't.
+pub type Verdict = Result<String, String>;
+
+impl Ctx {
+    pub(crate) fn allowed(&self, proto: NetProto, host: &str, port: u16) -> bool {
+        self.grants
+            .read()
+            .is_ok_and(|net| basera_policy::egress_allowed_over(&net, proto, host, port))
+    }
+
+    /// Decides a flow to `dst`: a name this agent resolved through its gateway first, then
+    /// `claimed` (TLS SNI or HTTP `Host`) if the gateway's own lookup of it returns `dst`, then
+    /// the bare address.
+    pub async fn decide(&self, proto: NetProto, dst: SocketAddr, claimed: Option<&str>) -> Verdict {
+        let (ip, port) = (dst.ip(), dst.port());
+        if internal(ip) {
+            return Err(format!("{ip} is an internal address"));
+        }
+        if let Some(name) = self
+            .names
+            .names(ip)
+            .into_iter()
+            .find(|n| self.allowed(proto, n, port))
+        {
+            return Ok(name);
+        }
+        if let Some(name) = claimed.filter(|n| self.allowed(proto, n, port)) {
+            return match resolves_to(name, ip).await {
+                true => Ok(name.to_owned()),
+                false => Err(format!("{name} does not resolve to {ip}")),
+            };
+        }
+        let literal = ip.to_string();
+        if self.allowed(proto, &literal, port) {
+            return Ok(literal);
+        }
+        Err(format!(
+            "{}:{port} is not in this agent's allowlist",
+            claimed.unwrap_or(&literal)
+        ))
+    }
+
+    pub async fn record(&self, host: &str, port: u16, verdict: &Verdict) {
+        let d = match verdict {
+            Ok(_) => Decision {
+                host: host.to_owned(),
+                port,
+                allowed: true,
+                reason: "connected".into(),
+            },
+            Err(why) => Decision {
+                host: host.to_owned(),
+                port,
+                allowed: false,
+                reason: why.clone(),
+            },
+        };
+        let _ = self.decisions.send(d).await;
+    }
+}
+
+/// Whether the gateway's own lookup of `name` returns `ip`.
+async fn resolves_to(name: &str, ip: IpAddr) -> bool {
+    let absolute = format!("{}.", name.trim_end_matches('.'));
+    tokio::net::lookup_host((absolute.as_str(), 0))
+        .await
+        .is_ok_and(|mut addrs| addrs.any(|a| a.ip() == ip))
+}
+
+#[cfg(target_os = "linux")]
+pub mod serve;
+
+/// The ports an agent's transparent listeners took, and their tasks.
+pub type Started = (u16, u16, Vec<tokio::task::JoinHandle<()>>);
+
+/// Binds an agent's transparent TCP listener and UDP socket on free ports and serves them.
+#[cfg(target_os = "linux")]
+pub async fn start(ctx: Ctx) -> std::io::Result<Started> {
+    let (tcp, tcp_port, mark) = serve::bind_tcp()?;
+    // TPROXY needs a fixed port: take a free one first.
+    let udp_port = std::net::UdpSocket::bind("0.0.0.0:0")?.local_addr()?.port();
+    let udp = serve::bind_udp(udp_port)?;
+    let t = tokio::spawn(serve::serve_tcp(tcp, ctx.clone(), mark));
+    let u = tokio::spawn(serve::serve_udp(udp, ctx, mark));
+    Ok((tcp_port, udp_port, vec![t, u]))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn start(_: Ctx) -> std::io::Result<Started> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "transparent egress needs Linux",
+    ))
+}
+
+/// The resolver an agent's gateway asks.
+pub fn upstream_dns() -> SocketAddr {
+    #[cfg(target_os = "linux")]
+    return serve::upstream_dns();
+    #[cfg(not(target_os = "linux"))]
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 53)), 53)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use basera_policy::PortGrant;
+    use std::time::Duration;
+
+    fn ctx(grants: Vec<PortGrant>) -> Ctx {
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        Ctx {
+            grants: Arc::new(std::sync::RwLock::new(Some(grants))),
+            names: Arc::default(),
+            decisions: tx,
+            traffic: Arc::default(),
+            upstream_dns: "127.0.0.1:53".parse().unwrap(),
+        }
+    }
+
+    fn grant(proto: NetProto, port: u16, host: Option<&str>) -> PortGrant {
+        PortGrant {
+            proto,
+            port,
+            host: host.map(Into::into),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resolved_name_decides_any_protocol() {
+        let c = ctx(vec![grant(NetProto::Tcp, 5432, Some("db.example.com"))]);
+        let ip: IpAddr = "8.8.4.4".parse().unwrap();
+        c.names
+            .insert(ip, "db.example.com", Duration::from_secs(30));
+        let dst = SocketAddr::new(ip, 5432);
+        assert_eq!(
+            c.decide(NetProto::Tcp, dst, None).await,
+            Ok("db.example.com".into())
+        );
+        assert!(
+            c.decide(NetProto::Udp, dst, None).await.is_err(),
+            "a TCP grant is no UDP one"
+        );
+        assert!(
+            c.decide(NetProto::Tcp, SocketAddr::new(ip, 22), None)
+                .await
+                .is_err(),
+            "nor another port"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_internal_address_is_refused_whatever_the_grants() {
+        let c = ctx(vec![grant(NetProto::Tcp, basera_policy::ANY_PORT, None)]);
+        let ip: IpAddr = "10.1.2.3".parse().unwrap();
+        c.names
+            .insert(ip, "inside.example.com", Duration::from_secs(30));
+        let v = c
+            .decide(NetProto::Tcp, SocketAddr::new(ip, 443), None)
+            .await;
+        assert!(v.unwrap_err().contains("internal"));
+        assert!(
+            c.decide(NetProto::Tcp, "169.254.169.254:80".parse().unwrap(), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claimed_name_counts_only_if_it_resolves_to_the_address() {
+        let c = ctx(vec![grant(NetProto::Tcp, 443, Some("localhost"))]);
+        // The agent says it wants an allowed name but dialled an address that name doesn't have.
+        let v = c
+            .decide(
+                NetProto::Tcp,
+                "93.184.216.34:443".parse().unwrap(),
+                Some("localhost"),
+            )
+            .await;
+        assert!(v.unwrap_err().contains("does not resolve"));
+    }
+
+    #[tokio::test]
+    async fn a_bare_address_needs_a_grant_for_it() {
+        let c = ctx(vec![grant(NetProto::Udp, 53, Some("1.1.1.1"))]);
+        assert_eq!(
+            c.decide(NetProto::Udp, "1.1.1.1:53".parse().unwrap(), None)
+                .await,
+            Ok("1.1.1.1".into())
+        );
+        assert!(
+            c.decide(NetProto::Udp, "1.0.0.1:53".parse().unwrap(), None)
+                .await
+                .is_err()
+        );
+        let any = ctx(vec![grant(NetProto::Tcp, 443, None)]);
+        assert!(
+            any.decide(NetProto::Tcp, "9.9.9.9:443".parse().unwrap(), None)
+                .await
+                .is_ok()
+        );
+    }
+}

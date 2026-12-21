@@ -40,6 +40,7 @@ impl Isolator for StubIsolator {
             processes: false,
             interpreter: false,
             egress: false,
+            transparent_egress: false,
             freeze: false,
             images: false,
             pty: false,

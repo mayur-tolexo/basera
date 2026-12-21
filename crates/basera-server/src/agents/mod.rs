@@ -21,6 +21,7 @@ pub(crate) mod recording;
 mod recovery;
 pub mod sealed;
 pub mod tools;
+pub mod transparent;
 pub mod usage;
 mod warm;
 
@@ -1160,6 +1161,30 @@ fn unpark_procs(live: &Live, parked: &[procs::Saved], stopped: bool) {
     }
 }
 
+/// The transparent resolver's answers, in a checkpoint: a restored agent (or a fork) keeps
+/// connecting to addresses it resolved before, and those must still be named.
+const EGRESS_NAMES: &str = "egress-names.json";
+
+fn write_names(dir: &std::path::Path, gateway: Option<&egress::Gateway>) -> std::io::Result<()> {
+    match gateway.and_then(|g| g.names.as_ref()) {
+        Some(names) => std::fs::write(dir.join(EGRESS_NAMES), names.save()),
+        None => Ok(()),
+    }
+}
+
+fn read_names(dir: &std::path::Path, gateway: Option<&egress::Gateway>) {
+    let Some(names) = gateway.and_then(|g| g.names.as_ref()) else {
+        return;
+    };
+    // The map is bounded; so is what a checkpoint may hand it.
+    if let Ok(f) = std::fs::File::open(dir.join(EGRESS_NAMES)) {
+        let mut buf = Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::Read::take(f, 4 << 20), &mut buf).is_ok() {
+            names.load(&buf);
+        }
+    }
+}
+
 fn write_parked(dir: &std::path::Path, parked: &[procs::Saved]) -> std::io::Result<()> {
     if parked.is_empty() {
         return Ok(());
@@ -2152,6 +2177,7 @@ impl AgentManager {
             if let Some(m) = read_parked_memory(&dir) {
                 self.fit_checkpoint(&uid, &mut plan, m);
             }
+            read_names(&dir, plan.gateway.as_ref());
             let restoring = Instant::now();
             let restored = tokio::time::timeout(
                 START_TIMEOUT,
@@ -2429,11 +2455,43 @@ impl AgentManager {
         base_env.extend(class.env.iter().cloned());
         let mut env: Vec<String> = Vec::new();
         let grants: egress::Grants = Arc::new(std::sync::RwLock::new(effective.net.clone()));
+        let transparent = class.egress == Some(basera_api::EgressMode::Transparent);
+        if transparent && !caps.transparent_egress {
+            return Err(ApiErr::invalid(
+                format!(
+                    "AgentClass egress is transparent, but runtime class {:?} can't give agents a network of their own; use egress: proxy",
+                    class.runtime_class
+                ),
+                vec![],
+            ));
+        }
+        let mut link = None;
         let gateway = if caps.egress {
             let policy = egress::policy_from(&grants);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<egress::Decision>(256);
-            let gw = egress::start(egress::socket_path(&self.cfg.state_dir, uid), policy, tx)
-                .map_err(ApiErr::internal)?;
+            let mut gw = egress::start(
+                egress::socket_path(&self.cfg.state_dir, uid),
+                policy,
+                tx.clone(),
+            )
+            .map_err(ApiErr::internal)?;
+            if transparent {
+                let ctx = transparent::Ctx {
+                    grants: grants.clone(),
+                    names: gw.names.get_or_insert_with(Arc::default).clone(),
+                    decisions: tx,
+                    traffic: gw.traffic.clone(),
+                    upstream_dns: transparent::upstream_dns(),
+                };
+                let (tcp_port, udp_port, tasks) =
+                    transparent::start(ctx).await.map_err(ApiErr::internal)?;
+                gw.keep(tasks);
+                link = Some(basera_platform::TransparentNet {
+                    address: basera_platform::TransparentNet::ADDRESS,
+                    tcp_port,
+                    udp_port,
+                });
+            }
             let (journal, t, n, u) = (
                 self.journal.clone(),
                 tenant.to_owned(),
@@ -2530,6 +2588,7 @@ impl AgentManager {
             resources,
             min_landlock_abi: min_abi,
             egress_socket: gateway.as_ref().map(|g| g.socket.clone()),
+            transparent: link,
             ports_socket: Some(self.cfg.state_dir.join("ports").join(format!("{uid}.sock"))),
             image: image.as_ref().map(|i| basera_platform::SandboxImage {
                 rootfs: i.rootfs.clone(),
@@ -3003,6 +3062,8 @@ impl AgentManager {
             let checkpointing = Instant::now();
             let saved = live.runtime.checkpoint(&live.worker, &dir).await;
             let saved = saved.and_then(|()| write_parked(&dir, &parked).map_err(driver_err));
+            let saved =
+                saved.and_then(|()| write_names(&dir, live._gateway.as_ref()).map_err(driver_err));
             let saved = saved.and_then(|()| {
                 serde_json::to_vec(&footprint)
                     .map_err(std::io::Error::other)

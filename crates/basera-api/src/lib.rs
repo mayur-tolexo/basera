@@ -12,10 +12,10 @@ pub mod watch;
 
 pub use error::ApiError;
 pub use kinds::{
-    AgentClassSpec, AgentSpec, AgentStatus, ApiResource, Durability, EnvVar, ForkFrom, PolicySpec,
-    PortSpec, QuotaSpec, RegistryCredentialSpec, ResourceDefinitionSpec, ResourceDefinitionVersion,
-    ResourceStatus, Resources, RestartPolicy, RuntimeClassSpec, Scope, SnapshotInfo,
-    SnapshotRetention, warm_key,
+    AgentClassSpec, AgentSpec, AgentStatus, ApiResource, Durability, EgressMode, EnvVar, ForkFrom,
+    PolicySpec, PortSpec, QuotaSpec, RegistryCredentialSpec, ResourceDefinitionSpec,
+    ResourceDefinitionVersion, ResourceStatus, Resources, RestartPolicy, RuntimeClassSpec, Scope,
+    SnapshotInfo, SnapshotRetention, warm_key,
 };
 pub use kinds::{ForksRequest, MAX_FORKS, fork_spec};
 pub use object::{Object, ObjectMeta};

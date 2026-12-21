@@ -6,6 +6,7 @@ mod control;
 mod cpu;
 mod display;
 pub(crate) mod files;
+mod netns;
 pub mod nvidia;
 mod spec;
 mod stamp;
@@ -817,6 +818,37 @@ impl GvisorRuntime {
         let empty = run.join("empty");
         std::fs::write(&empty, b"").map_err(driver)?;
         std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o444)).map_err(driver)?;
+        // A linked agent joins its own namespace, made just before runsc starts.
+        let netns_path = spec
+            .transparent
+            .map(|_| netns::path(&format!("basera-{}", agent.uid)));
+        if spec.transparent.is_some() {
+            std::fs::write(
+                run.join("resolv.conf"),
+                format!("nameserver {}\n", netns::GATEWAY),
+            )
+            .map_err(driver)?;
+            // The daemon's umask would leave it unreadable to the agent's user.
+            std::fs::set_permissions(
+                run.join("resolv.conf"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o644),
+            )
+            .map_err(driver)?;
+            // With the host's /etc, resolv.conf may be a link (systemd-resolved's stub) and
+            // runsc mounts at its target, making missing parents the agent's user can't walk.
+            if spec.image.is_none()
+                && let Ok(target) = std::fs::canonicalize("/etc/resolv.conf")
+                && let Some(parent) = target.parent().and_then(|p| p.strip_prefix("/").ok())
+            {
+                let mut at = rootfs.clone();
+                for part in parent.components() {
+                    at.push(part);
+                    std::fs::create_dir_all(&at).map_err(driver)?;
+                    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755))
+                        .map_err(driver)?;
+                }
+            }
+        }
         let mut config = spec::config(
             &agent.name.to_string(),
             &rootfs,
@@ -832,6 +864,7 @@ impl GvisorRuntime {
                 empty_file: Some(&empty),
                 cpu_features: self.cfg.cpu_features.as_deref(),
                 display,
+                netns: netns_path.as_deref(),
             },
         );
         // Global runsc flags the devices need, such as `--nvproxy`.
@@ -887,7 +920,12 @@ impl GvisorRuntime {
         let log = dir.join("runsc.log").to_string_lossy().into_owned();
         let mut args: Vec<String> = vec![
             format!("--log={log}"),
-            "--network=none".into(),
+            if spec.transparent.is_some() {
+                "--network=sandbox"
+            } else {
+                "--network=none"
+            }
+            .into(),
             "--host-uds=open".into(),
         ];
         args.extend(device_args);
@@ -920,6 +958,9 @@ impl GvisorRuntime {
         // capturing it would wait forever: send it to a file and wait only for runsc's exit.
         let out = std::fs::File::create(dir.join("runsc.out")).map_err(driver)?;
         let err = out.try_clone().map_err(driver)?;
+        if let Some(net) = &spec.transparent {
+            netns::setup(&cid, net).await.map_err(driver)?;
+        }
         let mut c = self.runsc_with(bin);
         c.args(&args)
             .stdin(std::process::Stdio::null())
@@ -933,6 +974,7 @@ impl GvisorRuntime {
             let _ = self
                 .run_runsc_on(bin, &["delete", "-force", &cid], "delete")
                 .await;
+            unlink(&cid).await;
             return Err(driver(format!("runsc {what} failed: {}", detail.trim())));
         }
         let next_id = match image {
@@ -950,6 +992,7 @@ impl GvisorRuntime {
                 let _ = self
                     .run_runsc_on(bin, &["delete", "-force", &cid], "delete")
                     .await;
+                unlink(&cid).await;
                 let tail = std::fs::read_to_string(&log).unwrap_or_default();
                 let tail: String = tail.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
                 return Err(driver(format!(
@@ -1015,6 +1058,7 @@ impl Isolator for GvisorRuntime {
             processes: true,
             interpreter: true,
             egress: true,
+            transparent_egress: true,
             freeze: true,
             images: true,
             pty: true,
@@ -1626,6 +1670,7 @@ impl Isolator for GvisorRuntime {
                 return Err(driver(format!("{e}; the sandbox is still there")));
             }
         }
+        unlink(&cid).await;
         // Also for an agent with no live sandbox (suspended, then deleted): its bundle and the
         // ids of its checkpointed interpreters. A root agent's overlay is unmounted first, so
         // removing the bundle never reaches into its layer.
@@ -1804,6 +1849,8 @@ impl Isolator for GvisorRuntime {
         let _ = self
             .run_runsc_on(&w.runsc, &["delete", "-force", &w.cid], "delete")
             .await;
+        // A restore makes a fresh link: gVisor took this one's address when it started.
+        unlink(&w.cid).await;
         if let Ok(mut t) = self.workers.lock() {
             t.remove(&worker.0);
         }
@@ -1950,6 +1997,13 @@ impl Isolator for GvisorRuntime {
             }
         }
         self.register(&agent.uid, w)
+    }
+}
+
+/// Removes a transparent egress link, if `cid` has one.
+async fn unlink(cid: &str) {
+    if std::path::Path::new(&netns::path(cid)).exists() {
+        netns::teardown(cid).await;
     }
 }
 
@@ -2236,6 +2290,7 @@ mod tests {
             resources: Default::default(),
             min_landlock_abi: 0,
             egress_socket: None,
+            transparent: None,
             ports_socket: None,
             image: None,
             root: false,

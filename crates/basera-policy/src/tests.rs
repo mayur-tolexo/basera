@@ -755,3 +755,40 @@ fn a_star_host_is_every_host() {
         Err(PolicyError::NoPort { .. })
     ));
 }
+
+#[test]
+fn udp_grants_reach_only_udp_and_names_follow_any_grant() {
+    let grant = |proto, port: u16, host: Option<&str>| PortGrant {
+        proto,
+        port,
+        host: host.map(Into::into),
+    };
+    let net = Some(vec![
+        grant(NetProto::Udp, 53, Some("dns.example.com")),
+        grant(NetProto::Tcp, 5432, Some("*.db.example.com")),
+    ]);
+    assert!(egress_allowed_over(
+        &net,
+        NetProto::Udp,
+        "dns.example.com",
+        53
+    ));
+    assert!(
+        !egress_allowed_over(&net, NetProto::Tcp, "dns.example.com", 53),
+        "a UDP grant is no TCP one"
+    );
+    assert!(!egress_allowed(&net, "dns.example.com", 53));
+    assert!(egress_allowed(&net, "pg.db.example.com", 5432));
+    assert!(name_granted(&net, "dns.example.com"));
+    assert!(name_granted(&net, "pg.db.example.com"));
+    assert!(!name_granted(&net, "other.example.com"));
+    assert!(
+        !name_granted(&None, "dns.example.com"),
+        "no policy, no names"
+    );
+    let any = Some(vec![grant(NetProto::Tcp, 443, None)]);
+    assert!(
+        name_granted(&any, "anything.example.org"),
+        "a host-less grant reaches every name"
+    );
+}

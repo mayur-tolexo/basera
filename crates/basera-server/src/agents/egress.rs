@@ -67,7 +67,7 @@ impl Traffic {
         (self.rx.load(Relaxed), self.tx.load(Relaxed))
     }
 
-    fn add(&self, d: Direction, n: usize) {
+    pub(crate) fn add(&self, d: Direction, n: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         match d {
             Direction::Rx => self.rx.fetch_add(n as u64, Relaxed),
@@ -151,12 +151,26 @@ pub struct Gateway {
     pub socket: PathBuf,
     pub traffic: Arc<Traffic>,
     task: tokio::task::JoinHandle<()>,
+    /// The agent's transparent listeners, if it has them: they stop with the gateway.
+    also: Vec<tokio::task::JoinHandle<()>>,
+    /// What its transparent resolver answered, kept with its checkpoints.
+    pub names: Option<Arc<super::transparent::NameMap>>,
+}
+
+#[cfg(unix)]
+impl Gateway {
+    pub fn keep(&mut self, tasks: Vec<tokio::task::JoinHandle<()>>) {
+        self.also.extend(tasks);
+    }
 }
 
 #[cfg(unix)]
 impl Drop for Gateway {
     fn drop(&mut self) {
         self.task.abort();
+        for t in &self.also {
+            t.abort();
+        }
         let _ = std::fs::remove_file(&self.socket);
     }
 }
@@ -197,6 +211,8 @@ pub fn start(
         socket,
         traffic,
         task,
+        also: Vec::new(),
+        names: None,
     })
 }
 
@@ -464,6 +480,12 @@ async fn handle(
 pub struct Gateway {
     pub socket: PathBuf,
     pub traffic: Arc<Traffic>,
+    pub names: Option<Arc<super::transparent::NameMap>>,
+}
+
+#[cfg(not(unix))]
+impl Gateway {
+    pub fn keep(&mut self, _: Vec<tokio::task::JoinHandle<()>>) {}
 }
 
 #[cfg(not(unix))]

@@ -1841,3 +1841,27 @@ Not chosen: releasing every agent with a current recorded snapshot from the leas
 local resume), stable chunk ids for Deployment pods (a StatefulSet pins a pod to a name, not to
 the node holding its disk), and a separate drain call (the lease already reaches a router every
 2 s).
+
+## ADR-083 Transparent egress (2026-12-21)
+
+Only proxy-aware clients reached the network: a gVisor agent ran with `--network=none` and the
+gateway was an HTTP proxy, so databases, SSH and anything over UDP couldn't get out even when the
+policy allowed them ([RFC-0017](rfcs/0017-transparent-egress.md)).
+
+- **A link of its own.** With `egress: transparent` on its class, an agent's sandbox joins a
+  network namespace holding one end of a veth; the chunk's end sends TCP and UDP to the agent's
+  gateway (`TPROXY`), accepts nothing else and forwards nothing. Every
+  agent has the same address, so a fork or a moved agent finds the one its checkpoint holds; nothing
+  on a link is connection-tracked, the chunk routes replies by a mark per link, and makes the namespace fresh on every start, since gVisor takes the interface.
+- **The kernel moves the packets, the gateway decides.** A per-agent TCP listener and UDP socket
+  sit beside the proxy, sharing its grants, journal and counters: a policy change still applies to
+  the next flow, and internal addresses are still refused whatever the grants say.
+- **The gateway is the resolver.** It answers only names the grants cover and keeps what each
+  name resolved to, so a raw connection is checked against a name; a name taken from TLS SNI or
+  HTTP `Host` counts only if the gateway's own lookup returns the dialled address. The map
+  goes into the agent's checkpoints (never its workspace, which the agent could write), so a
+  restore or a fork on any chunk keeps it.
+- **Not an eBPF datapath, not a userspace TCP/IP stack.** Both were weighed: the kernel's own
+  stack with one redirect per agent is enough at agent traffic, keeps every decision in one place
+  that plugins can extend, and needs only `CAP_NET_ADMIN`, which a gVisor chunk already has.
+

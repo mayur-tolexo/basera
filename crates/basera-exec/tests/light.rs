@@ -117,6 +117,7 @@ impl Agent {
             resources: Default::default(),
             min_landlock_abi: min_abi,
             egress_socket: None,
+            transparent: None,
             ports_socket: Some(run.path().join("ports.sock")),
             image: None,
             root: false,

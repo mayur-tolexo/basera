@@ -71,6 +71,7 @@ impl Isolator for ExampleRuntime {
             interpreter: false,
             // false: the sandbox must then have no network at all.
             egress: false,
+            transparent_egress: false,
             freeze: false,
             images: false,
             // false: agents get no terminal (`attach`).
@@ -181,6 +182,7 @@ mod tests {
             resources: ResourceLimits::default(),
             min_landlock_abi: 0,
             egress_socket: None,
+            transparent: None,
             ports_socket: None,
             image: None,
             root: false,

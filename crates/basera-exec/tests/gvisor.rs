@@ -96,6 +96,7 @@ fn spec(tenant: Option<Vec<FsRule>>) -> SandboxSpec {
         resources: Default::default(),
         min_landlock_abi: 0,
         egress_socket: None,
+        transparent: None,
         ports_socket: None,
         image: None,
         root: false,

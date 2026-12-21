@@ -425,6 +425,29 @@ flowchart LR
 
 A 403 is policy and won't change on retry; a 502 or 504 is the network and may.
 
+**Clients that don't use a proxy** (`psql`, `mysql`, `redis-cli`, `ssh`, `git@host:`, anything over
+UDP) get out on gVisor with `egress: transparent` on the AgentClass ([RFC-0017](rfcs/0017-transparent-egress.md)).
+The agent then has a network of its own whose every TCP connection and UDP datagram the host sends
+to the same gateway, so the same grants decide it, with no client configuration:
+
+```yaml
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: dev}
+spec: {runtimeClass: gvisor, egress: transparent}
+```
+
+- **Names come from the gateway.** The agent's resolver is the gateway: a name no grant covers
+  doesn't resolve, one that resolves to an internal address is refused, and a connection is
+  checked against the name it was resolved from. A client that skips that resolver is named by
+  its TLS SNI or HTTP `Host`, but only if the gateway's own lookup of that name gives the address
+  it dialled; otherwise only a grant for the bare address lets it through.
+- **The protocol counts.** `{proto: udp, port: 53, host: 1.1.1.1}` lets DNS reach that server; a
+  TCP grant doesn't cover UDP.
+- **A denied connection is reset** after it opens, not refused outright; ICMP (`ping`) never gets
+  out.
+- The proxy variables stay set, so proxy-aware clients still go through the gateway the old way.
+
 ## Run agents on GPUs
 
 An agent can ask for whole devices by class, such as NVIDIA GPUs, and run CUDA inside its
