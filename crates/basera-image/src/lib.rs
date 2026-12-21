@@ -10,6 +10,8 @@
 
 mod guard;
 
+pub use guard::public as public_address;
+
 use futures::future::try_join_all;
 use oci_client::client::{ClientConfig, current_platform_resolver};
 use oci_client::manifest::OciDescriptor;

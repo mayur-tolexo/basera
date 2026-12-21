@@ -161,33 +161,10 @@ impl Drop for Gateway {
     }
 }
 
-/// Addresses an agent must never reach through the gateway, whatever its allowlist says.
+/// Addresses an agent must never reach through the gateway, whatever its allowlist says:
+/// anything not public, IPv4 carried in an IPv6 form (NAT64, 6to4) included.
 pub fn internal(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 carrier-grade NAT
-                || o[0] == 0
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return internal(IpAddr::V4(v4));
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
-                || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link local
-        }
-    }
+    !basera_image::public_address(ip)
 }
 
 #[cfg(unix)]
@@ -553,6 +530,16 @@ mod tests {
             ("fd00::1", true),
             ("fe80::1", true),
             ("::ffff:127.0.0.1", true),
+            ("::169.254.169.254", true),
+            ("64:ff9b::169.254.169.254", true),
+            ("64:ff9b::10.0.0.1", true),
+            ("2002:a9fe:a9fe::1", true),
+            ("fec0::1", true),
+            ("198.18.0.1", true),
+            ("240.0.0.1", true),
+            ("192.0.0.170", true),
+            ("64:ff9b::1.1.1.1", false),
+            ("2002:101:101::1", false),
             ("1.1.1.1", false),
             ("151.101.0.223", false),
             ("2606:4700::1111", false),
