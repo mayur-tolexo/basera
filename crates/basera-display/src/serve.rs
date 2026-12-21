@@ -280,7 +280,8 @@ impl Shots {
     fn take(&mut self, frame: &Frame, since: Option<&str>) -> (String, Option<Option<Rect>>) {
         let known = since == Some(self.token().as_str());
         let changed = match (&self.last, known) {
-            (Some(prev), true) => Some(image::changed(prev, frame)),
+            // A caret blink keeps the caller's frame, so its token stays the one to compare with.
+            (Some(prev), true) => Some(image::changed_beyond_caret(prev, frame)),
             _ => None,
         };
         if !matches!(changed, Some(None)) {
@@ -502,7 +503,7 @@ fn wait_stable(
         gate.check()?;
         std::thread::sleep(POLL.min(gate.left()));
         let next = s.capture()?;
-        if image::changed(&prev, &next).is_some() {
+        if image::changed_beyond_caret(&prev, &next).is_some() {
             prev = next;
             since = Instant::now();
         }
@@ -861,7 +862,9 @@ mod tests {
             let mut bgrx = vec![0; 100 * 50 * 4];
             if self.busy {
                 self.frames = self.frames.wrapping_add(1);
+                // Wider than a caret, which would not count as a change.
                 bgrx[0] = self.frames;
+                bgrx[9 * 4] = self.frames;
             }
             Ok(Frame {
                 width: 100,
@@ -1315,7 +1318,7 @@ mod tests {
             Some(Rect {
                 x: 0,
                 y: 0,
-                width: 1,
+                width: 10,
                 height: 1
             })
         );
@@ -1344,5 +1347,29 @@ mod tests {
             later(),
         );
         assert_eq!(r.results[0].windows.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_caret_blink_keeps_the_callers_token() {
+        let blank = || crate::image::Frame {
+            width: 64,
+            height: 64,
+            bgrx: vec![0xff; 64 * 64 * 4],
+        };
+        let mut shots = Shots::default();
+        let (t1, _) = shots.take(&blank(), None);
+        let mut caret = blank();
+        for y in 0..20 {
+            caret.bgrx[(y * 64 + 5) * 4] = 0;
+        }
+        assert_eq!(shots.take(&caret, Some(&t1)), (t1.clone(), Some(None)));
+        let mut typed = caret.clone();
+        typed.bgrx[(30 * 64 + 40) * 4] = 0;
+        let (t2, changed) = shots.take(&typed, Some(&t1));
+        assert_ne!(t2, t1);
+        assert!(
+            changed.flatten().is_some(),
+            "the caller's frame was kept to compare with"
+        );
     }
 }

@@ -52,6 +52,14 @@ pub fn changed(a: &Frame, b: &Frame) -> Option<Rect> {
     })
 }
 
+/// The widest and tallest change that is a text caret blinking, which never settles.
+const CARET_MAX: (u32, u32) = (4, 64);
+
+/// `changed`, without a change no larger than a blinking caret.
+pub fn changed_beyond_caret(a: &Frame, b: &Frame) -> Option<Rect> {
+    changed(a, b).filter(|r| r.width > CARET_MAX.0 || r.height > CARET_MAX.1)
+}
+
 pub fn bgrx_to_rgb(bgrx: &[u8]) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(bgrx.len() / 4 * 3);
     for [b, g, r, _] in bgrx.as_chunks::<4>().0 {
@@ -159,5 +167,28 @@ mod tests {
         let mut c = a.clone();
         c.bgrx[3] ^= 0xff;
         assert_eq!(changed(&a, &c), None);
+    }
+
+    #[test]
+    fn a_blinking_caret_is_no_change() {
+        let a = frame();
+        let px = |x: usize, y: usize| (y * a.width as usize + x) * 4;
+        let mut caret = a.clone();
+        for y in 10..74 {
+            for x in 20..24 {
+                caret.bgrx[px(x, y)] ^= 0xff;
+            }
+        }
+        assert!(changed(&a, &caret).is_some());
+        assert_eq!(changed_beyond_caret(&a, &caret), None);
+        let mut wider = caret.clone();
+        wider.bgrx[px(24, 10)] ^= 0xff;
+        assert_eq!(changed_beyond_caret(&a, &wider).map(|r| r.width), Some(5));
+        let mut taller = caret;
+        taller.bgrx[px(20, 74)] ^= 0xff;
+        assert_eq!(
+            changed_beyond_caret(&a, &taller).map(|r| r.height),
+            Some(65)
+        );
     }
 }
