@@ -369,7 +369,8 @@ basera fork dev dev-2 --snapshot with-jq
   applies to a running agent's next connection; changed file rules wait for its next start.
 
   Your own registry or mirror is a rule like any other, `{port: 443, host: artifactory.example.com}`
-  (`host` may be `*.example.com`; leave it out for any host on that port), or a preset of your own
+  (`host` may be `*.example.com`; leave it out for any host on that port, or set `"*"` with no
+  port for every host on every port, internal addresses still refused), or a preset of your own
   that agents and tenants name like the built-in ones:
 
   ```toml
