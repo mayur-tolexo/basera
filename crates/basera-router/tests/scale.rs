@@ -179,13 +179,21 @@ async fn the_kubernetes_scaler_annotates_pods_then_scales_the_deployment() {
         "/apis/apps/v1/namespaces/org-a/deployments/org-a-basera-chunk/scale"
     );
     assert_eq!(s[2].3["spec"]["replicas"], 4, "5 live, one removed");
-    // Growing adds to the live count.
-    kube.scale("org-a", "org-a-basera-chunk", 2, &[])
+    // Growing sets the target: 5 live (some may be Pending), so 7 adds two.
+    kube.scale("org-a", "org-a-basera-chunk", 7, &[])
         .await
         .unwrap();
     assert_eq!(
         seen.lock().unwrap().last().unwrap().3["spec"]["replicas"],
         7
+    );
+    // A target the live count already meets, Pending pods included, asks for nothing more.
+    kube.scale("org-a", "org-a-basera-chunk", 3, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap().3["spec"]["replicas"],
+        5
     );
     // A pod that can't be marked stops the scale.
     let before = seen.lock().unwrap().len();
