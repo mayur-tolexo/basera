@@ -264,11 +264,12 @@ fn layer(name: &'static str, l: &PolicyLayer, presets: &Presets) -> Result<Layer
                             host,
                         }));
                     }
-                    // A host without a port is every port of that host; the gateway enforces it.
+                    // A host without a port is every port of that host, and `*` every host, so
+                    // `{host: "*"}` is all egress, said outright; the gateway enforces both.
                     (None, None) if r.host.is_some() => grants.push(PortGrant {
                         proto: r.proto,
                         port: ANY_PORT,
-                        host: r.host.clone(),
+                        host: any_host(&r.host),
                     }),
                     (None, None) | (None, Some(ANY_PORT)) => {
                         return Err(PolicyError::NoPort { layer: name });
@@ -276,7 +277,7 @@ fn layer(name: &'static str, l: &PolicyLayer, presets: &Presets) -> Result<Layer
                     (None, Some(port)) => grants.push(PortGrant {
                         proto: r.proto,
                         port,
-                        host: r.host.clone(),
+                        host: any_host(&r.host),
                     }),
                 }
             }
@@ -305,6 +306,11 @@ pub fn parse_preset_entry(s: &str) -> Result<(Option<String>, u16), String> {
         "*" => Ok((None, port)),
         h => Ok((Some(h.to_owned()), port)),
     }
+}
+
+/// `*` as a rule's host is any host.
+fn any_host(host: &Option<String>) -> Option<String> {
+    host.clone().filter(|h| h != "*")
 }
 
 /// Whether `name` is a built-in preset, which an operator's can't replace.

@@ -712,3 +712,46 @@ fn the_internet_preset_and_presets_of_your_own() {
         assert!(parse_preset_entry(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn a_star_host_is_every_host() {
+    let rule = |port: Option<u16>, host: Option<&str>| NetRule {
+        proto: NetProto::Tcp,
+        port,
+        host: host.map(Into::into),
+        preset: None,
+    };
+    let only = |net| PolicyLayers {
+        platform: PolicyLayer::default(),
+        tenant: PolicyLayer::default(),
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(net),
+        },
+    };
+    // Without a port: every host on every port.
+    let all = effective(&validate(&only(vec![rule(None, Some("*"))])).unwrap()).net;
+    assert!(egress_allowed(&all, "example.com", 443));
+    assert!(egress_allowed(&all, "db.example.org", 5432));
+    // With one: every host on that port only.
+    let web = effective(&validate(&only(vec![rule(Some(443), Some("*"))])).unwrap()).net;
+    assert!(egress_allowed(&web, "example.com", 443));
+    assert!(!egress_allowed(&web, "example.com", 22));
+    // A layer above still narrows it.
+    let mut narrowed = only(vec![rule(None, Some("*"))]);
+    narrowed.tenant = PolicyLayer {
+        fs: None,
+        net: Some(vec![rule(Some(443), None)]),
+    };
+    let net = effective(&validate(&narrowed).unwrap()).net;
+    assert!(egress_allowed(&net, "example.com", 443));
+    assert!(
+        !egress_allowed(&net, "example.com", 22),
+        "the tenant grants only 443"
+    );
+    // An empty rule still names nothing.
+    assert!(matches!(
+        validate(&only(vec![rule(None, None)])),
+        Err(PolicyError::NoPort { .. })
+    ));
+}
