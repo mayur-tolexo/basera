@@ -710,6 +710,7 @@ impl Isolator for Fake {
                 token: Some("t1".into()),
                 changed: None,
                 scale: None,
+                region: None,
                 marks: None,
             }
         };
@@ -9067,8 +9068,16 @@ async fn screenshots_are_shaped_for_a_model_and_clicks_mapped_back() {
     let etag = h["etag"].to_str().unwrap().to_owned();
     assert!(screen_token(etag.trim_matches('"')), "{etag}");
 
-    let (code, _, bytes) = call_raw(&e, &shot("?region=10,20,100,50")).await;
-    assert_eq!((code, png_size(&bytes)), (StatusCode::OK, (100, 50)));
+    assert!(!h.contains_key("basera-display-region"), "the whole screen");
+    let resp = e
+        .app
+        .clone()
+        .oneshot(get(shot("?region=10,20,100,50"), None))
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["basera-display-region"], "10,20,100,50");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(png_size(&bytes), (100, 50));
     for bad in ["?region=1200,0,100,10", "?region=4294967295,0,2,1"] {
         let (code, _, body) = call_raw(&e, &shot(bad)).await;
         let body = String::from_utf8_lossy(&body);
@@ -9196,12 +9205,56 @@ async fn screenshots_are_shaped_for_a_model_and_clicks_mapped_back() {
                 height: 1,
             }),
             scale: None,
+            region: None,
             marks: None,
         }),
         ..Default::default()
     });
     let (code, _, _) = call_raw(&e, &shot("?scale_to=xga")).await;
     assert_eq!(code, StatusCode::BAD_GATEWAY);
+
+    // Cropped to what changed: the region says where that is, the changed area is all of it.
+    let png = crate::agents::display_shape::encode(
+        &crate::agents::display_shape::Rgb {
+            width: 1280,
+            height: 720,
+            px: vec![200; 1280 * 720 * 3],
+        },
+        basera_api::display::ImageFormat::Png,
+        None,
+    )
+    .unwrap();
+    *e.fake.display_reply.lock().unwrap() = Some(basera_api::display::Reply {
+        image: Some(basera_api::display::Image {
+            format: basera_api::display::ImageFormat::Png,
+            width: 1280,
+            height: 720,
+            data: base64::engine::general_purpose::STANDARD.encode(png),
+            token: Some("t2".into()),
+            changed: Some(basera_api::display::Rect {
+                x: 100,
+                y: 50,
+                width: 20,
+                height: 10,
+            }),
+            scale: None,
+            region: None,
+            marks: None,
+        }),
+        ..Default::default()
+    });
+    let resp = e
+        .app
+        .clone()
+        .oneshot(get(shot("?crop=changed"), Some(&etag)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let h = resp.headers().clone();
+    assert_eq!(h["basera-display-region"], "100,50,20,10");
+    assert_eq!(h["basera-display-changed"], "0,0,20,10");
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(png_size(&bytes), (20, 10));
 
     // A display started by 0.6.0: a conditional screenshot is answered whole, its one
     // screenshot in `image` lands in its action's result, and protocol-2 actions say why not.
@@ -9331,6 +9384,7 @@ async fn display_calls_fail_with_the_reason() {
             token: None,
             changed: None,
             scale: None,
+            region: None,
             marks: None,
         }),
         ..Default::default()

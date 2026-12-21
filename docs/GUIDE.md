@@ -822,6 +822,9 @@ the screens too, record the agent (below).
   back as `If-None-Match` (or `if_changed_since`): a screen that hasn't changed is `304` with no
   image, and one that has carries `Basera-Display-Changed: x,y,width,height`. `crop=changed`
   returns only that area.
+- **Where a cropped image is.** An image that isn't the whole screen (`region` or
+  `crop=changed`) carries `Basera-Display-Region: x,y,width,height` (or `region` in JSON): the
+  area of the display it shows, in display pixels.
 - **Keys and windows.** `key_down` and `key_up` hold keys across actions, and every held key is
   released when the call ends. `GET display/windows` (or the `windows` action) lists the
   top-level windows. Titles are the agent's programs' text.
@@ -1329,6 +1332,9 @@ The image itself, as `image/png` (the default) or `image/jpeg`. Query:
 | `if_changed_since=TOKEN` | Or `If-None-Match`: `304` when the screen is still the one the token names. Otherwise the image, with `Basera-Display-Changed: x,y,width,height` in its pixels |
 | `crop=changed` | With a token: only the area that changed |
 
+An image that isn't the whole screen carries `Basera-Display-Region: x,y,width,height`, the area
+of the display it shows, in display pixels.
+
 Every image has an `ETag`, its token: 16 URL-safe characters (`A-Z`, `a-z`, `0-9`, `-`, `_`).
 A token from an earlier controller or another agent gets the whole screen.
 
@@ -1393,9 +1399,9 @@ ocr_budget_exceeded` past the agent's OCR budget.
 
 #### `GET display/marks`
 
-A screenshot as JSON, `{"format", "width", "height", "data", "token", "scale"?, "marks": [{"id",
-"rect", "source" (`a11y` or `ocr`), "role"?, "label", "node"?}, ...]}`, with each mark drawn on
-the image. `rect` is in the image's pixels. Query: `from=all|a11y|ocr` and the screenshot's
+A screenshot as JSON, `{"format", "width", "height", "data", "token", "scale"?, "region"?,
+"marks": [{"id", "rect", "source" (`a11y` or `ocr`), "role"?, "label", "node"?}, ...]}`, with
+each mark drawn on the image. `rect` is in the image's pixels. Query: `from=all|a11y|ocr` and the screenshot's
 `format`, `quality`, `scale_to` and `region`. With `from=all`, a source the display lacks is
 skipped.
 

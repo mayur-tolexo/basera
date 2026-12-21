@@ -1462,6 +1462,12 @@ pub async fn display_screenshot(
             {
                 h.insert("basera-display-changed", v);
             }
+            if let Some(c) = image.region
+                && let Ok(v) =
+                    HeaderValue::from_str(&format!("{},{},{},{}", c.x, c.y, c.width, c.height))
+            {
+                h.insert("basera-display-region", v);
+            }
             Ok(r)
         }
     }

@@ -486,6 +486,10 @@ pub struct Image {
     /// Display pixels per image pixel when the image was scaled (`scale_to`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale: Option<f64>,
+    /// The area of the display this image shows, in display pixels, when it isn't the whole
+    /// screen (`region` or `crop`). Only the daemon sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<Rect>,
     /// The numbered boxes drawn on a marked screenshot, in this image's pixels. Only the daemon
     /// sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
