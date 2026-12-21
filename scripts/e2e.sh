@@ -598,6 +598,8 @@ check "policy denial"   "policy_denied"     bash -c "$basera tool demo fs_read '
 
 # shellcheck source=e2e-security.sh
 source "$(dirname "$0")/e2e-security.sh"
+# shellcheck source=e2e-files.sh
+source "$(dirname "$0")/e2e-files.sh"
 # shellcheck source=e2e-leaks.sh
 source "$(dirname "$0")/e2e-leaks.sh"
 

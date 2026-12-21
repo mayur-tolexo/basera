@@ -229,6 +229,23 @@ pub(crate) fn print_header() {
 }
 
 pub(crate) fn print_event(e: &JournalEvent) {
+    println!("{}", event_line(e));
+}
+
+/// Paths and programs come from the agent: escaped, they can't forge a line or drive a terminal.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+fn event_line(e: &JournalEvent) -> String {
     let p = &e.payload;
     let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     let detail = match e.event_type.as_str() {
@@ -269,14 +286,15 @@ pub(crate) fn print_event(e: &JournalEvent) {
         }
         _ => String::new(),
     };
-    println!(
-        "{:>5}  {}  {:<13} {:<12} {detail}",
+    format!(
+        "{:>5}  {}  {:<13} {:<12} {}",
         e.object_seq,
         e.at.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
-        e.event_type,
+        printable(&e.event_type),
         // Details a sign-in added are for audit systems; the table shows who.
-        basera_core::audit::Principal::decode(&e.principal).id
-    );
+        printable(&basera_core::audit::Principal::decode(&e.principal).id),
+        printable(&detail)
+    )
 }
 
 async fn events(
@@ -437,4 +455,25 @@ pub async fn snapshots(
     let restored = v["restored"].as_array().map_or(0, Vec::len);
     eprintln!("{restored} {verb}, {} skipped", skipped.len());
     Ok(i32::from(!agents.is_empty() && !skipped.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_is_one_line_without_control_characters() {
+        let e: JournalEvent = serde_json::from_value(serde_json::json!({
+            "seq": 7, "objectSeq": 3, "uid": "u", "type": "fs_write", "principal": "agent",
+            "at": "2026-01-01T00:00:00Z",
+            "payload": {"path": "x\n    1  2001-01-01T00:00:00.000Z  deleted  FORGED\u{1b}[2J\u{7}", "bytes": 1}
+        }))
+        .unwrap();
+        let line = event_line(&e);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(
+            line.contains(r"x\n    1  2001") && line.contains(r"\u{1b}[2J\u{7}"),
+            "{line:?}"
+        );
+    }
 }
