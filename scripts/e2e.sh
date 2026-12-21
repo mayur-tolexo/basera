@@ -596,6 +596,11 @@ echo "== journal"
 check "events"          "tool_result"       "$basera" events demo
 check "policy denial"   "policy_denied"     bash -c "$basera tool demo fs_read '{\"path\":\"/etc/passwd\"}' >/dev/null 2>&1; $basera events demo"
 
+# shellcheck source=e2e-security.sh
+source "$(dirname "$0")/e2e-security.sh"
+# shellcheck source=e2e-leaks.sh
+source "$(dirname "$0")/e2e-leaks.sh"
+
 echo
 echo "e2e: $pass passed, $fail failed"
 [[ $fail -eq 0 ]]
