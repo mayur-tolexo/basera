@@ -688,6 +688,9 @@ impl AgentManager {
             if restore && let Some(m) = super::read_parked_memory(&ckpt) {
                 self.fit_checkpoint(&uid, &mut plan, m);
             }
+            if restore {
+                super::read_names(&ckpt, plan.gateway.as_ref());
+            }
             let started = if restore {
                 runtime.restore(&plan.agent_ref, &plan.workspace, &plan.sandbox, &ckpt)
             } else {

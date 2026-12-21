@@ -17,7 +17,7 @@ pub use driver::{
     MAX_CELL_OUTPUT, MAX_COMMAND, MAX_CONTEXTS, MAX_STDIN, NetPolicy, NetPolicyCapabilities,
     PipeHandle, PlatformError, PortStream, PtyHandle, PtyInput, PtySize, Resized, ResourceLimits,
     RuntimeCapabilities, SandboxImage, SandboxSpec, SandboxStats, SetupFailure, Signal,
-    SnapshotRef, Snapshotter, TraceEvent, WorkerId, WorkspaceFiles, WriteAt, default_shell,
-    signal_name,
+    SnapshotRef, Snapshotter, TraceEvent, TransparentNet, WorkerId, WorkspaceFiles, WriteAt,
+    default_shell, signal_name,
 };
 pub use probe::{HostReport, Probe, ProbeStatus};

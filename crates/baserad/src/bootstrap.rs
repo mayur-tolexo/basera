@@ -34,6 +34,7 @@ impl Isolator for Unavailable {
             processes: true,
             interpreter: true,
             egress: true,
+            transparent_egress: false,
             freeze: false,
             images: false,
             pty: false,

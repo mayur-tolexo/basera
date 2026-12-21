@@ -356,6 +356,27 @@ pub struct InterpreterError {
     pub traceback: String,
 }
 
+/// An agent's transparent egress link: its address and the gateway ports its TCP and UDP go to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentNet {
+    pub address: std::net::Ipv4Addr,
+    pub tcp_port: u16,
+    pub udp_port: u16,
+}
+
+impl TransparentNet {
+    /// Every agent's address on its link: the same for all, so a fork or a restore elsewhere
+    /// finds the one its checkpoint holds; the chunk tells links apart by interface.
+    pub const ADDRESS: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 64, 0, 2);
+    /// Bits of the packet mark that name a link; clear of the low bits kube-proxy and CNIs use.
+    pub const MARK_MASK: u32 = 0xffff_0000;
+
+    /// The mark on the link's traffic, from its gateway's TCP port (unique on a chunk).
+    pub fn mark(tcp_port: u16) -> u32 {
+        u32::from(tcp_port) << 16
+    }
+}
+
 /// A pulled image, ready to be a sandbox's root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxImage {
@@ -382,6 +403,10 @@ pub struct SandboxSpec {
     /// Host path of this agent's egress gateway socket, mounted into the sandbox.
     #[serde(default)]
     pub egress_socket: Option<PathBuf>,
+    /// A network of the agent's own whose every packet the host redirects to its gateway
+    /// (RFC-0017); without it the agent has no network but the gateway socket.
+    #[serde(default)]
+    pub transparent: Option<TransparentNet>,
     /// Host path for this agent's ports socket, through which the daemon reaches its local
     /// ports. Runtimes that keep their own per-agent directory may place it there instead.
     #[serde(default)]
@@ -462,6 +487,9 @@ pub struct RuntimeCapabilities {
     /// Can route the agent's traffic through the daemon's egress gateway.
     #[serde(default)]
     pub egress: bool,
+    /// Can give the agent a network whose every packet goes to its gateway (RFC-0017).
+    #[serde(default)]
+    pub transparent_egress: bool,
     /// Can freeze a running agent in place (memory and processes kept) and thaw it.
     #[serde(default)]
     pub freeze: bool,

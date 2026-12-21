@@ -487,10 +487,28 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
 /// Whether the effective policy lets an agent reach `host:port` over TCP. Egress is denied
 /// unless some grant covers it; a grant without a host allows any host on its port.
 pub fn egress_allowed(net: &Option<Vec<PortGrant>>, host: &str, port: u16) -> bool {
+    egress_allowed_over(net, NetProto::Tcp, host, port)
+}
+
+/// [`egress_allowed`] for either protocol.
+pub fn egress_allowed_over(
+    net: &Option<Vec<PortGrant>>,
+    proto: NetProto,
+    host: &str,
+    port: u16,
+) -> bool {
     let Some(grants) = net else { return false };
     grants.iter().any(|g| {
-        g.proto == NetProto::Tcp
+        g.proto == proto
             && (g.port == port || g.port == ANY_PORT)
             && g.host.as_deref().is_none_or(|p| host_matches(p, host))
     })
+}
+
+/// Whether some grant could reach `host` at all: what an agent's resolver answers names for.
+pub fn name_granted(net: &Option<Vec<PortGrant>>, host: &str) -> bool {
+    let Some(grants) = net else { return false };
+    grants
+        .iter()
+        .any(|g| g.host.as_deref().is_none_or(|p| host_matches(p, host)))
 }

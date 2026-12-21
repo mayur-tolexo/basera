@@ -86,7 +86,7 @@ RUN u=http://snapshot.debian.org/archive && rm -f /etc/apt/sources.list.d/debian
       echo "deb $u/debian-security/$DEBIAN_SNAPSHOT trixie-security main"; } >/etc/apt/sources.list \
  && apt-get -o Acquire::Check-Valid-Until=false update && apt-get install -y --no-install-recommends \
       ca-certificates curl git jq less procps tini \
-      e2fsprogs mount \
+      e2fsprogs mount iproute2 iptables \
       python3 python3-pip python3-venv \
       nodejs npm \
       gcc g++ make libc6-dev \

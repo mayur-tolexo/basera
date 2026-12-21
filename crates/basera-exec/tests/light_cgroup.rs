@@ -43,6 +43,7 @@ async fn memory_cpu_and_pid_limits_hold() {
         },
         min_landlock_abi: 1,
         egress_socket: None,
+        transparent: None,
         ports_socket: None,
         image: None,
         root: false,

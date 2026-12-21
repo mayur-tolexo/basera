@@ -273,6 +273,7 @@ impl Isolator for Fake {
             processes: !self.no_exec,
             interpreter: true,
             egress: self.can_egress,
+            transparent_egress: false,
             freeze: self.can_freeze,
             images: self.can_image,
             pty: true,

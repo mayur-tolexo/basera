@@ -586,12 +586,27 @@ pub fn warm_key(tenant: &str, class: &str) -> String {
     format!("{tenant}/{class}")
 }
 
+/// How an agent's traffic reaches its egress gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum EgressMode {
+    /// Proxy-aware clients only, through `HTTP(S)_PROXY`.
+    #[default]
+    Proxy,
+    /// Every TCP connection and UDP datagram, with no client configuration.
+    Transparent,
+}
+
 /// A template for agents: which runtime, how much of the machine, and the default agent policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentClassSpec {
     /// Name of the RuntimeClass, e.g. `light`.
     pub runtime_class: String,
+    /// How this class's agents reach the network their policy allows: `proxy` (the default) or
+    /// `transparent`, every protocol through the gateway (RFC-0017).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<EgressMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
     /// The agent layer for agents that do not set their own.

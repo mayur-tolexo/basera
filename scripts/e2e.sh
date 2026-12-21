@@ -391,6 +391,52 @@ print("CLOSE_WRITE app.js")'
   check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
 
+  echo "== gVisor tier: transparent egress"
+  cat >"$HOME/tp.yaml" <<'YAML'
+apiVersion: basera.dev/v1alpha1
+kind: AgentClass
+metadata: {name: gv-tp}
+spec: {runtimeClass: gvisor, egress: transparent, idleTimeout: 1s, suspendAfter: 2s}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: gvtp}
+spec:
+  class: gv-tp
+  policy:
+    net:
+      - {proto: tcp, port: 443, host: pypi.org}
+      - {proto: tcp, port: 22, host: github.com}
+      - {proto: udp, port: 53, host: 1.1.1.1}
+YAML
+  "$basera" apply -f "$HOME/tp.yaml" >/dev/null
+  # No proxy variables: only the redirect can carry these.
+  noproxy=(env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy -u ALL_PROXY -u all_proxy)
+  tcp22='import socket; s = socket.create_connection(("github.com", 22), 10); print(s.recv(64).decode())'
+  udp53='import socket, struct
+q = struct.pack(">HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + b"\x07example\x03com\x00" + struct.pack(">HH", 1, 1)
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5); s.sendto(q, ("1.1.1.1", 53))
+r = s.recv(512); print("answers", struct.unpack(">H", r[6:8])[0])'
+  check   "transparent: https without a proxy" "200" "$basera" exec gvtp -- "${noproxy[@]}" curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/simple/pip/
+  check   "transparent: raw TCP (SSH banner)"  "SSH-2.0" "$basera" exec gvtp -- "${noproxy[@]}" python3 -c "$tcp22"
+  check   "transparent: raw UDP to a granted resolver" "answers" "$basera" exec gvtp -- python3 -c "$udp53"
+  refuses "transparent: a name outside the policy" "$basera" exec gvtp -- python3 -c 'import socket; socket.getaddrinfo("example.com", 443)'
+  refuses "transparent: a port outside the policy" "$basera" exec gvtp -- python3 -c 'import socket; s = socket.create_connection(("github.com", 80), 10); s.sendall(b"GET / HTTP/1.0\r\n\r\n"); assert s.recv(16)'
+  refuses "transparent: an internal address"  "$basera" exec gvtp -- python3 -c 'import socket; s = socket.create_connection(("10.0.0.1", 80), 5); s.sendall(b"x"); assert s.recv(1)'
+  # An address resolved before a suspend or a fork is still named after it: SSH sends no name.
+  cached='import socket; s = socket.create_connection((open("gh.ip").read(), 22), 10); print(s.recv(64).decode())'
+  "$basera" exec gvtp -- python3 -c 'import socket; open("gh.ip", "w").write(socket.gethostbyname("github.com"))' >/dev/null
+  for _ in $(seq 100); do "$basera" get agents gvtp -o json | grep -q '"snapshot"' && break; sleep 0.2; done
+  check   "transparent: suspended"            '"snapshot"' "$basera" get agents gvtp -o json
+  check   "transparent: raw TCP after restore" "SSH-2.0" "$basera" exec gvtp -- "${noproxy[@]}" python3 -c "$tcp22"
+  check   "transparent: an address resolved before the suspend" "SSH-2.0" "$basera" exec gvtp -- python3 -c "$cached"
+  # A fork restores its source's network with it, and runs beside it on the same chunk.
+  check   "transparent: fork"                 "forked from gvtp " "$basera" fork gvtp gvtp-fork
+  check   "transparent: raw TCP from a fork"  "SSH-2.0" "$basera" exec gvtp-fork -- "${noproxy[@]}" python3 -c "$tcp22"
+  check   "transparent: source beside a fork" "SSH-2.0" "$basera" exec gvtp -- "${noproxy[@]}" python3 -c "$tcp22"
+  check   "transparent: a fork reuses its source's lookups" "SSH-2.0" "$basera" exec gvtp-fork -- python3 -c "$cached"
+  "$basera" rm gvtp-fork >/dev/null
+
   echo "== gVisor tier: warm pools"
   cat >"$HOME/warm.yaml" <<'YAML'
 apiVersion: basera.dev/v1alpha1

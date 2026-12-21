@@ -1532,6 +1532,7 @@ mod tests {
             processes: true,
             interpreter: true,
             egress: true,
+            transparent_egress: false,
             freeze: true,
             images: true,
             pty: true,
