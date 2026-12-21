@@ -44,6 +44,16 @@ pub fn desired(s: &PoolScaling, active: usize, empty: &[String]) -> Option<Plan>
     (replicas != active).then_some(Plan { replicas, remove })
 }
 
+/// The Deployment's next size: down by the pods removed, or up to `target`. Pods that exist but
+/// haven't registered (Pending for want of room) count towards it, so a pool that can't place a
+/// chunk doesn't ask for another every pass.
+fn next_replicas(current: i32, target: i32, removed: usize) -> i32 {
+    if removed > 0 {
+        return (current - removed as i32).max(0);
+    }
+    current.max(target)
+}
+
 fn dns_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 253
@@ -169,16 +179,16 @@ impl KubeApi {
         }
     }
 
-    /// Grows the Deployment by `add` pods, or shrinks it by the `remove` pods, marked cheapest to
-    /// delete first so the ReplicaSet takes those (it still takes unready pods before them). The
-    /// count is read from the Deployment, not the store, so pods the store doesn't count (not
+    /// Grows the Deployment to `target` pods, or shrinks it by the `remove` pods, marked cheapest
+    /// to delete first so the ReplicaSet takes those (it still takes unready pods before them).
+    /// The count is read from the Deployment, not the store, so pods the store doesn't count (not
     /// yet registered, lost but running) are never mistaken for spare. Nothing is scaled if a
     /// pod can't be marked.
     pub async fn scale(
         &self,
         namespace: &str,
         deployment: &str,
-        add: i32,
+        target: i32,
         remove: &[String],
     ) -> Result<(), String> {
         if !dns_name(namespace) || !dns_name(deployment) || !remove.iter().all(|p| dns_name(p)) {
@@ -193,9 +203,11 @@ impl KubeApi {
             )
             .await?;
         }
-        let replicas = (current + add - remove.len() as i32).max(0);
-        self.patch(&path, json!({"spec": {"replicas": replicas}}))
-            .await
+        self.patch(
+            &path,
+            json!({"spec": {"replicas": next_replicas(current, target, remove.len())}}),
+        )
+        .await
     }
 }
 
@@ -213,7 +225,8 @@ impl Router {
                     .kube
                     .as_ref()
                     .ok_or("the router has no Kubernetes service account")?;
-                kube.scale(namespace, deployment, add, &plan.remove).await
+                kube.scale(namespace, deployment, plan.replicas, &plan.remove)
+                    .await
             }
             Scaler::Webhook { url } => {
                 let body = json!({"apiVersion": crate::plugins::PROTOCOL, "kind": "ScaleRequest",
@@ -492,6 +505,20 @@ mod tests {
 
     fn ids(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("c{i}")).collect()
+    }
+
+    #[test]
+    fn chunks_that_cannot_be_placed_count_towards_the_target() {
+        // Room for one chunk: the second stays Pending and never registers.
+        assert_eq!(next_replicas(1, 2, 0), 2, "grows to the target");
+        assert_eq!(next_replicas(2, 2, 0), 2, "a Pending chunk already counts");
+        assert_eq!(
+            next_replicas(5, 2, 0),
+            5,
+            "never shrinks without naming the pods"
+        );
+        assert_eq!(next_replicas(3, 0, 1), 2, "shrinks by the pods removed");
+        assert_eq!(next_replicas(0, 0, 1), 0);
     }
 
     #[test]
