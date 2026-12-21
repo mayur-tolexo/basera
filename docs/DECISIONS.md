@@ -1884,3 +1884,25 @@ first suspend.
 
 Not chosen: renaming a claimed slot's sandbox, which needs `CAP_SYS_ADMIN` in pid 1 and a new
 control message, and a hostname field in the agent's spec.
+
+## ADR-085 Chunks keep room on disk (2026-12-22)
+
+Workspace and root disks are sparse images, so a node's disk was overcommitted with nothing
+checking it. A full disk fails every agent on the chunk, breaks suspends and snapshots, and can
+get the chunk evicted.
+
+- **Chunks report their disk** on every renewal: free and total bytes of the state dir, the
+  disk sizes of the agents they hold (running or suspended), and their running agents' memory.
+  Floor and overcommit come with them, as `cpuOvercommit` does.
+- **Placement checks two things.** Room above the floor for the running agents' checkpoints and
+  the new agent's own; and disk sizes promised within the disk times the overcommit. Disk
+  placed since the chunk's last report stays pending until it reports again.
+- **Chunks guard themselves.** A start or restore is refused with `507 insufficient_storage`
+  when less than the agent's memory is left above the floor, so racing routers or a single
+  daemon can't fill the disk. Routers treat it like any other 507: the next chunk, or a wait
+  for a scaled pool to grow. A chunk out of disk is no headroom, so such a pool grows.
+- **Mixed versions work.** A chunk that reports no disk is placed on as before; disk fields are
+  left out when zero, so older routers and chunks ignore them.
+
+Not chosen: requiring a disk's full size free, which sparse disks don't need, and counting
+written bytes, which an agent can grow past at any moment.

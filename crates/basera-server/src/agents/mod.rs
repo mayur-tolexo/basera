@@ -20,6 +20,7 @@ pub mod procs;
 pub(crate) mod recording;
 mod recovery;
 pub mod sealed;
+mod space;
 pub mod tools;
 pub mod transparent;
 pub mod usage;
@@ -115,6 +116,8 @@ pub struct AgentsConfig {
     pub display_ocr_cpu: Duration,
     /// How deep under its directory a recursive watch follows directories.
     pub watch_max_depth: usize,
+    /// Keeps the state dir's disk from filling; `None` never checks it.
+    pub disk: Option<DiskGuard>,
 }
 
 /// [`AgentsConfig::max_watches`] in the daemon unless configured.
@@ -149,6 +152,9 @@ pub use housekeeping::{
 };
 pub use named::{ForkSource, check_snapshot_name, fork_snapshot_name};
 pub use recovery::Unassigned;
+pub use space::{
+    DISK_FLOOR, DISK_FLOOR_PERCENT, DISK_OVERCOMMIT, DiskGuard, DiskReport, DiskSpace, statvfs,
+};
 
 /// A suspended agent's state on this node, for whoever keeps snapshots; for a backup, a
 /// running one's files.
@@ -255,6 +261,8 @@ pub struct CapacityReport {
     /// Each accelerator class: devices free, used and unavailable, and any condition.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub accelerators: Vec<basera_platform::accelerator::ClassStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskReport>,
 }
 
 type Reservations = Arc<Mutex<HashMap<String, (u64, u64)>>>;
@@ -1646,7 +1654,88 @@ impl AgentManager {
             reserved_memory_bytes: mem,
             agents: n,
             accelerators: self.accelerator_status(),
+            disk: self.disk_report(),
         }
+    }
+
+    /// The state dir's disk and what this node has promised on it; `None` when unchecked.
+    pub fn disk_report(&self) -> Option<DiskReport> {
+        let g = self.cfg.disk?;
+        let s = (g.space)(&self.cfg.state_dir)?;
+        let checkpoints = if g.reserve_checkpoints {
+            self.reserved
+                .lock()
+                .map(|r| r.values().map(|(_, m)| m).sum())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let r = DiskReport {
+            free_bytes: s.free,
+            total_bytes: s.total,
+            promised_bytes: space::promised(&self.cfg.state_dir.join("disks")),
+            checkpoint_reserve_bytes: checkpoints,
+            floor_bytes: g.floor(s.total),
+            overcommit: g.overcommit,
+            reserve_checkpoints: g.reserve_checkpoints,
+        };
+        let m = crate::metrics::get();
+        let gauge = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        m.chunk_disk_free.set(gauge(r.free_bytes));
+        m.chunk_disk_total.set(gauge(r.total_bytes));
+        m.chunk_disk_promised.set(gauge(r.promised_bytes));
+        m.chunk_checkpoint_reserve
+            .set(gauge(r.checkpoint_reserve_bytes));
+        Some(r)
+    }
+
+    /// Refuses a start or restore once the disk above its floor can't take the agent's
+    /// checkpoint: one more agent mustn't fill the node for every agent on it.
+    fn check_disk(&self, memory: u64) -> Result<(), ApiErr> {
+        let Some(g) = self.cfg.disk else {
+            return Ok(());
+        };
+        let Some(s) = (g.space)(&self.cfg.state_dir) else {
+            return Ok(());
+        };
+        let room = s.free.saturating_sub(g.floor(s.total));
+        if room >= memory {
+            return Ok(());
+        }
+        Err(ApiErr::new(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "insufficient_storage",
+            format!(
+                "this node has {} MiB of disk above its floor; the agent's checkpoint may need {} MiB",
+                room >> 20,
+                memory >> 20
+            ),
+        ))
+    }
+
+    /// The memory of the agent with `spec` once restored; its class's when it names none.
+    async fn restore_memory(&self, tenant: &str, spec: &Value) -> u64 {
+        let Ok(spec) = serde_json::from_value::<AgentSpec>(spec.clone()) else {
+            return self.memory_need(&ResourceLimits::default());
+        };
+        let class = match self.get(tenant, "AgentClass", &spec.class).await {
+            Ok(Some(c)) => serde_json::from_value::<AgentClassSpec>(c.spec).ok(),
+            _ => None,
+        };
+        let r = limits(
+            class.as_ref().and_then(|c| c.resources.as_ref()),
+            spec.resources.as_ref(),
+        )
+        .unwrap_or_default();
+        self.memory_need(&r)
+    }
+
+    /// What an agent's memory comes to: its own, its class's, else the node's default.
+    fn memory_need(&self, limits: &ResourceLimits) -> u64 {
+        limits
+            .memory_bytes
+            .or(self.cfg.capacity.map(|c| c.default_memory_bytes))
+            .unwrap_or(0)
     }
 
     /// Each accelerator class on this node, with its condition.
@@ -2170,6 +2259,11 @@ impl AgentManager {
             restored_checkpoint = ckpt.exists().then_some(ckpt);
         }
 
+        // A resume brings back what this node already holds; only a new agent is turned away.
+        if !matches!(from, Phase::Suspended | Phase::Failed) {
+            let r = limits(class.resources.as_ref(), spec.resources.as_ref())?;
+            self.check_disk(self.memory_need(&r))?;
+        }
         let mut plan = self
             .plan_sandbox(tenant, &name, &uid, &spec, &class, &rc, &caps, true)
             .await?;
@@ -3416,6 +3510,7 @@ impl AgentManager {
                 "stop the agent before restoring it",
             ));
         }
+        self.check_disk(self.restore_memory(tenant, &obj.spec).await)?;
         let imports = self.cfg.state_dir.join("imports");
         std::fs::create_dir_all(&imports).map_err(ApiErr::internal)?;
         let tar = imports.join(format!("{uid}.tar"));

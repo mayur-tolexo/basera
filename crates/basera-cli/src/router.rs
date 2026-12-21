@@ -126,6 +126,7 @@ pub async fn run(a: RouterArgs) -> anyhow::Result<()> {
             as i64,
         memory_bytes: basera_core::quantity::parse_memory(&a.default_memory)
             .context("--default-memory")? as i64,
+        disk_bytes: 0,
         devices: Default::default(),
     };
     // Postgres often starts after the router (one Helm release, one compose file): wait for it.

@@ -318,7 +318,21 @@ to the right chunk.
   it doesn't and a snapshot store is configured, Basera suspends the agent, gives it the new size
   and wakes it on a chunk that has room, from the snapshot the suspend took; `basera status`
   then names the new chunk. Without a snapshot store the resize is refused and nothing changes.
-- Disk sizes don't count toward a chunk's capacity yet.
+- **Disk** counts toward a chunk's room. Agents' disks are sparse: they take space only as files
+  are written. So placement checks two things on the chunk's state-dir disk:
+  - its free space above a floor must hold the running agents' checkpoints (their memory) and
+    the new agent's own;
+  - the workspace and root disk sizes of its agents, running or suspended there, must stay
+    within the disk's size times an overcommit factor.
+- **Disk settings** live in `[cluster.disk]` (Helm `cluster.disk`):
+  - `floor`: always kept free: 50Gi in the chart, 2Gi on a single daemon;
+  - `floor_percent`: the floor is at least this share of the disk: 15 in the chart, 0 on a single daemon;
+  - `overcommit`: 3;
+  - `reserve_checkpoints`: true.
+- **A full disk** refuses a start or restore with `507 insufficient_storage` when the room left
+  above the floor is less than the agent's memory, on a single daemon too. A router then tries
+  another chunk, or waits for a scaled pool to grow. A chunk older than this reports no disk and
+  is placed on as before.
 
 ### Errors
 
@@ -329,6 +343,7 @@ to the right chunk.
 | 403 | `registry_not_allowed` | The image's registry isn't in `[images] registries`, or `*` admitted it but it resolves to an internal address |
 | 502 | `image_pull_failed` | The registry refused the pull (often a wrong login) or the image doesn't exist |
 | 507 | `insufficient_capacity` | Cluster: the chunk has no room for the new size and there is no snapshot store to move with, or no chunk has room |
+| 507 | `insufficient_storage` | The node's disk has less room above its floor than the agent's memory, which its checkpoint may take |
 | 202 | `resize_pending` | Cluster: the agent was suspended with its new size, but its snapshot wasn't stored within 60 s; it wakes on a chunk with room at its next call |
 
 ## Let agents install packages
@@ -1868,6 +1883,15 @@ Each agent gets four series, labelled `tenant` and `agent`:
 | `basera_agent_memory_bytes` | gauge | Memory of a running agent |
 | `basera_agent_disk_bytes` | gauge | Disk a running agent uses, for agents with a disk |
 | `basera_agent_network_bytes_total` | counter | Bytes through the egress gateway, `direction` = `rx` or `tx` |
+
+Each daemon (each chunk, in a cluster) reports its state-dir disk:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `basera_chunk_disk_free_bytes` | gauge | Free bytes on the disk |
+| `basera_chunk_disk_total_bytes` | gauge | The disk's size |
+| `basera_chunk_disk_promised_bytes` | gauge | Workspace and root disk sizes of its agents, running or suspended |
+| `basera_chunk_checkpoint_reserve_bytes` | gauge | Memory of its running agents: what suspending them writes |
 
 ```promql
 # Agents idle for more than 10 minutes

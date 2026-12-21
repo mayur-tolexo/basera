@@ -677,6 +677,8 @@ impl AgentManager {
                 }
                 None => None,
             };
+            let r = super::limits(class.resources.as_ref(), spec.resources.as_ref())?;
+            self.check_disk(self.memory_need(&r))?;
             let mut plan = self
                 .plan_sandbox(tenant, &name, &uid, &spec, class, &rc, &caps, false)
                 .await?;

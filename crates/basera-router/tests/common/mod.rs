@@ -51,6 +51,7 @@ pub fn config() -> RouterConfig {
         default_need: Need {
             cpu_millis: 250,
             memory_bytes: 256 << 20,
+            disk_bytes: 0,
             devices: Default::default(),
         },
         token_cache_ttl: Duration::from_millis(50),
@@ -133,6 +134,7 @@ pub async fn register_with(
                     memory_bytes: mem_gib << 30,
                     cpu_overcommit: 1.0,
                     devices,
+                    disk: None,
                 },
                 warm: serde_json::json!({}),
             },
@@ -163,6 +165,7 @@ pub async fn place(store: &PgStore, tenant: &str, name: &str, chunk: &str) {
         need: Need {
             cpu_millis: 250,
             memory_bytes: 256 << 20,
+            disk_bytes: 0,
             devices: Default::default(),
         },
     };

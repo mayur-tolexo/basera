@@ -485,6 +485,8 @@ async fn serve_metrics(
         }
     }
     if let Some(mgr) = &s.agents {
+        // Sets the disk gauges.
+        let _ = mgr.disk_report();
         m.live_agents.clear();
         for (runtime, n) in mgr.live_by_runtime() {
             m.live_agents

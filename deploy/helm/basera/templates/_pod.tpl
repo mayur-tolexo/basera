@@ -100,6 +100,13 @@ containers:
       - {name: BASERA_AGENTS__BACKUP_EVERY, value: {{ .Values.agents.backupEvery | default "off" | quote }}}
       - {name: BASERA_CLUSTER__SUSPEND_WHEN_CUT_OFF, value: {{ ne (toString (dig "recovery" "suspendWhenCutOff" true .Values.cluster)) "false" | quote }}}
       {{- end }}
+      # A single daemon keeps the same floor as a chunk.
+      {{- with .Values.cluster.disk }}
+      - {name: BASERA_CLUSTER__DISK__FLOOR, value: {{ .floor | default "50Gi" | quote }}}
+      - {name: BASERA_CLUSTER__DISK__FLOOR_PERCENT, value: {{ .floorPercent | quote }}}
+      - {name: BASERA_CLUSTER__DISK__OVERCOMMIT, value: {{ .overcommit | default "3" | quote }}}
+      - {name: BASERA_CLUSTER__DISK__RESERVE_CHECKPOINTS, value: {{ .reserveCheckpoints | quote }}}
+      {{- end }}
       - {name: BASERA_AGENTS__IDLE_TIMEOUT, value: {{ .Values.agents.idleTimeout | quote }}}
       - {name: BASERA_AGENTS__SUSPEND_AFTER, value: {{ .Values.agents.suspendAfter | quote }}}
       - {name: BASERA_AGENTS__JOURNAL_SYNC, value: {{ .Values.agents.journalSync | quote }}}

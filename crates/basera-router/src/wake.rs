@@ -115,10 +115,23 @@ pub(crate) async fn move_and_start(
             {
                 Err(e) => return Err(store_error(e)),
                 Ok(Some(moved)) => {
-                    r.add_pending(&chunk_id, need);
+                    r.add_pending(&chunk_id, need.clone());
+                    r.add_pending_disk(&chunk_id, need.disk_bytes);
                     // Moved off a lost chunk and not woken since: it wakes from a backup.
                     let from_backup = row.lost_from.is_some() && row.chunk_id.is_none();
-                    return start_on(r, p, &chunk, moved, from_backup, desired, headers).await;
+                    match start_on(r, p, &chunk, moved, from_backup, desired, headers).await {
+                        // The chunk had no room after all (its disk, say): try the next one.
+                        Err(resp) if resp.status() == StatusCode::INSUFFICIENT_STORAGE => {
+                            avoid.push(chunk_id.clone());
+                            match r.store().agent(&p.tenant, &name).await {
+                                Ok(Some(now)) if now.chunk_id.is_none() => row = now,
+                                Ok(_) => return Err(resp),
+                                Err(e) => return Err(store_error(e)),
+                            }
+                            continue;
+                        }
+                        done => return done,
+                    }
                 }
                 Ok(None) => {
                     // Another router won, or this chunk had no room after all.
@@ -336,6 +349,7 @@ async fn undo(r: &Router, p: &Principal, chunk: &ChunkView, moved: &AgentRow) {
         tracing::warn!(agent = %moved.name, error = %e, "could not record the failed wake");
     }
     r.add_pending(&chunk.id, moved.need.negated());
+    r.add_pending_disk(&chunk.id, -moved.need.disk_bytes);
     let path = format!("{AGENTS}/{}", moved.name);
     let _ = forward::send(
         r,
