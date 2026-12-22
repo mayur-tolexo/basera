@@ -1929,3 +1929,19 @@ before stopping an old one, so it needed a node with room for one more chunk.
 Not chosen: pinning chunks to nodes (a StatefulSet's pods are not tied to nodes, and a DaemonSet
 gives up scaling), and sweeping by the cluster's leases (a chunk would need the store before it
 knows its own directory).
+
+## ADR-087 An agent's startup command (2026-12-23)
+
+A caller wanting a server always up in its agent had to start it after every boot, and know
+when a boot had happened.
+
+- **`spec.command`** on the Agent, not the class: a program and its arguments started as an
+  ordinary background process, so it lists, logs and journals like one from `process_start`.
+- **Fresh starts only.** A boot runs it; a restore from memory, a thaw and an in-place snapshot
+  don't, since the process is still there. A warm slot booted fresh runs it when claimed; one
+  restored from a snapshot doesn't.
+- **Once, never fatal.** It is not restarted when it exits, and one that can't start leaves the
+  agent running. A change applies at the next fresh start.
+
+Not chosen: a restart policy for it (a supervisor inside the command does that), and putting it
+on the class, which would make it part of what a warm slot fixes at boot.

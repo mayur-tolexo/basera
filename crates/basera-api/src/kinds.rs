@@ -84,6 +84,11 @@ pub struct AgentSpec {
     /// value keeps the value already stored.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<EnvVar>,
+    /// A program and its arguments started as a background process, in `/workspace` with the
+    /// agent's env, each time the agent boots fresh; never restarted when it exits. A resume
+    /// from memory keeps the one already running. A change applies at the next fresh start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
     /// A `RegistryCredential` in the agent's tenant to pull `image` with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pull_secret: Option<String>,
@@ -355,6 +360,39 @@ mod tests {
         let s = schema_of::<AgentSpec>();
         assert_eq!(s["additionalProperties"], false);
         assert_eq!(s["required"], serde_json::json!(["class"]));
+    }
+
+    #[test]
+    fn only_an_agent_has_a_command() {
+        let a: AgentSpec = serde_json::from_value(
+            serde_json::json!({"class": "c", "command": ["serve", "-p", "80"]}),
+        )
+        .unwrap();
+        assert_eq!(a.command, ["serve", "-p", "80"]);
+        assert_eq!(
+            schema_of::<AgentSpec>()["properties"]["command"]["type"],
+            "array"
+        );
+        assert!(
+            serde_json::to_value(agent(serde_json::json!({"class": "c"})))
+                .unwrap()
+                .get("command")
+                .is_none(),
+            "left out when empty"
+        );
+        assert!(
+            schema_of::<AgentClassSpec>()["properties"]
+                .get("command")
+                .is_none()
+        );
+        assert!(
+            serde_json::from_value::<AgentClassSpec>(
+                serde_json::json!({"runtimeClass": "gvisor", "command": ["serve"]})
+            )
+            .is_err()
+        );
+        let c = class(serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1}));
+        assert!(a.takes_warm_slot(&c), "a slot booted fresh starts it");
     }
 
     #[test]

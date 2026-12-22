@@ -92,6 +92,26 @@ else
   echo "  FAIL  env values kept out of the journal"; fail=$((fail + 1))
 fi
 
+echo "== a startup command"
+cat >"$HOME/cmd.yaml" <<'YAML'
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: cmdr}
+spec: {class: default, command: [sh, -c, "echo booted >> boots; exec sleep 1000"]}
+YAML
+"$basera" apply -f "$HOME/cmd.yaml" >/dev/null
+for _ in $(seq 50); do "$basera" exec cmdr -- cat boots 2>/dev/null | grep -q booted && break; sleep 0.1; done
+check   "command: started with the agent" "booted" "$basera" exec cmdr -- cat boots
+check   "command: listed as a process" "running" "$basera" ps cmdr
+# Light suspends without memory, so the resume is a fresh start and the command runs again.
+"$basera" suspend cmdr >/dev/null
+"$basera" resume cmdr >/dev/null
+for _ in $(seq 50); do [[ $("$basera" exec cmdr -- grep -c booted boots 2>/dev/null) == 2 ]] && break; sleep 0.1; done
+check   "command: runs again on a fresh start" "2" "$basera" exec cmdr -- grep -c booted boots
+printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: cmdbad}\nspec: {class: default, command: [""]}\n' >"$HOME/cmdbad.yaml"
+check   "command: needs a program" "invalid command" sh -c "'$basera' apply -f '$HOME/cmdbad.yaml' 2>&1; true"
+"$basera" rm cmdr >/dev/null
+
 echo "== named snapshots, rollback, fork"
 "$basera" exec snap -- sh -c 'echo v1 > notes.txt' >/dev/null
 check   "snapshot"              "saved: files"  "$basera" snapshot snap s1
@@ -533,6 +553,23 @@ YAML
   check   "image: process restored"  "alive"     "$basera" exec imga -- sh -c 'kill -0 $(cat /var/tmp/pid) && echo alive'
   check   "image: overlay restored"  "kept"      "$basera" exec imga -- cat /var/tmp/k
   check   "image: cached second use" "again"     "$basera" exec imga -- echo again
+
+  echo "== gVisor tier: a startup command and a memory resume"
+  cat >"$HOME/cmdg.yaml" <<YAML
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: cmdg}
+spec: {class: img, command: [sh, -c, "echo booted >> boots; exec sleep 1000"]}
+YAML
+  "$basera" apply -f "$HOME/cmdg.yaml" >/dev/null
+  for _ in $(seq 100); do "$basera" exec cmdg -- cat boots 2>/dev/null | grep -q booted && break; sleep 0.2; done
+  check   "command: started on gVisor" "booted"  "$basera" exec cmdg -- cat boots
+  sed 's/spec: {class: img,/spec: {class: img, state: Suspended,/' "$HOME/cmdg.yaml" | "$basera" apply -f - >/dev/null
+  for _ in $(seq 100); do "$basera" get agents cmdg -o json | grep -q '"snapshot"' && break; sleep 0.2; done
+  "$basera" apply -f "$HOME/cmdg.yaml" >/dev/null
+  check   "command: one copy after a memory resume" "1" "$basera" exec cmdg -- grep -c booted boots
+  check   "command: still running after the resume" "running" "$basera" ps cmdg
+  "$basera" rm cmdg >/dev/null
 
   if [[ -n "${BASERA_GVISOR__DISPLAY:-}" ]]; then
     echo "== gVisor tier: a display on an image, as the agent's user"

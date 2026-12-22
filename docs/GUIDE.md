@@ -980,6 +980,27 @@ written so far; pass it as `since` next time to get only what is new. Basera kee
 of each process's output; when older output had to be dropped, a `{"dropped": true}` line says
 so.
 
+### Start a command with the agent
+
+`spec.command` is a program and its arguments that the agent starts by itself, such as a server
+it should always have:
+
+```yaml
+spec:
+  class: default
+  command: [python3, -m, http.server, "8080"]
+```
+
+- **A background process.** It runs as one started with `basera start`: with the agent's env,
+  in `/workspace`, in `basera ps` with its logs. Unlike other background processes it has no 24h
+  limit, and while it runs it keeps the agent awake.
+- **Fresh starts only.** It starts each time the agent boots fresh: when created, after a crash,
+  on a resume or rollback without memory, and on Light, which suspends without memory. A resume,
+  fork or warm slot from memory keeps the one it had, so it never runs twice.
+- **Once.** It is not restarted when it exits; its exit code and output stay in the list. A
+  command that can't start leaves the agent running, with a `command_failed` event saying why.
+- **Changes.** A change to `command` applies at the next fresh start.
+
 ### Run Python like a notebook
 
 `interpreter_run` keeps a Python session per `context_id`. Each call is a cell:
