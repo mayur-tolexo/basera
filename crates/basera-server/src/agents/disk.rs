@@ -104,6 +104,23 @@ fn mounted_from(dir: &Path) -> Option<String> {
     })
 }
 
+/// No write barriers: a sandbox's `sync` reaches the host as one flush per file, each a cache
+/// flush through two filesystems, and the image is never what a lost node restores from.
+const MOUNT_OPTIONS: &str = "loop,nosuid,nodev,barrier=0";
+
+/// Remounts the image on `dir` without write barriers, for disks mounted before they were off.
+fn no_barriers(dir: &Path) {
+    if mounted_from(dir).is_none() {
+        return;
+    }
+    if let Err(e) = run(Command::new("mount")
+        .args(["-o", "remount,barrier=0"])
+        .arg(dir))
+    {
+        tracing::warn!(dir = %dir.display(), error = %e, "disk keeps its write barriers");
+    }
+}
+
 /// Switches the loop device on `dir` to direct I/O: a buffered one caches each write twice, both
 /// copies charged to the agent's memory limit, so sustained writes crawl in writeback.
 fn direct_io(dir: &Path) {
@@ -192,8 +209,9 @@ pub fn ensure(workspace: &Path, image: &Path, bytes: u64) -> Result<(), DiskErro
             run(Command::new("losetup").arg("-c").arg(&dev))?;
             run(Command::new("resize2fs").arg(&dev))?;
         }
-        // Disks mounted before direct I/O switch over on the agent's next start.
+        // Disks mounted before direct I/O or with barriers switch over on the agent's next start.
         direct_io(workspace);
+        no_barriers(workspace);
         return Ok(());
     }
     let meta = std::fs::metadata(workspace)
@@ -225,7 +243,7 @@ pub fn ensure(workspace: &Path, image: &Path, bytes: u64) -> Result<(), DiskErro
     }
     let mount = |dir: &Path| {
         run(Command::new("mount")
-            .args(["-o", "loop,nosuid,nodev"])
+            .args(["-o", MOUNT_OPTIONS])
             .arg(image)
             .arg(dir))
     };
@@ -416,6 +434,39 @@ mod tests {
         assert_eq!(loop_dio(&ws), Some(false));
         ensure(&ws, &img, 32 << 20).unwrap();
         assert_eq!(loop_dio(&ws), Some(true));
+        remove(&ws, &img);
+    }
+
+    /// Whether the filesystem mounted on `dir` writes without barriers.
+    fn barriers_off(dir: &Path) -> bool {
+        let dir = dir.canonicalize().unwrap();
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap()
+            .lines()
+            .filter(|l| l.split(' ').nth(4) == Some(dir.to_str().unwrap()))
+            .any(|l| l.contains("nobarrier") || l.contains("barrier=0"))
+    }
+
+    #[test]
+    fn a_disk_mounts_without_write_barriers() {
+        if !root_with_tools() {
+            eprintln!("skipped: needs root with e2fsprogs and util-linux");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let img = tmp.path().join("d.ext4");
+        ensure(&ws, &img, 32 << 20).unwrap();
+        assert!(barriers_off(&ws), "a new disk mounts without barriers");
+        // One mounted with barriers, as before, switches on the next ensure.
+        run(Command::new("mount")
+            .args(["-o", "remount,barrier=1"])
+            .arg(&ws))
+        .unwrap();
+        assert!(!barriers_off(&ws));
+        ensure(&ws, &img, 32 << 20).unwrap();
+        assert!(barriers_off(&ws), "an existing disk switches over");
         remove(&ws, &img);
     }
 
