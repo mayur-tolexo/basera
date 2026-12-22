@@ -1172,6 +1172,11 @@ While a chunk restarts (an upgrade, a rescheduled pod), its agents' calls wait f
 chunk is sent again. Reading the agent itself doesn't wait: it answers from the cluster's record,
 marked with a `ChunkReachable` condition ([REFERENCE](REFERENCE.md#router-flags)).
 
+Listing agents asks each chunk that holds running ones how they are. An agent whose sandbox exited
+lists as `Failed`, with the chunk's message in `status.reason` and `status.message`, until it
+restarts (on its next call, under the default `OnDemand` restart policy). A chunk that doesn't
+answer within 2 s leaves its agents as the cluster recorded them.
+
 If an agent has just moved to another chunk, a terminal can fail once while the router updates
 its route: the router can't replay a WebSocket upgrade the way it retries other calls.
 Reconnecting works. Terminal sessions live on the chunk, so reattaching through any router
