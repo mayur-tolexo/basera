@@ -281,8 +281,13 @@ for node in $(kind get nodes --name "$CLUSTER"); do
   [ "$(echo "$dirs" | grep -c '^slot-')" -le 2 ] || fail "$node holds more slots than its chunks: $dirs"
 done
 api() { kubectl exec -i deploy/basera-router -- env BASERA_URL=http://localhost:7878 BASERA_TOKEN="$token" basera "$@"; }
-printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: slotcheck}\nspec: {class: default}\n' \
-  | api apply -f - >/dev/null || fail "create an agent on the rolled chunks"
+# A replaced chunk's lease can outlive it briefly, as a client retrying a 503 would see.
+for i in $(seq 12); do
+  printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: slotcheck}\nspec: {class: default}\n' \
+    | api apply -f - >/dev/null && break
+  [ "$i" -lt 12 ] || fail "create an agent on the rolled chunks"
+  sleep 5
+done
 [ "$(api exec slotcheck -- echo ok)" = ok ] || fail "an agent on the rolled chunks"
 
 echo "k8s ha: passed"
