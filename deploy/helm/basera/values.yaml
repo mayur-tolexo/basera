@@ -173,8 +173,10 @@ chunk:
   resources:
     requests: {cpu: "4", memory: 16Gi}
     limits: {cpu: "4", memory: 16Gi}
-  # Node-local disk for agents' workspaces, one subdirectory per chunk (per node with daemonSet,
-  # so a restarted chunk finds its agents). Empty: emptyDir.
+  # Node-local disk for agents' workspaces. A Deployment chunk claims a free slot under it, so
+  # chunks on a node reuse their predecessors' directories; with daemonSet, one subdirectory per
+  # node, so a restarted chunk finds its agents. A directory only Basera uses: a Light chunk's
+  # init container makes it its user's. Empty: emptyDir.
   stateDir: ""
   # One chunk on every node that nodeSelector, tolerations and affinity admit (a DaemonSet),
   # instead of `replicas` chunks: the pool grows with the nodes. Pool scaling must be off.
@@ -184,8 +186,9 @@ chunk:
   # snapshot is recorded; one not uploaded in time moves only once the chunk is lost, from an
   # older copy. Size it for the chunk's agents' disks over the snapshot store's bandwidth.
   terminationGracePeriodSeconds: 45
-  # Deployment chunks only: a new chunk starts before an old one stops.
-  rollingUpdate: {maxSurge: 1, maxUnavailable: 1}
+  # Deployment chunks only: one chunk stops, handing its agents on, before its replacement starts,
+  # so a rollout needs no spare room on the nodes; capacity dips by one chunk meanwhile.
+  rollingUpdate: {maxSurge: 0, maxUnavailable: 1}
 
 # mode: pool only.
 pool:

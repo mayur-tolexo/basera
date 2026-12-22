@@ -34,6 +34,23 @@ pub async fn run(
     let mut config = config.with_env()?;
     // The socket and owner are this command's; env overrides elsewhere still apply.
     config.daemon.socket = socket.clone();
+    // Held for the daemon's life: the slot is free again once this process is gone.
+    #[cfg(unix)]
+    let _slot = match std::env::var_os("BASERA_STATE_SLOTS") {
+        Some(root) => {
+            let root = PathBuf::from(root);
+            let owner = config.cluster.chunk_id.clone().unwrap_or_default();
+            let slot = baserad::slots::claim(&root, &owner)?;
+            baserad::slots::reset(&slot);
+            config.daemon.state_dir = slot.dir.join("state");
+            // State from chunks before slots: only once they stop answering and sit idle.
+            std::thread::spawn(move || {
+                baserad::slots::sweep_legacy(&root, std::time::Duration::from_secs(600))
+            });
+            Some(slot)
+        }
+        None => None,
+    };
     baserad::logging::init_with_traces(
         &config.daemon.log_level,
         config.daemon.log_format,

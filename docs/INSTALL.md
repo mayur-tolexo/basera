@@ -404,8 +404,8 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait |
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
 | `chunk.terminationGracePeriodSeconds` | `45` | Seconds a stopping chunk has, at least 30; 15 go to calls under way, the rest to suspending agents and uploading their snapshots |
-| `chunk.rollingUpdate` | `{maxSurge: 1, maxUnavailable: 1}` | How a rollout replaces Deployment chunks |
-| `chunk.stateDir` | | A node directory for chunks' workspaces and image cache, instead of an `emptyDir`; a Light chunk's own directory in it is made its user's (1000) by an init container |
+| `chunk.rollingUpdate` | `{maxSurge: 0, maxUnavailable: 1}` | How a rollout replaces Deployment chunks: one stops, handing its agents on, before its replacement starts, so no spare node room is needed |
+| `chunk.stateDir` | | A node directory for chunks' workspaces and image cache, instead of an `emptyDir`. A Deployment chunk claims a free `slot-N` in it, so chunks on a node reuse their predecessors' directories; a Light chunk's directory is made its user's (1000) by an init container |
 | `chunk.resources` | 4 CPU, 16 GiB | Requests equal limits; a chunk offers its limits to agents |
 | `cluster.defaultCpu`, `cluster.defaultMemory` | `250m`, `256Mi` | What an agent without `resources` counts as on its chunk |
 | `cluster.reservedMemory` | `512Mi` | Kept back from each chunk's memory limit for the daemon and the kernel |
@@ -579,7 +579,11 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
 - **Moving.** Resuming an agent whose chunk is full or gone moves it to a chunk with room, using
   its snapshot. A class with `wakeOnCall: false` keeps its lost agents asleep until resumed.
 - **State.** Workspaces live on the chunk's disk (`chunk.stateDir` for a node directory, else an
-  `emptyDir`); snapshots are what outlives the chunk. With `chunk.daemonSet` and
+  `emptyDir`); snapshots are what outlives the chunk. A Deployment chunk takes the first free
+  `slot-N` under `chunk.stateDir` (a file lock held for its life), preferring the one it held
+  before, so a restarted chunk keeps its agents. A slot another chunk left is cleared except
+  its image cache, so a node never holds more directories than chunks it ran at once. Directories from chunks before slots are removed once their daemon no
+  longer answers and they have been idle for 10 minutes. With `chunk.daemonSet` and
   `chunk.stateDir`, a chunk is named after its release and node: one that restarts within
   `cluster.router.lostAfter` (raise it above a restart, which takes tens of seconds) keeps its
   agents and their files; one back within `cluster.router.moveAfter` gets them back too.
