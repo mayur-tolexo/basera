@@ -458,7 +458,7 @@ impl Isolator for Fake {
     }
     /// Echoes the context and code; a cell `show` also shows a value, `slow` times out
     /// keeping its state, `hang` is killed losing it, `busy` finds its context running a cell
-    /// and `envs` prints the cell's environment.
+    /// `envs` prints the cell's environment and `env` the one the interpreter starts with.
     async fn interpreter_run(
         &self,
         _: &WorkerId,
@@ -478,6 +478,7 @@ impl Isolator for Fake {
         }
         let line = match req.code.as_str() {
             "envs" => format!("{:?}\n", req.envs),
+            "env" => format!("{}\n", req.env.join("\n")),
             code => format!("{}:{code}\n", req.context),
         };
         if let Some(s) = &sink {
@@ -2141,6 +2142,26 @@ async fn exec_failures_are_classified() {
         journal_types(&e, "a")
             .await
             .contains(&"policy_denied".to_string())
+    );
+}
+
+#[tokio::test]
+async fn the_interpreter_starts_with_the_agents_environment() {
+    let e = env().await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "env": [{"name": "FROM_SPEC", "value": "1"}]}),
+    )
+    .await;
+    let (_, exec) = tool(&e, "a", "exec", json!({"program": "env"})).await;
+    let (_, cell) = tool(&e, "a", "interpreter_run", json!({"code": "env"})).await;
+    let cell = cell["stdout"].as_str().unwrap().trim_end();
+    assert!(cell.lines().any(|l| l == "FROM_SPEC=1"), "{cell}");
+    assert_eq!(
+        cell,
+        exec["stdout"].as_str().unwrap(),
+        "what a command starts with"
     );
 }
 

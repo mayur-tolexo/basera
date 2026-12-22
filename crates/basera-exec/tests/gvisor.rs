@@ -23,6 +23,7 @@ async fn cell(
     timeout: Duration,
 ) -> Result<basera_platform::InterpreterOutput, basera_platform::PlatformError> {
     let req = basera_platform::InterpreterRequest {
+        env: Vec::new(),
         context: context.into(),
         code: code.into(),
         envs: vec![],

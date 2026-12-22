@@ -316,6 +316,8 @@ pub type InterpreterSink = tokio::sync::mpsc::Sender<InterpreterEvent>;
 pub struct InterpreterRequest {
     pub context: String,
     pub code: String,
+    /// `KEY=VALUE` the interpreter starts with, as a command would: the image's `PATH` finds its Python.
+    pub env: Vec<String>,
     /// Environment for this cell and the processes it starts.
     pub envs: Vec<(String, String)>,
     /// Interrupted at this, then killed with its state if it hasn't stopped [`INTERRUPT_GRACE`]

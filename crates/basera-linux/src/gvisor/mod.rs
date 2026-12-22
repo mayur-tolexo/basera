@@ -1420,7 +1420,7 @@ impl Isolator for GvisorRuntime {
             ];
             let (id, events) = w
                 .control
-                .spawn(argv, base_env(&[]), ctx.cwd.clone(), true)
+                .spawn(argv, base_env(&req.env), ctx.cwd.clone(), true)
                 .await
                 .map_err(driver)?;
             ctx.started(id);

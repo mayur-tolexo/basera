@@ -81,6 +81,7 @@ echo "== agent environment"
 printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: envy}\nspec: {class: default, env: [{name: GREETING, value: hello-env}]}\n' >"$HOME/envy.yaml"
 "$basera" apply -f "$HOME/envy.yaml" >/dev/null
 check "env reaches commands" "hello-env"     "$basera" exec envy -- sh -c 'echo $GREETING'
+check "env reaches the interpreter" "hello-env" "$basera" python envy -c 'import os; print(os.environ["GREETING"])'
 check "status hides values"  "GREETING (values hidden)" "$basera" status envy
 sed 's/hello-env/changed-env/' "$HOME/envy.yaml" | "$basera" apply -f - >/dev/null
 for _ in $(seq 40); do "$basera" exec envy -- sh -c 'echo $GREETING' 2>/dev/null | grep -q changed-env && break; sleep 0.1; done
