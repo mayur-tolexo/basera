@@ -1750,21 +1750,25 @@ async fn discovery(
     headers: HeaderMap,
 ) -> Response {
     let now = chrono::Utc::now();
-    let Some(c) = r
+    let mut last = None;
+    // A chunk that just stopped keeps a live lease until it lapses: ask the next one.
+    for c in r
         .chunks()
         .into_iter()
-        .find(|c| c.live(now) && r.pool_holds(&c.pool, &p.tenant))
-    else {
-        return error(
+        .filter(|c| c.live(now) && r.pool_holds(&c.pool, &p.tenant))
+    {
+        match forward::send(&r, (&c).into(), &p, Method::GET, "/apis", &headers, "").await {
+            Ok(resp) => return resp,
+            Err(e) => last = Some(chunk_unavailable(&c.endpoint, e)),
+        }
+    }
+    last.unwrap_or_else(|| {
+        error(
             StatusCode::SERVICE_UNAVAILABLE,
             "no_chunks",
             "no chunk is available",
-        );
-    };
-    match forward::send(&r, (&c).into(), &p, Method::GET, "/apis", &headers, "").await {
-        Ok(resp) => resp,
-        Err(e) => chunk_unavailable(&c.endpoint, e),
-    }
+        )
+    })
 }
 
 /// The answer for an agent no chunk serves: Lost waits for its chunk (503, worth retrying),

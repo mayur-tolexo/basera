@@ -516,3 +516,24 @@ async fn the_router_counts_lost_agents() {
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn discovery_skips_a_chunk_whose_lease_outlived_it() {
+    let Some(h) = common::harness(&[("c1", 4)]).await else {
+        return;
+    };
+    // Chunks map in no fixed order: with three dead, one is almost always asked first.
+    for id in ["d1", "d2", "d3"] {
+        common::register_at(&h.store, id, "127.0.0.1:1", 4, Duration::from_secs(60)).await;
+    }
+    h.router.refresh_chunks().await.unwrap();
+    assert_eq!(h.router.chunks().len(), 4);
+    let r = h
+        .http
+        .get(format!("{}/apis", h.base))
+        .bearer_auth(&h.tokens["acme"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
