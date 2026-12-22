@@ -27,6 +27,7 @@ async fn cell(
     timeout: Duration,
 ) -> Result<basera_platform::InterpreterOutput, basera_platform::PlatformError> {
     let req = basera_platform::InterpreterRequest {
+        env: Vec::new(),
         context: context.into(),
         code: code.into(),
         envs: vec![],
@@ -565,6 +566,7 @@ async fn interpreter_contexts_run_in_parallel_and_can_be_managed() {
     let a = Agent::start(&rt, "contexts", None, None, None).await;
     let d = Duration::from_secs(10);
     let req = |ctx: &str, code: &str, wait: bool| InterpreterRequest {
+        env: Vec::new(),
         context: ctx.into(),
         code: code.into(),
         envs: vec![],
@@ -708,6 +710,7 @@ async fn interpreter_cells_show_values_capture_children_and_survive_a_timeout() 
     assert_eq!(out.execution_count, Some(1));
 
     let req = basera_platform::InterpreterRequest {
+        env: Vec::new(),
         context: "default".into(),
         code: "os.environ['NB_VAR']".into(),
         envs: vec![("NB_VAR".into(), "set".into())],
@@ -719,6 +722,7 @@ async fn interpreter_cells_show_values_capture_children_and_survive_a_timeout() 
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let req = basera_platform::InterpreterRequest {
+        env: Vec::new(),
         context: "default".into(),
         code: "import time\nprint('working')\ntime.sleep(60)".into(),
         envs: vec![],

@@ -480,6 +480,7 @@ async fn interpreter_cell(
     let req = basera_platform::InterpreterRequest {
         context: ctx.clone(),
         code: i.code,
+        env: live.env(),
         envs,
         timeout,
         wait,

@@ -653,7 +653,12 @@ impl Isolator for LightRuntime {
             let null = dev_null()?;
             let (id, events) = w
                 .control
-                .spawn(argv, base_env(&[]), ctx.cwd.clone(), [&in_r, &out_w, &null])
+                .spawn(
+                    argv,
+                    base_env(&req.env),
+                    ctx.cwd.clone(),
+                    [&in_r, &out_w, &null],
+                )
                 .await?;
             drop((in_r, out_w, null));
             ctx.started(id);
