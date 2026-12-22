@@ -262,4 +262,27 @@ for pod in $(kubectl get pods -l app.kubernetes.io/component=chunk -o name); do
   echo "MEASURE k8s-ha ${pod#pod/} processes=$procs zombies=$zombies"
   [ "$zombies" -le 5 ] || fail "${pod#pod/} holds $zombies zombie processes"
 done
+step "deployment chunks take turns with node state"
+# Rolled twice: each replacement reuses a slot, so a node keeps one, never a directory per pod.
+helm upgrade basera "$ROOT/deploy/helm/basera" --reuse-values --set chunk.daemonSet=false \
+  --set chunk.replicas=2 >/dev/null
+kubectl rollout status deploy/basera-chunk --timeout=240s >/dev/null || fail "deployment chunks not ready"
+for round in 1 2; do
+  kubectl rollout restart deploy/basera-chunk >/dev/null
+  kubectl rollout status deploy/basera-chunk --timeout=240s >/dev/null || fail "chunk rollout $round"
+done
+for node in $(kind get nodes --name "$CLUSTER"); do
+  dirs=$(docker exec "$node" sh -c "ls -1 $state 2>/dev/null" || true)
+  echo "MEASURE k8s-ha $node state=$(echo $dirs | tr '\n' ' ')"
+  # A Deployment pod is <name>-<template hash>-<5 characters>; DaemonSet chunks were <name>-<node>.
+  if echo "$dirs" | grep -E '^basera-chunk-[a-z0-9]+-[a-z0-9]{5}$' >/dev/null; then
+    fail "$node keeps a directory named after a chunk pod: $dirs"
+  fi
+  [ "$(echo "$dirs" | grep -c '^slot-')" -le 2 ] || fail "$node holds more slots than its chunks: $dirs"
+done
+api() { kubectl exec -i deploy/basera-router -- env BASERA_URL=http://localhost:7878 BASERA_TOKEN="$token" basera "$@"; }
+printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: slotcheck}\nspec: {class: default}\n' \
+  | api apply -f - >/dev/null || fail "create an agent on the rolled chunks"
+[ "$(api exec slotcheck -- echo ok)" = ok ] || fail "an agent on the rolled chunks"
+
 echo "k8s ha: passed"

@@ -1906,3 +1906,26 @@ get the chunk evicted.
 
 Not chosen: requiring a disk's full size free, which sparse disks don't need, and counting
 written bytes, which an agent can grow past at any moment.
+
+## ADR-086 Chunks take turns with node state (2026-12-22)
+
+A Deployment chunk's state directory was named after its pod, and a pod gets a new name every
+rollout, reschedule or eviction. Nothing removed the old directory, so each rollout left one
+on every node, image cache included, until the disk filled. A rollout also started a new chunk
+before stopping an old one, so it needed a node with room for one more chunk.
+
+- **Slots.** A Deployment chunk claims a free `slot-N` under `chunk.stateDir` with a file lock
+  that dies with its process. A restarted chunk (same pod) takes the slot it held and keeps its
+  agents; a slot another chunk left is cleared (its agents were handed on when it stopped)
+  except the image cache. A node holds at most as many slots as
+  chunks it ran at once. The chunk's cluster identity is still its pod name.
+- **Stop before start.** Chunks roll with `maxSurge: 0, maxUnavailable: 1`: one hands its
+  agents on and stops, then its replacement starts, often reusing its slot. Capacity dips by one
+  chunk; a scaled pool's headroom covers it.
+- **Migration.** Directories from before slots are removed once their daemon stops answering on
+  its socket and they have been idle for 10 minutes, so a chunk still running from the previous
+  release keeps its state.
+
+Not chosen: pinning chunks to nodes (a StatefulSet's pods are not tied to nodes, and a DaemonSet
+gives up scaling), and sweeping by the cluster's leases (a chunk would need the store before it
+knows its own directory).

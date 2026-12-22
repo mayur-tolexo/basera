@@ -27,7 +27,12 @@ initContainers:
   - name: state-owner
     image: {{ include "basera.image" . }}
     imagePullPolicy: {{ .Values.image.pullPolicy }}
+    {{- if .Values.chunk.daemonSet }}
     command: ["sh", "-c", 'mkdir -p "/state/$CHUNK" && chown 1000:1000 "/state/$CHUNK"']
+    {{- else }}
+    # Deployment chunks claim a slot under the whole host path, so it is the daemon's.
+    command: ["sh", "-c", 'chown 1000:1000 /state']
+    {{- end }}
     env:
       {{- if .Values.chunk.daemonSet }}
       - name: NODE_NAME
@@ -67,6 +72,9 @@ containers:
       {{- else }}
       - name: BASERA_CLUSTER__CHUNK_ID
         valueFrom: {fieldRef: {fieldPath: metadata.name}}
+      {{- if .Values.chunk.stateDir }}
+      - {name: BASERA_STATE_SLOTS, value: /var/lib/basera-slots}
+      {{- end }}
       {{- end }}
       - {name: BASERA_CLUSTER__ENDPOINT, value: "$(POD_IP):{{ .Values.api.port }}"}
       {{- $grace := int .Values.chunk.terminationGracePeriodSeconds }}
@@ -216,11 +224,17 @@ containers:
       {{- end }}
     resources: {{- toYaml $res | nindent 6 }}
     volumeMounts:
+      {{- if and $chunk .Values.chunk.stateDir (not .Values.chunk.daemonSet) }}
+      # A Deployment chunk's pod name changes every rollout: it takes a free slot on its node
+      # instead, so a replacement reuses its predecessor's state and image cache.
+      - {name: data, mountPath: /var/lib/basera-slots}
+      {{- else }}
       - name: data
         mountPath: /home/basera/.basera
         {{- if and $chunk .Values.chunk.stateDir }}
         subPathExpr: $(BASERA_CLUSTER__CHUNK_ID)
         {{- end }}
+      {{- end }}
       {{- if $chunk }}
       - {name: capacity, mountPath: /run/basera/capacity, readOnly: true}
       - {name: pool, mountPath: /etc/basera/pool, readOnly: true}

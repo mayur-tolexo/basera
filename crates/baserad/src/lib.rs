@@ -10,4 +10,6 @@ pub mod host;
 pub mod init;
 pub mod logging;
 pub mod server;
+#[cfg(unix)]
+pub mod slots;
 pub mod snapshots;
