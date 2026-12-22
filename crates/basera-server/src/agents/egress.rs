@@ -162,6 +162,17 @@ impl Gateway {
     pub fn keep(&mut self, tasks: Vec<tokio::task::JoinHandle<()>>) {
         self.also.extend(tasks);
     }
+
+    /// Stops the gateway and waits for its tasks to end, so a new one for the same agent
+    /// doesn't race what they release on the way out.
+    pub async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        for t in &mut self.also {
+            t.abort();
+            let _ = t.await;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -486,6 +497,8 @@ pub struct Gateway {
 #[cfg(not(unix))]
 impl Gateway {
     pub fn keep(&mut self, _: Vec<tokio::task::JoinHandle<()>>) {}
+
+    pub async fn stop(self) {}
 }
 
 #[cfg(not(unix))]

@@ -32,7 +32,9 @@ use axum::http::StatusCode;
 use basera_api::{
     AgentClassSpec, AgentSpec, AgentStatus, GROUP, Object, PolicySpec, Resources, RuntimeClassSpec,
 };
-use basera_core::{AgentName, DesiredState, Isolation, Phase, PolicyLayer, PolicyLayers, TenantId};
+use basera_core::{
+    AgentName, DesiredState, ImagePullPolicy, Isolation, Phase, PolicyLayer, PolicyLayers, TenantId,
+};
 use basera_platform::{AgentRef, Isolator, ResourceLimits, SandboxSpec, WorkerId};
 use basera_policy::{Layer, Layers};
 use basera_store::{BatchItem, EVENT_APPLIED, EVENT_DELETED, Key, NewEvent, Store};
@@ -2133,7 +2135,11 @@ impl AgentManager {
         tokio::spawn(async move {
             for r in refs {
                 let started = Instant::now();
-                match me.images.ensure(&r, None).await {
+                match me
+                    .images
+                    .ensure(&r, None, ImagePullPolicy::IfNotPresent)
+                    .await
+                {
                     Ok(img) => {
                         tracing::info!(image = %r, digest = %img.digest, elapsed_ms = started.elapsed().as_millis() as u64, "image prefetched")
                     }
@@ -2264,20 +2270,29 @@ impl AgentManager {
             let r = limits(class.resources.as_ref(), spec.resources.as_ref())?;
             self.check_disk(self.memory_need(&r))?;
         }
+        // A suspended agent with a checkpoint comes back with its processes and memory; if that
+        // fails it starts fresh over the same files.
+        let snapshot = restored_checkpoint
+            .or_else(|| agent.status["snapshot"].as_str().map(PathBuf::from))
+            .filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory);
         let mut plan = self
-            .plan_sandbox(tenant, &name, &uid, &spec, &class, &rc, &caps, true)
+            .plan_sandbox(
+                tenant,
+                &name,
+                &uid,
+                &spec,
+                &class,
+                &rc,
+                &caps,
+                true,
+                snapshot.is_some() && want.is_empty(),
+            )
             .await?;
         if matches!(from, Phase::Suspended | Phase::Failed) {
             self.set_phase(tenant, &name, Phase::Resuming, None, None)
                 .await;
         }
-        // A suspended agent with a checkpoint comes back with its processes and memory; if that
-        // fails it starts fresh over the same files.
-        let snapshot =
-            restored_checkpoint.or_else(|| agent.status["snapshot"].as_str().map(PathBuf::from));
-        let snapshot = match snapshot
-            .filter(|d| d.exists() && caps.checkpoint == basera_core::Checkpoint::Memory)
-        {
+        let snapshot = match snapshot {
             // A checkpoint taken without these devices (a fork, a spec changed while asleep)
             // can't restore with them.
             Some(dir) if !plan.sandbox.accelerators.is_empty() => {
@@ -2348,6 +2363,31 @@ impl AgentManager {
                     json!({"reason": why, "kept": "files"}),
                 )
                 .await;
+            if plan.pull_skipped {
+                let hostname = plan.sandbox.hostname.take();
+                if let Some(gw) = plan.gateway.take() {
+                    gw.stop().await;
+                }
+                drop(plan);
+                plan = match self
+                    .plan_sandbox(tenant, &name, &uid, &spec, &class, &rc, &caps, true, false)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.set_phase(
+                            tenant,
+                            &name,
+                            Phase::Failed,
+                            None,
+                            Some(e.1.message.clone()),
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                };
+                plan.sandbox.hostname = hostname;
+            }
         }
         // A sandbox that cannot start must fail the call, not hang it.
         let creating = Instant::now();
@@ -2440,7 +2480,7 @@ impl AgentManager {
 
     /// Everything a sandbox for agent `name` (`uid`) needs before it boots: its policy layers,
     /// resources (reserved here), image, egress gateway, workspace and sandbox spec. A warm slot
-    /// is planned the same way under a placeholder name.
+    /// is planned the same way under a placeholder name. `restoring` plans for a memory restore.
     #[allow(clippy::too_many_arguments)]
     async fn plan_sandbox(
         &self,
@@ -2452,6 +2492,7 @@ impl AgentManager {
         rc: &RuntimeClassSpec,
         caps: &basera_platform::RuntimeCapabilities,
         may_evict: bool,
+        restoring: bool,
     ) -> Result<warm::Planned, ApiErr> {
         let journal_name = Arc::new(Mutex::new(name.to_owned()));
         let layers = self.layers_for(tenant, spec, class).await?;
@@ -2516,6 +2557,7 @@ impl AgentManager {
             })?),
             (None, false) => None,
         };
+        let mut pull_skipped = false;
         let image = match image_ref {
             Some(_) if !caps.images => {
                 return Err(ApiErr::invalid(
@@ -2549,15 +2591,27 @@ impl AgentManager {
                     Some(_) => self.pull_credential(tenant, spec, r).await?,
                     None => None,
                 };
+                // A memory checkpoint resumes on the files it was taken over: the cached image,
+                // not whatever the tag names now.
+                let mut pull = spec.image_pull_policy(class, r);
+                if restoring && pull == ImagePullPolicy::Always {
+                    pull = ImagePullPolicy::IfNotPresent;
+                    pull_skipped = true;
+                }
                 Some(
                     self.images
-                        .ensure(r, credential.as_ref())
+                        .ensure(r, credential.as_ref(), pull)
                         .await
                         .map_err(|e| match e {
                             basera_image::ImageError::Registry(..)
                             | basera_image::ImageError::NotPublic(..) => {
                                 ApiErr::forbidden("registry_not_allowed", e.to_string())
                             }
+                            basera_image::ImageError::NotPresent(..) => ApiErr::new(
+                                StatusCode::CONFLICT,
+                                "image_not_present",
+                                e.to_string(),
+                            ),
                             _ => ApiErr::new(
                                 StatusCode::BAD_GATEWAY,
                                 "image_pull_failed",
@@ -2740,6 +2794,7 @@ impl AgentManager {
             suspend_after,
             restart,
             image_status,
+            pull_skipped,
             base_env,
             gateway_env: env,
             gateway,

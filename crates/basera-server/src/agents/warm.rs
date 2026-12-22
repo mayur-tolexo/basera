@@ -26,6 +26,9 @@ pub(super) struct Planned {
     pub suspend_after: Duration,
     pub restart: basera_api::RestartPolicy,
     pub image_status: Option<String>,
+    /// The image came from the cache for a memory restore though its policy is `Always`: a
+    /// fresh start instead must plan again.
+    pub pull_skipped: bool,
     pub base_env: Vec<String>,
     pub gateway_env: Vec<String>,
     pub gateway: Option<egress::Gateway>,
@@ -683,16 +686,18 @@ impl AgentManager {
             };
             let r = super::limits(class.resources.as_ref(), spec.resources.as_ref())?;
             self.check_disk(self.memory_need(&r))?;
-            let mut plan = self
-                .plan_sandbox(tenant, &name, &uid, &spec, class, &rc, &caps, false)
-                .await?;
-            plan.sandbox.background = true;
-            // The claimer keeps it, so not the placeholder name.
-            plan.sandbox.hostname = Some(basera_platform::short_hostname(&uid));
             let ckpt = self.checkpoint_dir(tenant, &uid);
             let restore = source.is_some()
                 && ckpt.exists()
                 && caps.checkpoint == basera_core::Checkpoint::Memory;
+            let mut plan = self
+                .plan_sandbox(
+                    tenant, &name, &uid, &spec, class, &rc, &caps, false, restore,
+                )
+                .await?;
+            plan.sandbox.background = true;
+            // The claimer keeps it, so not the placeholder name.
+            plan.sandbox.hostname = Some(basera_platform::short_hostname(&uid));
             if restore && let Some(m) = super::read_parked_memory(&ckpt) {
                 self.fit_checkpoint(&uid, &mut plan, m);
             }

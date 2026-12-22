@@ -553,8 +553,10 @@ flowchart LR
 ```
 
 - **Images** (ADR-034) are pulled once per node for the host's platform, unpacked with every path
-  resolved inside the image root, and cached by digest. A reference pulled before starts without
-  the registry. An image that brings no `/etc/hosts` gets one naming `localhost`, and one that
+  resolved inside the image root, and cached by digest. `imagePullPolicy` (ADR-088) says when a
+  fresh start asks the registry: `IfNotPresent` serves the cache, `Always` resolves the tag to
+  its platform manifest and pulls only when that moved (a `@sha256:` reference never asks), and
+  `Never` serves only the cache. A memory resume keeps the cached image. An image that brings no `/etc/hosts` gets one naming `localhost`, and one that
   lists no uid 1000 gets an `agent` user with home `/workspace` (passwd, group, and a locked
   line in `/etc/shadow` where the image has one); a linked file is left alone (ADR-059). An
   image agent writes outside `/workspace` only to its own overlay, and its `/tmp` is memory.
