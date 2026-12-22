@@ -1059,6 +1059,7 @@ struct Keeping {
     snapshot_secret: Option<crate::agents::sealed::SnapshotSecret>,
     snapshot_keys: Option<basera_snapshot::Keyring>,
     accelerators: Option<Arc<Inventory>>,
+    disk: Option<crate::agents::DiskGuard>,
 }
 
 async fn env_build(
@@ -1076,6 +1077,7 @@ async fn env_build(
         snapshot_secret,
         snapshot_keys,
         accelerators,
+        disk,
     } = keep;
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = tempfile::tempdir().unwrap();
@@ -1116,6 +1118,7 @@ async fn env_build(
             max_watches: crate::agents::MAX_WATCHES,
             watch_timeout: crate::agents::WATCH_TIMEOUT,
             watch_max_depth: crate::agents::WATCH_MAX_DEPTH,
+            disk,
         },
     );
     mgr.run_background();
@@ -1632,6 +1635,102 @@ async fn a_trusted_gateway_runs_tools_in_the_daemon_protocol() {
     );
     let (code, _) = send(vec![], json!({"tool": "exec", "args": {}})).await;
     assert_eq!(code, StatusCode::FORBIDDEN, "no agent header, no call");
+}
+
+/// Free bytes the fake disk of `a_node_keeps_room_on_its_disk` reports.
+static FAKE_FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn fake_space(_: &std::path::Path) -> Option<crate::agents::DiskSpace> {
+    Some(crate::agents::DiskSpace {
+        free: FAKE_FREE.load(std::sync::atomic::Ordering::SeqCst),
+        total: 1000 << 30,
+    })
+}
+
+#[tokio::test]
+async fn a_node_keeps_room_on_its_disk() {
+    let cap = crate::agents::Capacity {
+        cpu_millis: 4000,
+        memory_bytes: 8 << 30,
+        cpu_overcommit: 1.0,
+        default_cpu_millis: 500,
+        default_memory_bytes: 256 << 20,
+    };
+    let guard = crate::agents::DiskGuard {
+        space: fake_space,
+        floor_percent: 15,
+        ..Default::default()
+    };
+    // 15% of 1000 GiB: the floor.
+    let floor: u64 = 150 << 30;
+    FAKE_FREE.store(floor + (100 << 20), std::sync::atomic::Ordering::SeqCst);
+    let e = env_build(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        Some(cap),
+        Keeping {
+            disk: Some(guard),
+            ..Default::default()
+        },
+    )
+    .await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::INSUFFICIENT_STORAGE, "{out}");
+    assert_eq!(out["code"], "insufficient_storage", "{out}");
+    let r = e.mgr.capacity("n1").disk.unwrap();
+    assert_eq!(
+        (r.free_bytes, r.total_bytes, r.floor_bytes),
+        (floor + (100 << 20), 1000 << 30, floor)
+    );
+    // Room for its 256 MiB checkpoint above the floor: it starts.
+    FAKE_FREE.store(floor + (1 << 30), std::sync::atomic::Ordering::SeqCst);
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let r = e.mgr.capacity("n1").disk.unwrap();
+    assert_eq!(
+        r.checkpoint_reserve_bytes,
+        256 << 20,
+        "its memory, once running"
+    );
+    let text = crate::metrics::get().encode();
+    assert!(
+        text.contains("basera_chunk_checkpoint_reserve_bytes"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_node_reports_its_promised_disk() {
+    let guard = crate::agents::DiskGuard {
+        space: fake_space,
+        ..Default::default()
+    };
+    let e = env_build(
+        Fake::default(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            disk: Some(guard),
+            ..Default::default()
+        },
+    )
+    .await;
+    let disks = e.state.path().join("disks").join("me");
+    std::fs::create_dir_all(&disks).unwrap();
+    std::fs::File::create(disks.join("u.ext4"))
+        .unwrap()
+        .set_len(10 << 30)
+        .unwrap();
+    std::fs::File::create(disks.join("u.root.ext4"))
+        .unwrap()
+        .set_len(2 << 30)
+        .unwrap();
+    assert_eq!(e.mgr.capacity("n1").disk.unwrap().promised_bytes, 12 << 30);
 }
 
 #[tokio::test]
@@ -2417,6 +2516,7 @@ async fn restart_marks_running_agents_suspended() {
             max_watches: crate::agents::MAX_WATCHES,
             watch_timeout: crate::agents::WATCH_TIMEOUT,
             watch_max_depth: crate::agents::WATCH_MAX_DEPTH,
+            disk: None,
         },
     );
     fresh.recover().await;
@@ -2539,6 +2639,7 @@ async fn restart_marks_frozen_agents_suspended() {
             max_watches: crate::agents::MAX_WATCHES,
             watch_timeout: crate::agents::WATCH_TIMEOUT,
             watch_max_depth: crate::agents::WATCH_MAX_DEPTH,
+            disk: None,
         },
     );
     fresh.recover().await;

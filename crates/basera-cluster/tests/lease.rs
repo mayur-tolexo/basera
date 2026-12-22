@@ -18,6 +18,7 @@ fn reg(id: &str) -> ChunkRegistration {
             cpu_millis: 1000,
             memory_bytes: 1 << 30,
             cpu_overcommit: 1.0,
+            disk: None,
             devices: Default::default(),
         },
         warm: serde_json::json!({}),
@@ -135,6 +136,7 @@ async fn renewals_report_the_chunks_assignments() {
         need: Need {
             cpu_millis: 1,
             memory_bytes: 1,
+            disk_bytes: 0,
             devices: Default::default(),
         },
     };

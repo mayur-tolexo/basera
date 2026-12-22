@@ -16,13 +16,32 @@ fn free(c: &ChunkView) -> (i64, i64) {
     )
 }
 
-/// Whether `need` fits in what `c` has free: CPU, memory and every device class it asks for,
-/// a class the chunk doesn't report counting as none.
+/// Whether `c`'s disk can take `need`: room for its checkpoint above the floor and the running
+/// agents' checkpoints, and its disk sizes within what the chunk may promise. A chunk that
+/// reports no disk passes.
+pub(crate) fn disk_fits(c: &ChunkView, need: &Need) -> bool {
+    let Some(d) = &c.capacity.disk else {
+        return true;
+    };
+    // The store's count of running memory is fresher than the chunk's last renewal.
+    let checkpoints = if d.reserve_checkpoints {
+        d.checkpoint_reserve_bytes.max(c.reserved.memory_bytes) + c.pending.memory_bytes.max(0)
+    } else {
+        0
+    };
+    let room = d.free_bytes - d.floor_bytes - checkpoints;
+    let promised = d.promised_bytes + c.pending.disk_bytes + need.disk_bytes;
+    room >= need.memory_bytes && promised as f64 <= d.total_bytes as f64 * d.overcommit.max(1.0)
+}
+
+/// Whether `need` fits in what `c` has free: CPU, memory, disk and every device class it asks
+/// for, a class the chunk doesn't report counting as none.
 fn fits(c: &ChunkView, need: &Need) -> bool {
     let (cpu, mem) = free(c);
     let count = |d: &basera_cluster::Devices, class: &str| d.get(class).copied().unwrap_or(0);
     cpu >= need.cpu_millis
         && mem >= need.memory_bytes
+        && disk_fits(c, need)
         && need.devices.iter().all(|(class, n)| {
             count(&c.capacity.devices, class)
                 - count(&c.reserved.devices, class)
@@ -195,11 +214,13 @@ mod tests {
                 cpu_millis: 4000,
                 memory_bytes: mem_gib << 30,
                 cpu_overcommit: 1.0,
+                disk: None,
                 devices: Default::default(),
             },
             reserved: Need {
                 cpu_millis: 0,
                 memory_bytes: used_gib << 30,
+                disk_bytes: 0,
                 devices: Default::default(),
             },
             pending: Need::default(),
@@ -222,6 +243,7 @@ mod tests {
             need: Need {
                 cpu_millis: 100,
                 memory_bytes: mem_gib << 30,
+                disk_bytes: 0,
                 devices: Default::default(),
             },
             selector: selector
@@ -353,6 +375,7 @@ mod tests {
         let need = Need {
             cpu_millis: 100,
             memory_bytes: 1 << 30,
+            disk_bytes: 0,
             devices: Default::default(),
         };
         assert_eq!(
@@ -372,6 +395,7 @@ mod tests {
         let need = Need {
             cpu_millis: 100,
             memory_bytes: 1 << 30,
+            disk_bytes: 0,
             devices: Default::default(),
         };
         let mut seq = [0usize, 0].into_iter();
@@ -389,6 +413,7 @@ mod tests {
         let need = Need {
             cpu_millis: 100,
             memory_bytes: 1 << 30,
+            disk_bytes: 0,
             devices: Default::default(),
         };
         assert_eq!(
@@ -398,6 +423,7 @@ mod tests {
         let big = Need {
             cpu_millis: 100,
             memory_bytes: 8 << 30,
+            disk_bytes: 0,
             devices: Default::default(),
         };
         assert!(candidates(&cs, &p(), &big, Utc::now(), &mut |_| 0).is_empty());
@@ -447,6 +473,7 @@ mod tests {
         c.pending = Need {
             cpu_millis: 0,
             memory_bytes: 4 << 30,
+            disk_bytes: 0,
             devices: Default::default(),
         };
         assert!(
@@ -456,6 +483,7 @@ mod tests {
                 &Need {
                     cpu_millis: 1,
                     memory_bytes: 1,
+                    disk_bytes: 0,
                     devices: Default::default(),
                 },
                 Utc::now(),
@@ -463,5 +491,101 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    const G: i64 = 1 << 30;
+
+    fn disk(free_gib: i64, total_gib: i64, promised_gib: i64) -> basera_cluster::ChunkDisk {
+        basera_cluster::ChunkDisk {
+            free_bytes: free_gib * G,
+            total_bytes: total_gib * G,
+            promised_bytes: promised_gib * G,
+            checkpoint_reserve_bytes: 0,
+            floor_bytes: 50 * G,
+            overcommit: 3.0,
+            reserve_checkpoints: true,
+        }
+    }
+
+    fn wants(mem_gib: i64, disk_gib: i64) -> Need {
+        Need {
+            cpu_millis: 100,
+            memory_bytes: mem_gib * G,
+            disk_bytes: disk_gib * G,
+            devices: Default::default(),
+        }
+    }
+
+    fn fit(c: ChunkView, need: Need) -> bool {
+        !candidates(&[c], &p(), &need, Utc::now(), &mut |_| 0).is_empty()
+    }
+
+    #[test]
+    fn a_chunk_that_reports_no_disk_takes_any_disk() {
+        assert!(fit(chunk("old", 64, 0, true), wants(8, 10_000)));
+    }
+
+    #[test]
+    fn the_floor_keeps_room_for_the_agents_checkpoint() {
+        let mut c = chunk("a", 64, 0, true);
+        c.capacity.disk = Some(disk(60, 1000, 0));
+        assert!(fit(c.clone(), wants(8, 0)), "10 GiB above the floor");
+        assert!(
+            !fit(c.clone(), wants(16, 0)),
+            "its checkpoint would dip into the floor"
+        );
+        c.capacity.disk = Some(disk(40, 1000, 0));
+        assert!(!fit(c, wants(1, 0)), "already under the floor");
+    }
+
+    #[test]
+    fn running_agents_checkpoints_are_kept_free() {
+        let mut c = chunk("a", 64, 0, true);
+        let mut d = disk(70, 1000, 0);
+        d.checkpoint_reserve_bytes = 10 * G;
+        c.capacity.disk = Some(d);
+        assert!(fit(c.clone(), wants(8, 0)));
+        assert!(!fit(c.clone(), wants(12, 0)));
+        c.reserved.memory_bytes = 15 * G;
+        assert!(!fit(c.clone(), wants(8, 0)), "the store's count is fresher");
+        c.reserved.memory_bytes = 0;
+        c.pending.memory_bytes = 5 * G;
+        assert!(!fit(c.clone(), wants(8, 0)), "placed since the last read");
+        d.reserve_checkpoints = false;
+        c.capacity.disk = Some(d);
+        assert!(fit(c, wants(12, 0)), "reservation off");
+    }
+
+    #[test]
+    fn disk_promised_stays_within_the_overcommit() {
+        let mut c = chunk("a", 64, 0, true);
+        c.capacity.disk = Some(disk(500, 100, 290));
+        assert!(fit(c.clone(), wants(1, 10)), "300 of 100 x 3");
+        assert!(!fit(c, wants(1, 20)));
+    }
+
+    #[test]
+    fn disk_placed_since_the_last_report_counts() {
+        let mut c = chunk("a", 64, 0, true);
+        c.capacity.disk = Some(disk(500, 100, 250));
+        assert!(fit(c.clone(), wants(1, 20)));
+        c.pending.disk_bytes = 40 * G;
+        assert!(!fit(c, wants(1, 20)));
+    }
+
+    #[test]
+    fn pack_skips_a_fuller_chunk_out_of_disk() {
+        let mut starved = chunk("starved", 16, 14, true);
+        starved.capacity.disk = Some(disk(51, 1000, 0));
+        let mut half = chunk("half", 16, 8, true);
+        half.capacity.disk = Some(disk(500, 1000, 0));
+        let mut empty = chunk("empty", 16, 0, true);
+        empty.capacity.disk = Some(disk(500, 1000, 0));
+        let cs = vec![empty, starved, half];
+        let mut r = req(1, &[]);
+        r.need.disk_bytes = 10 * G;
+        r.need.memory_bytes = 2 * G;
+        let got = place(&all(Strategy::Pack), &r, &cs, Utc::now(), &mut |_| 0);
+        assert_eq!(got, vec!["half", "empty"]);
     }
 }

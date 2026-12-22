@@ -40,6 +40,7 @@ fn reg(id: &str, mem_gib: i64) -> ChunkRegistration {
             cpu_millis: 4000,
             memory_bytes: mem_gib << 30,
             cpu_overcommit: 1.0,
+            disk: None,
             devices: Default::default(),
         },
         warm: serde_json::json!({}),
@@ -56,6 +57,7 @@ fn agent(tenant: &str, name: &str, mem_gib: i64) -> NewAgent {
         need: Need {
             cpu_millis: 500,
             memory_bytes: mem_gib << 30,
+            disk_bytes: 0,
             devices: Default::default(),
         },
     }
@@ -83,6 +85,50 @@ async fn placement_reserves_and_refuses_when_full() {
         Placed::Exists(_)
     ));
     assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 3 << 30);
+}
+
+#[tokio::test]
+async fn a_chunks_disk_and_an_agents_disk_sizes_are_kept() {
+    let Some(s) = store().await else { return };
+    let ttl = Duration::from_secs(10);
+    s.renew_chunk(&reg("c1", 4), ttl).await.unwrap();
+    assert_eq!(
+        s.chunks().await.unwrap()[0].capacity.disk,
+        None,
+        "a chunk that reports no disk: unknown"
+    );
+    let disk = ChunkDisk {
+        free_bytes: 400 << 30,
+        total_bytes: 1000 << 30,
+        promised_bytes: 30 << 30,
+        checkpoint_reserve_bytes: 2 << 30,
+        floor_bytes: 150 << 30,
+        overcommit: 3.0,
+        reserve_checkpoints: false,
+    };
+    let mut r = reg("c1", 4);
+    r.capacity.disk = Some(disk);
+    s.renew_chunk(&r, ttl).await.unwrap();
+    assert_eq!(s.chunks().await.unwrap()[0].capacity.disk, Some(disk));
+    // A chunk rolled back to a release that predates disk reports clears them.
+    s.renew_chunk(&reg("c1", 4), ttl).await.unwrap();
+    assert_eq!(s.chunks().await.unwrap()[0].capacity.disk, None);
+
+    let mut a = agent("acme", "a", 1);
+    a.need.disk_bytes = 10 << 30;
+    assert!(matches!(
+        s.place(&a, "c1").await.unwrap(),
+        Placed::Created(_)
+    ));
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.need.disk_bytes, 10 << 30);
+    let mut need = row.need.clone();
+    need.disk_bytes = 20 << 30;
+    s.update_spec("acme", "a", &row.spec, need).await.unwrap();
+    assert_eq!(
+        s.agent("acme", "a").await.unwrap().unwrap().need.disk_bytes,
+        20 << 30
+    );
 }
 
 fn gpus(n: i64) -> Devices {
@@ -2159,6 +2205,7 @@ async fn a_resize_takes_room_on_its_chunk_or_changes_nothing() {
     let need = |gib: i64| Need {
         cpu_millis: 500,
         memory_bytes: gib << 30,
+        disk_bytes: 0,
         devices: Default::default(),
     };
     let spec = serde_json::json!({"state": "Running", "resources": {"memory": "2Gi"}});

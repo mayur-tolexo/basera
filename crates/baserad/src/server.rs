@@ -146,6 +146,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                     )
                 })?,
             watch_max_depth: config.agents.watch_max_depth,
+            disk: Some(disk_guard(&config.cluster.disk)?),
         },
     );
     if let Some((every, cfg)) = janitor {
@@ -485,7 +486,9 @@ fn start_chunk_lease(
         let copies = copies.clone();
         tokio::spawn(async move { copies.settle(assigned).await });
     });
+    let sizing = reporting.clone();
     let warm: basera_cluster::WarmCounts = Arc::new(move || reporting.warm_counts());
+    let disk: basera_cluster::DiskCounts = Arc::new(move || sizing.disk_report().map(chunk_disk));
     basera_cluster::ChunkLease::start_hooked(
         Arc::new(router),
         reg,
@@ -495,6 +498,7 @@ fn start_chunk_lease(
         basera_cluster::LeaseHooks {
             on_assigned: Some(on_assigned),
             warm: Some(warm),
+            disk: Some(disk),
             on_cut_off: suspend_when_cut_off.then(|| {
                 let p = pause.clone();
                 Arc::new(move || p.cut_off()) as basera_cluster::OnCutOff
@@ -592,6 +596,7 @@ fn registration(
             memory_bytes: cap.memory_bytes as i64,
             cpu_overcommit: cap.cpu_overcommit,
             devices: accelerators.offered(),
+            disk: None,
         },
     }))
 }
@@ -612,6 +617,39 @@ fn cluster_trust(
         ),
         None => trust,
     }))
+}
+
+/// `[cluster.disk]` as the agent manager applies it.
+fn disk_guard(d: &crate::config::DiskSection) -> anyhow::Result<basera_server::agents::DiskGuard> {
+    let bad = |what: &str, v: &str| anyhow::anyhow!("cluster.disk.{what} {v:?} is not a quantity");
+    Ok(basera_server::agents::DiskGuard {
+        floor_bytes: basera_server::agents::parse_memory(&d.floor)
+            .ok_or_else(|| bad("floor", &d.floor))?,
+        floor_percent: d.floor_percent.min(100),
+        overcommit: d
+            .overcommit
+            .parse::<f64>()
+            .ok()
+            .filter(|o| o.is_finite())
+            .ok_or_else(|| bad("overcommit", &d.overcommit))?
+            .max(1.0),
+        reserve_checkpoints: d.reserve_checkpoints,
+        space: basera_server::agents::statvfs,
+    })
+}
+
+/// What a renewal tells the cluster about this chunk's disk.
+fn chunk_disk(r: basera_server::agents::DiskReport) -> basera_cluster::ChunkDisk {
+    let n = |b: u64| i64::try_from(b).unwrap_or(i64::MAX);
+    basera_cluster::ChunkDisk {
+        free_bytes: n(r.free_bytes),
+        total_bytes: n(r.total_bytes),
+        promised_bytes: n(r.promised_bytes),
+        checkpoint_reserve_bytes: n(r.checkpoint_reserve_bytes),
+        floor_bytes: n(r.floor_bytes),
+        overcommit: r.overcommit,
+        reserve_checkpoints: r.reserve_checkpoints,
+    }
 }
 
 fn capacity(

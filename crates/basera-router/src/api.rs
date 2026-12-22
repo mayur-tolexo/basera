@@ -382,7 +382,32 @@ fn need_of(r: &Router, v: &Value, class: Option<&Value>) -> Need {
             .as_deref()
             .and_then(basera_core::quantity::parse_memory)
             .map_or(d.memory_bytes, |m| m as i64),
+        disk_bytes: disk_of(v, class, &pick),
     }
+}
+
+/// A chunk's `agents.root_disk` unless configured: what a root agent's root disk is without
+/// `rootDisk`.
+const DEFAULT_ROOT_DISK: i64 = 10 << 30;
+
+/// The workspace disk plus, for a root agent, its root disk, as the chunk would size them.
+fn disk_of(v: &Value, class: Option<&Value>, pick: &dyn Fn(&str) -> Option<String>) -> i64 {
+    let bytes = |field: &str| {
+        pick(field)
+            .as_deref()
+            .and_then(basera_core::quantity::parse_memory)
+            .map(|b| b as i64)
+    };
+    let root = v["spec"]["root"]
+        .as_bool()
+        .or_else(|| class.and_then(|c| c["spec"]["root"].as_bool()))
+        .unwrap_or(false);
+    let root_disk = if root {
+        bytes("rootDisk").unwrap_or(DEFAULT_ROOT_DISK)
+    } else {
+        0
+    };
+    bytes("disk").unwrap_or(0) + root_disk
 }
 
 /// The agent's AgentClass as stored by routers, preferring the caller's tenant's.
@@ -705,6 +730,7 @@ async fn place_new(
                 }
                 Ok(Placed::Created(row)) => {
                     r.add_pending(&chunk_id, need.clone());
+                    r.add_pending_disk(&chunk_id, need.disk_bytes);
                     if let Some(key) = &warm {
                         r.take_warm(&chunk_id, key);
                     }
@@ -732,6 +758,7 @@ async fn place_new(
                         Err(e) if e.is_connect() => {
                             let _ = r.store().delete_agent(&p.tenant, name).await;
                             r.add_pending(&chunk_id, need.negated());
+                            r.add_pending_disk(&chunk_id, -need.disk_bytes);
                             tracing::warn!(chunk = %chunk_id, error = %e, "chunk unreachable on create");
                             continue;
                         }
@@ -782,6 +809,7 @@ async fn place_new(
                     let _ = r.store().delete_agent(&p.tenant, name).await;
                     // Refused: what it was counted as goes back, so the next try may use it.
                     r.add_pending(&chunk_id, need.negated());
+                    r.add_pending_disk(&chunk_id, -need.disk_bytes);
                     if status == StatusCode::INSUFFICIENT_STORAGE {
                         continue;
                     }

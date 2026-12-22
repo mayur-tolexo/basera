@@ -562,6 +562,51 @@ pub struct ClusterSection {
     /// another chunk. Off for a chunk that comes back under its own id with its disk.
     #[serde(default = "default_true")]
     pub release_on_stop: bool,
+    /// How much of the state dir's disk agents may claim; a single daemon applies its floor too.
+    #[serde(default)]
+    pub disk: DiskSection,
+}
+
+/// Keeps the disk under the state dir from filling. Agents' disks are sparse, so what they are
+/// promised may exceed the disk; what is left above the floor must hold an agent's checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskSection {
+    /// Always kept free, like `50Gi`.
+    #[serde(default = "default_disk_floor", deserialize_with = "quantity")]
+    pub floor: String,
+    /// The floor is at least this percent of the disk.
+    #[serde(default = "default_disk_floor_percent")]
+    pub floor_percent: u64,
+    /// Workspace and root disk sizes may add up to this many times the disk, like `"3"`.
+    #[serde(default = "default_disk_overcommit", deserialize_with = "quantity")]
+    pub overcommit: String,
+    /// Placement keeps room for running agents' checkpoints (their memory).
+    #[serde(default = "default_true")]
+    pub reserve_checkpoints: bool,
+}
+
+fn default_disk_floor() -> String {
+    "2Gi".into()
+}
+
+fn default_disk_floor_percent() -> u64 {
+    basera_server::agents::DISK_FLOOR_PERCENT
+}
+
+fn default_disk_overcommit() -> String {
+    "3".into()
+}
+
+impl Default for DiskSection {
+    fn default() -> Self {
+        Self {
+            floor: default_disk_floor(),
+            floor_percent: default_disk_floor_percent(),
+            overcommit: default_disk_overcommit(),
+            reserve_checkpoints: true,
+        }
+    }
 }
 
 fn default_stop_budget() -> u64 {
@@ -640,6 +685,7 @@ impl Default for ClusterSection {
             suspend_when_cut_off: true,
             stop_budget_seconds: default_stop_budget(),
             release_on_stop: true,
+            disk: DiskSection::default(),
         }
     }
 }
@@ -1267,6 +1313,29 @@ mod tests {
             assert_eq!(c.cluster.cpu.as_deref(), Some("8"));
             assert_eq!(c.cluster.memory.as_deref(), Some("17179869184"));
             assert_eq!(c.cluster.cpu_overcommit, "1.5");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn disk_settings_default_and_come_from_the_environment() {
+        Jail::expect_with(|jail| {
+            let c = Config::load(None).map_err(|e| e.to_string())?;
+            assert_eq!(c.cluster.disk, DiskSection::default());
+            jail.set_env("BASERA_CLUSTER__DISK__FLOOR", "20Gi");
+            jail.set_env("BASERA_CLUSTER__DISK__FLOOR_PERCENT", "5");
+            jail.set_env("BASERA_CLUSTER__DISK__OVERCOMMIT", "2.5");
+            jail.set_env("BASERA_CLUSTER__DISK__RESERVE_CHECKPOINTS", "false");
+            let c = Config::load(None).map_err(|e| e.to_string())?;
+            assert_eq!(
+                c.cluster.disk,
+                DiskSection {
+                    floor: "20Gi".into(),
+                    floor_percent: 5,
+                    overcommit: "2.5".into(),
+                    reserve_checkpoints: false,
+                }
+            );
             Ok(())
         });
     }

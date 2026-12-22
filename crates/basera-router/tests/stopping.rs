@@ -33,6 +33,7 @@ async fn stopping(h: &common::Harness) {
                     cpu_millis: 8000,
                     memory_bytes: 4 << 30,
                     cpu_overcommit: 1.0,
+                    disk: None,
                     devices: Default::default(),
                 },
                 warm: json!({}),

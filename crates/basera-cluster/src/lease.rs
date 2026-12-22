@@ -41,6 +41,9 @@ pub type OnAssigned = Arc<dyn Fn(Vec<Assignment>) + Send + Sync>;
 /// Reads this chunk's free warm slots before every renewal.
 pub type WarmCounts = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
 
+/// Reads this chunk's disk before every renewal; `None` when it can't be read.
+pub type DiskCounts = Arc<dyn Fn() -> Option<crate::ChunkDisk> + Send + Sync>;
+
 /// Called once when this chunk has been unable to renew for longer than the cluster waits
 /// before waking its agents elsewhere.
 pub type OnCutOff = Arc<dyn Fn() + Send + Sync>;
@@ -73,6 +76,7 @@ impl StopSignal {
 pub struct LeaseHooks {
     pub on_assigned: Option<OnAssigned>,
     pub warm: Option<WarmCounts>,
+    pub disk: Option<DiskCounts>,
     pub on_cut_off: Option<OnCutOff>,
     /// Called with the assignments of the first renewal after `on_cut_off`.
     pub on_back: Option<OnAssigned>,
@@ -156,6 +160,7 @@ impl ChunkLease {
         let LeaseHooks {
             on_assigned,
             warm,
+            disk,
             on_cut_off,
             on_back,
             stop,
@@ -183,6 +188,9 @@ impl ChunkLease {
                 }
                 if let Some(w) = &warm {
                     reg.warm = w();
+                }
+                if let Some(d) = &disk {
+                    reg.capacity.disk = d();
                 }
                 let started = Instant::now();
                 // A black-holed store must not stall the loop past its fence check.

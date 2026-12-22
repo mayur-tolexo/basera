@@ -285,4 +285,13 @@ end $$;
     // A stopping chunk: placed on no more, its agents handed on as their snapshots land. A column
     // of its own, so routers that predate it still see the chunk as active and route to it.
     "alter table chunks add column stopping boolean not null default false;",
+    // A chunk's disk as its last renewal reported it; null from chunks that predate it, which
+    // placement then doesn't check. An agent's disk sizes, so a move counts them on its new chunk.
+    r#"
+alter table chunks add column disk_free_bytes bigint, add column disk_total_bytes bigint,
+  add column disk_promised_bytes bigint, add column checkpoint_reserve_bytes bigint,
+  add column disk_floor_bytes bigint, add column disk_overcommit double precision,
+  add column disk_reserve_checkpoints boolean;
+alter table agents add column disk_bytes bigint not null default 0;
+"#,
 ];

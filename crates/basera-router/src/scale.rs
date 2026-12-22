@@ -44,6 +44,39 @@ pub fn desired(s: &PoolScaling, active: usize, empty: &[String]) -> Option<Plan>
     (replicas != active).then_some(Plan { replicas, remove })
 }
 
+/// A pool's chunks that hold nothing, and those plus chunks whose agents all sleep with a
+/// current snapshot (fewest agents first): its headroom, and what a scale-down may remove. A
+/// chunk whose disk can't take an agent of `need` is neither, so a pool of such chunks grows.
+pub(crate) fn spare_chunks(
+    chunks: &[ChunkView],
+    held: &std::collections::HashMap<String, i64>,
+    releasable: &std::collections::HashMap<String, i64>,
+    need: &basera_cluster::Need,
+) -> (Vec<String>, Vec<String>) {
+    let idle = |c: &&ChunkView| {
+        c.reserved.memory_bytes + c.pending.memory_bytes == 0 && crate::place::disk_fits(c, need)
+    };
+    let mut empty: Vec<String> = chunks
+        .iter()
+        .filter(|c| held.get(&c.id).copied().unwrap_or(0) == 0)
+        .filter(idle)
+        .map(|c| c.id.clone())
+        .collect();
+    empty.sort();
+    let mut asleep: Vec<(i64, String)> = chunks
+        .iter()
+        .filter(idle)
+        .filter_map(|c| releasable.get(&c.id).map(|n| (*n, c.id.clone())))
+        .collect();
+    asleep.sort();
+    let spare = empty
+        .iter()
+        .cloned()
+        .chain(asleep.into_iter().map(|(_, id)| id))
+        .collect();
+    (empty, spare)
+}
+
 /// The Deployment's next size: down by the pods removed, or up to `target`. Pods that exist but
 /// haven't registered (Pending for want of room) count towards it, so a pool that can't place a
 /// chunk doesn't ask for another every pass.
@@ -277,26 +310,8 @@ impl Router {
                 .into_iter()
                 .filter(|c| c.pool == s.pool && c.live(now))
                 .collect();
-            let idle = |c: &&ChunkView| c.reserved.memory_bytes + c.pending.memory_bytes == 0;
-            let mut empty: Vec<String> = chunks
-                .iter()
-                .filter(|c| held.get(&c.id).copied().unwrap_or(0) == 0)
-                .filter(idle)
-                .map(|c| c.id.clone())
-                .collect();
-            empty.sort();
-            // Then chunks whose agents all sleep with a current snapshot, fewest agents first.
-            let mut asleep: Vec<(i64, String)> = chunks
-                .iter()
-                .filter(idle)
-                .filter_map(|c| releasable.get(&c.id).map(|n| (*n, c.id.clone())))
-                .collect();
-            asleep.sort();
-            let spare: Vec<String> = empty
-                .iter()
-                .cloned()
-                .chain(asleep.into_iter().map(|(_, id)| id))
-                .collect();
+            let (empty, spare) =
+                spare_chunks(&chunks, &held, &releasable, &self.config().default_need);
             let Some(mut plan) = desired(&s, chunks.len(), &spare) else {
                 continue;
             };
@@ -590,5 +605,65 @@ mod tests {
         );
         // Over max but every chunk busy: nothing can go.
         assert_eq!(desired(&s(1, 2, 0), 4, &[]), None);
+    }
+
+    fn view(id: &str, free_gib: i64) -> ChunkView {
+        ChunkView {
+            id: id.into(),
+            pool: "p".into(),
+            endpoint: format!("{id}:1"),
+            labels: serde_json::json!({}),
+            capacity: basera_cluster::ChunkCapacity {
+                cpu_millis: 4000,
+                memory_bytes: 16 << 30,
+                cpu_overcommit: 1.0,
+                devices: Default::default(),
+                disk: Some(basera_cluster::ChunkDisk {
+                    free_bytes: free_gib << 30,
+                    total_bytes: 1000 << 30,
+                    promised_bytes: 0,
+                    checkpoint_reserve_bytes: 0,
+                    floor_bytes: 50 << 30,
+                    overcommit: 3.0,
+                    reserve_checkpoints: true,
+                }),
+            },
+            reserved: Default::default(),
+            pending: Default::default(),
+            lease_until: chrono::Utc::now() + chrono::Duration::seconds(10),
+            warm: Default::default(),
+            stopping: false,
+        }
+    }
+
+    #[test]
+    fn an_empty_chunk_out_of_disk_is_no_headroom_so_the_pool_grows() {
+        let need = basera_cluster::Need {
+            cpu_millis: 250,
+            memory_bytes: 256 << 20,
+            ..Default::default()
+        };
+        let none = Default::default();
+        let (empty, spare) =
+            spare_chunks(&[view("full", 50), view("ok", 500)], &none, &none, &need);
+        assert_eq!(
+            (empty.clone(), spare.clone()),
+            (vec!["ok".to_owned()], vec!["ok".to_owned()])
+        );
+        assert_eq!(
+            desired(&s(1, 5, 1), 2, &spare),
+            None,
+            "one usable empty chunk"
+        );
+        let (_, spare) = spare_chunks(&[view("full", 50)], &none, &none, &need);
+        assert!(spare.is_empty(), "nothing fits on it");
+        assert_eq!(
+            desired(&s(1, 5, 1), 1, &spare),
+            Some(Plan {
+                replicas: 2,
+                remove: vec![]
+            }),
+            "placements it refuses wait for a new chunk"
+        );
     }
 }

@@ -47,6 +47,7 @@ async fn resume_moves_to_a_chunk_with_room() {
         need: basera_cluster::Need {
             cpu_millis: 100,
             memory_bytes: 2 << 30,
+            disk_bytes: 0,
             devices: Default::default(),
         },
     };
@@ -246,6 +247,7 @@ async fn a_move_waits_for_a_pending_snapshot() {
         need: basera_cluster::Need {
             cpu_millis: 100,
             memory_bytes: 2 << 30,
+            disk_bytes: 0,
             devices: Default::default(),
         },
     };

@@ -20,6 +20,7 @@ async fn report(h: &common::Harness, free: i64) {
                     cpu_millis: 8000,
                     memory_bytes: 8 << 30,
                     cpu_overcommit: 1.0,
+                    disk: None,
                     devices: Default::default(),
                 },
                 warm: json!({ KEY: free }),

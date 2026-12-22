@@ -9,8 +9,15 @@ pub type Devices = std::collections::BTreeMap<String, i64>;
 pub struct Need {
     pub cpu_millis: i64,
     pub memory_bytes: i64,
+    /// Its workspace and root disk sizes; peers that predate them send none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub disk_bytes: i64,
     #[serde(default, skip_serializing_if = "Devices::is_empty")]
     pub devices: Devices,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 impl Need {
@@ -24,6 +31,7 @@ impl Need {
         Need {
             cpu_millis: to.cpu_millis - self.cpu_millis,
             memory_bytes: to.memory_bytes - self.memory_bytes,
+            disk_bytes: to.disk_bytes - self.disk_bytes,
             devices,
         }
     }
@@ -43,6 +51,28 @@ pub struct ChunkCapacity {
     /// Accelerator devices it offers; older chunks report none, so never get an agent asking.
     #[serde(default, skip_serializing_if = "Devices::is_empty")]
     pub devices: Devices,
+    /// Its disk as of its last renewal; older chunks report none, and placement skips the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<ChunkDisk>,
+}
+
+/// A chunk's state-dir filesystem, and what its agents may still write there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkDisk {
+    pub free_bytes: i64,
+    pub total_bytes: i64,
+    /// Workspace and root disk sizes of the agents it holds, running or suspended: their disks
+    /// are sparse, so this is what they may grow to, not what they use.
+    pub promised_bytes: i64,
+    /// Memory of its running agents, which suspending them writes out.
+    pub checkpoint_reserve_bytes: i64,
+    /// Kept free whatever agents ask for.
+    pub floor_bytes: i64,
+    /// Disk promised may exceed the total by this factor.
+    pub overcommit: f64,
+    /// Whether placement keeps room for running agents' checkpoints.
+    pub reserve_checkpoints: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +471,7 @@ pub fn settled_frontier(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -449,11 +480,13 @@ mod tests {
         let a = Need {
             cpu_millis: 500,
             memory_bytes: 1 << 30,
+            disk_bytes: 4 << 30,
             devices: gpu(1),
         };
         let b = Need {
             cpu_millis: 1000,
             memory_bytes: 1 << 30,
+            disk_bytes: 10 << 30,
             devices: gpu(2),
         };
         assert_eq!(
@@ -461,6 +494,7 @@ mod tests {
             Need {
                 cpu_millis: 500,
                 memory_bytes: 0,
+                disk_bytes: 6 << 30,
                 devices: gpu(1)
             }
         );
@@ -470,9 +504,28 @@ mod tests {
             Need {
                 cpu_millis: -500,
                 memory_bytes: -(1 << 30),
+                disk_bytes: -(4 << 30),
                 devices: gpu(-1)
             }
         );
+    }
+
+    #[test]
+    fn disk_fields_are_left_out_for_peers_that_predate_them() {
+        let old = serde_json::json!({"cpuMillis": 500, "memoryBytes": 1});
+        let need: Need = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(need.disk_bytes, 0);
+        assert_eq!(
+            serde_json::to_value(&need).unwrap(),
+            old,
+            "no diskBytes sent when 0"
+        );
+        let cap: ChunkCapacity = serde_json::from_value(
+            serde_json::json!({"cpuMillis": 1, "memoryBytes": 1, "cpuOvercommit": 1.0}),
+        )
+        .unwrap();
+        assert_eq!(cap.disk, None, "an older chunk's disk is unknown");
+        assert!(serde_json::to_value(&cap).unwrap().get("disk").is_none());
     }
 
     #[test]

@@ -97,6 +97,12 @@ cluster:
   # Kept back from each chunk's memory limit for the daemon and the kernel.
   reservedMemory: 512Mi
   cpuOvercommit: "1"
+  # Each chunk's state-dir disk. Agents' disks are sparse, so their sizes may add up past it.
+  disk:
+    floor: 50Gi              # always kept free
+    floorPercent: 15         # the floor is at least this percent of the disk
+    overcommit: "3"          # disk sizes promised may reach this many times the disk
+    reserveCheckpoints: true # keep room for running agents' checkpoints (their memory)
   # Where suspended agents' snapshots go, so they can wake on another chunk and survive a lost
   # one. Only routers hold its credentials; chunks get URLs presigned for one snapshot. Empty:
   # none (an agent stays on its chunk; a lost chunk fails its agents).

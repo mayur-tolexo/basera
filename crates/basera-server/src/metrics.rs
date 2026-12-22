@@ -156,6 +156,10 @@ pub struct Metrics {
     pub agent_disk: Family<AgentLabels, Gauge>,
     pub agent_network: Family<AgentNetLabels, Counter>,
     pub agent_series_dropped: Counter,
+    pub chunk_disk_free: Gauge,
+    pub chunk_disk_total: Gauge,
+    pub chunk_disk_promised: Gauge,
+    pub chunk_checkpoint_reserve: Gauge,
 }
 
 impl Metrics {
@@ -196,6 +200,10 @@ impl Metrics {
             agent_disk: Family::default(),
             agent_network: Family::default(),
             agent_series_dropped: Counter::default(),
+            chunk_disk_free: Gauge::default(),
+            chunk_disk_total: Gauge::default(),
+            chunk_disk_promised: Gauge::default(),
+            chunk_checkpoint_reserve: Gauge::default(),
             registry: Registry::default(),
         };
         let r = &mut registry;
@@ -364,6 +372,26 @@ impl Metrics {
             "agent_series_dropped",
             "Samples not exported because metrics.agent_series_max was reached",
             m.agent_series_dropped.clone(),
+        );
+        r.register(
+            "chunk_disk_free_bytes",
+            "Free bytes on the filesystem holding the state dir",
+            m.chunk_disk_free.clone(),
+        );
+        r.register(
+            "chunk_disk_total_bytes",
+            "Size of the filesystem holding the state dir",
+            m.chunk_disk_total.clone(),
+        );
+        r.register(
+            "chunk_disk_promised_bytes",
+            "Workspace and root disk sizes of the agents on this node, running or suspended",
+            m.chunk_disk_promised.clone(),
+        );
+        r.register(
+            "chunk_checkpoint_reserve_bytes",
+            "Memory of running agents: what suspending them would write to disk",
+            m.chunk_checkpoint_reserve.clone(),
         );
         Self { registry, ..m }
     }

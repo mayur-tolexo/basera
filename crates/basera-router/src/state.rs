@@ -413,6 +413,7 @@ impl Router {
             .collect();
         let mut view = view;
         self.keep_warm_takes(&mut view);
+        self.keep_unreported_disk(&mut view);
         let mut readdressed = Vec::new();
         if let Ok(mut chunks) = self.0.chunks.write() {
             readdressed = view
@@ -612,6 +613,23 @@ impl Router {
         }
     }
 
+    /// Disks placed since a chunk last renewed stay pending: its promised bytes don't hold them
+    /// yet, though the store's reservations already hold their memory.
+    fn keep_unreported_disk(&self, view: &mut HashMap<String, ChunkView>) {
+        let Ok(old) = self.0.chunks.read() else {
+            return;
+        };
+        for (id, c) in view.iter_mut() {
+            if let Some(was) = old.get(id)
+                && was.lease_until == c.lease_until
+            {
+                c.pending.disk_bytes = was.pending.disk_bytes;
+            }
+        }
+    }
+
+    /// Counts room held or given back on chunk `id` until the next read; disk is counted by
+    /// [`Router::add_pending_disk`] alone, since holding room doesn't move an agent's disks.
     pub fn add_pending(&self, id: &str, need: Need) {
         if let Ok(mut chunks) = self.0.chunks.write()
             && let Some(c) = chunks.get_mut(id)
@@ -621,6 +639,16 @@ impl Router {
             for (class, n) in need.devices {
                 *c.pending.devices.entry(class).or_default() += n;
             }
+        }
+    }
+
+    /// Counts disks placed on chunk `id` (or, negative, taken back) until it next reports its
+    /// disk.
+    pub fn add_pending_disk(&self, id: &str, bytes: i64) {
+        if let Ok(mut chunks) = self.0.chunks.write()
+            && let Some(c) = chunks.get_mut(id)
+        {
+            c.pending.disk_bytes += bytes;
         }
     }
 
