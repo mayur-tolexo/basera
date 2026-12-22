@@ -99,6 +99,10 @@ basera exec build -- python --version
   registry is still allowed by naming it.
 - **Cached images stay private.** Once pulled, an image is cached on the host. Another caller is
   served from that cache only after their own credentials fetch the same image.
+- **A tag pushed again.** `spec.imagePullPolicy` works as for a pod. `Always` (the default for
+  `:latest` or no tag) checks the tag on every fresh start and pulls only if it moved; the start
+  fails if the registry can't answer. `IfNotPresent` (the default for other tags) keeps using
+  the cached copy, and `Never` uses only the cache. Pin a digest (`@sha256:`) to never ask.
 - **What Basera adds to an image.** Images leave some files to the runtime, as Docker does.
   Where an image has none, Basera writes an `/etc/hosts`, so `localhost` resolves. Agents without
   root run as uid 1000; where the image names no user with that id, Basera adds `agent` (home
@@ -207,8 +211,8 @@ spec:
   resources: {memory: 2Gi, rootDisk: 20Gi}
 ```
 
-- **Who gets a slot.** An agent whose `policy`, `image`, `root` and each `resources` field are
-  unset or equal to its class's own. One that differs, or names an `imagePullSecret`, boots its
+- **Who gets a slot.** An agent whose `policy`, `image`, `root`, `imagePullPolicy` and each
+  `resources` field are unset or equal to its class's own. One that differs, or names an `imagePullSecret`, boots its
   own sandbox, and one created asleep (a fork or a restore) comes back from its snapshot. Root
   classes and disks are ready in the slot.
 - **Slots don't compete.** An unclaimed slot runs at the lowest CPU priority (cgroup

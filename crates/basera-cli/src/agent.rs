@@ -975,6 +975,7 @@ pub async fn status(client: &Client, agent: &str, output: crate::Output) -> Resu
         }),
     );
     row("Pull secret", s(&spec["imagePullSecret"]));
+    row("Pull policy", s(&spec["imagePullPolicy"]));
     row("Idle timeout", s(&spec["idleTimeout"]));
     row("Suspend after", s(&spec["suspendAfter"]));
     // Cluster mode names the chunk; a single daemon names the sandbox's worker.

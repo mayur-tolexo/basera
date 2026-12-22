@@ -12,6 +12,7 @@ mod guard;
 
 pub use guard::public as public_address;
 
+use basera_core::ImagePullPolicy;
 use futures::future::try_join_all;
 use oci_client::client::{ClientConfig, current_platform_resolver};
 use oci_client::manifest::OciDescriptor;
@@ -45,6 +46,12 @@ pub enum ImageError {
         "registry {0} is not allowed: it is not listed, and `*` admits only registries at public addresses"
     )]
     NotPublic(String),
+    #[error("image {0} is not present on this node and imagePullPolicy is Never")]
+    NotPresent(String),
+    #[error(
+        "image {0} is private and imagePullPolicy is Never: only its registry can prove access to it"
+    )]
+    NeverPrivate(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -229,6 +236,10 @@ impl std::fmt::Debug for ImageStore {
     }
 }
 
+/// Bound on asking a registry what a cached tag names now, so one that doesn't answer fails a
+/// start in seconds rather than at the pull timeout.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The file in an image's directory that records when a sandbox last used it.
 const LAST_USED: &str = "last_used";
 
@@ -404,14 +415,15 @@ impl ImageStore {
         self.ref_file(reference).with_extension("private")
     }
 
-    /// The image's root filesystem. A reference this node has pulled before resolves locally,
-    /// without the registry, unless it took credentials; otherwise the image is pulled.
+    /// The image's root filesystem, from this node's cache or the registry as `pull_policy` says. A
+    /// cached image that took credentials is served only to a caller who can still pull it.
     /// `credential` is the caller's for the image's registry; without one the platform's own
     /// for that registry, if any, is used.
     pub async fn ensure(
         &self,
         reference: &str,
         credential: Option<&Credential>,
+        pull_policy: ImagePullPolicy,
     ) -> Result<Image, ImageError> {
         let r: Reference = reference.parse().map_err(|e: oci_client::ParseError| {
             ImageError::Reference(reference.into(), e.to_string())
@@ -419,23 +431,30 @@ impl ImageStore {
         let route = self.route(r.registry())?;
         let credential = credential.or_else(|| self.policy.credentials.get(r.registry()));
         tokio::time::timeout(self.policy.timeout, async {
-            if let Some(img) = self.cached(reference) {
-                if !self.private_marker(reference).exists() {
-                    return Ok(img);
+            let Some(img) = self.cached(reference) else {
+                if pull_policy == ImagePullPolicy::Never {
+                    return Err(ImageError::NotPresent(reference.into()));
                 }
-                // Proven access, not a warm cache, is what serves a private image.
-                let Some(c) = credential else {
-                    return Err(ImageError::Unauthorized(reference.into()));
-                };
-                let digest = self
-                    .client(r.registry(), route, true)
-                    .await?
-                    .fetch_manifest_digest(&r, &c.auth())
-                    .await
-                    .map_err(|e| ImageError::Pull(reference.into(), e.to_string()))?;
-                if digest == img.digest {
-                    return Ok(img);
+                return self.pull(reference, &r, credential, route).await;
+            };
+            let private = self.private_marker(reference).exists();
+            let ask = match pull_policy {
+                ImagePullPolicy::Never if private => {
+                    return Err(ImageError::NeverPrivate(reference.into()));
                 }
+                ImagePullPolicy::Never => false,
+                ImagePullPolicy::IfNotPresent => private,
+                ImagePullPolicy::Always => private || r.digest().is_none(),
+            };
+            if !ask {
+                return Ok(img);
+            }
+            // Proven access, not a warm cache, is what serves a private image.
+            if private && credential.is_none() {
+                return Err(ImageError::Unauthorized(reference.into()));
+            }
+            if self.resolve(&r, credential, route).await? == img.digest {
+                return Ok(img);
             }
             self.pull(reference, &r, credential, route).await
         })
@@ -540,6 +559,30 @@ impl ImageStore {
             }
         }
         Ok(out)
+    }
+
+    /// The digest a pull of `r` would get now: the platform's manifest, as `pull` records it.
+    async fn resolve(
+        &self,
+        r: &Reference,
+        credential: Option<&Credential>,
+        route: Route,
+    ) -> Result<String, ImageError> {
+        let (client, auth) = match credential {
+            Some(c) => (self.client(r.registry(), route, true).await?, c.auth()),
+            None => (
+                self.client(r.registry(), route, false).await?,
+                RegistryAuth::Anonymous,
+            ),
+        };
+        let (_, digest) =
+            tokio::time::timeout(RESOLVE_TIMEOUT, client.pull_image_manifest(r, &auth))
+                .await
+                .map_err(|_| {
+                    ImageError::Pull(r.whole(), format!("no answer in {RESOLVE_TIMEOUT:?}"))
+                })?
+                .map_err(|e| ImageError::Pull(r.whole(), e.to_string()))?;
+        Ok(digest)
     }
 
     async fn pull(
@@ -1551,7 +1594,10 @@ mod tests {
             "10.0.0.5:5000/app:1",
             "localhost/app:1",
         ] {
-            let e = s.ensure(internal, None).await.unwrap_err();
+            let e = s
+                .ensure(internal, None, ImagePullPolicy::IfNotPresent)
+                .await
+                .unwrap_err();
             assert!(matches!(e, ImageError::NotPublic(..)), "{internal}: {e}");
         }
         assert_eq!(
@@ -1566,7 +1612,15 @@ mod tests {
         ));
         // A cached image starts without asking DNS: the check runs only for a pull.
         cached_image(&s, "unresolvable.invalid/app:1", "sha256:dd", 10, 0);
-        assert!(s.ensure("unresolvable.invalid/app:1", None).await.is_ok());
+        assert!(
+            s.ensure(
+                "unresolvable.invalid/app:1",
+                None,
+                ImagePullPolicy::IfNotPresent
+            )
+            .await
+            .is_ok()
+        );
     }
 
     /// A real pull through the guard: the manifest from docker.io, the blobs from wherever it
@@ -1580,8 +1634,99 @@ mod tests {
             ..Default::default()
         };
         let s = ImageStore::new(tmp.path().to_path_buf(), policy, false);
-        match s.ensure("docker.io/library/hello-world:latest", None).await {
+        match s
+            .ensure(
+                "docker.io/library/hello-world:latest",
+                None,
+                ImagePullPolicy::IfNotPresent,
+            )
+            .await
+        {
             Ok(img) => assert!(img.rootfs.join("hello").exists(), "{img:?}"),
+            Err(ImageError::Pull(_, e))
+                if e.contains("dns") || e.contains("resolve") || e.contains("lookup") =>
+            {
+                eprintln!("SKIP: no network: {e}")
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn never_serves_only_the_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = ImagePolicy {
+            registries: vec!["unresolvable.invalid".into()],
+            ..Default::default()
+        };
+        let s = ImageStore::new(tmp.path().to_path_buf(), policy, false);
+        let reference = "unresolvable.invalid/app:latest";
+        let e = s
+            .ensure(reference, None, ImagePullPolicy::Never)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ImageError::NotPresent(..)), "{e}");
+        cached_image(&s, reference, "sha256:dd", 10, 0);
+        assert_eq!(
+            s.ensure(reference, None, ImagePullPolicy::Never)
+                .await
+                .unwrap()
+                .digest,
+            "sha256:dd"
+        );
+    }
+
+    #[tokio::test]
+    async fn always_fails_when_the_registry_cannot_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = ImagePolicy {
+            registries: vec!["unresolvable.invalid".into()],
+            ..Default::default()
+        };
+        let s = ImageStore::new(tmp.path().to_path_buf(), policy, false);
+        let reference = "unresolvable.invalid/app:1";
+        cached_image(&s, reference, "sha256:dd", 10, 0);
+        let e = s
+            .ensure(reference, None, ImagePullPolicy::Always)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ImageError::Pull(..)), "{e}");
+        assert_eq!(
+            s.digest_of(reference).as_deref(),
+            Some("sha256:dd"),
+            "the cache is kept"
+        );
+        let pinned = format!("unresolvable.invalid/app@sha256:{}", "e".repeat(64));
+        cached_image(&s, &pinned, "sha256:ee", 10, 0);
+        assert_eq!(
+            s.ensure(&pinned, None, ImagePullPolicy::Always)
+                .await
+                .unwrap()
+                .digest,
+            "sha256:ee",
+            "a digest is never asked about"
+        );
+    }
+
+    /// A tag pushed again since this node pulled it: `Always` gets what it names now. Skips
+    /// without network; Linux only, as the image is.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn always_follows_a_tag_that_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = ImagePolicy {
+            registries: vec!["docker.io".into()],
+            ..Default::default()
+        };
+        let s = ImageStore::new(tmp.path().to_path_buf(), policy, false);
+        let reference = "docker.io/library/hello-world:latest";
+        cached_image(&s, reference, "sha256:0ld", 10, 0);
+        match s.ensure(reference, None, ImagePullPolicy::Always).await {
+            Ok(img) => {
+                assert_ne!(img.digest, "sha256:0ld");
+                assert!(img.rootfs.join("hello").exists(), "{img:?}");
+                assert_eq!(s.digest_of(reference).as_deref(), Some(img.digest.as_str()));
+            }
             Err(ImageError::Pull(_, e))
                 if e.contains("dns") || e.contains("resolve") || e.contains("lookup") =>
             {
@@ -1607,7 +1752,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let s = ImageStore::new(tmp.path().to_path_buf(), ImagePolicy::default(), false);
         let e = s
-            .ensure("169.254.169.254/latest:x", None)
+            .ensure(
+                "169.254.169.254/latest:x",
+                None,
+                ImagePullPolicy::IfNotPresent,
+            )
             .await
             .unwrap_err();
         assert!(matches!(e, ImageError::Registry(..)), "{e}");
@@ -1653,12 +1802,25 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("refs")).unwrap();
         std::fs::write(s.ref_file(reference), "sha256:abc").unwrap();
         std::fs::write(s.private_marker(reference), "").unwrap();
-        let e = s.ensure(reference, None).await.unwrap_err();
-        assert!(matches!(e, ImageError::Unauthorized(..)), "{e}");
+        for p in [ImagePullPolicy::IfNotPresent, ImagePullPolicy::Always] {
+            let e = s.ensure(reference, None, p).await.unwrap_err();
+            assert!(matches!(e, ImageError::Unauthorized(..)), "{p:?}: {e}");
+        }
+        let e = s
+            .ensure(reference, None, ImagePullPolicy::Never)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ImageError::NeverPrivate(..)), "{e}");
         // A public reference cached the same way is served without the registry.
         let public = "ghcr.io/example/public:1";
         std::fs::write(s.ref_file(public), "sha256:abc").unwrap();
-        assert_eq!(s.ensure(public, None).await.unwrap().digest, "sha256:abc");
+        assert_eq!(
+            s.ensure(public, None, ImagePullPolicy::IfNotPresent)
+                .await
+                .unwrap()
+                .digest,
+            "sha256:abc"
+        );
     }
 
     #[tokio::test]

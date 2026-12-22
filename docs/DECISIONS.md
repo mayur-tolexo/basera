@@ -1945,3 +1945,23 @@ when a boot had happened.
 
 Not chosen: a restart policy for it (a supervisor inside the command does that), and putting it
 on the class, which would make it part of what a warm slot fixes at boot.
+
+## ADR-088 Image pull policy, as for pods (2026-12-23)
+
+A node pulled a reference once and served its cache from then on, so a tag pushed again never
+reached new agents on that node. Agents and classes now set `imagePullPolicy`, with the values
+and defaults of a pod's:
+
+- **`IfNotPresent`** serves the cache; the default for a versioned tag.
+- **`Always`** asks the registry on every fresh start what the tag names for this platform, and
+  pulls only when that differs from the cache. A registry that can't answer fails the start.
+  The default for `:latest` or no tag; a `@sha256:` reference is never asked.
+- **`Never`** serves only the cache and fails when the image isn't in it. A private image needs
+  its registry to prove access, so `Never` refuses one.
+- **Resumes.** A memory restore keeps the cached image, since its processes run on those files.
+  If the restore fails, the fresh start that follows applies the policy.
+- **Warm slots** apply the class's policy when they boot; an agent with another policy boots
+  its own.
+
+Not chosen: checking cached tags on a timer, which serves a moved tag for up to the window and
+starts silently on a stale image when the registry is down.

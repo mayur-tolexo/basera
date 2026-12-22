@@ -359,6 +359,7 @@ name = "basera-image"
 version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
+ "basera-core",
  "basera-policy",
  "flate2",
  "futures",

@@ -145,7 +145,10 @@ spec: {runtimeClass: gvisor, image: docker.io/library/python:3.12, resources: {c
 
 - **Pulls.** Basera pulls the image for the host's architecture. Layers download in parallel and
   are checked against their digests. They are unpacked into a cache on local disk, shared
-  read-only by every agent using that image. A reference pulled once starts offline afterwards.
+  read-only by every agent using that image. `imagePullPolicy` says when a start asks the
+  registry again, as for a pod: `IfNotPresent` (the default for a versioned tag) starts offline
+  once pulled, `Always` (the default for `:latest` or no tag) checks the tag on every fresh start
+  and fails if the registry can't answer, and `Never` uses only the node's cache.
 - **Writes.** Writes outside `/workspace` go to the agent's own overlay on local disk. They are
   kept across suspend and removed with the agent. Commands run as uid 1000, so files only root
   can read in the image stay unreadable.

@@ -1066,6 +1066,7 @@ struct Keeping {
     snapshot_keys: Option<basera_snapshot::Keyring>,
     accelerators: Option<Arc<Inventory>>,
     disk: Option<crate::agents::DiskGuard>,
+    images: Option<basera_image::ImagePolicy>,
 }
 
 async fn env_build(
@@ -1084,6 +1085,7 @@ async fn env_build(
         snapshot_keys,
         accelerators,
         disk,
+        images,
     } = keep;
     let store = Arc::new(Store::open_in_memory().unwrap());
     let state = tempfile::tempdir().unwrap();
@@ -1101,7 +1103,7 @@ async fn env_build(
             default_suspend_after: Duration::from_secs(3600),
             default_backup_every: None,
             journal_sync: sync,
-            images: Default::default(),
+            images: images.unwrap_or_default(),
             capacity,
             snapshot_sink,
             router,
@@ -8368,6 +8370,140 @@ async fn image_env() -> Env {
 async fn class_spec(e: &Env, name: &str, spec: Value) {
     let (code, body) = put(e, &format!("/apis/basera.dev/v1alpha1/agentclasses/{name}"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "metadata": {"name": name}, "spec": spec})).await;
     assert!(code.is_success(), "{body}");
+}
+
+/// A node whose images come from a registry that never answers, `app:1` already cached.
+async fn offline_registry_env(fake: Fake) -> Env {
+    let images = basera_image::ImagePolicy {
+        registries: vec!["unresolvable.invalid".into()],
+        ..Default::default()
+    };
+    let keep = Keeping {
+        images: Some(images),
+        ..Default::default()
+    };
+    let e = env_build(
+        fake,
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        keep,
+    )
+    .await;
+    cache_image(&e.state.path().join("images"), OFFLINE_IMAGE, "sha256:app");
+    e
+}
+
+const OFFLINE_IMAGE: &str = "unresolvable.invalid/app:1";
+
+#[tokio::test]
+async fn the_pull_policy_comes_from_the_agent_else_its_class() {
+    let e = offline_registry_env(Fake {
+        can_image: true,
+        ..Default::default()
+    })
+    .await;
+    class_spec(
+        &e,
+        "always",
+        json!({"runtimeClass": "fake", "image": OFFLINE_IMAGE, "imagePullPolicy": "Always"}),
+    )
+    .await;
+    agent(&e, "a", json!({"class": "always"})).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::BAD_GATEWAY, "{out}");
+    assert_eq!(out["code"], "image_pull_failed", "{out}");
+    agent(
+        &e,
+        "b",
+        json!({"class": "always", "imagePullPolicy": "Never"}),
+    )
+    .await;
+    let (code, out) = tool(&e, "b", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "the cache serves Never: {out}");
+
+    agent(
+        &e,
+        "c",
+        json!({"class": "default", "image": "unresolvable.invalid/other:1", "imagePullPolicy": "Never"}),
+    )
+    .await;
+    let (code, out) = tool(&e, "c", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    assert_eq!(out["code"], "image_not_present", "{out}");
+    assert!(out["message"].as_str().unwrap().contains("Never"), "{out}");
+
+    let (code, out) = put(&e, &format!("{A}/d"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "d"}, "spec": {"class": "default", "imagePullPolicy": "Sometimes"}})).await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{out}");
+}
+
+/// A memory checkpoint comes back on the image it was taken over, without the registry; only a
+/// fresh start after a failed restore asks it.
+#[tokio::test]
+async fn a_memory_resume_under_always_keeps_the_cached_image() {
+    let e = offline_registry_env(Fake {
+        can_image: true,
+        can_checkpoint: true,
+        ..Default::default()
+    })
+    .await;
+    let spec = |state: &str, policy: &str| json!({"class": "default", "image": OFFLINE_IMAGE, "state": state, "imagePullPolicy": policy});
+    agent(&e, "a", spec("Running", "IfNotPresent")).await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    for (restore_fails, phase_after) in [(false, "Running"), (true, "Failed")] {
+        agent(&e, "a", spec("Suspended", "Always")).await;
+        wait_phase(&e, "a", "Suspended").await;
+        e.fake
+            .fail_restore
+            .store(restore_fails, std::sync::atomic::Ordering::SeqCst);
+        agent(&e, "a", spec("Running", "Always")).await;
+        let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+        wait_phase(&e, "a", phase_after).await;
+        if restore_fails {
+            assert_eq!(code, StatusCode::BAD_GATEWAY, "{out}");
+            assert_eq!(out["code"], "image_pull_failed", "{out}");
+        } else {
+            assert_eq!(code, StatusCode::OK, "{out}");
+            assert_eq!(e.fake.restored.lock().unwrap().as_slice(), ["a"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_agent_pulling_unlike_its_class_boots_its_own() {
+    let e = image_env().await;
+    class_spec(
+        &e,
+        "img",
+        json!({"runtimeClass": "fake", "warmPool": 1, "image": ROOT_IMAGE}),
+    )
+    .await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    agent(
+        &e,
+        "own",
+        json!({"class": "img", "imagePullPolicy": "Never"}),
+    )
+    .await;
+    let (code, out) = tool(&e, "own", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert!(
+        e.fake.created.lock().unwrap().contains(&"own".to_string()),
+        "booted its own"
+    );
+    agent(
+        &e,
+        "slot",
+        json!({"class": "img", "imagePullPolicy": "IfNotPresent"}),
+    )
+    .await;
+    let (code, out) = tool(&e, "slot", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert!(
+        !e.fake.created.lock().unwrap().contains(&"slot".to_string()),
+        "the class's own policy takes the slot"
+    );
 }
 
 /// A platform that creates every agent with the full spec its class already says.

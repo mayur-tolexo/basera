@@ -92,6 +92,11 @@ pub struct AgentSpec {
     /// A `RegistryCredential` in the agent's tenant to pull `image` with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_pull_secret: Option<String>,
+    /// When a fresh start asks the registry about the agent's image: `Always`, `IfNotPresent` or
+    /// `Never`, overriding the class. Unset: `Always` for `:latest` or no tag, else
+    /// `IfNotPresent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pull_policy: Option<basera_core::ImagePullPolicy>,
     /// Starts a new agent from another agent's named snapshot: its files, and its memory on
     /// runtimes that checkpoint. Read only when the agent is created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -557,6 +562,65 @@ mod tests {
     }
 
     #[test]
+    fn image_pull_policy_takes_the_three_values_and_the_agent_wins() {
+        for v in ["Always", "IfNotPresent", "Never"] {
+            let a = agent(serde_json::json!({"class": "c", "imagePullPolicy": v}));
+            assert_eq!(serde_json::to_value(a.image_pull_policy).unwrap(), v);
+            class(serde_json::json!({"runtimeClass": "gvisor", "imagePullPolicy": v}));
+        }
+        for bad in ["always", "Sometimes", ""] {
+            let e = serde_json::from_value::<AgentSpec>(
+                serde_json::json!({"class": "c", "imagePullPolicy": bad}),
+            )
+            .unwrap_err();
+            assert!(e.to_string().contains("IfNotPresent"), "{bad}: {e}");
+        }
+        use basera_core::ImagePullPolicy::*;
+        let c = class(serde_json::json!({"runtimeClass": "gvisor", "imagePullPolicy": "Never"}));
+        assert_eq!(
+            agent(serde_json::json!({"class": "c"})).image_pull_policy(&c, "img:latest"),
+            Never
+        );
+        assert_eq!(
+            agent(serde_json::json!({"class": "c", "imagePullPolicy": "Always"}))
+                .image_pull_policy(&c, "img:1"),
+            Always
+        );
+        let plain = class(serde_json::json!({"runtimeClass": "gvisor"}));
+        let a = agent(serde_json::json!({"class": "c"}));
+        assert_eq!(a.image_pull_policy(&plain, "img:latest"), Always);
+        assert_eq!(a.image_pull_policy(&plain, "img:1"), IfNotPresent);
+    }
+
+    #[test]
+    fn a_warm_slot_is_taken_only_with_the_classs_pull_policy() {
+        let c =
+            class(serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1, "image": "img:1"}));
+        let with = |p: &str| agent(serde_json::json!({"class": "c", "imagePullPolicy": p}));
+        assert!(
+            with("IfNotPresent").takes_warm_slot(&c),
+            "the class's default"
+        );
+        assert!(!with("Always").takes_warm_slot(&c));
+        assert!(!with("Never").takes_warm_slot(&c));
+        let latest = class(
+            serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1, "image": "img:latest"}),
+        );
+        assert!(with("Always").takes_warm_slot(&latest));
+        let set = class(
+            serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1, "image": "img:latest", "imagePullPolicy": "Never"}),
+        );
+        assert!(agent(serde_json::json!({"class": "c"})).takes_warm_slot(&set));
+        assert!(!with("Always").takes_warm_slot(&set));
+        let root =
+            class(serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1, "root": true}));
+        assert!(
+            !with("Never").takes_warm_slot(&root),
+            "the root image's default is unknown"
+        );
+    }
+
+    #[test]
     fn root_false_matches_a_class_without_root() {
         let c = class(serde_json::json!({"runtimeClass": "gvisor", "warmPool": 1}));
         assert!(agent(serde_json::json!({"class": "c", "root": false})).takes_warm_slot(&c));
@@ -590,6 +654,7 @@ impl AgentSpec {
             && self.image_pull_secret.is_none()
             && self.state != basera_core::DesiredState::Suspended
             && same(&self.display, &class.display)
+            && self.pulls_as_class(class)
             // A class's slots are either fresh boots or its saved state: an agent takes one only
             // when it asks to start from that state, and only then.
             && self.from == class.warm_from
@@ -598,6 +663,34 @@ impl AgentSpec {
     /// The display this agent asks for: its own, else its class's.
     pub fn display(&self, class: &AgentClassSpec) -> Option<crate::display::DisplaySpec> {
         self.display.clone().or_else(|| class.display.clone())
+    }
+
+    /// The pull policy for `image`, this agent's root filesystem: its own, else its class's,
+    /// else the default for `image`.
+    pub fn image_pull_policy(
+        &self,
+        class: &AgentClassSpec,
+        image: &str,
+    ) -> basera_core::ImagePullPolicy {
+        self.image_pull_policy
+            .or(class.image_pull_policy)
+            .unwrap_or_else(|| basera_core::ImagePullPolicy::default_for(image))
+    }
+
+    fn pulls_as_class(&self, class: &AgentClassSpec) -> bool {
+        match self.image.as_deref().or(class.image.as_deref()) {
+            Some(image) => {
+                let class_policy = class
+                    .image_pull_policy
+                    .unwrap_or_else(|| basera_core::ImagePullPolicy::default_for(image));
+                self.image_pull_policy(class, image) == class_policy
+            }
+            // The daemon's root image, unknown here: only the class's own setting is known to match.
+            None => {
+                self.image_pull_policy.is_none()
+                    || self.image_pull_policy == class.image_pull_policy
+            }
+        }
     }
 
     /// How this agent is recorded: its own, else its class's.
@@ -659,6 +752,10 @@ pub struct AgentClassSpec {
     /// An OCI image as the root filesystem of this class's agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// When a fresh start asks the registry about the image (see `AgentSpec.imagePullPolicy`);
+    /// its warm slots boot with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_pull_policy: Option<basera_core::ImagePullPolicy>,
     /// This class's agents run commands as root on a root filesystem of their own that keeps
     /// what they install (see `AgentSpec.root`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

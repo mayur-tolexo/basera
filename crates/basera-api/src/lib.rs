@@ -10,6 +10,7 @@ pub mod secrets;
 pub mod tools;
 pub mod watch;
 
+pub use basera_core::ImagePullPolicy;
 pub use error::ApiError;
 pub use kinds::{
     AgentClassSpec, AgentSpec, AgentStatus, ApiResource, Durability, EgressMode, EnvVar, ForkFrom,

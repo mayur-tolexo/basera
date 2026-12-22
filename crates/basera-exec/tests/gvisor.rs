@@ -940,7 +940,11 @@ async fn oci_images_are_the_root_with_writes_on_local_disk() {
         true,
     );
     let image = match store
-        .ensure("docker.io/library/debian:bookworm-slim", None)
+        .ensure(
+            "docker.io/library/debian:bookworm-slim",
+            None,
+            basera_core::ImagePullPolicy::IfNotPresent,
+        )
         .await
     {
         Ok(i) => i,
@@ -1124,7 +1128,11 @@ async fn links_a_root_agent_plants_in_its_run_directory_reach_no_host_file() {
         true,
     );
     let image = match store
-        .ensure("docker.io/library/debian:bookworm-slim", None)
+        .ensure(
+            "docker.io/library/debian:bookworm-slim",
+            None,
+            basera_core::ImagePullPolicy::IfNotPresent,
+        )
         .await
     {
         Ok(i) => i,
@@ -1194,7 +1202,11 @@ async fn root_agents_keep_what_they_install_across_stops_restores_and_moves() {
         true,
     );
     let image = match store
-        .ensure("docker.io/library/debian:bookworm-slim", None)
+        .ensure(
+            "docker.io/library/debian:bookworm-slim",
+            None,
+            basera_core::ImagePullPolicy::IfNotPresent,
+        )
         .await
     {
         Ok(i) => i,

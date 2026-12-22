@@ -571,6 +571,32 @@ YAML
   check   "command: still running after the resume" "running" "$basera" ps cmdg
   "$basera" rm cmdg >/dev/null
 
+  echo "== gVisor tier: image pull policy"
+  cat >"$HOME/pull.yaml" <<YAML
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: pnever}
+spec: {class: img, imagePullPolicy: Never}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: palways}
+spec: {class: img, imagePullPolicy: Always}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: pmissing}
+spec: {class: img, image: docker.io/library/busybox:1.36.1, imagePullPolicy: Never}
+YAML
+  "$basera" apply -f "$HOME/pull.yaml" >/dev/null
+  check   "pull: Never uses the cache" "cached" "$basera" exec pnever -- echo cached
+  # The tag still names the cached digest: one manifest request, no download.
+  check   "pull: Always checks the tag" "checked" "$basera" exec palways -- echo checked
+  check   "pull: Never without the image" "imagePullPolicy is Never" sh -c "'$basera' exec pmissing -- true 2>&1; '$basera' get agents pmissing -o json 2>&1; true"
+  printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: pbad}\nspec: {class: img, imagePullPolicy: Sometimes}\n' >"$HOME/pullbad.yaml"
+  check   "pull: unknown policy refused" "Sometimes" sh -c "'$basera' apply -f '$HOME/pullbad.yaml' 2>&1; true"
+  for a in pnever palways pmissing; do "$basera" rm "$a" >/dev/null 2>&1 || true; done
+
   if [[ -n "${BASERA_GVISOR__DISPLAY:-}" ]]; then
     echo "== gVisor tier: a display on an image, as the agent's user"
     printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: desk}\nspec: {class: img, display: {width: 640, height: 480}, resources: {memory: 1Gi}}\n' \
