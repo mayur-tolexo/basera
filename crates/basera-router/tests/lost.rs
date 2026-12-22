@@ -6,6 +6,9 @@ use basera_cluster::{ClusterStore, Phase, SnapshotFence};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+// Long enough that a slow runner still sees the agent Lost before it moves to its backup.
+const MOVE_AFTER: Duration = Duration::from_secs(1);
+
 async fn wait_phase(h: &common::Harness, name: &str, want: Phase) {
     for _ in 0..100 {
         if h.store.agent("acme", name).await.unwrap().map(|a| a.phase) == Some(want) {
@@ -137,10 +140,7 @@ async fn a_running_agent_waits_for_its_chunk_and_carries_on_there() {
 
 #[tokio::test]
 async fn after_move_after_an_agent_wakes_from_its_backup_and_says_how_old_it_was() {
-    let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| {
-        c.move_after = Duration::from_millis(300)
-    })
-    .await
+    let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| c.move_after = MOVE_AFTER).await
     else {
         return;
     };
@@ -196,7 +196,7 @@ async fn moved_unwoken(h: &common::Harness, name: &str) -> (String, String) {
 #[tokio::test]
 async fn a_chunk_back_with_the_copy_of_an_agent_nobody_woke_gets_it_back_with_its_spec() {
     let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| {
-        c.move_after = Duration::from_millis(300);
+        c.move_after = MOVE_AFTER;
         // A slow runner's adopt must not look like a start whose router died.
         c.stale_start_after = Duration::from_secs(600);
     })
@@ -255,10 +255,7 @@ async fn a_chunk_back_with_the_copy_of_an_agent_nobody_woke_gets_it_back_with_it
 
 #[tokio::test]
 async fn a_chunk_back_without_the_copy_lets_the_agent_wake_from_its_backup() {
-    let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| {
-        c.move_after = Duration::from_millis(300)
-    })
-    .await
+    let Some(h) = common::harness_cfg(&[("c1", 4), ("c2", 4)], |c| c.move_after = MOVE_AFTER).await
     else {
         return;
     };
