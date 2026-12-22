@@ -291,6 +291,7 @@ pub async fn put_one(
     }
     if info.builtin == Some(Builtin::Agent) {
         check_env(&obj.spec)?;
+        check_command(&obj.spec)?;
     }
     if info.builtin == Some(Builtin::AgentClass)
         && let Ok(c) = serde_json::from_value::<basera_api::AgentClassSpec>(obj.spec.clone())
@@ -646,6 +647,50 @@ fn check_env(spec: &Value) -> Result<(), ApiErr> {
     } else {
         Err(ApiErr::invalid("invalid env", errors))
     }
+}
+
+/// `command` names a program and, with the agent's env, fits the one message a sandbox reads a
+/// command from.
+fn check_command(spec: &Value) -> Result<(), ApiErr> {
+    let Some(command) = spec
+        .get("command")
+        .and_then(Value::as_array)
+        .filter(|c| !c.is_empty())
+    else {
+        return Ok(());
+    };
+    if command.first().is_some_and(|p| p.as_str() == Some("")) {
+        return Err(ApiErr::invalid(
+            "invalid command",
+            vec!["command[0] must name a program".into()],
+        ));
+    }
+    let env: usize = spec
+        .get("env")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            let len = |k| e.get(k).and_then(Value::as_str).map_or(0, str::len);
+            len("name") + 1 + len("value")
+        })
+        .sum();
+    let size = env
+        + command
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::len)
+            .sum::<usize>();
+    if size > basera_platform::MAX_COMMAND {
+        return Err(ApiErr::invalid(
+            "invalid command",
+            vec![format!(
+                "command and env are {size} bytes; at most {} are taken",
+                basera_platform::MAX_COMMAND
+            )],
+        ));
+    }
+    Ok(())
 }
 
 /// `group` and `plural` are pinned by the name; `kind` and `scope` key stored objects, so

@@ -4,7 +4,7 @@
 
 use super::files::{self, FsError};
 use super::procs::{self, State};
-use super::{AgentManager, Live};
+use super::{AgentManager, CONTROLLER, Live};
 use crate::error::ApiErr;
 use axum::http::StatusCode;
 use basera_api::tools::{self as catalog, Needs};
@@ -1138,20 +1138,40 @@ pub(super) fn follow_process(
     });
 }
 
+/// Starts the agent's `spec.command` as a background process. One that can't start is
+/// journalled; the agent runs on without it.
+pub(super) async fn start_command(mgr: &Arc<AgentManager>, live: &Arc<Live>, command: &[String]) {
+    let Some((program, args)) = command.split_first() else {
+        return;
+    };
+    let i = ProcIn {
+        program: program.clone(),
+        args: Some(args.to_vec()),
+        env: None,
+        cwd: None,
+        // Like a pod's main process it lives as long as the agent, not a background process's 24h.
+        max_lifetime_ms: Some(u64::MAX),
+        stdin: None,
+    };
+    if let Err(e) = start_process(mgr, live, CONTROLLER, i).await {
+        tracing::warn!(agent = %live.name, error = %e.1.message, "the agent's command did not start");
+        mgr.journal(
+            live,
+            "command_failed",
+            CONTROLLER,
+            json!({"program": program, "reason": e.1.message}),
+        )
+        .await;
+    }
+}
+
 async fn start_process(
     mgr: &Arc<AgentManager>,
     live: &Arc<Live>,
     principal: &str,
     i: ProcIn,
 ) -> Result<Value, ApiErr> {
-    let (sig_tx, sig_rx) = mpsc::channel(4);
     let cwd = i.cwd.clone().unwrap_or_else(|| "/workspace".into());
-    let proc_ = live.procs.insert(
-        i.program.clone(),
-        i.args.clone().unwrap_or_default(),
-        cwd,
-        sig_tx,
-    );
     let limits = ExecLimits {
         timeout: i
             .max_lifetime_ms
@@ -1160,6 +1180,10 @@ async fn start_process(
         ..Default::default()
     };
     let spec = exec_spec(i.program, i.args, i.env, i.cwd, i.stdin, &live.env())?;
+    let (sig_tx, sig_rx) = mpsc::channel(4);
+    let proc_ = live
+        .procs
+        .insert(spec.program.clone(), spec.args.clone(), cwd, sig_tx);
     let (chunk_tx, mut chunk_rx) = mpsc::channel::<Chunk>(256);
     let logger = proc_.clone();
     tokio::spawn(async move {

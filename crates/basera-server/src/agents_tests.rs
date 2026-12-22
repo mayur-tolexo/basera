@@ -64,6 +64,9 @@ struct Fake {
     /// `serve` commands: the last id given, those running per worker, and those a restored
     /// worker kept from its checkpoint.
     next_cmd: std::sync::atomic::AtomicU64,
+    /// The environment each `serve` started with.
+    serve_env: Mutex<Vec<Vec<String>>>,
+    serve_timeouts: Mutex<Vec<Duration>>,
     serving: Mutex<HashMap<String, std::collections::BTreeSet<u64>>>,
     survivors: Mutex<HashMap<String, std::collections::BTreeSet<u64>>>,
     /// Interpreter contexts: id → (cwd, interpreters lost).
@@ -418,6 +421,8 @@ impl Isolator for Fake {
                 })
             }
             "serve" => {
+                self.serve_env.lock().unwrap().push(spec.env.clone());
+                self.serve_timeouts.lock().unwrap().push(limits.timeout);
                 let id = self
                     .next_cmd
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -2122,6 +2127,8 @@ async fn a_command_past_the_cap_is_refused() {
             "{t}: {out}"
         );
     }
+    let (_, list) = tool(&e, "a", "process_list", json!({})).await;
+    assert_eq!(list["processes"], json!([]), "none left listed as running");
 }
 
 #[tokio::test]
@@ -11087,4 +11094,273 @@ async fn a_handoff_outlives_a_suspend_and_its_link_wakes_the_agent() {
             .join(format!("{uid}.json"))
             .exists()
     );
+}
+
+// ---- An agent's command. ----
+
+async fn processes(e: &Env, name: &str) -> Vec<Value> {
+    let (code, list) = tool(e, name, "process_list", json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{list}");
+    list["processes"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn a_new_agent_starts_its_command_with_its_env() {
+    let e = env().await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "command": ["serve", "--port", "8080"], "env": [{"name": "TOKEN", "value": "t1"}]}),
+    )
+    .await;
+    let list = processes(&e, "a").await;
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["name"], "serve", "{list:?}");
+    assert_eq!(list[0]["args"], json!(["--port", "8080"]));
+    assert_eq!(list[0]["state"], "running");
+    until("it started", || e.fake.started_serves() == 1).await;
+    assert!(e.fake.serve_env.lock().unwrap()[0].contains(&"TOKEN=t1".to_string()));
+    assert!(
+        e.fake.serve_timeouts.lock().unwrap()[0] > crate::agents::tools::MAX_LIFETIME,
+        "a startup command outlives a background process's cap"
+    );
+    let id = list[0]["process_id"].as_str().unwrap();
+    wait_for(async || {
+        let (_, logs) = tool(&e, "a", "process_logs", json!({"process_id": id})).await;
+        logs["entries"][0]["data"] == "listening\n"
+    })
+    .await;
+    assert!(
+        journal_types(&e, "a")
+            .await
+            .contains(&"process_start".to_string())
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_cant_start_leaves_the_agent_running() {
+    let e = env().await;
+    let (code, body) = class_with(
+        &e,
+        "big",
+        json!({"runtimeClass": "fake", "env": [format!("BIG={}", "x".repeat(basera_platform::MAX_COMMAND))]}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    agent(&e, "a", json!({"class": "big", "command": ["serve"]})).await;
+    assert!(processes(&e, "a").await.is_empty());
+    assert_eq!(phase(&e, "a").await, "Running");
+    assert!(
+        journal_types(&e, "a")
+            .await
+            .contains(&"command_failed".to_string())
+    );
+
+    agent(&e, "b", json!({"class": "default", "command": ["missing"]})).await;
+    wait_for(async || processes(&e, "b").await[0]["state"] == "failed").await;
+    assert_eq!(phase(&e, "b").await, "Running");
+}
+
+#[tokio::test]
+async fn a_memory_resume_keeps_the_command_and_a_fresh_start_runs_it_again() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    let spec = json!({"class": "default", "command": ["serve"]});
+    agent(&e, "a", spec.clone()).await;
+    write(&e, "a", "notes.txt", "v1").await;
+    until("it started", || e.fake.started_serves() == 1).await;
+
+    suspend_and_save(&e, "a").await;
+    agent(&e, "a", spec.clone()).await;
+    let list = processes(&e, "a").await;
+    assert_eq!(list.len(), 1, "the one it had, not a second: {list:?}");
+    assert_eq!(list[0]["state"], "running");
+    assert_eq!(e.fake.started_serves(), 1);
+
+    let (code, snap) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/snapshots"),
+        Some(json!({"name": "files", "memory": false})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    let (code, out) = call(
+        &e,
+        "POST",
+        &format!("{A}/a/rollback"),
+        Some(json!({"snapshot": "files"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["memory"], false);
+    until("started again", || e.fake.started_serves() == 2).await;
+    assert_eq!(processes(&e, "a").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_checkpoint_that_wont_restore_starts_the_command_again() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    let spec = json!({"class": "default", "command": ["serve"]});
+    agent(&e, "a", spec.clone()).await;
+    processes(&e, "a").await;
+    until("it started", || e.fake.started_serves() == 1).await;
+    suspend_and_save(&e, "a").await;
+    e.fake
+        .fail_restore
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    agent(&e, "a", spec).await;
+    let list = processes(&e, "a").await;
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["state"], "running");
+    assert_eq!(e.fake.started_serves(), 2);
+}
+
+#[tokio::test]
+async fn a_crashed_agent_restarted_on_demand_starts_its_command_again() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default", "command": ["serve"]})).await;
+    processes(&e, "a").await;
+    until("it started", || e.fake.started_serves() == 1).await;
+    let uid = uid_of(&e, "a").await;
+    e.fake.kill(&uid, false);
+    wait_phase(&e, "a", "Failed").await;
+    let list = processes(&e, "a").await;
+    assert_eq!(list.len(), 1, "the new sandbox's only: {list:?}");
+    assert_eq!(list[0]["state"], "running");
+    assert_eq!(e.fake.started_serves(), 2);
+}
+
+#[tokio::test]
+async fn a_changed_command_applies_at_the_next_fresh_start() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default", "command": ["serve"]})).await;
+    processes(&e, "a").await;
+    until("it started", || e.fake.started_serves() == 1).await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "command": ["serve", "--v2"]}),
+    )
+    .await;
+    let list = processes(&e, "a").await;
+    assert_eq!(list.len(), 1, "nothing restarted: {list:?}");
+    assert_eq!(list[0]["args"], json!([]));
+
+    let uid = uid_of(&e, "a").await;
+    e.fake.kill(&uid, false);
+    wait_phase(&e, "a", "Failed").await;
+    assert_eq!(processes(&e, "a").await[0]["args"], json!(["--v2"]));
+}
+
+#[tokio::test]
+async fn a_fresh_warm_slot_starts_the_command_of_the_agent_that_claims_it() {
+    let e = env().await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || warm_slots(&e).len() == 1).await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "warm", "state": "Running", "command": ["serve"]}),
+    )
+    .await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(
+        !e.fake.created.lock().unwrap().contains(&"a".to_string()),
+        "it took the slot"
+    );
+    let list = processes(&e, "a").await;
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["name"], "serve");
+    until("it started", || e.fake.started_serves() == 1).await;
+}
+
+#[tokio::test]
+async fn a_warm_slot_restored_from_a_snapshot_starts_no_second_command() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(
+        &e,
+        "src",
+        json!({"class": "default", "state": "Running", "command": ["serve"]}),
+    )
+    .await;
+    until("it started", || e.fake.started_serves() == 1).await;
+    let (code, snap) = snapshot(&e, "src", "up").await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    let from = json!({"agent": "src", "snapshot": "up"});
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "warmPool": 1, "warmFrom": from}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    until("a slot restored from the snapshot", || {
+        e.fake
+            .restored
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.starts_with("warm-"))
+    })
+    .await;
+
+    agent(
+        &e,
+        "a",
+        json!({"class": "desk", "from": from, "state": "Running", "command": ["serve"]}),
+    )
+    .await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(!e.fake.created.lock().unwrap().contains(&"a".to_string()));
+    let list = processes(&e, "a").await;
+    assert_eq!(list.len(), 1, "the snapshot's own: {list:?}");
+    assert_eq!(list[0]["state"], "running");
+    assert_eq!(e.fake.started_serves(), 1);
+}
+
+#[tokio::test]
+async fn admission_refuses_a_command_without_a_program_or_past_the_cap() {
+    let e = env().await;
+    let half = "x".repeat(basera_platform::MAX_COMMAND / 2 + 1);
+    let whole = "x".repeat(basera_platform::MAX_COMMAND);
+    for (why, spec) in [
+        ("no program", json!({"class": "default", "command": [""]})),
+        (
+            "env alone",
+            json!({"class": "default", "command": [], "env": [{"name": "A", "value": whole}]}),
+        ),
+        (
+            "past the cap",
+            json!({"class": "default", "command": ["echo", whole]}),
+        ),
+        (
+            "past the cap with its env",
+            json!({"class": "default", "command": ["echo", half], "env": [{"name": "A", "value": half}]}),
+        ),
+    ] {
+        let (code, out) = put(
+            &e,
+            &format!("{A}/a"),
+            json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "a"}, "spec": spec}),
+        )
+        .await;
+        if why == "env alone" {
+            assert!(code.is_success(), "checked per call, not here: {out}");
+            continue;
+        }
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{why}: {out}");
+        assert!(out.to_string().contains("command"), "{why}: {out}");
+    }
 }

@@ -2391,17 +2391,20 @@ impl AgentManager {
                 ));
             }
         };
-        self.finish_planned(
-            tenant,
-            &name,
-            &uid,
-            runtime,
-            worker,
-            plan,
-            caps.freeze,
-            &spec,
-        )
-        .await
+        let live = self
+            .finish_planned(
+                tenant,
+                &name,
+                &uid,
+                runtime,
+                worker,
+                plan,
+                caps.freeze,
+                &spec,
+            )
+            .await?;
+        self.start_command(&live, &spec).await;
+        Ok(live)
     }
 
     /// An agent's policy layers: the platform's, its tenant's default Policy and its own (or its
@@ -3708,6 +3711,13 @@ impl AgentManager {
         }
         self.forget_snapshot(tenant, uid);
         self.forget_named(tenant, uid).await;
+    }
+
+    /// Starts `spec.command` in a sandbox that booted fresh; one restored from memory still has it.
+    pub(super) async fn start_command(&self, live: &Arc<Live>, spec: &AgentSpec) {
+        if let Some(me) = self.me.upgrade() {
+            tools::start_command(&me, live, &spec.command).await;
+        }
     }
 
     /// Follows again the processes a checkpoint kept that are still running in the restored

@@ -434,6 +434,7 @@ impl AgentManager {
         self.warm.hold(uid, false);
         crate::metrics::get().warm_claims.inc();
         let procs = std::mem::take(&mut slot.procs);
+        let fresh = slot.source.is_none();
         let live = self
             .finish_planned(
                 tenant,
@@ -448,6 +449,9 @@ impl AgentManager {
             .await;
         if let Ok(l) = &live {
             self.reattach_procs(l, procs);
+            if fresh {
+                self.start_command(l, spec).await;
+            }
         }
         Some(live)
     }

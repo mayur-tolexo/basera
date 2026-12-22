@@ -965,6 +965,15 @@ pub async fn status(client: &Client, agent: &str, output: crate::Output) -> Resu
     }
     row("Applied", applied_summary(st));
     row("Env", env_summary(spec));
+    row(
+        "Command",
+        spec["command"].as_array().map(|c| {
+            c.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        }),
+    );
     row("Pull secret", s(&spec["imagePullSecret"]));
     row("Idle timeout", s(&spec["idleTimeout"]));
     row("Suspend after", s(&spec["suspendAfter"]));
