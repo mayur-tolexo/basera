@@ -123,6 +123,9 @@ spec:
 - **How it works.** The workspace becomes a file on the host holding its own filesystem of that
   size, mounted in place of the directory. The file only takes the space actually written. Files
   already in the workspace move into it the first time the agent starts.
+- **Flushes are cheap.** The filesystem mounts without write barriers, so `sync` and `fsync` don't
+  force a disk cache flush through two filesystems. A power loss can lose recent writes; an agent
+  whose host is lost comes back from its last snapshot either way.
 - **Host requirements.** Mounting needs the daemon to run as root with `CAP_SYS_ADMIN`, plus the
   `mkfs.ext4`, `resize2fs`, `mount` and `losetup` tools (the e2fsprogs and util-linux packages).
   gVisor hosts and privileged Kubernetes pods have the permissions, and the official images ship
