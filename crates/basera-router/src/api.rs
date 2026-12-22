@@ -1581,11 +1581,13 @@ fn read_while_unreachable(v: &Value) -> bool {
     })
 }
 
-/// `GET agents`: this tenant's agents, from the store.
+/// `GET agents`: this tenant's agents, from the store. A Running agent whose sandbox exited on
+/// its chunk lists as its chunk reports it: Failed, until it restarts.
 async fn list_agents(State(r): State<Router>, Extension(p): Extension<Principal>) -> Response {
     match r.store().agents(&p.tenant).await {
         Ok(rows) => {
             let now = Utc::now();
+            let failed = chunk_failures(&r, &p, &rows, now).await;
             let items: Vec<Value> = rows
                 .into_iter()
                 .map(|a| {
@@ -1593,7 +1595,20 @@ async fn list_agents(State(r): State<Router>, Extension(p): Extension<Principal>
                         .chunk_id
                         .as_deref()
                         .and_then(|c| r.unreachable_since(c, now));
-                    stored_agent(&p, a, since)
+                    let crashed = match (&a.chunk_id, a.phase) {
+                        (Some(c), Phase::Running) => {
+                            failed.get(&(c.clone(), a.name.clone(), a.uid.clone()))
+                        }
+                        _ => None,
+                    }
+                    .cloned();
+                    let mut v = stored_agent(&p, a, since);
+                    if let Some(message) = crashed {
+                        v["status"]["phase"] = json!(Phase::Failed.as_str());
+                        v["status"]["reason"] = json!(message);
+                        v["status"]["message"] = json!(message);
+                    }
+                    v
                 })
                 .collect();
             Json(json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentList", "items": items}))
@@ -1602,6 +1617,67 @@ async fn list_agents(State(r): State<Router>, Extension(p): Extension<Principal>
         Err(e) => store_error(e),
     }
 }
+
+/// (chunk, name, uid) → the chunk's message for this tenant's agents that are Running in the
+/// store but Failed on their chunk. Only the router writes the store, so a sandbox that exited
+/// shows only here; a chunk that doesn't answer in time adds nothing.
+async fn chunk_failures(
+    r: &Router,
+    p: &Principal,
+    rows: &[AgentRow],
+    now: DateTime<Utc>,
+) -> std::collections::HashMap<(String, String, String), String> {
+    let mut ids: Vec<&str> = rows
+        .iter()
+        .filter(|a| a.phase == Phase::Running)
+        .filter_map(|a| a.chunk_id.as_deref())
+        .filter(|c| r.unreachable_since(c, now).is_none())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let asks = ids
+        .into_iter()
+        .filter_map(|id| r.chunk(id))
+        .map(|c| async move {
+            let read = async {
+                let none = HeaderMap::new();
+                let resp = forward::send(r, (&c).into(), p, Method::GET, AGENTS, &none, "")
+                    .await
+                    .ok()
+                    .filter(|resp| resp.status().is_success())?;
+                let b = axum::body::to_bytes(resp.into_body(), 64 << 20)
+                    .await
+                    .ok()?;
+                serde_json::from_slice::<Value>(&b).ok()
+            };
+            let Ok(Some(v)) = tokio::time::timeout(LIST_FROM_CHUNK, read).await else {
+                return Vec::new();
+            };
+            v["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a["status"]["phase"] == Phase::Failed.as_str())
+                .filter_map(|a| {
+                    let name = a["metadata"]["name"].as_str()?;
+                    let uid = a["metadata"]["labels"][basera_core::cluster::UID_LABEL].as_str()?;
+                    let message = a["status"]["message"].as_str().unwrap_or("failed");
+                    Some((
+                        (c.id.clone(), name.to_owned(), uid.to_owned()),
+                        message.to_owned(),
+                    ))
+                })
+                .collect()
+        });
+    futures_util::future::join_all(asks)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// How long a listing waits on each chunk before showing its agents as the store has them.
+const LIST_FROM_CHUNK: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `15m`, `90s`, `2h`: a duration as flags and configuration write it.
 fn human(d: std::time::Duration) -> String {

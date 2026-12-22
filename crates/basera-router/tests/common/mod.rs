@@ -311,6 +311,10 @@ pub struct Fake {
     /// Answer tool calls 409 `agent_suspended`: refused before running (true), or cut short by a
     /// suspend once running (false).
     pub suspended: Mutex<Option<bool>>,
+    /// (tenant, name) → message: agents its listing reports Failed, as after a sandbox exited.
+    pub failed: Mutex<HashMap<(String, String), String>>,
+    /// Milliseconds the agent listing takes before answering.
+    pub slow_list: std::sync::atomic::AtomicU64,
 }
 
 /// A fenced chunk's refusal, while `f.fenced` lasts.
@@ -547,6 +551,47 @@ async fn get_agent(State(f): State<Arc<Fake>>, Path(name): Path<String>, h: Head
     } else {
         StatusCode::MISDIRECTED_REQUEST.into_response()
     }
+}
+
+async fn list_agents(State(f): State<Arc<Fake>>, h: HeaderMap) -> Response {
+    let tenant = match who_at(&f, &h) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let wait = f.slow_list.load(Ordering::SeqCst);
+    if wait > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+    }
+    let held: Vec<_> = f
+        .agents
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|((t, _), _)| *t == tenant)
+        .map(|(k, m)| (k.clone(), *m))
+        .collect();
+    let items: Vec<_> = held
+        .into_iter()
+        .map(|(key, mem)| {
+            let uid = f
+                .uids
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+            let status = match f.failed.lock().unwrap().get(&key) {
+                Some(m) => serde_json::json!({"phase": "Failed", "message": m}),
+                None if mem == 0 => serde_json::json!({"phase": "Suspended"}),
+                None => serde_json::json!({"phase": "Running"}),
+            };
+            serde_json::json!({
+                "metadata": {"name": key.1, "labels": {"basera.dev/uid": uid}},
+                "status": status,
+            })
+        })
+        .collect();
+    axum::Json(serde_json::json!({"kind": "AgentList", "items": items})).into_response()
 }
 
 async fn delete_agent(
@@ -1033,6 +1078,7 @@ pub async fn stand_in_pool(id: &str, mem_gib: u64, pool: &str, tenant: Option<&s
     });
     let g = "/apis/basera.dev/v1alpha1/agents";
     let app = axum::Router::new()
+        .route(g, get(list_agents))
         .route(
             &format!("{g}/{{name}}"),
             put(put_agent).get(get_agent).delete(delete_agent),
