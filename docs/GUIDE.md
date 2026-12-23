@@ -397,7 +397,19 @@ basera fork dev dev-2 --snapshot with-jq
   Your own registry or mirror is a rule like any other, `{port: 443, host: artifactory.example.com}`
   (`host` may be `*.example.com`; leave it out for any host on that port, or set `"*"` with no
   port for every host on every port, internal addresses still refused), or a preset of your own
-  that agents and tenants name like the built-in ones:
+  that agents and tenants name like the built-in ones.
+
+  A `host` may also be an IP address or network:
+  - `1.1.1.0/24` or `2606:4700::/32` covers every address in it.
+  - `1.1.1.1` covers that address in any spelling (`::ffff:1.1.1.1` too).
+  - Transparent egress decides by the destination address too, so it covers a connection
+    there through any name. The proxy decides by the host the client asked for.
+  - It doesn't make the agent's resolver answer names; grant a name for that.
+  - `::/0` covers IPv4 addresses too, since they compare as `::ffff:a.b.c.d`.
+  - A network that doesn't parse, such as `1.1.1.0/33`, is refused when the policy is written.
+    In a preset it is logged at start and matches nothing.
+
+  An operator's preset:
 
   ```toml
   [policy.presets]

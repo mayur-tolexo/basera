@@ -189,3 +189,28 @@ async fn deletes_reach_chunks_that_missed_them() {
         "the next pass delivers it"
     );
 }
+
+#[tokio::test]
+async fn a_bad_network_host_is_refused_at_the_router() {
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    let net = json!({"net": [{"proto": "tcp", "port": 443, "host": "1.2.3.0/33"}]});
+    let policy = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Policy", "spec": net});
+    let r = h.admin_put("policies", "default", policy).await;
+    assert_eq!(r.status(), 422);
+    let class =
+        json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass", "spec": {"policy": net}});
+    assert_eq!(h.admin_put("agentclasses", "c", class).await.status(), 422);
+    assert!(!h.chunks[0].has_object("agentclasses", "c"));
+    let r = h.put("acme", "a", json!({"spec": {"policy": net}})).await;
+    assert_eq!(r.status(), 422);
+    let ok = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass",
+        "spec": {"policy": {"net": [{"proto": "tcp", "port": 443, "host": "1.1.1.0/24"}]}}});
+    assert!(
+        h.admin_put("agentclasses", "c", ok)
+            .await
+            .status()
+            .is_success()
+    );
+}

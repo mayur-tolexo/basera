@@ -631,7 +631,7 @@ flowchart LR
 - Each layer can only narrow the one before it. Inside the sandbox this isn't Basera's arithmetic:
   each layer is its own Landlock ruleset, and the kernel enforces their intersection.
 - File access is `read`, `write` and `execute`, and read never implies execute (ADR-021). Network
-  grants are `{proto, port, host}`, where `host` may be `*.example.com`.
+  grants are `{proto, port, host}`, where `host` may be `*.example.com` or an IP network.
 - A denial Basera observes is journalled as `policy_denied`, naming the layer that refused it.
 
 The platform layer grants read and execute on system directories, read on `/etc` and `/proc`,

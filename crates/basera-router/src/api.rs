@@ -489,6 +489,9 @@ pub(crate) async fn put_agent(
     if let Some(resp) = crate::ports::normalize(&p.tenant, &name, &mut v["spec"]) {
         return resp;
     }
+    if let Some(resp) = crate::shared::bad_hosts(&v["spec"]["policy"]) {
+        return resp;
+    }
     // Counts reach the store's reservations: a bad one is refused before anything is placed.
     if let Some(r) = v["spec"].get("resources").filter(|r| !r.is_null()) {
         let errors = match serde_json::from_value::<basera_api::Resources>(r.clone()) {

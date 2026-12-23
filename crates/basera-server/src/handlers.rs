@@ -308,6 +308,16 @@ pub async fn put_one(
     {
         return Err(ApiErr::invalid(format!("spec.{why}"), vec![]));
     }
+    // In a cluster the router checks what callers write; what it replays to chunks is stored.
+    if !p.cluster {
+        match info.builtin {
+            Some(Builtin::Agent) | Some(Builtin::AgentClass) => {
+                check_net_hosts(&obj.spec["policy"])?
+            }
+            Some(Builtin::Policy) => check_net_hosts(&obj.spec)?,
+            _ => {}
+        }
+    }
     if matches!(
         info.builtin,
         Some(Builtin::Agent) | Some(Builtin::AgentClass)
@@ -646,6 +656,15 @@ fn check_env(spec: &Value) -> Result<(), ApiErr> {
         Ok(())
     } else {
         Err(ApiErr::invalid("invalid env", errors))
+    }
+}
+
+/// Every `net` grant's host in `policy` is a name, an address or a valid network.
+fn check_net_hosts(policy: &Value) -> Result<(), ApiErr> {
+    let errors = basera_policy::bad_hosts(policy);
+    match errors.is_empty() {
+        true => Ok(()),
+        false => Err(ApiErr::invalid("invalid policy", errors)),
     }
 }
 
