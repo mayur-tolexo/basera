@@ -1076,25 +1076,7 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f).await?
 }
 
-pub use basera_core::quantity::{parse_cpu, parse_memory};
-
-/// `30s`, `10m`, `1h`, or plain seconds.
-pub fn parse_duration(s: &str) -> Option<Duration> {
-    // A platform in front that pauses agents itself turns Basera's own timers off.
-    if s == "off" || s == "never" {
-        return Some(Duration::MAX);
-    }
-    if let Some(ms) = s.strip_suffix("ms") {
-        return ms.parse::<u64>().ok().map(Duration::from_millis);
-    }
-    let (n, mult) = match s.chars().last()? {
-        's' => (&s[..s.len() - 1], 1),
-        'm' => (&s[..s.len() - 1], 60),
-        'h' => (&s[..s.len() - 1], 3600),
-        _ => (s, 1),
-    };
-    n.parse::<u64>().ok().map(|n| Duration::from_secs(n * mult))
-}
+pub use basera_core::quantity::{parse_cpu, parse_duration, parse_memory};
 
 fn limits(class: Option<&Resources>, agent: Option<&Resources>) -> Result<ResourceLimits, ApiErr> {
     let cpu = agent

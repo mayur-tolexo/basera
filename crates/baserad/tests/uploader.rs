@@ -24,6 +24,7 @@ async fn placed(store: &PgStore) -> AgentRow {
     store
         .renew_chunk(
             &ChunkRegistration {
+                warm_wanted: serde_json::json!({}),
                 stopping: false,
                 id: "c1".into(),
                 pool: "default".into(),
@@ -415,6 +416,7 @@ async fn a_stopping_chunk_hands_an_agent_on_once_its_last_suspend_is_recorded() 
     wait_for_ref(&store).await.expect("recorded");
     baserad::snapshots::drain(Duration::from_secs(5)).await;
     let stopping = ChunkRegistration {
+        warm_wanted: serde_json::json!({}),
         stopping: true,
         id: "c1".into(),
         pool: "default".into(),
@@ -453,6 +455,7 @@ async fn a_stopping_chunk_hands_an_agent_on_as_its_upload_is_recorded() {
     router(store.clone(), &dir.path().join("snaps"), l).await;
     let c = client(&base);
     let reg = |stopping| ChunkRegistration {
+        warm_wanted: serde_json::json!({}),
         stopping,
         id: "c1".into(),
         pool: "default".into(),
@@ -486,6 +489,7 @@ async fn a_stopping_chunk_hands_an_agent_on_as_its_upload_is_recorded() {
 
 fn stopping_reg() -> ChunkRegistration {
     ChunkRegistration {
+        warm_wanted: serde_json::json!({}),
         stopping: true,
         id: "c1".into(),
         pool: "default".into(),

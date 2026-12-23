@@ -66,6 +66,9 @@ pub struct LeaseBody {
     /// Free warm slots by tenant/class (RFC-0005); older chunks send none.
     #[serde(default)]
     warm: Value,
+    /// Last claim or miss per class, in Unix ms; older chunks send none.
+    #[serde(default)]
+    warm_wanted: Value,
     #[serde(default)]
     stopping: bool,
 }
@@ -92,8 +95,14 @@ pub async fn lease(
         } else {
             json!({})
         },
+        warm_wanted: if b.warm_wanted.is_object() {
+            b.warm_wanted
+        } else {
+            json!({})
+        },
     };
     let ttl = Duration::from_secs(b.ttl_seconds.clamp(1, 60));
+    let id = reg.id.clone();
     match r.store().renew_chunk(&reg, ttl).await {
         Ok(assigned) => {
             let items: Vec<Value> = assigned
@@ -107,8 +116,19 @@ pub async fn lease(
             // stops its own (RFC-0009).
             let c = r.config();
             let give_up = ttl + c.lost_after + c.move_after;
-            Json(json!({"assignments": items, "giveUpAfterSeconds": give_up.as_secs()}))
-                .into_response()
+            let mut answer = json!({"assignments": items, "giveUpAfterSeconds": give_up.as_secs()});
+            // Without the classes, saying nothing keeps the chunk's last split.
+            match r.warm_classes().await {
+                Ok(classes) => {
+                    let shares =
+                        crate::warm::shares(&id, &classes, &r.chunks(), chrono::Utc::now());
+                    answer["warmShares"] = json!(shares);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "warm classes unreadable: no split this renewal")
+                }
+            }
+            Json(answer).into_response()
         }
         Err(StoreError::Conflict(m)) => error(StatusCode::CONFLICT, "chunk_in_another_pool", m),
         Err(e) => store_error(e),

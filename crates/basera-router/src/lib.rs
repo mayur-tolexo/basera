@@ -21,6 +21,7 @@ pub mod shared;
 pub mod state;
 pub mod tokens;
 mod wake;
+pub mod warm;
 
 pub use api::api;
 pub use state::{AgentRoute, ChunkView, Principal, Router, RouterConfig};

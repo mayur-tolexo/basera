@@ -82,6 +82,8 @@ pub struct ChunkView {
     /// Free warm slots by `basera_api::warm_key`, from the chunk's last renewal, less those this
     /// router has placed agents on since it read them.
     pub warm: HashMap<String, i64>,
+    /// When the chunk last saw each class's slots wanted, in Unix ms by `warm_key`.
+    pub warm_wanted: HashMap<String, i64>,
     /// Stopping: still routed to for the agents it holds, never placed on.
     pub stopping: bool,
 }
@@ -283,6 +285,26 @@ impl Router {
             .await
     }
 
+    /// The classes that keep a warm pool, with the pools each may use.
+    pub async fn warm_classes(&self) -> Result<Vec<crate::warm::WarmClass>, StoreError> {
+        let store = self.0.store.clone();
+        let all = self
+            .0
+            .classes
+            .all(move || {
+                let store = store.clone();
+                async move { store.shared().await }
+            })
+            .await?;
+        Ok(all
+            .into_iter()
+            .filter_map(|(tenant, name, body)| {
+                let pools = self.pools_for(&tenant);
+                crate::warm::WarmClass::from_object(&tenant, &name, &body, pools)
+            })
+            .collect())
+    }
+
     /// Forgets cached AgentClasses after this router changed a shared object.
     pub async fn classes_changed(&self) {
         self.0.classes.invalidate().await;
@@ -398,15 +420,8 @@ impl Router {
                         pending: Need::default(),
                         lease_until: c.lease_until,
                         stopping: c.stopping,
-                        warm: c
-                            .warm
-                            .as_object()
-                            .map(|m| {
-                                m.iter()
-                                    .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
+                        warm: counts(&c.warm),
+                        warm_wanted: counts(&c.warm_wanted),
                     },
                 )
             })
@@ -922,4 +937,14 @@ impl Router {
             m.clear();
         }
     }
+}
+
+fn counts(v: &serde_json::Value) -> HashMap<String, i64> {
+    v.as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
+                .collect()
+        })
+        .unwrap_or_default()
 }

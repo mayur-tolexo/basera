@@ -9,8 +9,8 @@ mod types;
 
 pub use client::{RouterClient, UploadUrl, WarmUrl};
 pub use lease::{
-    ChunkLease, DiskCounts, LeaseHooks, OnAssigned, OnCutOff, Renew, StopSignal, StoreRenew,
-    WarmCounts,
+    ChunkLease, DiskCounts, LeaseHooks, OnAssigned, OnCutOff, OnWarmShares, Renew, StopSignal,
+    StoreRenew, WarmCounts,
 };
 pub use pg::PgStore;
 pub use types::*;

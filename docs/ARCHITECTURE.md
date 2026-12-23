@@ -259,8 +259,8 @@ flowchart LR
 
 Every start runs under the agent's start gate, so concurrent calls wait for one start.
 
-- **Warm slots** (RFC-0005, ADR-056). A class with `warmPool: N` keeps N sandboxes booted on each
-  daemon or chunk, planned exactly as an agent of the class with no settings of its own, under a
+- **Warm slots** (RFC-0005, ADR-056). A class with `warmPool: N` keeps N sandboxes booted: on a
+  single daemon, or split among a cluster's chunks by the routers (RFC-0018), planned exactly as an agent of the class with no settings of its own, under a
   uid chosen for the slot. A new agent that sets nothing different from its class (each of
   `policy`, `image`, `root` and every `resources` field it sets equals the class's; no
   `imagePullSecret`) is created with a free slot's uid, so its workspace, sockets and runtime
@@ -274,6 +274,14 @@ Every start runs under the agent's start gate, so concurrent calls wait for one 
   at most half of those boots (at least one), so a slow download never stalls the blank pools. Slots count against
   the node's capacity; an agent that can't claim one and finds no room stops a free slot first.
   The janitor spares a slot's files from its boot until it is claimed or stopped.
+- **Split pools** (ADR-089). Each lease renewal reports when the chunk last saw each class wanted
+  (`warmWanted`: a claim, or a create that could have used a slot and found none), and the answer
+  gives the chunk its share of each class (`warmShares`). A router ranks the class's eligible
+  chunks by a hash of class and chunk and gives the top `N mod k` one more than `N / k`, so
+  every router agrees. With `warmIdleAfter`, a class wanted by no chunk, and unchanged, for that
+  long gets no shares. A chunk keeps the last split it was given; with none it keeps each class's
+  `warmPool` and idles it from its own claims and misses, as a single daemon does. Refills fill
+  to the share; a lower one stops the extra free slots.
 - **Restore** (gVisor). A suspended agent with a checkpoint is restored with its processes and
   memory, under the `runsc` and spec version that wrote it (ADR-053); background processes the
   checkpoint kept are followed again under their old ids (ADR-058). If the restore fails, the

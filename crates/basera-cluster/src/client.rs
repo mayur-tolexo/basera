@@ -17,6 +17,8 @@ pub struct RouterClient {
     http: reqwest::Client,
     /// From the last lease answer: when this chunk's agents may be woken elsewhere.
     give_up: std::sync::Arc<std::sync::Mutex<Option<Duration>>>,
+    /// From the last lease answer: this chunk's share of each class's warm slots.
+    warm_shares: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
 }
 
 impl std::fmt::Debug for RouterClient {
@@ -62,6 +64,7 @@ impl RouterClient {
             secret: secret.trim().to_owned(),
             http,
             give_up: Default::default(),
+            warm_shares: Default::default(),
         })
     }
 
@@ -283,13 +286,20 @@ impl Renew for RouterClient {
             .post(
                 "/cluster/v1/lease",
                 json!({"id": reg.id, "endpoint": reg.endpoint, "labels": reg.labels,
-                       "capacity": reg.capacity, "warm": reg.warm, "ttlSeconds": ttl.as_secs().max(1),
+                       "capacity": reg.capacity, "warm": reg.warm, "warmWanted": reg.warm_wanted, "ttlSeconds": ttl.as_secs().max(1),
                        "stopping": reg.stopping}),
             )
             .await?;
         // Routers older than RFC-0009 don't say; the chunk then never stops its agents.
         if let (Some(s), Ok(mut g)) = (v["giveUpAfterSeconds"].as_u64(), self.give_up.lock()) {
             *g = Some(Duration::from_secs(s));
+        }
+        // Older routers never send one, so keeping the last split leaves their chunks whole.
+        if let (Some(s), Ok(mut w)) = (
+            v.get("warmShares").filter(|s| s.is_object()),
+            self.warm_shares.lock(),
+        ) {
+            *w = Some(s.clone());
         }
         Ok(v["assignments"]
             .as_array()
@@ -311,5 +321,9 @@ impl Renew for RouterClient {
 
     fn give_up_after(&self) -> Option<Duration> {
         self.give_up.lock().ok().and_then(|g| *g)
+    }
+
+    fn warm_shares(&self) -> Option<serde_json::Value> {
+        self.warm_shares.lock().ok().and_then(|w| w.clone())
     }
 }

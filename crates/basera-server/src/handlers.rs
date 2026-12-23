@@ -383,6 +383,8 @@ pub async fn put_one(
     // forked from it here, on a cluster chunk too (the router gives it the download).
     let mut fork = None;
     let mut warm_fork = None;
+    // The class of a new agent that could take a warm slot, so its pool counts the create.
+    let mut warm_class = None;
     if info.builtin == Some(Builtin::Agent)
         && let Some(from) = obj.spec.get("from").filter(|f| !f.is_null())
     {
@@ -396,7 +398,9 @@ pub async fn put_one(
         );
         let exists = blocking(move || Ok(store.get(store_key(&i, &t, &n))?.is_some())).await?;
         if !exists && let Some(mgr) = s.agents.clone() {
-            if let Some(uid) = mgr.promise_warm(&tenant, &obj.spec).await {
+            let promised = mgr.promise_warm(&tenant, &obj.spec).await;
+            warm_class = promised.as_ref().map(|w| w.class.clone());
+            if let Some(uid) = promised.and_then(|w| w.uid) {
                 warm_fork = Some((
                     uid,
                     format!("{}/{}", from.agent, from.snapshot.unwrap_or_default()),
@@ -437,7 +441,11 @@ pub async fn put_one(
     // A new agent of a class with a warm pool takes a booted slot's uid (RFC-0005).
     let warm = match (&s.agents, info.builtin, &fork, &warm_fork) {
         (_, _, _, Some((uid, _))) => Some(uid.clone()),
-        (Some(m), Some(Builtin::Agent), None, None) => m.promise_warm(&tenant, &obj.spec).await,
+        (Some(m), Some(Builtin::Agent), None, None) => {
+            let promised = m.promise_warm(&tenant, &obj.spec).await;
+            warm_class = promised.as_ref().map(|w| w.class.clone());
+            promised.and_then(|w| w.uid)
+        }
         _ => None,
     };
     // A fork's row is created under its start gate, so nothing starts it before its snapshot.
@@ -472,6 +480,9 @@ pub async fn put_one(
         if !became {
             m.unpromise_warm(uid);
         }
+    }
+    if let (Some(m), Some(class), Ok((_, Outcome::Created))) = (&s.agents, &warm_class, &applied) {
+        m.warm_created(&t3, class, warm.is_some());
     }
     // So does the fork's reserved uid, unless it became this agent.
     if !matches!(&applied, Ok((_, Outcome::Created)))

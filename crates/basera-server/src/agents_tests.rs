@@ -8112,6 +8112,147 @@ async fn a_warm_pool_hands_new_agents_a_booted_sandbox_and_refills() {
     until("the pool refilled", || warm_slots(&e).len() == 3).await;
 }
 
+/// Free warm slots this daemon reports to routers, summed over its pools.
+fn reported_free(e: &Env) -> u64 {
+    e.mgr
+        .warm_counts()
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|n| n.as_u64().unwrap())
+        .sum()
+}
+
+#[tokio::test]
+async fn an_unclaimed_pool_idles_and_a_create_that_misses_it_refills_it() {
+    let e = env().await;
+    let (code, body) = class_with(
+        &e,
+        "warm",
+        json!({"runtimeClass": "fake", "warmPool": 2, "warmIdleAfter": "300ms"}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    until("two slots", || warm_slots(&e).len() == 2).await;
+    until("the idle pool stopped its slots", || {
+        reported_free(&e) == 0 && e.fake.stopped.lock().unwrap().len() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(warm_slots(&e).len(), 2, "no refill while idle");
+
+    agent(&e, "a", json!({"class": "warm", "state": "Running"})).await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(
+        e.fake.created.lock().unwrap().contains(&"a".to_string()),
+        "the create that found none free booted its own"
+    );
+    until("refilled", || reported_free(&e) == 2).await;
+}
+
+#[tokio::test]
+async fn updating_an_agent_neither_keeps_nor_rearms_an_idle_pool() {
+    let e = env().await;
+    let (code, body) = class_with(
+        &e,
+        "warm",
+        json!({"runtimeClass": "fake", "warmPool": 1, "warmIdleAfter": "300ms"}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    until("one slot", || reported_free(&e) == 1).await;
+    agent(&e, "x", json!({"class": "warm", "state": "Running"})).await;
+    wait_phase(&e, "x", "Running").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(reported_free(&e), 0, "idle after the claim");
+    let booted = warm_slots(&e).len();
+    for _ in 0..4 {
+        agent(&e, "x", json!({"class": "warm", "state": "Running"})).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert_eq!(reported_free(&e), 0, "still idle");
+    assert_eq!(warm_slots(&e).len(), booted, "no refill");
+}
+
+#[tokio::test]
+async fn creates_that_claim_slots_keep_the_pool_past_its_window() {
+    let e = env().await;
+    let (code, body) = class_with(
+        &e,
+        "warm",
+        json!({"runtimeClass": "fake", "warmPool": 4, "warmIdleAfter": "1s"}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    until("four slots", || reported_free(&e) == 4).await;
+    for name in ["a", "b", "c"] {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        agent(&e, name, json!({"class": "warm", "state": "Running"})).await;
+        wait_phase(&e, name, "Running").await;
+        assert!(
+            !e.fake.created.lock().unwrap().contains(&name.to_string()),
+            "{name} took a slot"
+        );
+    }
+    // Past the window from the first slot, inside it from the last claim, after a refill pass.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        e.fake.stopped.lock().unwrap().is_empty(),
+        "no slot stopped: each claim restarted the window"
+    );
+    assert!(reported_free(&e) > 0);
+}
+
+#[tokio::test]
+async fn an_edit_to_an_idle_class_brings_its_pool_back() {
+    let e = env().await;
+    let spec =
+        |size: u32| json!({"runtimeClass": "fake", "warmPool": size, "warmIdleAfter": "300ms"});
+    let (code, body) = class_with(&e, "warm", spec(1)).await;
+    assert!(code.is_success(), "{body}");
+    until("one slot", || reported_free(&e) == 1).await;
+    until("idle", || {
+        reported_free(&e) == 0 && !e.fake.stopped.lock().unwrap().is_empty()
+    })
+    .await;
+    let (code, body) = class_with(&e, "warm", spec(2)).await;
+    assert!(code.is_success(), "{body}");
+    until("a new window refills it", || reported_free(&e) == 2).await;
+}
+
+#[tokio::test]
+async fn a_pool_without_warm_idle_after_is_kept() {
+    let e = env().await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || reported_free(&e) == 1).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(reported_free(&e), 1);
+    assert!(e.fake.stopped.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn warm_idle_after_must_be_a_positive_duration() {
+    let e = env().await;
+    for bad in ["0", "0s", "off", "-1m", "1d", "10 m"] {
+        let (code, body) = class_with(
+            &e,
+            "warm",
+            json!({"runtimeClass": "fake", "warmPool": 1, "warmIdleAfter": bad}),
+        )
+        .await;
+        assert!(code.is_client_error(), "{bad}: {body}");
+    }
+    for good in ["500ms", "30s", "10m", "2h", "90"] {
+        let (code, body) = class_with(
+            &e,
+            "warm",
+            json!({"runtimeClass": "fake", "warmPool": 1, "warmIdleAfter": good}),
+        )
+        .await;
+        assert!(code.is_success(), "{good}: {body}");
+    }
+}
+
 /// A hostname is fixed for life: a claimed slot's random id, a fork's own, a cold start's name.
 #[tokio::test]
 async fn a_hostname_is_kept_for_life_and_a_fork_names_itself() {

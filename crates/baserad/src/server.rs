@@ -487,7 +487,11 @@ fn start_chunk_lease(
         tokio::spawn(async move { copies.settle(assigned).await });
     });
     let sizing = reporting.clone();
+    let wanted = reporting.clone();
+    let shares = reporting.clone();
     let warm: basera_cluster::WarmCounts = Arc::new(move || reporting.warm_counts());
+    let warm_wanted: basera_cluster::WarmCounts = Arc::new(move || wanted.warm_wanted());
+    let on_warm_shares: basera_cluster::OnWarmShares = Arc::new(move |s| shares.set_warm_shares(s));
     let disk: basera_cluster::DiskCounts = Arc::new(move || sizing.disk_report().map(chunk_disk));
     basera_cluster::ChunkLease::start_hooked(
         Arc::new(router),
@@ -498,6 +502,8 @@ fn start_chunk_lease(
         basera_cluster::LeaseHooks {
             on_assigned: Some(on_assigned),
             warm: Some(warm),
+            warm_wanted: Some(warm_wanted),
+            on_warm_shares: Some(on_warm_shares),
             disk: Some(disk),
             on_cut_off: suspend_when_cut_off.then(|| {
                 let p = pause.clone();
@@ -585,6 +591,7 @@ fn registration(
         .ok_or_else(|| anyhow::anyhow!("set [cluster] chunk_id"))?;
     let labels = chunk_labels(c, accelerators);
     Ok(Some(basera_cluster::ChunkRegistration {
+        warm_wanted: serde_json::json!({}),
         stopping: false,
         id,
         pool: c.pool.clone(),

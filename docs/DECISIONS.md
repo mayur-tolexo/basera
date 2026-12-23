@@ -1973,6 +1973,36 @@ and defaults of a pod's:
 Not chosen: checking cached tags on a timer, which serves a moved tag for up to the window and
 starts silently on a stale image when the registry is down.
 
+## ADR-089 Warm pools count across a cluster's pool, and stop when unused (2026-12-23)
+
+A class's `warmPool` was booted on every chunk, so its cost grew with the pool: 2 on 12 chunks
+was 24 sandboxes. Placement already sends a create to a chunk with a free slot, so a slot on
+every chunk added nothing. And a pool was refilled forever, even when nobody used the class.
+
+- **In a cluster, `warmPool` is the class's total** across the chunks of its pools, like a
+  Deployment's `replicas`. A single daemon keeps it all, as before.
+- **Routers split it** in the lease answer each chunk already gets (`warmShares`). Eligible chunks
+  are live, not stopping, in a pool the class's tenant may use, and match its placement. They
+  rank by a hash of the class and chunk: the top `N mod k` get one more than `N / k`. Every router
+  computes the same split, classes land on different chunks, and a chunk joining or leaving moves
+  only its own slots.
+- **`warmIdleAfter`**, a positive duration, stops a class nobody wants. Chunks report when they
+  last saw each class wanted (a claim, or a create that could have used a slot and found none),
+  kept with the chunk's row as `warm_wanted`. Routers take the latest of those and the class's
+  `metadata.updatedAt`, which a router stamps when the spec changes. Past the window every share
+  is 0. Any claim or miss on any chunk brings the pool back on the next renewals.
+- **Restarts don't bring idle pools back.** A restarted chunk reports nothing for a class until a
+  real claim or miss. A new or edited class gets a full window from its `updatedAt`.
+- **Compatibility.** A chunk with no split from its router (an older router, or no answer yet)
+  keeps each class's whole `warmPool`, and with `warmIdleAfter` idles it from its own claims and
+  misses. One answer without a split keeps the last split. An older chunk ignores the split.
+- **The change in meaning** is for clusters only: one that sized `warmPool` per chunk keeps fewer
+  warm sandboxes after the upgrade until it raises the number.
+
+Not chosen: per-chunk sizes and idling (cost grows with chunks, and a miss re-arms only its own
+chunk), a controller storing per-chunk targets (a loop and a table for what the lease carries),
+and a separate scope field (`replicas` semantics are what users expect). RFC-0018 has the design.
+
 ## ADR-090 IP networks as grant hosts (2026-12-23)
 
 A grant's `host` was compared as a string, so `1.1.1.0/24` never matched a connection to an

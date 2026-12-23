@@ -230,6 +230,7 @@ mod tests {
                 Utc::now() - Duration::seconds(1)
             },
             warm: Default::default(),
+            warm_wanted: Default::default(),
         }
     }
 
