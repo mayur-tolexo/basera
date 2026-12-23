@@ -84,7 +84,7 @@ flowchart LR
     D --> S2["agent researcher<br/>gVisor sandbox<br/>/workspace"]:::dp
     D --> J[("resources and journal<br/>SQLite")]:::store
     D -.->|"suspend copies<br/>snapshots · forks"| SN[("snapshot store<br/>directory or S3")]:::store
-    S2 -->|"proxy, the only way out"| GW["egress gateway<br/>allowlist · no internal addresses"]:::cp
+    S2 -->|"proxy or its own link<br/>the only way out"| GW["egress gateway<br/>allowlist · no internal addresses"]:::cp
     GW --> NET(("allowed hosts")):::star
 
     classDef cp fill:#e7e6fb,stroke:#6b6be0,color:#20233a
@@ -110,8 +110,8 @@ flowchart LR
 
 - **Many agents per pod.** Kubernetes schedules a few *chunks* (Basera daemons of a fixed size).
   Basera packs agents inside them, so creating or waking an agent never waits for a pod.
-- **Routers in front.** Stateless, any number of them, under 0.1 ms added per call at p50. They place new
-  agents, wake sleeping ones and forward calls. Tool calls never touch the database.
+- **Routers in front.** Stateless, any number of them, under 0.1 ms added per call at p50. They
+  place new agents, wake sleeping ones and forward calls. Tool calls never touch the database.
 - **Pools keep tenants apart.** A pool can be shared or dedicated to one tenant, in its own
   namespace. Chunks hold only their pool's secret: no database or storage credentials.
 - **Nothing is lost with a chunk.** With snapshots configured (`cluster.snapshots`), suspended
@@ -133,6 +133,8 @@ Try the whole thing:
 helm install basera oci://ghcr.io/mayur-tolexo/charts/basera \
   --set mode=cluster --set postgres.bundled=true      # routers, Postgres and a shared pool
 ```
+
+The bundled Postgres needs a storage class: the cluster's default, or `postgres.storageClassName`.
 
 A single daemon is the default (`helm install basera oci://ghcr.io/mayur-tolexo/charts/basera`).
 Dedicated pools, S3 snapshots and scaling are in [INSTALL.md](docs/INSTALL.md#kubernetes); the
@@ -205,7 +207,9 @@ See [working with a running agent](docs/GUIDE.md#working-with-a-running-agent).
   it can `apt-get install` and keep what it installs across sleeps, moves, snapshots and forks
   ([guide](docs/GUIDE.md#let-agents-install-packages)).
 - **Network:** none until a policy allows a host (`{preset: pypi}`, `internet`, or your own); then
-  only through an egress gateway that refuses internal addresses such as cloud metadata.
+  only through an egress gateway that refuses internal addresses such as cloud metadata. Proxy
+  clients get out by default; with `egress: transparent` on a gVisor class, any TCP or UDP client
+  and `ping` do too ([guide](docs/GUIDE.md#let-agents-install-packages)).
 - **Limits:** CPU, memory and disk per agent. An agent over its memory loses its largest process
   to Basera, before the kernel's OOM killer could take down the daemon and its neighbours
   ([guide](docs/GUIDE.md#memory-and-running-out-of-it)).
@@ -266,8 +270,8 @@ cd examples/observability && docker compose up -d --build
 
 | | |
 |---|---|
-| **Agent** | A durable agent: identity, workspace, desired state and policy. A record, not a process. |
-| **AgentClass** | A template: runtime, image, resources, idle timeout and default policy. |
+| **Agent** | A durable agent: identity, workspace, desired state, policy and an optional startup command. A record, not a process. |
+| **AgentClass** | A template: runtime, image and its pull policy, resources, idle timeout, default policy and warm pool. |
 | **RuntimeClass** | A sandbox driver, and what it can do on this host. |
 | **Policy** | File and network rules in three narrowing layers. |
 | **Journal** | Everything an agent did, append-only. |
@@ -281,7 +285,7 @@ API: [RFC-0001](docs/rfcs/0001-core-model.md), [Architecture](docs/ARCHITECTURE.
 | Document | For |
 |---|---|
 | [Installing](docs/INSTALL.md) | The install script, container image, Kubernetes (single daemon and cluster), AppArmor, cgroups |
-| [Guide](docs/GUIDE.md) | Task walkthroughs: configure an agent (environment, private images, disk size, resizing, memory, warm pools), [let agents install packages](docs/GUIDE.md#let-agents-install-packages), work with a running one (streamed commands, terminals, binary pipes, port forwarding, file watches, logs, resumable file transfer, the exact protocol, protocol adapters), where to start extending Basera, [share a port from an agent](docs/GUIDE.md#share-a-port-from-an-agent), [see what an agent is using](docs/GUIDE.md#see-what-an-agent-is-using), [send the audit trail to your system](docs/GUIDE.md#send-the-audit-trail-to-your-system), [add your own identity details to audit](docs/GUIDE.md#add-your-own-identity-details-to-audit) and [trace the commands an agent runs](docs/GUIDE.md#trace-the-commands-an-agent-runs) |
+| [Guide](docs/GUIDE.md) | Task walkthroughs, listed below the table |
 | [Reference](docs/REFERENCE.md) | Every CLI command and configuration option |
 | [Snapshots, rollback and fork](docs/SNAPSHOTS.md) | Save an agent, roll it back, fork copies of it: a guide and the API |
 | [Architecture](docs/ARCHITECTURE.md) | The high-level design, with a diagram for every subsystem |
@@ -291,6 +295,23 @@ API: [RFC-0001](docs/rfcs/0001-core-model.md), [Architecture](docs/ARCHITECTURE.
 | [Examples](examples) | Runnable clients, manifests, a controller, webhooks and a runtime skeleton |
 | [RFCs](docs/rfcs) and [decisions](docs/DECISIONS.md) | Why it is built the way it is |
 | [Plan](docs/PLAN.md) | What is done and what is next |
+
+In the guide:
+
+- [**Configure an agent**](docs/GUIDE.md#configure-an-agent-environment-images-disk-resizing-memory-and-warm-pools):
+  environment, private images, image pull policy, disk size, resizing, memory, warm pools.
+- [**Let agents install packages**](docs/GUIDE.md#let-agents-install-packages), and reach the
+  network with any client.
+- [**Run agents on GPUs**](docs/GUIDE.md#run-agents-on-gpus).
+- [**Work with a running agent**](docs/GUIDE.md#working-with-a-running-agent): streamed
+  commands, terminals, binary pipes, port forwarding, its display and browser, background
+  processes, a startup command, file transfer and watches, the protocol and protocol adapters.
+- [**Share a port**](docs/GUIDE.md#share-a-port-from-an-agent) and
+  [**see what an agent is using**](docs/GUIDE.md#see-what-an-agent-is-using).
+- **Audit:** [send the trail to your system](docs/GUIDE.md#send-the-audit-trail-to-your-system),
+  [add your own identity details](docs/GUIDE.md#add-your-own-identity-details-to-audit) and
+  [trace the commands an agent runs](docs/GUIDE.md#trace-the-commands-an-agent-runs).
+- [**Extend Basera**](docs/GUIDE.md#extend-basera): where to start.
 
 ## Develop
 

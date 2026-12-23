@@ -552,14 +552,15 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
-- **Images** (ADR-034) are pulled once per node for the host's platform, unpacked with every path
-  resolved inside the image root, and cached by digest. `imagePullPolicy` (ADR-088) says when a
+- **Images** (ADR-034) are pulled for the host's platform, unpacked with every path resolved
+  inside the image root, and cached on the node by digest. `imagePullPolicy` (ADR-088) says when a
   fresh start asks the registry: `IfNotPresent` serves the cache, `Always` resolves the tag to
   its platform manifest and pulls only when that moved (a `@sha256:` reference never asks), and
-  `Never` serves only the cache. A memory resume keeps the cached image. An image that brings no `/etc/hosts` gets one naming `localhost`, and one that
-  lists no uid 1000 gets an `agent` user with home `/workspace` (passwd, group, and a locked
-  line in `/etc/shadow` where the image has one); a linked file is left alone (ADR-059). An
-  image agent writes outside `/workspace` only to its own overlay, and its `/tmp` is memory.
+  `Never` serves only the cache. A memory resume keeps the cached image. An image that brings
+  no `/etc/hosts` gets one naming `localhost`, and one that lists no uid 1000 gets an `agent`
+  user with home `/workspace` (passwd, group, and a locked line in `/etc/shadow` where the image
+  has one); a linked file is left alone (ADR-059). An image agent writes outside `/workspace` only
+  to its own overlay, and its `/tmp` is memory.
 - **Root agents** (ADR-051). The overlay is an overlayfs on the node (`--overlay2=none`) whose
   upper layer sits on the agent's root disk, so its writes are plain files that suspend
   snapshots, named snapshots, moves and forks carry. Its `/` keeps the image's mode, so users
