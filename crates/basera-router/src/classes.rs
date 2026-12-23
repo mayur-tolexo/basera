@@ -103,6 +103,36 @@ impl ClassCache {
         Ok(s.find(tenant, name))
     }
 
+    /// Every class as (tenant, name, body), loading them when the cache is stale.
+    pub async fn all<F, Fut>(&self, load: F) -> Result<Vec<(String, String, Value)>, StoreError>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Vec<SharedObject>, StoreError>>,
+    {
+        let mut s = self.state.lock().await;
+        if !s.loaded.is_some_and(|at| at.elapsed() < self.ttl) {
+            let loaded = load().await;
+            self.loads.fetch_add(1, Ordering::Release);
+            match loaded {
+                Ok(all) => {
+                    s.failed = None;
+                    s.fill(all);
+                }
+                Err(e) => {
+                    s.failed = Some(copy(&e));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(s.by_name
+            .iter()
+            .flat_map(|(name, v)| {
+                v.iter()
+                    .map(move |(tenant, body)| (tenant.clone(), name.clone(), body.clone()))
+            })
+            .collect())
+    }
+
     /// Drops what the cache holds: a class changed through this router.
     pub async fn invalidate(&self) {
         let mut s = self.state.lock().await;

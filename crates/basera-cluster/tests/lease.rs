@@ -9,6 +9,7 @@ static DB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn reg(id: &str) -> ChunkRegistration {
     ChunkRegistration {
+        warm_wanted: serde_json::json!({}),
         stopping: false,
         id: id.into(),
         pool: "default".into(),

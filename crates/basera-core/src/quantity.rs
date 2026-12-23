@@ -12,6 +12,26 @@ pub fn parse_cpu(s: &str) -> Option<u64> {
 }
 
 /// `512Mi`, `1Gi`, `2G`, `1048576` as bytes.
+/// `30s`, `10m`, `1h`, or plain seconds.
+pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
+    // A platform in front that pauses agents itself turns Basera's own timers off.
+    if s == "off" || s == "never" {
+        return Some(std::time::Duration::MAX);
+    }
+    if let Some(ms) = s.strip_suffix("ms") {
+        return ms.parse::<u64>().ok().map(std::time::Duration::from_millis);
+    }
+    let (n, mult) = match s.chars().last()? {
+        's' => (&s[..s.len() - 1], 1),
+        'm' => (&s[..s.len() - 1], 60),
+        'h' => (&s[..s.len() - 1], 3600),
+        _ => (s, 1),
+    };
+    n.parse::<u64>()
+        .ok()
+        .map(|n| std::time::Duration::from_secs(n * mult))
+}
+
 pub fn parse_memory(s: &str) -> Option<u64> {
     let units: [(&str, u64); 8] = [
         ("Ki", 1 << 10),

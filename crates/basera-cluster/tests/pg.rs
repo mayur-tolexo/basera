@@ -31,6 +31,7 @@ async fn store() -> Option<Db> {
 
 fn reg(id: &str, mem_gib: i64) -> ChunkRegistration {
     ChunkRegistration {
+        warm_wanted: serde_json::json!({}),
         stopping: false,
         id: id.into(),
         pool: "default".into(),

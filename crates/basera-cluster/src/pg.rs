@@ -143,6 +143,7 @@ fn chunk_row(r: &Row) -> Result<ChunkRow, StoreError> {
         lease_until: r.try_get("lease_until").map_err(db)?,
         state: r.try_get("state").map_err(db)?,
         warm: r.try_get("warm").map_err(db)?,
+        warm_wanted: r.try_get("warm_wanted").map_err(db)?,
         stopping: r.try_get("stopping").map_err(db)?,
     })
 }
@@ -397,10 +398,10 @@ impl ClusterStore for PgStore {
         // off it stay moved, as the assignments below tell it.
         let sql =
             "insert into chunks (id, pool, endpoint, labels, cap_cpu_millis, cap_memory_bytes, cpu_overcommit, lease_until, warm, cap_devices, stopping,
-                                 disk_free_bytes, disk_total_bytes, disk_promised_bytes, checkpoint_reserve_bytes, disk_floor_bytes, disk_overcommit, disk_reserve_checkpoints)
-             values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                                 disk_free_bytes, disk_total_bytes, disk_promised_bytes, checkpoint_reserve_bytes, disk_floor_bytes, disk_overcommit, disk_reserve_checkpoints, warm_wanted)
+             values ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8), $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
              on conflict (id) do update set endpoint = excluded.endpoint,
-               labels = excluded.labels, warm = excluded.warm, cap_cpu_millis = excluded.cap_cpu_millis,
+               labels = excluded.labels, warm = excluded.warm, warm_wanted = excluded.warm_wanted, cap_cpu_millis = excluded.cap_cpu_millis,
                cap_memory_bytes = excluded.cap_memory_bytes, cpu_overcommit = excluded.cpu_overcommit,
                cap_devices = excluded.cap_devices,
                disk_free_bytes = excluded.disk_free_bytes, disk_total_bytes = excluded.disk_total_bytes,
@@ -437,6 +438,7 @@ impl ClusterStore for PgStore {
                     &disk.map(|d| d.floor_bytes),
                     &disk.map(|d| d.overcommit),
                     &disk.map(|d| d.reserve_checkpoints),
+                    &c.warm_wanted,
                 ],
             )
             .await

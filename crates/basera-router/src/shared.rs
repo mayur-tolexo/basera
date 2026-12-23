@@ -128,6 +128,9 @@ pub async fn put_object(
     {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "invalid", e);
     }
+    if kind == crate::classes::CLASS_KIND {
+        stamp_updated(&mut v, stored.as_ref(), chrono::Utc::now());
+    }
     let body = Bytes::from(serde_json::to_vec(&v).unwrap_or_default());
     let obj = SharedObject {
         kind: kind.clone(),
@@ -327,4 +330,41 @@ pub(crate) fn bad_hosts(policy: &Value) -> Option<Response> {
             format!("invalid policy: {}", errors.join("; ")),
         )
     })
+}
+
+/// Restamps `metadata.updatedAt` only on a spec change, so rewriting a class can't revive it.
+fn stamp_updated(v: &mut Value, stored: Option<&Value>, now: chrono::DateTime<chrono::Utc>) {
+    let kept = stored
+        .filter(|s| s["spec"] == v["spec"])
+        .and_then(|s| s["metadata"]["updatedAt"].as_str())
+        .map(str::to_owned);
+    let at = kept.unwrap_or_else(|| now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    if !v["metadata"].is_object() {
+        v["metadata"] = json!({});
+    }
+    v["metadata"]["updatedAt"] = Value::String(at);
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_class_is_stamped_when_its_spec_changes_and_keeps_its_stamp_otherwise() {
+        let t0 = chrono::DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t1 = t0 + chrono::Duration::hours(1);
+        let mut first = json!({"spec": {"warmPool": 2}});
+        stamp_updated(&mut first, None, t0);
+        assert_eq!(first["metadata"]["updatedAt"], "2027-01-01T00:00:00.000Z");
+        let mut same = json!({"metadata": {"name": "c"}, "spec": {"warmPool": 2}});
+        stamp_updated(&mut same, Some(&first), t1);
+        assert_eq!(same["metadata"]["updatedAt"], "2027-01-01T00:00:00.000Z");
+        assert_eq!(same["metadata"]["name"], "c");
+        let mut edited = json!({"spec": {"warmPool": 3}});
+        stamp_updated(&mut edited, Some(&first), t1);
+        assert_eq!(edited["metadata"]["updatedAt"], "2027-01-01T01:00:00.000Z");
+    }
 }

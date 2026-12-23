@@ -24,6 +24,7 @@ async fn stopping(h: &common::Harness) {
         .unwrap()
         .renew(
             &ChunkRegistration {
+                warm_wanted: serde_json::json!({}),
                 stopping: true,
                 id: "c1".into(),
                 pool: "default".into(),

@@ -33,7 +33,8 @@ waiting for CPU. Light starts in 7.5 ms and needs no pool.
 
 Goals:
 
-1. **F1.** An AgentClass can ask each chunk to keep `warmPool` sandboxes booted.
+1. **F1.** An AgentClass can ask each chunk to keep `warmPool` sandboxes booted. (RFC-0018 made
+   it a total across a cluster's chunks.)
 2. **F2.** Creating an agent of that class, when a slot is free, gives it a booted sandbox: its
    first command runs without a boot.
 3. **F3.** The claimed sandbox is indistinguishable from one booted for the agent: its

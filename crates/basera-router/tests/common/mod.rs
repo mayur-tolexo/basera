@@ -124,6 +124,7 @@ pub async fn register_with(
     store
         .renew_chunk(
             &ChunkRegistration {
+                warm_wanted: serde_json::json!({}),
                 stopping: false,
                 id: id.into(),
                 pool: pool.into(),

@@ -133,6 +133,8 @@ pub struct ChunkRow {
     pub state: String,
     /// Free warm slots by `basera_api::warm_key`, from the chunk's last renewal.
     pub warm: serde_json::Value,
+    /// When the chunk last saw each class's slots wanted, in Unix ms by `warm_key`.
+    pub warm_wanted: serde_json::Value,
     /// Said by its last renewal: nothing more is placed on it.
     pub stopping: bool,
 }
@@ -146,6 +148,8 @@ pub struct ChunkRegistration {
     pub capacity: ChunkCapacity,
     /// Free warm slots by `basera_api::warm_key`, as of this renewal (RFC-0005).
     pub warm: serde_json::Value,
+    /// Last claim or miss per `warm_key` since the chunk started, in Unix ms.
+    pub warm_wanted: serde_json::Value,
     /// The chunk is stopping: nothing new is placed on it, and it hands its agents on.
     pub stopping: bool,
 }

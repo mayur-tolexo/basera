@@ -294,4 +294,6 @@ alter table chunks add column disk_free_bytes bigint, add column disk_total_byte
   add column disk_reserve_checkpoints boolean;
 alter table agents add column disk_bytes bigint not null default 0;
 "#,
+    // Each chunk's last claim or miss per class, so any router can idle a class pool-wide.
+    "alter table chunks add column warm_wanted jsonb not null default '{}';",
 ];

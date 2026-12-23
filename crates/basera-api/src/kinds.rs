@@ -775,10 +775,13 @@ pub struct AgentClassSpec {
     /// Where a cluster may place this class's agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<Placement>,
-    /// Sandboxes of this class each daemon (each chunk, in a cluster) keeps booted, so creating
-    /// an agent claims one instead of booting (RFC-0005). Unset or 0: none.
+    /// Sandboxes kept booted for new agents: per daemon, or in total across a cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_pool: Option<u32>,
+    /// With `warmPool`: keep none once no slot is claimed or missed for this long (e.g. `1h`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = r"^[1-9][0-9]{0,8}(ms|s|m|h)?$"))]
+    pub warm_idle_after: Option<String>,
     /// In a cluster, how this class's agents keep a durable copy while they run (RFC-0009).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub durability: Option<Durability>,

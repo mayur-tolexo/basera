@@ -198,8 +198,8 @@ than the kernel:
 
 ### Start agents from a warm pool
 
-A class with `warmPool` keeps that many sandboxes booted on each daemon (each chunk, in a
-cluster). Creating an agent of the class claims one instead of booting:
+A class with `warmPool` keeps that many sandboxes booted: on a single daemon, or in total across
+a cluster's chunks. Creating an agent of the class claims one instead of booting:
 
 ```yaml
 apiVersion: basera.dev/v1alpha1
@@ -224,6 +224,15 @@ spec:
   A suspend, a restore or a move keeps it; a fork gets its own.
 - Slots refill `[agents] warm_concurrency` at a time (default one per CPU), once claims pause.
   [EXTENDING.md](EXTENDING.md#extension-points) (`warmPool`) has the rest.
+- **In a cluster, the routers split the pool.** Each chunk keeps a share, spread over the chunks
+  that can hold the class. Creates go to a chunk with a free slot first, so the total is what
+  counts. A cluster that set `warmPool` per chunk with an earlier release sets the total now.
+- **Pools nobody uses can stop.** With `warmIdleAfter: 2h`, once no slot of the class is claimed,
+  and no create misses one, for 2 hours, the class keeps no slots. The next create of the class
+  boots its own sandbox, and the pool refills behind it.
+  - In a cluster this is decided across all chunks; restarts don't bring an idle pool back.
+  - Editing the class starts a new window, so its pool refills.
+  - Unset, a pool is always kept.
 
 #### Warm slots from a saved state
 
