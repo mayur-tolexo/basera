@@ -55,6 +55,8 @@ pub struct Proc {
     pub cmd: AtomicU64,
     /// Set while the agent is checkpointed: the command lives on, so its end isn't reported.
     pub parking: std::sync::atomic::AtomicBool,
+    /// The agent's `spec.command`: like a container's main process, it doesn't keep the agent awake.
+    pub spec_command: bool,
 }
 
 /// A running process as a checkpoint keeps it.
@@ -66,6 +68,9 @@ pub struct Saved {
     pub cwd: String,
     pub started_at: i64,
     pub cmd: u64,
+    /// `None` from a checkpoint written before processes were marked.
+    #[serde(default)]
+    spec_command: Option<bool>,
     /// The end of its log as (offset, stream, data), and the offset after it.
     log: Vec<(u64, String, String)>,
     next: u64,
@@ -148,6 +153,7 @@ impl Proc {
             cwd: self.cwd.clone(),
             started_at: self.started_at,
             cmd,
+            spec_command: Some(self.spec_command),
             log: tail,
             next: log.next,
         })
@@ -180,6 +186,7 @@ impl Table {
         args: Vec<String>,
         cwd: String,
         signals: mpsc::Sender<Signal>,
+        spec_command: bool,
     ) -> std::sync::Arc<Proc> {
         let id = format!("proc-{}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
         self.add(Proc {
@@ -194,11 +201,21 @@ impl Table {
             kill_requested: Default::default(),
             cmd: AtomicU64::new(0),
             parking: Default::default(),
+            spec_command,
         })
     }
 
-    /// A process kept by a checkpoint, under its own id, its log continuing where it was.
-    pub fn restore(&self, saved: Saved, signals: mpsc::Sender<Signal>) -> std::sync::Arc<Proc> {
+    /// A process kept by a checkpoint, under its own id, its log continuing where it was. One
+    /// saved unmarked is the agent's command when it runs `command`.
+    pub fn restore(
+        &self,
+        saved: Saved,
+        signals: mpsc::Sender<Signal>,
+        command: &[String],
+    ) -> std::sync::Arc<Proc> {
+        let spec_command = saved
+            .spec_command
+            .unwrap_or_else(|| command.split_first() == Some((&saved.name, saved.args.as_slice())));
         if let Some(n) = saved
             .id
             .strip_prefix("proc-")
@@ -235,6 +252,7 @@ impl Table {
             kill_requested: Default::default(),
             cmd: AtomicU64::new(saved.cmd),
             parking: Default::default(),
+            spec_command,
         })
     }
 
@@ -260,10 +278,11 @@ impl Table {
         v
     }
 
-    pub fn running(&self) -> usize {
+    /// Running processes that keep the agent awake.
+    pub fn busy(&self) -> usize {
         self.all()
             .iter()
-            .filter(|p| p.state().0 == State::Running)
+            .filter(|p| p.state().0 == State::Running && !p.spec_command)
             .count()
     }
 }
@@ -281,21 +300,23 @@ mod tests {
             vec!["-p".into()],
             "/workspace".into(),
             tx.clone(),
+            true,
         );
         assert!(p.save().is_none(), "no command to reattach to yet");
         p.cmd.store(7, Ordering::SeqCst);
         p.push(Chunk::Stdout(b"listening\n".to_vec()));
         let saved = p.save().unwrap();
         let back = Table::default();
-        let q = back.restore(saved, tx.clone());
+        let q = back.restore(saved, tx.clone(), &[]);
         assert_eq!((q.id.as_str(), q.cmd.load(Ordering::SeqCst)), ("proc-1", 7));
+        assert!(q.spec_command, "still the agent's command");
         let (e, next, _) = q.read(0);
         assert_eq!(
             (e[0].data.as_str(), next),
             ("listening\n", 10),
             "the cursor carries over"
         );
-        let r = back.insert("sh".into(), vec![], "/".into(), tx);
+        let r = back.insert("sh".into(), vec![], "/".into(), tx, false);
         assert_eq!(r.id, "proc-2", "new ids follow the restored ones");
         q.finish(State::Exited, Some(0));
         assert!(q.save().is_none(), "an ended process isn't kept");
@@ -305,7 +326,7 @@ mod tests {
     fn log_cursor_and_drop() {
         let (tx, _rx) = mpsc::channel(1);
         let t = Table::default();
-        let p = t.insert("sh".into(), vec![], "/workspace".into(), tx);
+        let p = t.insert("sh".into(), vec![], "/workspace".into(), tx.clone(), false);
         p.push(Chunk::Stdout(b"hello ".to_vec()));
         p.push(Chunk::Stderr(b"oops".to_vec()));
         let (e, next, dropped) = p.read(0);
@@ -316,8 +337,42 @@ mod tests {
         p.push(Chunk::Stdout(vec![b'x'; LOG_CAP]));
         let (_, _, dropped) = p.read(0);
         assert!(dropped, "the first entries were pushed out");
-        assert_eq!(t.running(), 1);
+        assert_eq!(t.busy(), 1);
         p.finish(State::Exited, Some(0));
-        assert_eq!(t.running(), 0);
+        assert_eq!(t.busy(), 0);
+    }
+
+    #[test]
+    fn an_unmarked_saved_process_is_the_command_when_it_runs_it() {
+        let (tx, _rx) = mpsc::channel(1);
+        let old = |name: &str| -> Saved {
+            serde_json::from_value(serde_json::json!({
+                "id": "proc-1", "name": name, "args": ["-p", "80"], "cwd": "/workspace",
+                "started_at": 0, "cmd": 7, "log": [], "next": 0
+            }))
+            .unwrap()
+        };
+        let command = ["serve".to_owned(), "-p".to_owned(), "80".to_owned()];
+        let t = Table::default();
+        assert!(t.restore(old("serve"), tx.clone(), &command).spec_command);
+        assert!(!t.restore(old("other"), tx.clone(), &command).spec_command);
+        assert!(!t.restore(old("serve"), tx, &[]).spec_command);
+    }
+
+    #[test]
+    fn the_agents_command_is_not_busy() {
+        let (tx, _rx) = mpsc::channel(1);
+        let t = Table::default();
+        t.insert(
+            "serve".into(),
+            vec![],
+            "/workspace".into(),
+            tx.clone(),
+            true,
+        );
+        assert_eq!(t.busy(), 0);
+        assert_eq!(t.all().len(), 1, "still listed");
+        t.insert("sh".into(), vec![], "/workspace".into(), tx, false);
+        assert_eq!(t.busy(), 1);
     }
 }

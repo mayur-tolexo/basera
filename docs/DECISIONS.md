@@ -1944,6 +1944,11 @@ when a boot had happened.
   agent running. A change applies at the next fresh start.
 - **For the agent's life.** Unlike other background processes it has no 24h limit, as a
   container's main process has none.
+- **Not activity.** It doesn't keep the agent awake or move `last_activity`. A long-running
+  server would otherwise make the idle timeout meaningless. Calls and port traffic that reach
+  it still count. The mark is listed as `command: true` and kept by a memory restore. Processes
+  parked by an older version are matched once, by program and arguments, on their first
+  restore.
 
 Not chosen: a restart policy for it (a supervisor inside the command does that), and putting it
 on the class, which would make it part of what a warm slot fixes at boot.

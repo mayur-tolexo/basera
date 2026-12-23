@@ -563,7 +563,8 @@ impl AgentManager {
             Ok(Ok(w)) if w == l.worker => {
                 *park = None;
                 drop(park);
-                self.reattach_procs(l, parked);
+                // Parked by this daemon just now, so every process carries its mark.
+                self.reattach_procs(l, parked, &[]);
                 if was_frozen {
                     self.journal
                         .phase(

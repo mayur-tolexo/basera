@@ -451,7 +451,7 @@ impl AgentManager {
             )
             .await;
         if let Ok(l) = &live {
-            self.reattach_procs(l, procs);
+            self.reattach_procs(l, procs, &spec.command);
             if fresh {
                 self.start_command(l, spec).await;
             }

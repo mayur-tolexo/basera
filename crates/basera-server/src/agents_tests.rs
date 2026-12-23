@@ -11254,6 +11254,7 @@ async fn a_new_agent_starts_its_command_with_its_env() {
     assert_eq!(list[0]["name"], "serve", "{list:?}");
     assert_eq!(list[0]["args"], json!(["--port", "8080"]));
     assert_eq!(list[0]["state"], "running");
+    assert_eq!(list[0]["command"], true, "{list:?}");
     until("it started", || e.fake.started_serves() == 1).await;
     assert!(e.fake.serve_env.lock().unwrap()[0].contains(&"TOKEN=t1".to_string()));
     assert!(
@@ -11314,6 +11315,7 @@ async fn a_memory_resume_keeps_the_command_and_a_fresh_start_runs_it_again() {
     let list = processes(&e, "a").await;
     assert_eq!(list.len(), 1, "the one it had, not a second: {list:?}");
     assert_eq!(list[0]["state"], "running");
+    assert_eq!(list[0]["command"], true, "still marked after a restore");
     assert_eq!(e.fake.started_serves(), 1);
 
     let (code, snap) = call(
@@ -11394,6 +11396,32 @@ async fn a_changed_command_applies_at_the_next_fresh_start() {
     e.fake.kill(&uid, false);
     wait_phase(&e, "a", "Failed").await;
     assert_eq!(processes(&e, "a").await[0]["args"], json!(["--v2"]));
+}
+
+#[tokio::test]
+async fn the_command_alone_lets_the_agent_go_idle_another_process_does_not() {
+    let e = env_with(Fake::default(), owner("me"), Duration::from_millis(200)).await;
+    agent(&e, "a", json!({"class": "default", "command": ["serve"]})).await;
+    assert_eq!(processes(&e, "a").await[0]["state"], "running");
+    agent(&e, "b", json!({"class": "default"})).await;
+    let (code, p) = tool(&e, "b", "process_start", json!({"program": "serve"})).await;
+    assert_eq!(code, StatusCode::OK, "{p}");
+    let (_, got) = tool(
+        &e,
+        "b",
+        "process_get",
+        json!({"process_id": p["process_id"]}),
+    )
+    .await;
+    assert_eq!(got["command"], false, "{got}");
+    wait_phase(&e, "a", "Suspended").await;
+    // Well past b's idle time since its last call, with the idle loop run several times.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        phase(&e, "b").await,
+        "Running",
+        "a background process keeps it awake"
+    );
 }
 
 #[tokio::test]

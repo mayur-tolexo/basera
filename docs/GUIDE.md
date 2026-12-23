@@ -998,7 +998,14 @@ spec:
 
 - **A background process.** It runs like one started with `basera start`: with the agent's env,
   in `/workspace`, listed in `basera ps` with its logs. Unlike other background processes it has
-  no 24h limit. While it runs, it keeps the agent awake.
+  no 24h limit.
+- **Not activity.** Like a container's main process, it doesn't keep the agent awake. Calls and
+  port traffic that reach it do, as do other background processes.
+- **Marked.** `process_list` and `process_get` show it with `command: true`; other processes
+  have `command: false`. A restore from memory (a resume, a fork, a `warmFrom` slot) keeps the
+  source's marks, so the mark is on the command the sandbox was started with. Processes parked
+  by an older version carry no mark: on their first restore, the one whose program and
+  arguments equal the agent's `command` is marked.
 - **Checked at create.** A command with an empty program, or longer than a command may be, is
   refused.
 - **Fresh starts only.** It starts each time the agent boots fresh: when created, after a crash,
@@ -1888,7 +1895,7 @@ curl -s --unix-socket ~/.basera/run/basera.sock \
 
 | Field | Meaning |
 |---|---|
-| `last_activity` | The last call, running process or open session; `null` if never |
+| `last_activity` | The last call, running process (not the agent's command) or open session; `null` if never |
 | `cpu_seconds` | CPU used, summed over the agent's sandboxes on this node (suspend and restart keep it) |
 | `memory_bytes` | Memory now; `0` while the agent isn't running |
 | `net_rx`, `net_tx` | Bytes the agent received and sent through its egress gateway, summed like CPU |
