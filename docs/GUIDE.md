@@ -400,13 +400,16 @@ basera fork dev dev-2 --snapshot with-jq
   that agents and tenants name like the built-in ones.
 
   A `host` may also be an IP address or network:
-  - `1.1.1.0/24` or `2606:4700::/32` covers every address in it.
+  - `1.1.1.0/24` or `2606:4700::/32` covers every address in it. Bits past the length are
+    ignored, so `1.1.1.7/24` is `1.1.1.0/24`.
   - `1.1.1.1` covers that address in any spelling (`::ffff:1.1.1.1` too).
   - Transparent egress decides by the destination address too, so it covers a connection
     there through any name. The proxy decides by the host the client asked for.
-  - It doesn't make the agent's resolver answer names; grant a name for that.
+  - It doesn't make the agent's resolver answer names; grant a name for that. The resolver
+    never answers an address asked as a name.
   - `::/0` covers IPv4 addresses too, since they compare as `::ffff:a.b.c.d`.
-  - A network that doesn't parse, such as `1.1.1.0/33`, is refused when the policy is written.
+  - A host written like an address that doesn't parse is refused when the policy is written:
+    `1.1.1.0/33`, `010.0.0.1`, `[2001:db8::1]` or a zone such as `%eth0`.
     In a preset it is logged at start and matches nothing.
 
   An operator's preset:
