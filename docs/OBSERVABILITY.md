@@ -98,7 +98,7 @@ has no tokens, so bind it where only the scraper reaches it.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `agent_last_activity_timestamp_seconds` | gauge | `tenant`, `agent` | Last tool or API call, running supervised process, or open session (stream, terminal) |
+| `agent_last_activity_timestamp_seconds` | gauge | `tenant`, `agent` | Last tool or API call, running supervised process other than the agent's command, or open session (stream, terminal) |
 | `agent_cpu_seconds_total` | counter | `tenant`, `agent` | CPU used, across the sandbox's restarts on this node |
 | `agent_memory_bytes` | gauge | `tenant`, `agent` | Memory of a running sandbox |
 | `agent_disk_bytes` | gauge | `tenant`, `agent` | Disk a running sandbox uses on its workspace and root disks; only for agents with a disk |
