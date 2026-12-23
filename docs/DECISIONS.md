@@ -1942,6 +1942,8 @@ when a boot had happened.
   restored from a snapshot doesn't.
 - **Once, never fatal.** It is not restarted when it exits, and one that can't start leaves the
   agent running. A change applies at the next fresh start.
+- **For the agent's life.** Unlike other background processes it has no 24h limit, as a
+  container's main process has none.
 
 Not chosen: a restart policy for it (a supervisor inside the command does that), and putting it
 on the class, which would make it part of what a warm slot fixes at boot.
@@ -1953,9 +1955,9 @@ reached new agents on that node. Agents and classes now set `imagePullPolicy`, w
 and defaults of a pod's:
 
 - **`IfNotPresent`** serves the cache; the default for a versioned tag.
-- **`Always`** asks the registry on every fresh start what the tag names for this platform, and
-  pulls only when that differs from the cache. A registry that can't answer fails the start.
-  The default for `:latest` or no tag; a `@sha256:` reference is never asked.
+- **`Always`** asks the registry on every fresh start what the tag names for this node's
+  architecture, and pulls only when that differs from the cache. A registry that can't answer
+  fails the start. The default for `:latest` or no tag; a `@sha256:` reference is never asked.
 - **`Never`** serves only the cache and fails when the image isn't in it. A private image needs
   its registry to prove access, so `Never` refuses one.
 - **Resumes.** A memory restore keeps the cached image, since its processes run on those files.

@@ -102,7 +102,8 @@ basera exec build -- python --version
 - **A tag pushed again.** `spec.imagePullPolicy` works as for a pod. `Always` (the default for
   `:latest` or no tag) checks the tag on every fresh start and pulls only if it moved; the start
   fails if the registry can't answer. `IfNotPresent` (the default for other tags) keeps using
-  the cached copy, and `Never` uses only the cache. Pin a digest (`@sha256:`) to never ask.
+  the cached copy, and `Never` uses only the cache. Pin a digest (`@sha256:`) to never ask. Set
+  it on the agent or its class; a resume from memory keeps the image it ran on.
 - **What Basera adds to an image.** Images leave some files to the runtime, as Docker does.
   Where an image has none, Basera writes an `/etc/hosts`, so `localhost` resolves. Agents without
   root run as uid 1000; where the image names no user with that id, Basera adds `agent` (home
@@ -212,9 +213,9 @@ spec:
 ```
 
 - **Who gets a slot.** An agent whose `policy`, `image`, `root`, `imagePullPolicy` and each
-  `resources` field are unset or equal to its class's own. One that differs, or names an `imagePullSecret`, boots its
-  own sandbox, and one created asleep (a fork or a restore) comes back from its snapshot. Root
-  classes and disks are ready in the slot.
+  `resources` field are unset or equal to its class's own. One that differs, or names an
+  `imagePullSecret`, boots its own sandbox, and one created asleep (a fork or a restore) comes
+  back from its snapshot. Root classes and disks are ready in the slot.
 - **Slots don't compete.** An unclaimed slot runs at the lowest CPU priority (cgroup
   `cpu.weight` 1) and is raised to normal when an agent claims it, so refills don't slow the
   agents just created.
@@ -995,9 +996,11 @@ spec:
   command: [python3, -m, http.server, "8080"]
 ```
 
-- **A background process.** It runs as one started with `basera start`: with the agent's env,
-  in `/workspace`, in `basera ps` with its logs. Unlike other background processes it has no 24h
-  limit, and while it runs it keeps the agent awake.
+- **A background process.** It runs like one started with `basera start`: with the agent's env,
+  in `/workspace`, listed in `basera ps` with its logs. Unlike other background processes it has
+  no 24h limit. While it runs, it keeps the agent awake.
+- **Checked at create.** A command with an empty program, or longer than a command may be, is
+  refused.
 - **Fresh starts only.** It starts each time the agent boots fresh: when created, after a crash,
   on a resume or rollback without memory, and on Light, which suspends without memory. A resume,
   fork or warm slot from memory keeps the one it had, so it never runs twice.
