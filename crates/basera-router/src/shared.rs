@@ -105,6 +105,14 @@ pub async fn put_object(
         Err(e) => return store_error(e),
     };
     let name = kind_name(&v).to_owned();
+    let policy = match name.as_str() {
+        "AgentClass" => &v["spec"]["policy"],
+        "Policy" => &v["spec"],
+        _ => &Value::Null,
+    };
+    if let Some(resp) = bad_hosts(policy) {
+        return resp;
+    }
     if name == "AgentClass"
         && let Some(why) = crate::recording::refused(&r, &v["spec"])
     {
@@ -306,4 +314,17 @@ impl Router {
             }
         }
     }
+}
+
+/// 422 for a written policy whose grant hosts include a malformed network. Only caller writes
+/// are checked: chunks accept what the router replays, so a stored one never blocks a chunk.
+pub(crate) fn bad_hosts(policy: &Value) -> Option<Response> {
+    let errors = basera_policy::bad_hosts(policy);
+    (!errors.is_empty()).then(|| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid",
+            format!("invalid policy: {}", errors.join("; ")),
+        )
+    })
 }

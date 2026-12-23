@@ -1972,3 +1972,23 @@ and defaults of a pod's:
 
 Not chosen: checking cached tags on a timer, which serves a moved tag for up to the window and
 starts silently on a stale image when the registry is down.
+
+## ADR-090 IP networks as grant hosts (2026-12-23)
+
+A grant's `host` was compared as a string, so `1.1.1.0/24` never matched a connection to an
+address in it, and `::ffff:1.1.1.1` never matched `1.1.1.1`.
+
+- **Addresses and networks.** A host that parses as an address or `address/length` covers every
+  address in it. IPv4 compares as IPv4-mapped IPv6, so both spellings match and `::/0` covers IPv4 too. Layers meet at the
+  narrower of two nested networks.
+- **Addresses only.** It doesn't cover names, so a resolver never answers a name because of it.
+- **By destination.** Transparent egress checks the destination address after the names, so a
+  connection reached through any name is covered. A claimed name (SNI, `Host`) that resolves
+  elsewhere doesn't undo that. The proxy still decides by the host the client asked for.
+- **Checked when written.** A host with `/` that isn't a network (`1.1.1.0/33`) is refused when
+  an Agent, AgentClass or Policy is written (by the router, in a cluster). A stored policy or an operator's preset with one
+  still applies, and that host matches nothing, so an upgrade never stops an agent or a daemon.
+  Internal addresses stay unreachable whatever the network.
+
+Not chosen: a separate `cidr` field (a host already names a destination), and a new dependency
+for parsing (std's address types and a mask do it).

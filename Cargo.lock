@@ -436,6 +436,7 @@ dependencies = [
  "basera-api",
  "basera-cluster",
  "basera-core",
+ "basera-policy",
  "basera-snapshot",
  "bytes",
  "chrono",

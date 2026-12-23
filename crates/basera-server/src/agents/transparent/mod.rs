@@ -46,7 +46,7 @@ impl Ctx {
 
     /// Decides a flow to `dst`: a name this agent resolved through its gateway first, then
     /// `claimed` (TLS SNI or HTTP `Host`) if the gateway's own lookup of it returns `dst`, then
-    /// the bare address.
+    /// the bare address, which an address or network grant covers whatever name led there.
     pub async fn decide(&self, proto: NetProto, dst: SocketAddr, claimed: Option<&str>) -> Verdict {
         let (ip, port) = (dst.ip(), dst.port());
         if internal(ip) {
@@ -60,20 +60,23 @@ impl Ctx {
         {
             return Ok(name);
         }
+        let mut mismatch = None;
         if let Some(name) = claimed.filter(|n| self.allowed(proto, n, port)) {
-            return match resolves_to(name, ip).await {
-                true => Ok(name.to_owned()),
-                false => Err(format!("{name} does not resolve to {ip}")),
-            };
+            if resolves_to(name, ip).await {
+                return Ok(name.to_owned());
+            }
+            mismatch = Some(format!("{name} does not resolve to {ip}"));
         }
         let literal = ip.to_string();
         if self.allowed(proto, &literal, port) {
             return Ok(literal);
         }
-        Err(format!(
-            "{}:{port} is not in this agent's allowlist",
-            claimed.unwrap_or(&literal)
-        ))
+        Err(mismatch.unwrap_or_else(|| {
+            format!(
+                "{}:{port} is not in this agent's allowlist",
+                claimed.unwrap_or(&literal)
+            )
+        }))
     }
 
     pub async fn record(&self, host: &str, port: u16, verdict: &Verdict) {
@@ -226,6 +229,36 @@ mod tests {
             )
             .await;
         assert!(v.unwrap_err().contains("does not resolve"));
+    }
+
+    #[tokio::test]
+    async fn a_network_grant_covers_its_addresses_whatever_name_led_there() {
+        let c = ctx(vec![
+            grant(NetProto::Tcp, 443, Some("8.8.4.0/24")),
+            grant(NetProto::Tcp, 443, Some("localhost")),
+        ]);
+        let ip: IpAddr = "8.8.4.20".parse().unwrap();
+        c.names
+            .insert(ip, "svc.example.com", Duration::from_secs(30));
+        let dst = SocketAddr::new(ip, 443);
+        assert_eq!(
+            c.decide(NetProto::Tcp, dst, None).await,
+            Ok("8.8.4.20".into())
+        );
+        assert_eq!(
+            c.decide(NetProto::Tcp, dst, Some("localhost")).await,
+            Ok("8.8.4.20".into()),
+            "a claimed name that resolves elsewhere doesn't undo the address's grant"
+        );
+        let v = c
+            .decide(NetProto::Tcp, "9.9.9.9:443".parse().unwrap(), None)
+            .await;
+        assert!(v.unwrap_err().contains("allowlist"));
+        assert!(
+            c.decide(NetProto::Tcp, SocketAddr::new(ip, 22), None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

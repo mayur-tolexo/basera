@@ -15,6 +15,7 @@ pub mod wire;
 
 use basera_core::{FsAccess, FsRule, NetProto, PolicyLayer, PolicyLayers};
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -469,9 +470,14 @@ pub fn platform_default() -> PolicyLayer {
 /// The port of a host grant that covers every port of its host. Never a real destination.
 pub const ANY_PORT: u16 = 0;
 
-/// Whether `pattern` covers `host`: an exact name, or `*.example.com` for any subdomain (not
-/// `example.com` itself). Case-insensitive; a trailing dot is ignored.
+/// Whether `pattern` covers `host`: an exact name, `*.example.com` for any subdomain (not
+/// `example.com` itself), or an IP address or network (`203.0.113.0/24`) for an address or
+/// network inside it. Names are case-insensitive and a trailing dot is ignored.
 pub fn host_matches(pattern: &str, host: &str) -> bool {
+    if let Some(net) = ip_net(pattern) {
+        // An address grant reaches addresses only, so the resolver answers no names for it.
+        return ip_net(host).is_some_and(|h| net_contains(net, h));
+    }
     let p = pattern.trim_end_matches('.').to_ascii_lowercase();
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     match p.strip_prefix("*.") {
@@ -482,6 +488,56 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
         }
         None => p == h,
     }
+}
+
+/// Why a grant's host can't be one, if it can't: a host with a `/` must be an IP network. Checked
+/// when a policy is written, not when stored ones apply, where such a host matches nothing.
+pub fn check_host(host: &str) -> Result<(), String> {
+    match !host.contains('/') || ip_net(host).is_some() {
+        true => Ok(()),
+        false => Err(format!(
+            "host {host:?} is not a valid IP network (address/prefix length)"
+        )),
+    }
+}
+
+/// [`check_host`] for every `net` rule of a written policy (`{fs, net}` as JSON).
+pub fn bad_hosts(policy: &serde_json::Value) -> Vec<String> {
+    policy["net"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["host"].as_str())
+        .filter_map(|h| check_host(h).err())
+        .collect()
+}
+
+/// An address or `address/length` as an IPv6 prefix, IPv4 mapped into `::ffff:0:0/96` so both
+/// forms of an IPv4 address compare equal.
+fn ip_net(s: &str) -> Option<(u128, u32)> {
+    let (addr, len) = match s.split_once('/') {
+        Some((a, l)) if !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()) => {
+            (a, Some(l.parse::<u32>().ok()?))
+        }
+        Some(_) => return None,
+        None => (s, None),
+    };
+    match addr.parse::<IpAddr>().ok()? {
+        IpAddr::V4(a) => {
+            let len = len.unwrap_or(32);
+            (len <= 32).then(|| (u128::from(a.to_ipv6_mapped()), len + 96))
+        }
+        IpAddr::V6(a) => {
+            let len = len.unwrap_or(128);
+            (len <= 128).then(|| (u128::from(a), len))
+        }
+    }
+}
+
+/// Whether the network `outer` holds all of `inner`, an address being a full-length network.
+fn net_contains((net, len): (u128, u32), (addr, addr_len): (u128, u32)) -> bool {
+    let mask = u128::MAX.checked_shl(128 - len).unwrap_or(0);
+    addr_len >= len && (net ^ addr) & mask == 0
 }
 
 /// Whether the effective policy lets an agent reach `host:port` over TCP. Egress is denied

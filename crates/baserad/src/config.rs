@@ -179,6 +179,12 @@ impl PolicySection {
                 .map(|e| basera_policy::parse_preset_entry(e))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| anyhow::anyhow!("policy.presets.{name}: {e}"))?;
+            // Not refused: a daemon upgraded over such an entry still starts; it matches nothing.
+            for (h, _) in &hosts {
+                if let Some(Err(e)) = h.as_deref().map(basera_policy::check_host) {
+                    tracing::warn!("policy.presets.{name}: {e}; it matches no destination");
+                }
+            }
             out.insert(name.clone(), hosts);
         }
         Ok(out)

@@ -299,7 +299,7 @@ spec:
 |---|---|
 | `runtimeClass` | Which driver runs the agents (`light` or `gvisor`) |
 | `policy.fs` | File rules, `{path, access: [read, write, execute]}`. Unset means "no restriction from this layer". |
-| `policy.net` | Egress grants, `{proto: tcp, port, host}` or `{preset: NAME}`: `pypi`, `npm`, `yarn`, `debian`, `ubuntu`, `alpine`, `crates`, `go`, `github`, `internet` (any host on 80 and 443), or one from `[policy.presets]`. `host` may be `*.example.com`. A `host` without a `port` is every port of that host. No grant anywhere means no egress. |
+| `policy.net` | Egress grants, `{proto: tcp, port, host}` or `{preset: NAME}`: `pypi`, `npm`, `yarn`, `debian`, `ubuntu`, `alpine`, `crates`, `go`, `github`, `internet` (any host on 80 and 443), or one from `[policy.presets]`. `host` may be `*.example.com`, or an IP address or network (`1.1.1.0/24`, `2606:4700::/32`) that covers the addresses in it but answers no names. A `host` without a `port` is every port of that host. No grant anywhere means no egress. |
 | `env` | `KEY=VALUE` for every command |
 | `idleTimeout` | How long the agent stays running without activity before it freezes (`30s`, `10m`, `1h`, or `off`; default `[agents] idle_timeout`, `1m`). A call in progress, a running background process (`basera start`, `process_start`; not the agent's `command`), an open terminal or a proxied connection keeps it awake; a followed log does not. |
 | `suspendAfter` | How long a frozen agent keeps its memory before it is suspended (default `1h`, or `off`). A runtime that can't freeze suspends at `idleTimeout`. |

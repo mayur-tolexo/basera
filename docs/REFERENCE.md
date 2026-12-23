@@ -231,7 +231,7 @@ display_ocr_cpu = "15s"       # CPU one agent's display may spend on OCR in any 
 watch_max_depth = 256         # how deep a recursive watch follows directories; deeper ends it with overflow
 
 [policy.presets]              # your own policy.net presets, beside the built-in ones
-# artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # host:port; "*:443" is any host
+# artifacts = ["artifactory.example.com:443", "*.jfrog.io:443"]   # host:port; "*:443" is any host; host may be an IP network ("1.1.1.0/24:443")
 
 [gvisor]
 runsc = "runsc"               # looked up on PATH

@@ -11528,3 +11528,62 @@ async fn admission_refuses_a_command_without_a_program_or_past_the_cap() {
         assert!(out.to_string().contains("command"), "{why}: {out}");
     }
 }
+
+#[tokio::test]
+async fn a_grant_host_with_a_bad_network_is_refused_when_written() {
+    let e = env().await;
+    let net = |host: &str| json!({"net": [{"proto": "tcp", "port": 443, "host": host}]});
+    for (uri, kind, spec) in [
+        ("policies/default", "Policy", net("1.2.3.0/33")),
+        (
+            "agentclasses/c",
+            "AgentClass",
+            json!({"runtimeClass": "fake", "policy": net("example.com/24")}),
+        ),
+        (
+            "agents/a",
+            "Agent",
+            json!({"class": "default", "policy": net("2001:db8::/129")}),
+        ),
+    ] {
+        let name = uri.rsplit('/').next().unwrap();
+        let (code, body) = put(&e, &format!("/apis/basera.dev/v1alpha1/{uri}"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": kind, "metadata": {"name": name}, "spec": spec})).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {body}");
+        assert!(
+            body.to_string().contains("not a valid IP network"),
+            "{kind}: {body}"
+        );
+    }
+    let (code, body) = put(&e, "/apis/basera.dev/v1alpha1/policies/default", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Policy", "metadata": {"name": "default"}, "spec": net("1.1.1.0/24")})).await;
+    assert!(code.is_success(), "{body}");
+}
+
+#[tokio::test]
+async fn a_chunk_takes_a_stored_bad_network_from_its_router() {
+    let e = env().await;
+    let secret = "k".repeat(40);
+    let app = crate::routes_remote(
+        e.store.clone(),
+        Some(e.mgr.clone()),
+        Some(crate::cluster_auth::ClusterTrust::new(secret.clone()).unwrap()),
+    )
+    .unwrap();
+    let body = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Policy", "metadata": {"name": "default"},
+        "spec": {"net": [{"proto": "tcp", "port": 443, "host": "1.2.3.0/33"}]}});
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/apis/basera.dev/v1alpha1/policies/default")
+        .header("x-basera-cluster-secret", &secret)
+        .header("x-basera-tenant", "acme")
+        .header("x-basera-principal", "router")
+        .header("x-basera-admin", "true")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    assert!(
+        resp.status().is_success(),
+        "the router checked the write; a replay never blocks a chunk: {}",
+        resp.status()
+    );
+}
