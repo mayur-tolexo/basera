@@ -474,6 +474,14 @@ flowchart LR
 
 `<release>` is the release name, with `-basera` appended unless it already contains `basera`.
 
+**The bundled Postgres needs a storage class.** It claims a `postgres.storage` (10Gi)
+ReadWriteOnce volume from `postgres.storageClassName`, or the cluster's default class when that is
+empty; the chart installs no provisioner. Without one the claim stays `Pending`, Postgres never
+starts, and the routers log `waiting for the cluster store`. kind and most managed clusters have a
+default class; a bare cluster needs a provisioner first, such as
+[local-path-provisioner](https://github.com/rancher/local-path-provisioner). A node-local volume
+ties Postgres to one node with no copy, which is fine for trying it out but not for production.
+
 ```sh
 # Trying it out: the control plane, a bundled Postgres and a quickstart shared pool, in one go.
 helm install basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --create-namespace \
