@@ -1982,10 +1982,13 @@ address in it, and `::ffff:1.1.1.1` never matched `1.1.1.1`.
   address in it. IPv4 compares as IPv4-mapped IPv6, so both spellings match and `::/0` covers IPv4 too. Layers meet at the
   narrower of two nested networks.
 - **Addresses only.** It doesn't cover names, so a resolver never answers a name because of it.
+  The agent's resolver never asks upstream for an address written as a name, whose answer would
+  otherwise be stored against that address's grant. Bits past the length are ignored.
 - **By destination.** Transparent egress checks the destination address after the names, so a
   connection reached through any name is covered. A claimed name (SNI, `Host`) that resolves
   elsewhere doesn't undo that. The proxy still decides by the host the client asked for.
-- **Checked when written.** A host with `/` that isn't a network (`1.1.1.0/33`) is refused when
+- **Checked when written.** A host written like an address (`/`, `:`, brackets, a zone, or only
+  digits and dots) that doesn't parse as one (`1.1.1.0/33`, `010.0.0.1`) is refused when
   an Agent, AgentClass or Policy is written (by the router, in a cluster). A stored policy or an operator's preset with one
   still applies, and that host matches nothing, so an upgrade never stops an agent or a daemon.
   Internal addresses stay unreachable whatever the network.

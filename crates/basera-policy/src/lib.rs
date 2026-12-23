@@ -490,15 +490,24 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
-/// Why a grant's host can't be one, if it can't: a host with a `/` must be an IP network. Checked
+/// Why a grant's host can't be one, if it can't: one written like an address or network
+/// (`/`, `:`, or only digits and dots) must parse as one, without brackets or a zone. Checked
 /// when a policy is written, not when stored ones apply, where such a host matches nothing.
 pub fn check_host(host: &str) -> Result<(), String> {
-    match !host.contains('/') || ip_net(host).is_some() {
+    let address_like = host.contains(['/', ':', '[', ']', '%'])
+        || host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    match !address_like || ip_net(host).is_some() {
         true => Ok(()),
         false => Err(format!(
-            "host {host:?} is not a valid IP network (address/prefix length)"
+            "host {host:?} is not a valid IP address or network (address/prefix length)"
         )),
     }
+}
+
+/// Whether `name` is an IP address or network rather than a name: a resolver has no answer
+/// for it that a grant could trust.
+pub fn is_address(name: &str) -> bool {
+    ip_net(name.trim_end_matches('.')).is_some()
 }
 
 /// [`check_host`] for every `net` rule of a written policy (`{fs, net}` as JSON).

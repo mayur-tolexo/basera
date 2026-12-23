@@ -891,6 +891,11 @@ fn malformed_networks_are_refused_when_written_and_match_nothing_when_stored() {
         "1.2.3.0/+8",
         "example.com/24",
         "1.2.3/24",
+        "010.0.0.1",
+        "1.2.3",
+        "[2001:db8::1]",
+        "2001:db8::1%eth0",
+        "2001:db8::zz",
     ] {
         assert!(check_host(bad).is_err(), "{bad}");
         assert!(!host_matches(bad, "1.2.3.4"), "{bad}");
@@ -903,6 +908,8 @@ fn malformed_networks_are_refused_when_written_and_match_nothing_when_stored() {
     }
     for good in [
         "1.2.3.0/24",
+        "10.0.0.5/8",
+        "3com.example",
         "2001:db8::/32",
         "1.2.3.4",
         "example.com",
@@ -914,4 +921,38 @@ fn malformed_networks_are_refused_when_written_and_match_nothing_when_stored() {
         parse_preset_entry("2001:db8::/32:443").unwrap(),
         (Some("2001:db8::/32".into()), 443)
     );
+}
+
+#[test]
+fn a_network_with_host_bits_is_its_whole_network() {
+    for (h, ok) in [
+        ("10.200.1.1", true),
+        ("10.0.0.5", true),
+        ("11.0.0.1", false),
+    ] {
+        assert_eq!(host_matches("10.0.0.5/8", h), ok, "{h}");
+    }
+}
+
+#[test]
+fn a_name_and_a_network_meet_at_nothing() {
+    let rule = |host: &str| NetRule {
+        proto: NetProto::Tcp,
+        port: Some(443),
+        host: Some(host.into()),
+        preset: None,
+    };
+    let l = validate(&PolicyLayers {
+        platform: PolicyLayer::default(),
+        tenant: PolicyLayer {
+            fs: None,
+            net: Some(vec![rule("*.example.com")]),
+        },
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(vec![rule("203.0.113.0/24")]),
+        },
+    })
+    .unwrap();
+    assert_eq!(effective(&l).net, Some(vec![]));
 }

@@ -38,6 +38,18 @@ impl std::fmt::Debug for Ctx {
 pub type Verdict = Result<String, String>;
 
 impl Ctx {
+    /// Whether the agent's resolver asks upstream for `name`. An address written as a name is
+    /// never asked: a numeric answer stored against it would pass for the address's grant.
+    // Its caller, the resolver, is Linux-only.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn resolvable(&self, name: &str) -> bool {
+        !basera_policy::is_address(name)
+            && self
+                .grants
+                .read()
+                .is_ok_and(|net| basera_policy::name_granted(&net, name))
+    }
+
     pub(crate) fn allowed(&self, proto: NetProto, host: &str, port: u16) -> bool {
         self.grants
             .read()
@@ -258,6 +270,25 @@ mod tests {
             c.decide(NetProto::Tcp, SocketAddr::new(ip, 22), None)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_address_written_as_a_name_is_never_resolved() {
+        let c = ctx(vec![
+            grant(NetProto::Tcp, 443, Some("8.8.4.0/24")),
+            grant(NetProto::Tcp, 443, Some("db.example.com")),
+        ]);
+        for name in ["8.8.4.20", "8.8.4.20.", "8.8.4.0/24", "::ffff:8.8.4.20"] {
+            assert!(!c.resolvable(name), "{name}");
+        }
+        assert!(c.resolvable("db.example.com"));
+        assert!(!c.resolvable("other.example.com"));
+        assert!(
+            c.decide(NetProto::Tcp, "9.9.9.9:443".parse().unwrap(), None)
+                .await
+                .is_err(),
+            "an address outside the network stays denied"
         );
     }
 

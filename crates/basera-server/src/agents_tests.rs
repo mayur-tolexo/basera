@@ -11550,7 +11550,8 @@ async fn a_grant_host_with_a_bad_network_is_refused_when_written() {
         let (code, body) = put(&e, &format!("/apis/basera.dev/v1alpha1/{uri}"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": kind, "metadata": {"name": name}, "spec": spec})).await;
         assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {body}");
         assert!(
-            body.to_string().contains("not a valid IP network"),
+            body.to_string()
+                .contains("not a valid IP address or network"),
             "{kind}: {body}"
         );
     }

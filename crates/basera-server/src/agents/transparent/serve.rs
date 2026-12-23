@@ -413,12 +413,7 @@ async fn datagram(
 async fn resolve(ctx: &Ctx, src: SocketAddrV4, at: SocketAddrV4, query: &[u8], mark: u32) {
     let answer = match dns::question(query) {
         None => dns::refused(query),
-        Some(q)
-            if !ctx
-                .grants
-                .read()
-                .is_ok_and(|net| basera_policy::name_granted(&net, &q.name)) =>
-        {
+        Some(q) if !ctx.resolvable(&q.name) => {
             ctx.record(
                 &q.name,
                 53,
