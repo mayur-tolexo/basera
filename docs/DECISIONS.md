@@ -1942,6 +1942,13 @@ when a boot had happened.
   restored from a snapshot doesn't.
 - **Once, never fatal.** It is not restarted when it exits, and one that can't start leaves the
   agent running. A change applies at the next fresh start.
+- **For the agent's life.** Unlike other background processes it has no 24h limit, as a
+  container's main process has none.
+- **Not activity.** It doesn't keep the agent awake or move `last_activity`. A long-running
+  server would otherwise make the idle timeout meaningless. Calls and port traffic that reach
+  it still count. The mark is listed as `command: true` and kept by a memory restore. Processes
+  parked by an older version are matched once, by program and arguments, on their first
+  restore.
 
 Not chosen: a restart policy for it (a supervisor inside the command does that), and putting it
 on the class, which would make it part of what a warm slot fixes at boot.
@@ -1953,9 +1960,9 @@ reached new agents on that node. Agents and classes now set `imagePullPolicy`, w
 and defaults of a pod's:
 
 - **`IfNotPresent`** serves the cache; the default for a versioned tag.
-- **`Always`** asks the registry on every fresh start what the tag names for this platform, and
-  pulls only when that differs from the cache. A registry that can't answer fails the start.
-  The default for `:latest` or no tag; a `@sha256:` reference is never asked.
+- **`Always`** asks the registry on every fresh start what the tag names for this node's
+  architecture, and pulls only when that differs from the cache. A registry that can't answer
+  fails the start. The default for `:latest` or no tag; a `@sha256:` reference is never asked.
 - **`Never`** serves only the cache and fails when the image isn't in it. A private image needs
   its registry to prove access, so `Never` refuses one.
 - **Resumes.** A memory restore keeps the cached image, since its processes run on those files.
@@ -1965,3 +1972,71 @@ and defaults of a pod's:
 
 Not chosen: checking cached tags on a timer, which serves a moved tag for up to the window and
 starts silently on a stale image when the registry is down.
+
+## ADR-089 Warm pools count across a cluster's pool, and stop when unused (2026-12-23)
+
+A class's `warmPool` was booted on every chunk, so its cost grew with the pool: 2 on 12 chunks
+was 24 sandboxes. Placement already sends a create to a chunk with a free slot, so a slot on
+every chunk added nothing. And a pool was refilled forever, even when nobody used the class.
+
+- **In a cluster, `warmPool` is the class's total** across the chunks of its pools, like a
+  Deployment's `replicas`. A single daemon keeps it all, as before.
+- **Routers split it** in the lease answer each chunk already gets (`warmShares`). Eligible chunks
+  are live, not stopping, in a pool the class's tenant may use, and match its placement. They
+  rank by a hash of the class and chunk: the top `N mod k` get one more than `N / k`. Every router
+  computes the same split, classes land on different chunks, and a chunk joining or leaving moves
+  only its own slots.
+- **`warmIdleAfter`**, a positive duration, stops a class nobody wants. Chunks report when they
+  last saw each class wanted (a claim, or a create that could have used a slot and found none),
+  kept with the chunk's row as `warm_wanted`. Routers take the latest of those and the class's
+  `metadata.updatedAt`, which a router stamps when the spec changes. Past the window every share
+  is 0. Any claim or miss on any chunk brings the pool back on the next renewals.
+- **Restarts don't bring idle pools back.** A restarted chunk reports nothing for a class until a
+  real claim or miss. A new or edited class gets a full window from its `updatedAt`.
+- **Compatibility.** A chunk with no split from its router (an older router, or no answer yet)
+  keeps each class's whole `warmPool`, and with `warmIdleAfter` idles it from its own claims and
+  misses. One answer without a split keeps the last split. An older chunk ignores the split.
+- **The change in meaning** is for clusters only: one that sized `warmPool` per chunk keeps fewer
+  warm sandboxes after the upgrade until it raises the number.
+
+Not chosen: per-chunk sizes and idling (cost grows with chunks, and a miss re-arms only its own
+chunk), a controller storing per-chunk targets (a loop and a table for what the lease carries),
+and a separate scope field (`replicas` semantics are what users expect). RFC-0018 has the design.
+
+## ADR-090 IP networks as grant hosts (2026-12-23)
+
+A grant's `host` was compared as a string, so `1.1.1.0/24` never matched a connection to an
+address in it, and `::ffff:1.1.1.1` never matched `1.1.1.1`.
+
+- **Addresses and networks.** A host that parses as an address or `address/length` covers every
+  address in it. IPv4 compares as IPv4-mapped IPv6, so both spellings match and `::/0` covers IPv4 too. Layers meet at the
+  narrower of two nested networks.
+- **Addresses only.** It doesn't cover names, so a resolver never answers a name because of it.
+  The agent's resolver never asks upstream for an address written as a name, whose answer would
+  otherwise be stored against that address's grant. Bits past the length are ignored.
+- **By destination.** Transparent egress checks the destination address after the names, so a
+  connection reached through any name is covered. A claimed name (SNI, `Host`) that resolves
+  elsewhere doesn't undo that. The proxy still decides by the host the client asked for.
+- **Checked when written.** A host written like an address (`/`, `:`, brackets, a zone, or only
+  digits and dots) that doesn't parse as one (`1.1.1.0/33`, `010.0.0.1`) is refused when
+  an Agent, AgentClass or Policy is written (by the router, in a cluster). A stored policy or an operator's preset with one
+  still applies, and that host matches nothing, so an upgrade never stops an agent or a daemon.
+  Internal addresses stay unreachable whatever the network.
+
+Not chosen: a separate `cidr` field (a host already names a destination), and a new dependency
+for parsing (std's address types and a mask do it).
+
+## ADR-091 Warm slots of one save share one download (2026-12-26)
+
+ADR-075 had each slot restored from `warmFrom` download the whole snapshot, so a pool of N
+downloaded it N times, and once more for every refill.
+
+- **One per pool.** A chunk keeps the class's downloaded tar, tagged with the save it came from
+  and the agent it is sealed for. A slot of the same save installs from it; slots booting
+  together wait for one download.
+- **Let go with the pool.** A new save replaces it; a class that drops `warmFrom` or its pool
+  lets it go. A slot still installing keeps the file until it is done.
+- **Seen.** `basera_warm_source_downloads_total` counts downloads.
+
+Not chosen: sharing the unpacked files between slots (each restore writes into its own), and
+skipping the per-slot source check (it is how a new save is noticed).

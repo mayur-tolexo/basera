@@ -217,8 +217,8 @@ diagram for clarity.
   starts at once, so its first call finds it booted (section 5b). One suspended for idleness
   waits for a call.
 - **Parking has two stages (ADR-026).**
-  - After `idleTimeout` (default 1m), with no call in flight and no background process running,
-    the agent is frozen.
+  - After `idleTimeout` (default 1m), with no call in flight and no background process running
+    (the agent's `command` aside), the agent is frozen.
   - After `suspendAfter` frozen (default 1h), it's suspended.
   - Runtimes that can't freeze go straight to suspended.
 - **Owner suspend** (`spec.state: Suspended`) parks a running or frozen agent and refuses calls
@@ -259,8 +259,8 @@ flowchart LR
 
 Every start runs under the agent's start gate, so concurrent calls wait for one start.
 
-- **Warm slots** (RFC-0005, ADR-056). A class with `warmPool: N` keeps N sandboxes booted on each
-  daemon or chunk, planned exactly as an agent of the class with no settings of its own, under a
+- **Warm slots** (RFC-0005, ADR-056). A class with `warmPool: N` keeps N sandboxes booted: on a
+  single daemon, or split among a cluster's chunks by the routers (RFC-0018), planned exactly as an agent of the class with no settings of its own, under a
   uid chosen for the slot. A new agent that sets nothing different from its class (each of
   `policy`, `image`, `root` and every `resources` field it sets equals the class's; no
   `imagePullSecret`) is created with a free slot's uid, so its workspace, sockets and runtime
@@ -274,6 +274,14 @@ Every start runs under the agent's start gate, so concurrent calls wait for one 
   at most half of those boots (at least one), so a slow download never stalls the blank pools. Slots count against
   the node's capacity; an agent that can't claim one and finds no room stops a free slot first.
   The janitor spares a slot's files from its boot until it is claimed or stopped.
+- **Split pools** (ADR-089). Each lease renewal reports when the chunk last saw each class wanted
+  (`warmWanted`: a claim, or a create that could have used a slot and found none), and the answer
+  gives the chunk its share of each class (`warmShares`). A router ranks the class's eligible
+  chunks by a hash of class and chunk and gives the top `N mod k` one more than `N / k`, so
+  every router agrees. With `warmIdleAfter`, a class wanted by no chunk, and unchanged, for that
+  long gets no shares. A chunk keeps the last split it was given; with none it keeps each class's
+  `warmPool` and idles it from its own claims and misses, as a single daemon does. Refills fill
+  to the share; a lower one stops the extra free slots.
 - **Restore** (gVisor). A suspended agent with a checkpoint is restored with its processes and
   memory, under the `runsc` and spec version that wrote it (ADR-053); background processes the
   checkpoint kept are followed again under their old ids (ADR-058). If the restore fails, the
@@ -342,7 +350,7 @@ flowchart LR
 | Tools | Where they run | Notes |
 |---|---|---|
 | `exec` | In the sandbox | Waits for the program. A non-zero exit is a result, not an error. Default timeout 300 s, after which the whole process group is killed. Output capped at 1 MiB. `stdin` up to 512 KiB, and program, arguments and environment up to 192 KiB together, since the sandbox's pid 1 reads them in one message; more is refused up front (`422`). |
-| `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process keeps its agent from being parked, and survives a suspend on gVisor (section 5c). |
+| `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process other than the agent's command (`command: true` in the list) keeps its agent from being parked, and survives a suspend on gVisor (section 5c). |
 | `interpreter_run` | In the sandbox | A persistent `python3` per `context_id` running Basera's kernel (RFC-0006): results as MIME bundles, output from any process on fd 1 and 2, frames on the kernel's own stdout. Contexts run side by side, at most 16, each with its own directory; they can be listed, restarted and deleted. A timeout interrupts the cell and keeps the context; one that doesn't stop 5 s later is killed, which changes its `generation`. |
 | `snapshot_save`, `snapshot_rollback`, `snapshot_list` | In the daemon, or in a cluster the router, as the snapshot routes | Listed where a snapshot store is set up. They never start a suspended agent first; a rollback ends the calls running on the agent. |
 | `display_screenshot`, `display_act` | In the sandbox, through its display controller | Only for an agent with `spec.display`, on a runtime with displays (RFC-0010, section 7b). One call at a time per display, 30 s each. Replies are checked and re-encoded by the daemon: an image must be the PNG or JPEG asked for, at most 8 MiB. The daemon also scales and cuts screenshots and maps scaled coordinates (RFC-0011), so every display has that; protocol-2 actions go only to controllers that report protocol 2. `tool_call` journals the action kinds and counts, never typed text or key names. |
@@ -552,14 +560,15 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
-- **Images** (ADR-034) are pulled once per node for the host's platform, unpacked with every path
-  resolved inside the image root, and cached by digest. `imagePullPolicy` (ADR-088) says when a
+- **Images** (ADR-034) are pulled for the host's platform, unpacked with every path resolved
+  inside the image root, and cached on the node by digest. `imagePullPolicy` (ADR-088) says when a
   fresh start asks the registry: `IfNotPresent` serves the cache, `Always` resolves the tag to
   its platform manifest and pulls only when that moved (a `@sha256:` reference never asks), and
-  `Never` serves only the cache. A memory resume keeps the cached image. An image that brings no `/etc/hosts` gets one naming `localhost`, and one that
-  lists no uid 1000 gets an `agent` user with home `/workspace` (passwd, group, and a locked
-  line in `/etc/shadow` where the image has one); a linked file is left alone (ADR-059). An
-  image agent writes outside `/workspace` only to its own overlay, and its `/tmp` is memory.
+  `Never` serves only the cache. A memory resume keeps the cached image. An image that brings
+  no `/etc/hosts` gets one naming `localhost`, and one that lists no uid 1000 gets an `agent`
+  user with home `/workspace` (passwd, group, and a locked line in `/etc/shadow` where the image
+  has one); a linked file is left alone (ADR-059). An image agent writes outside `/workspace` only
+  to its own overlay, and its `/tmp` is memory.
 - **Root agents** (ADR-051). The overlay is an overlayfs on the node (`--overlay2=none`) whose
   upper layer sits on the agent's root disk, so its writes are plain files that suspend
   snapshots, named snapshots, moves and forks carry. Its `/` keeps the image's mode, so users
@@ -630,7 +639,7 @@ flowchart LR
 - Each layer can only narrow the one before it. Inside the sandbox this isn't Basera's arithmetic:
   each layer is its own Landlock ruleset, and the kernel enforces their intersection.
 - File access is `read`, `write` and `execute`, and read never implies execute (ADR-021). Network
-  grants are `{proto, port, host}`, where `host` may be `*.example.com`.
+  grants are `{proto, port, host}`, where `host` may be `*.example.com` or an IP network.
 - A denial Basera observes is journalled as `policy_denied`, naming the layer that refused it.
 
 The platform layer grants read and execute on system directories, read on `/etc` and `/proc`,

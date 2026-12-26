@@ -18,6 +18,11 @@ pub trait Renew: Send + Sync + std::fmt::Debug {
     fn give_up_after(&self) -> Option<Duration> {
         None
     }
+
+    /// This chunk's warm slots per class from the last renewal; `None` keeps whole pools.
+    fn warm_shares(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Renews straight against the cluster store.
@@ -40,6 +45,9 @@ pub type OnAssigned = Arc<dyn Fn(Vec<Assignment>) + Send + Sync>;
 
 /// Reads this chunk's free warm slots before every renewal.
 pub type WarmCounts = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
+/// Told after every renewal what `Renew::warm_shares` says.
+pub type OnWarmShares = Arc<dyn Fn(Option<serde_json::Value>) + Send + Sync>;
 
 /// Reads this chunk's disk before every renewal; `None` when it can't be read.
 pub type DiskCounts = Arc<dyn Fn() -> Option<crate::ChunkDisk> + Send + Sync>;
@@ -76,6 +84,9 @@ impl StopSignal {
 pub struct LeaseHooks {
     pub on_assigned: Option<OnAssigned>,
     pub warm: Option<WarmCounts>,
+    /// Reads when this chunk last saw each class's slots wanted, before every renewal.
+    pub warm_wanted: Option<WarmCounts>,
+    pub on_warm_shares: Option<OnWarmShares>,
     pub disk: Option<DiskCounts>,
     pub on_cut_off: Option<OnCutOff>,
     /// Called with the assignments of the first renewal after `on_cut_off`.
@@ -160,6 +171,8 @@ impl ChunkLease {
         let LeaseHooks {
             on_assigned,
             warm,
+            warm_wanted,
+            on_warm_shares,
             disk,
             on_cut_off,
             on_back,
@@ -189,6 +202,9 @@ impl ChunkLease {
                 if let Some(w) = &warm {
                     reg.warm = w();
                 }
+                if let Some(w) = &warm_wanted {
+                    reg.warm_wanted = w();
+                }
                 if let Some(d) = &disk {
                     reg.capacity.disk = d();
                 }
@@ -210,6 +226,9 @@ impl ChunkLease {
                         }
                         if let Some(on) = &on_assigned {
                             on(assigned);
+                        }
+                        if let Some(on) = &on_warm_shares {
+                            on(store.warm_shares());
                         }
                         if f.swap(false, Ordering::SeqCst) {
                             tracing::info!(chunk = %reg.id, "lease renewed, serving again");

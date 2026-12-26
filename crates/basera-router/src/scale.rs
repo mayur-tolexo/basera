@@ -632,6 +632,7 @@ mod tests {
             pending: Default::default(),
             lease_until: chrono::Utc::now() + chrono::Duration::seconds(10),
             warm: Default::default(),
+            warm_wanted: Default::default(),
             stopping: false,
         }
     }

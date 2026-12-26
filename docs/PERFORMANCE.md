@@ -102,29 +102,30 @@ many callers there were. ADR-025 records the investigation. In short:
 
 ## Compared with Agent Substrate
 
-[Agent Substrate](https://github.com/agent-substrate/substrate) runs agents on Kubernetes (GKE),
-with a warm pool of gVisor or Cloud Hypervisor workers and snapshot restore. Its published figures:
+[Agent Substrate](https://github.com/agent-substrate/substrate) runs agents on Kubernetes 1.36 or
+later, suspending idle ones to object storage and resuming them onto a pool of warm gVisor or Cloud
+Hypervisor workers, many per worker. Its published figures:
 
 | Agent Substrate (published) | Source |
 |---|---|
-| Restores a suspended agent "in under a second" | [GKE docs](https://docs.cloud.google.com/kubernetes-engine/ai-ml/about-agent-substrate) |
+| Resumes "in less than 500ms", "more than 500 activations per second" | [Substrate README](https://github.com/agent-substrate/substrate#what-is-agent-substrate) |
 | 90% of sandbox allocations within 200 ms, 300 sandboxes/s per cluster | [GKE launch blog](https://cloud.google.com/blog/products/containers-kubernetes/bringing-you-agent-sandbox-on-gke-and-agent-substrate) (Agent Sandbox on GKE) |
-| Kernel limits from about 800 concurrent sandboxes per node | GKE docs |
+| Kernel limits from about 800 concurrent sandboxes per node | [GKE docs](https://docs.cloud.google.com/kubernetes-engine/ai-ml/about-agent-substrate) |
 
 These are different things, so this is not a like-for-like race.
 
 | | Basera Light (measured) | Agent Substrate (published) |
 |---|---|---|
 | New sandbox | 4.4 ms p50 (x86), 7.0 ms (arm64) | 200 ms p90 allocation from a warm pool |
-| Wake a parked agent | 4.9 ms p50 (x86): files kept, processes and memory not | under 1 s: files and memory restored from a snapshot |
-| Creation rate | 554/s on one 4-vCPU node | 300/s per cluster |
+| Wake a parked agent | 4.9 ms p50 (x86): files kept, processes and memory not | under 500 ms: files and memory restored from a snapshot |
+| Creation rate | 554/s on one 4-vCPU node | 300/s per cluster (GKE blog); over 500 activations/s (README) |
 | Agents per node | 1,000 measured at about 240 KiB each, no limit hit | about 800 before kernel limits |
 | Isolation | Namespaces, seccomp and Landlock on the host kernel. **Single tenant.** | gVisor or microVM. **Multi-tenant boundary.** |
 | Scope | One host, no Kubernetes | Kubernetes cluster, scheduler, storage |
 
 **What the comparison supports.**
-- For a single trusted owner on one machine, Basera starts and wakes agents 40 to 200 times faster
-  than Agent Substrate's published allocation and restore figures.
+- For a single trusted owner on one machine, Basera starts and wakes agents about 45 to 100 times
+  faster than Agent Substrate's published allocation and resume figures.
 - It runs more agents per node, at a fraction of the memory.
 
 **What it doesn't support.**
@@ -155,8 +156,8 @@ At the runtime level (`MEASURE` from `gvisor.rs`), checkpoint and restore take 3
 25 MB of interpreter state. Restoring 200 MiB of incompressible memory took 77 ms in
 [RFC-0003](rfcs/0003-gvisor-tier.md)'s experiment.
 
-Against Agent Substrate's published "restores in under a second", Basera's gVisor tier restores a
-suspended agent with its memory in about 36 ms. The two still differ in scope: one host here, a
+Against Agent Substrate's published resume in "less than 500ms" (no percentile given), Basera's
+gVisor tier restores a suspended agent with its memory in about 36 ms p50, from local disk. The two still differ in scope: one host here, a
 Kubernetes cluster there.
 
 ## On Kubernetes

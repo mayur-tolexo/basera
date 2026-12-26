@@ -38,6 +38,18 @@ impl std::fmt::Debug for Ctx {
 pub type Verdict = Result<String, String>;
 
 impl Ctx {
+    /// Whether the agent's resolver asks upstream for `name`. An address written as a name is
+    /// never asked: a numeric answer stored against it would pass for the address's grant.
+    // Its caller, the resolver, is Linux-only.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn resolvable(&self, name: &str) -> bool {
+        !basera_policy::is_address(name)
+            && self
+                .grants
+                .read()
+                .is_ok_and(|net| basera_policy::name_granted(&net, name))
+    }
+
     pub(crate) fn allowed(&self, proto: NetProto, host: &str, port: u16) -> bool {
         self.grants
             .read()
@@ -46,7 +58,7 @@ impl Ctx {
 
     /// Decides a flow to `dst`: a name this agent resolved through its gateway first, then
     /// `claimed` (TLS SNI or HTTP `Host`) if the gateway's own lookup of it returns `dst`, then
-    /// the bare address.
+    /// the bare address, which an address or network grant covers whatever name led there.
     pub async fn decide(&self, proto: NetProto, dst: SocketAddr, claimed: Option<&str>) -> Verdict {
         let (ip, port) = (dst.ip(), dst.port());
         if internal(ip) {
@@ -60,20 +72,23 @@ impl Ctx {
         {
             return Ok(name);
         }
+        let mut mismatch = None;
         if let Some(name) = claimed.filter(|n| self.allowed(proto, n, port)) {
-            return match resolves_to(name, ip).await {
-                true => Ok(name.to_owned()),
-                false => Err(format!("{name} does not resolve to {ip}")),
-            };
+            if resolves_to(name, ip).await {
+                return Ok(name.to_owned());
+            }
+            mismatch = Some(format!("{name} does not resolve to {ip}"));
         }
         let literal = ip.to_string();
         if self.allowed(proto, &literal, port) {
             return Ok(literal);
         }
-        Err(format!(
-            "{}:{port} is not in this agent's allowlist",
-            claimed.unwrap_or(&literal)
-        ))
+        Err(mismatch.unwrap_or_else(|| {
+            format!(
+                "{}:{port} is not in this agent's allowlist",
+                claimed.unwrap_or(&literal)
+            )
+        }))
     }
 
     pub async fn record(&self, host: &str, port: u16, verdict: &Verdict) {
@@ -226,6 +241,55 @@ mod tests {
             )
             .await;
         assert!(v.unwrap_err().contains("does not resolve"));
+    }
+
+    #[tokio::test]
+    async fn a_network_grant_covers_its_addresses_whatever_name_led_there() {
+        let c = ctx(vec![
+            grant(NetProto::Tcp, 443, Some("8.8.4.0/24")),
+            grant(NetProto::Tcp, 443, Some("localhost")),
+        ]);
+        let ip: IpAddr = "8.8.4.20".parse().unwrap();
+        c.names
+            .insert(ip, "svc.example.com", Duration::from_secs(30));
+        let dst = SocketAddr::new(ip, 443);
+        assert_eq!(
+            c.decide(NetProto::Tcp, dst, None).await,
+            Ok("8.8.4.20".into())
+        );
+        assert_eq!(
+            c.decide(NetProto::Tcp, dst, Some("localhost")).await,
+            Ok("8.8.4.20".into()),
+            "a claimed name that resolves elsewhere doesn't undo the address's grant"
+        );
+        let v = c
+            .decide(NetProto::Tcp, "9.9.9.9:443".parse().unwrap(), None)
+            .await;
+        assert!(v.unwrap_err().contains("allowlist"));
+        assert!(
+            c.decide(NetProto::Tcp, SocketAddr::new(ip, 22), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_address_written_as_a_name_is_never_resolved() {
+        let c = ctx(vec![
+            grant(NetProto::Tcp, 443, Some("8.8.4.0/24")),
+            grant(NetProto::Tcp, 443, Some("db.example.com")),
+        ]);
+        for name in ["8.8.4.20", "8.8.4.20.", "8.8.4.0/24", "::ffff:8.8.4.20"] {
+            assert!(!c.resolvable(name), "{name}");
+        }
+        assert!(c.resolvable("db.example.com"));
+        assert!(!c.resolvable("other.example.com"));
+        assert!(
+            c.decide(NetProto::Tcp, "9.9.9.9:443".parse().unwrap(), None)
+                .await
+                .is_err(),
+            "an address outside the network stays denied"
+        );
     }
 
     #[tokio::test]

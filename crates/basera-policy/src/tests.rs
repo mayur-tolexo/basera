@@ -792,3 +792,167 @@ fn udp_grants_reach_only_udp_and_names_follow_any_grant() {
         "a host-less grant reaches every name"
     );
 }
+
+#[test]
+fn network_hosts_match_addresses_inside_them() {
+    for (p, h, ok) in [
+        ("203.0.113.0/24", "203.0.113.0", true),
+        ("203.0.113.0/24", "203.0.113.255", true),
+        ("203.0.113.0/24", "203.0.112.255", false),
+        ("203.0.113.0/24", "203.0.114.0", false),
+        ("203.0.113.0/24", "::ffff:203.0.113.9", true),
+        ("203.0.113.0/24", "203.0.113.128/25", true),
+        ("203.0.113.0/24", "203.0.112.0/23", false),
+        ("203.0.113.7/32", "203.0.113.7", true),
+        ("203.0.113.7/32", "203.0.113.8", false),
+        ("0.0.0.0/0", "198.51.100.1", true),
+        ("0.0.0.0/0", "2001:db8::1", false),
+        ("203.0.113.7", "203.0.113.7", true),
+        ("203.0.113.7", "::ffff:203.0.113.7", true),
+        ("2001:db8::/32", "2001:db8:ffff::1", true),
+        ("2001:db8::/32", "2001:db9::1", false),
+        ("2001:DB8::/32", "2001:0db8::1", true),
+        ("2001:db8::1", "2001:0db8:0000::0001", true),
+        ("2001:db8::/128", "2001:db8::1", false),
+        ("::/0", "2001:db8::1", true),
+        ("203.0.113.0/24", "203.0.113.5.example.com", false),
+        ("203.0.113.0/24", "example.com", false),
+        ("203.0.113.0/33", "203.0.113.5", false),
+        // Name rules are unchanged, for names and addresses alike.
+        ("example.com", "example.com", true),
+        ("example.com", "203.0.113.5", false),
+        ("*.example.com", "a.example.com", true),
+    ] {
+        assert_eq!(host_matches(p, h), ok, "{p} vs {h}");
+    }
+}
+
+#[test]
+fn a_network_grant_reaches_addresses_but_answers_no_names() {
+    let grant = |port, host: &str| PortGrant {
+        proto: NetProto::Tcp,
+        port,
+        host: Some(host.into()),
+    };
+    let net = Some(vec![
+        grant(443, "203.0.113.0/24"),
+        grant(ANY_PORT, "2001:db8::/32"),
+    ]);
+    assert!(egress_allowed(&net, "203.0.113.10", 443));
+    assert!(!egress_allowed(&net, "203.0.113.10", 22), "that port only");
+    assert!(!egress_allowed(&net, "198.51.100.10", 443));
+    assert!(egress_allowed(&net, "2001:db8::5", 5432));
+    assert!(name_granted(&net, "203.0.113.10"));
+    assert!(
+        !name_granted(&net, "example.com"),
+        "a network grant doesn't make the resolver answer names"
+    );
+}
+
+#[test]
+fn layers_meet_at_the_narrower_network() {
+    let rule = |host: &str| NetRule {
+        proto: NetProto::Tcp,
+        port: Some(443),
+        host: Some(host.into()),
+        preset: None,
+    };
+    let l = validate(&PolicyLayers {
+        platform: PolicyLayer {
+            fs: None,
+            net: Some(vec![rule("10.0.0.0/8")]),
+        },
+        tenant: PolicyLayer::default(),
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(vec![rule("10.1.0.0/16"), rule("192.168.0.0/16")]),
+        },
+    })
+    .unwrap();
+    let net = effective(&l).net;
+    assert_eq!(
+        net.as_ref()
+            .unwrap()
+            .iter()
+            .map(|g| g.host.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("10.1.0.0/16")]
+    );
+    assert!(egress_allowed(&net, "10.1.2.3", 443));
+    assert!(!egress_allowed(&net, "10.2.0.1", 443));
+}
+
+#[test]
+fn malformed_networks_are_refused_when_written_and_match_nothing_when_stored() {
+    for bad in [
+        "1.2.3.0/33",
+        "2001:db8::/129",
+        "1.2.3.0/",
+        "1.2.3.0/+8",
+        "example.com/24",
+        "1.2.3/24",
+        "010.0.0.1",
+        "1.2.3",
+        "[2001:db8::1]",
+        "2001:db8::1%eth0",
+        "2001:db8::zz",
+    ] {
+        assert!(check_host(bad).is_err(), "{bad}");
+        assert!(!host_matches(bad, "1.2.3.4"), "{bad}");
+        let net = Some(vec![PortGrant {
+            proto: NetProto::Tcp,
+            port: ANY_PORT,
+            host: Some(bad.into()),
+        }]);
+        assert!(!egress_allowed(&net, "1.2.3.4", 443), "{bad}");
+    }
+    for good in [
+        "1.2.3.0/24",
+        "10.0.0.5/8",
+        "3com.example",
+        "2001:db8::/32",
+        "1.2.3.4",
+        "example.com",
+        "*.example.com",
+    ] {
+        assert!(check_host(good).is_ok(), "{good}");
+    }
+    assert_eq!(
+        parse_preset_entry("2001:db8::/32:443").unwrap(),
+        (Some("2001:db8::/32".into()), 443)
+    );
+}
+
+#[test]
+fn a_network_with_host_bits_is_its_whole_network() {
+    for (h, ok) in [
+        ("10.200.1.1", true),
+        ("10.0.0.5", true),
+        ("11.0.0.1", false),
+    ] {
+        assert_eq!(host_matches("10.0.0.5/8", h), ok, "{h}");
+    }
+}
+
+#[test]
+fn a_name_and_a_network_meet_at_nothing() {
+    let rule = |host: &str| NetRule {
+        proto: NetProto::Tcp,
+        port: Some(443),
+        host: Some(host.into()),
+        preset: None,
+    };
+    let l = validate(&PolicyLayers {
+        platform: PolicyLayer::default(),
+        tenant: PolicyLayer {
+            fs: None,
+            net: Some(vec![rule("*.example.com")]),
+        },
+        agent: PolicyLayer {
+            fs: None,
+            net: Some(vec![rule("203.0.113.0/24")]),
+        },
+    })
+    .unwrap();
+    assert_eq!(effective(&l).net, Some(vec![]));
+}

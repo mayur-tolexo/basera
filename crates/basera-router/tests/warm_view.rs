@@ -11,6 +11,7 @@ async fn report(h: &common::Harness, free: i64) {
     h.store
         .renew_chunk(
             &ChunkRegistration {
+                warm_wanted: serde_json::json!({}),
                 stopping: false,
                 id: "c1".into(),
                 pool: "default".into(),

@@ -1005,7 +1005,7 @@ async fn dispatch(
             .await;
             Ok(json!({"entry": e}))
         }
-        "process_start" => start_process(mgr, live, principal, parse(tool, input)?).await,
+        "process_start" => start_process(mgr, live, principal, parse(tool, input)?, false).await,
         "process_get" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1028,7 +1028,7 @@ async fn dispatch(
                 p.state()
             };
             Ok(
-                json!({"process_id": p.id, "state": state, "exit_code": code, "started_at": p.started_at}),
+                json!({"process_id": p.id, "state": state, "exit_code": code, "started_at": p.started_at, "command": p.spec_command}),
             )
         }
         "process_list" => {
@@ -1038,7 +1038,7 @@ async fn dispatch(
                 .iter()
                 .map(|p| {
                     let (state, code) = p.state();
-                    json!({"process_id": p.id, "name": p.name, "args": p.args, "cwd": p.cwd, "state": state, "exit_code": code, "started_at": p.started_at})
+                    json!({"process_id": p.id, "name": p.name, "args": p.args, "cwd": p.cwd, "state": state, "exit_code": code, "started_at": p.started_at, "command": p.spec_command})
                 })
                 .collect();
             Ok(json!({"processes": list}))
@@ -1153,7 +1153,7 @@ pub(super) async fn start_command(mgr: &Arc<AgentManager>, live: &Arc<Live>, com
         max_lifetime_ms: Some(u64::MAX),
         stdin: None,
     };
-    if let Err(e) = start_process(mgr, live, CONTROLLER, i).await {
+    if let Err(e) = start_process(mgr, live, CONTROLLER, i, true).await {
         tracing::warn!(agent = %live.name, error = %e.1.message, "the agent's command did not start");
         mgr.journal(
             live,
@@ -1170,6 +1170,7 @@ async fn start_process(
     live: &Arc<Live>,
     principal: &str,
     i: ProcIn,
+    spec_command: bool,
 ) -> Result<Value, ApiErr> {
     let cwd = i.cwd.clone().unwrap_or_else(|| "/workspace".into());
     let limits = ExecLimits {
@@ -1181,9 +1182,13 @@ async fn start_process(
     };
     let spec = exec_spec(i.program, i.args, i.env, i.cwd, i.stdin, &live.env())?;
     let (sig_tx, sig_rx) = mpsc::channel(4);
-    let proc_ = live
-        .procs
-        .insert(spec.program.clone(), spec.args.clone(), cwd, sig_tx);
+    let proc_ = live.procs.insert(
+        spec.program.clone(),
+        spec.args.clone(),
+        cwd,
+        sig_tx,
+        spec_command,
+    );
     let (chunk_tx, mut chunk_rx) = mpsc::channel::<Chunk>(256);
     let logger = proc_.clone();
     tokio::spawn(async move {

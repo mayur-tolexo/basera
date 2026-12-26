@@ -102,7 +102,8 @@ basera exec build -- python --version
 - **A tag pushed again.** `spec.imagePullPolicy` works as for a pod. `Always` (the default for
   `:latest` or no tag) checks the tag on every fresh start and pulls only if it moved; the start
   fails if the registry can't answer. `IfNotPresent` (the default for other tags) keeps using
-  the cached copy, and `Never` uses only the cache. Pin a digest (`@sha256:`) to never ask.
+  the cached copy, and `Never` uses only the cache. Pin a digest (`@sha256:`) to never ask. Set
+  it on the agent or its class; a resume from memory keeps the image it ran on.
 - **What Basera adds to an image.** Images leave some files to the runtime, as Docker does.
   Where an image has none, Basera writes an `/etc/hosts`, so `localhost` resolves. Agents without
   root run as uid 1000; where the image names no user with that id, Basera adds `agent` (home
@@ -197,8 +198,8 @@ than the kernel:
 
 ### Start agents from a warm pool
 
-A class with `warmPool` keeps that many sandboxes booted on each daemon (each chunk, in a
-cluster). Creating an agent of the class claims one instead of booting:
+A class with `warmPool` keeps that many sandboxes booted: on a single daemon, or in total across
+a cluster's chunks. Creating an agent of the class claims one instead of booting:
 
 ```yaml
 apiVersion: basera.dev/v1alpha1
@@ -212,9 +213,9 @@ spec:
 ```
 
 - **Who gets a slot.** An agent whose `policy`, `image`, `root`, `imagePullPolicy` and each
-  `resources` field are unset or equal to its class's own. One that differs, or names an `imagePullSecret`, boots its
-  own sandbox, and one created asleep (a fork or a restore) comes back from its snapshot. Root
-  classes and disks are ready in the slot.
+  `resources` field are unset or equal to its class's own. One that differs, or names an
+  `imagePullSecret`, boots its own sandbox, and one created asleep (a fork or a restore) comes
+  back from its snapshot. Root classes and disks are ready in the slot.
 - **Slots don't compete.** An unclaimed slot runs at the lowest CPU priority (cgroup
   `cpu.weight` 1) and is raised to normal when an agent claims it, so refills don't slow the
   agents just created.
@@ -223,6 +224,15 @@ spec:
   A suspend, a restore or a move keeps it; a fork gets its own.
 - Slots refill `[agents] warm_concurrency` at a time (default one per CPU), once claims pause.
   [EXTENDING.md](EXTENDING.md#extension-points) (`warmPool`) has the rest.
+- **In a cluster, the routers split the pool.** Each chunk keeps a share, spread over the chunks
+  that can hold the class. Creates go to a chunk with a free slot first, so the total is what
+  counts. A cluster that set `warmPool` per chunk with an earlier release sets the total now.
+- **Pools nobody uses can stop.** With `warmIdleAfter: 2h`, once no slot of the class is claimed,
+  and no create misses one, for 2 hours, the class keeps no slots. The next create of the class
+  boots its own sandbox, and the pool refills behind it.
+  - In a cluster this is decided across all chunks; restarts don't bring an idle pool back.
+  - Editing the class starts a new window, so its pool refills.
+  - Unset, a pool is always kept.
 
 #### Warm slots from a saved state
 
@@ -396,7 +406,22 @@ basera fork dev dev-2 --snapshot with-jq
   Your own registry or mirror is a rule like any other, `{port: 443, host: artifactory.example.com}`
   (`host` may be `*.example.com`; leave it out for any host on that port, or set `"*"` with no
   port for every host on every port, internal addresses still refused), or a preset of your own
-  that agents and tenants name like the built-in ones:
+  that agents and tenants name like the built-in ones.
+
+  A `host` may also be an IP address or network:
+  - `1.1.1.0/24` or `2606:4700::/32` covers every address in it. Bits past the length are
+    ignored, so `1.1.1.7/24` is `1.1.1.0/24`.
+  - `1.1.1.1` covers that address in any spelling (`::ffff:1.1.1.1` too).
+  - Transparent egress decides by the destination address too, so it covers a connection
+    there through any name. The proxy decides by the host the client asked for.
+  - It doesn't make the agent's resolver answer names; grant a name for that. The resolver
+    never answers an address asked as a name.
+  - `::/0` covers IPv4 addresses too, since they compare as `::ffff:a.b.c.d`.
+  - A host written like an address that doesn't parse is refused when the policy is written:
+    `1.1.1.0/33`, `010.0.0.1`, `[2001:db8::1]` or a zone such as `%eth0`.
+    In a preset it is logged at start and matches nothing.
+
+  An operator's preset:
 
   ```toml
   [policy.presets]
@@ -995,9 +1020,18 @@ spec:
   command: [python3, -m, http.server, "8080"]
 ```
 
-- **A background process.** It runs as one started with `basera start`: with the agent's env,
-  in `/workspace`, in `basera ps` with its logs. Unlike other background processes it has no 24h
-  limit, and while it runs it keeps the agent awake.
+- **A background process.** It runs like one started with `basera start`: with the agent's env,
+  in `/workspace`, listed in `basera ps` with its logs. Unlike other background processes it has
+  no 24h limit.
+- **Not activity.** Like a container's main process, it doesn't keep the agent awake. Calls and
+  port traffic that reach it do, as do other background processes.
+- **Marked.** `process_list` and `process_get` show it with `command: true`; other processes
+  have `command: false`. A restore from memory (a resume, a fork, a `warmFrom` slot) keeps the
+  source's marks, so the mark is on the command the sandbox was started with. Processes parked
+  by an older version carry no mark: on their first restore, the one whose program and
+  arguments equal the agent's `command` is marked.
+- **Checked at create.** A command with an empty program, or longer than a command may be, is
+  refused.
 - **Fresh starts only.** It starts each time the agent boots fresh: when created, after a crash,
   on a resume or rollback without memory, and on Light, which suspends without memory. A resume,
   fork or warm slot from memory keeps the one it had, so it never runs twice.
@@ -1885,7 +1919,7 @@ curl -s --unix-socket ~/.basera/run/basera.sock \
 
 | Field | Meaning |
 |---|---|
-| `last_activity` | The last call, running process or open session; `null` if never |
+| `last_activity` | The last call, running process (not the agent's command) or open session; `null` if never |
 | `cpu_seconds` | CPU used, summed over the agent's sandboxes on this node (suspend and restart keep it) |
 | `memory_bytes` | Memory now; `0` while the agent isn't running |
 | `net_rx`, `net_tx` | Bytes the agent received and sent through its egress gateway, summed like CPU |

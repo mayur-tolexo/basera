@@ -1076,25 +1076,7 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(f).await?
 }
 
-pub use basera_core::quantity::{parse_cpu, parse_memory};
-
-/// `30s`, `10m`, `1h`, or plain seconds.
-pub fn parse_duration(s: &str) -> Option<Duration> {
-    // A platform in front that pauses agents itself turns Basera's own timers off.
-    if s == "off" || s == "never" {
-        return Some(Duration::MAX);
-    }
-    if let Some(ms) = s.strip_suffix("ms") {
-        return ms.parse::<u64>().ok().map(Duration::from_millis);
-    }
-    let (n, mult) = match s.chars().last()? {
-        's' => (&s[..s.len() - 1], 1),
-        'm' => (&s[..s.len() - 1], 60),
-        'h' => (&s[..s.len() - 1], 3600),
-        _ => (s, 1),
-    };
-    n.parse::<u64>().ok().map(|n| Duration::from_secs(n * mult))
-}
+pub use basera_core::quantity::{parse_cpu, parse_duration, parse_memory};
 
 fn limits(class: Option<&Resources>, agent: Option<&Resources>) -> Result<ResourceLimits, ApiErr> {
     let cpu = agent
@@ -1496,7 +1478,7 @@ impl AgentManager {
     /// Reads a sandbox's usage into the totals. With `if_live`, a sandbox that stopped while
     /// it was read is left out: its last sample was taken when it stopped.
     async fn sample(&self, l: &Live, if_live: bool) {
-        if l.procs.running() > 0 || l.inflight.load(Ordering::SeqCst) > 0 {
+        if l.procs.busy() > 0 || l.inflight.load(Ordering::SeqCst) > 0 {
             l.touch();
         }
         let stats = l.runtime.stats(&l.worker).await.unwrap_or_default();
@@ -2339,7 +2321,7 @@ impl AgentManager {
                     let live = self
                         .finish_planned(tenant, &name, &uid, runtime, w, plan, caps.freeze, &spec)
                         .await?;
-                    self.reattach_procs(&live, kept);
+                    self.reattach_procs(&live, kept, &spec.command);
                     return Ok(live);
                 }
                 Ok(Err(e)) => e.to_string(),
@@ -3777,13 +3759,18 @@ impl AgentManager {
 
     /// Follows again the processes a checkpoint kept that are still running in the restored
     /// sandbox; one that ended before the checkpoint is gone with it.
-    pub(super) fn reattach_procs(&self, live: &Arc<Live>, kept: Vec<procs::Saved>) {
+    pub(super) fn reattach_procs(
+        &self,
+        live: &Arc<Live>,
+        kept: Vec<procs::Saved>,
+        command: &[String],
+    ) {
         let Some(me) = self.me.upgrade() else { return };
         let alive: std::collections::HashSet<u64> =
             live.runtime.surviving(&live.worker).into_iter().collect();
         for saved in kept.into_iter().filter(|s| alive.contains(&s.cmd)) {
             let (sig_tx, sig_rx) = tokio::sync::mpsc::channel(4);
-            let p = live.procs.restore(saved, sig_tx);
+            let p = live.procs.restore(saved, sig_tx, command);
             let (chunk_tx, mut chunk_rx) =
                 tokio::sync::mpsc::channel::<basera_platform::Chunk>(256);
             let logger = p.clone();
@@ -3904,7 +3891,7 @@ impl AgentManager {
                         }
                         Some(_) => {}
                         None if a.inflight.load(Ordering::SeqCst) == 0
-                            && a.procs.running() == 0
+                            && a.procs.busy() == 0
                             && a.idle_for() >= a.idle =>
                         {
                             if a.can_freeze {

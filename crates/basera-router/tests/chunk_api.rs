@@ -266,6 +266,7 @@ async fn router_client_renews_uploads_and_records() {
         201
     );
     let reg = basera_cluster::ChunkRegistration {
+        warm_wanted: serde_json::json!({}),
         stopping: false,
         id: "c1".into(),
         pool: "default".into(),

@@ -12,7 +12,7 @@ use basera_platform::AgentRef;
 use basera_snapshot::{SnapshotError, SnapshotKey, SnapshotRef, SnapshotStore};
 use basera_store::{Apply, Key};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,36 @@ pub(super) struct Named {
     /// Agents with a snapshot or rollback under way.
     busy: Mutex<HashSet<String>>,
     tickets: AtomicU64,
+    /// Each warm pool's downloaded source, by (tenant, class), so its slots share one download.
+    warm: Mutex<HashMap<(String, String), WarmEntry>>,
+}
+
+type WarmEntry = Arc<tokio::sync::Mutex<Option<CachedWarm>>>;
+
+struct CachedWarm {
+    sref: String,
+    bound_to: String,
+    tar: Arc<Scratch>,
+}
+
+impl Named {
+    fn warm_entry(&self, tenant: &str, class: &str) -> Result<WarmEntry, ApiErr> {
+        let mut w = self
+            .warm
+            .lock()
+            .map_err(|_| ApiErr::internal("lock poisoned"))?;
+        Ok(w.entry((tenant.to_owned(), class.to_owned()))
+            .or_default()
+            .clone())
+    }
+
+    /// Drops the downloaded sources of pools `keep` no longer wants; a slot still installing
+    /// from one holds the file until it is done.
+    pub(super) fn retain_warm(&self, keep: impl Fn(&(String, String)) -> bool) {
+        if let Ok(mut w) = self.warm.lock() {
+            w.retain(|k, _| keep(k));
+        }
+    }
 }
 
 /// One agent's snapshot or rollback; another is refused until it is dropped.
@@ -563,7 +593,8 @@ impl AgentManager {
             Ok(Ok(w)) if w == l.worker => {
                 *park = None;
                 drop(park);
-                self.reattach_procs(l, parked);
+                // Parked by this daemon just now, so every process carries its mark.
+                self.reattach_procs(l, parked, &[]);
                 if was_frozen {
                     self.journal
                         .phase(
@@ -843,7 +874,7 @@ impl AgentManager {
             agent: from.agent.clone(),
             snapshot,
             bound_to: self.snapshot_binding(tenant, &src),
-            tar,
+            tar: Arc::new(tar),
         })
     }
 
@@ -1099,31 +1130,53 @@ impl AgentManager {
         })
     }
 
-    /// Downloads `w`, for a slot or a create that found none, to be installed under `uid`.
+    /// Fetches `w` for a slot of `class`, or a create that found none, to install under `uid`:
+    /// downloaded once per save and shared by the class's slots.
     pub(super) async fn fetch_warm(
         &self,
         tenant: &str,
+        class: &str,
         uid: &str,
         w: &WarmSource,
     ) -> Result<ForkSource, ApiErr> {
-        let tar = self.scratch("imports", "warm")?;
         let bound_to = match &w.fetch {
-            WarmFetch::Store { r, bound_to } => {
-                self.named_store()?
-                    .get(r, &tar.0)
-                    .await
-                    .map_err(store_err)?;
-                bound_to.clone()
-            }
-            WarmFetch::Url { url, sealed_for } => {
-                basera_snapshot::presigned::get_file(
-                    &basera_snapshot::presigned::client(),
-                    url,
-                    &tar.0,
-                )
-                .await
-                .map_err(store_err)?;
+            WarmFetch::Store { bound_to, .. } => bound_to.clone(),
+            WarmFetch::Url { sealed_for, .. } => {
                 super::housekeeping::sealed_for(tenant, sealed_for.as_deref().unwrap_or(uid))
+            }
+        };
+        // Held through the download, so slots booting together wait for one.
+        let entry = self.named.warm_entry(tenant, class)?;
+        let mut cached = entry.lock().await;
+        let tar = match cached
+            .as_ref()
+            .filter(|c| c.sref == w.sref && c.bound_to == bound_to)
+        {
+            Some(c) => c.tar.clone(),
+            None => {
+                let tar = self.scratch("imports", "warm")?;
+                match &w.fetch {
+                    WarmFetch::Store { r, .. } => self
+                        .named_store()?
+                        .get(r, &tar.0)
+                        .await
+                        .map_err(store_err)?,
+                    WarmFetch::Url { url, .. } => basera_snapshot::presigned::get_file(
+                        &basera_snapshot::presigned::client(),
+                        url,
+                        &tar.0,
+                    )
+                    .await
+                    .map_err(store_err)?,
+                }
+                crate::metrics::get().warm_source_downloads.inc();
+                let tar = Arc::new(tar);
+                *cached = Some(CachedWarm {
+                    sref: w.sref.clone(),
+                    bound_to: bound_to.clone(),
+                    tar: tar.clone(),
+                });
+                tar
             }
         };
         Ok(ForkSource {
@@ -1169,7 +1222,7 @@ impl AgentManager {
             return Ok(None);
         }
         let w = self.warm_source(tenant, &spec.class, from).await?;
-        self.fetch_warm(tenant, "", &w).await.map(Some)
+        self.fetch_warm(tenant, &spec.class, "", &w).await.map(Some)
     }
 }
 
@@ -1179,7 +1232,7 @@ pub struct ForkSource {
     snapshot: String,
     /// The source agent, which its snapshot is encrypted for.
     bound_to: String,
-    tar: Scratch,
+    tar: Arc<Scratch>,
 }
 
 impl std::fmt::Debug for ForkSource {

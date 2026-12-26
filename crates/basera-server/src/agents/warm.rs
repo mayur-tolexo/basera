@@ -77,6 +77,27 @@ pub(super) struct Pools {
     /// The snapshot each class with `warmFrom` restores its slots from now, by (tenant, class):
     /// a slot from another is never handed out.
     sources: Mutex<HashMap<(String, String), Source>>,
+    /// Last claim per pool and whether it idled; used only without a router's split.
+    claims: Mutex<HashMap<(String, String), Claims>>,
+    /// Last claim or miss per pool in Unix ms, so routers can idle a class pool-wide.
+    wanted_at: Mutex<HashMap<(String, String), i64>>,
+    /// This chunk's share per `warm_key` from its router; `None` keeps whole pools.
+    shares: Mutex<Option<HashMap<String, u32>>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Claims {
+    last: std::time::Instant,
+    idle: bool,
+    /// The class's spec when the window started: an edit starts a new one.
+    spec: u64,
+}
+
+/// A new agent that could take a slot of its class's pool, and the slot it got, if any.
+#[derive(Debug)]
+pub struct WarmPromise {
+    pub class: String,
+    pub uid: Option<String>,
 }
 
 /// How long a chunk trusts a class's resolved source before a refill asks its router again:
@@ -162,12 +183,8 @@ impl Pools {
 impl Pools {
     /// A free slot's uid for a new agent of (tenant, class), set aside for it.
     pub fn promise(&self, tenant: &str, class: &str) -> Option<String> {
-        let slot = self
-            .free
-            .lock()
-            .ok()?
-            .get_mut(&(tenant.to_owned(), class.to_owned()))?
-            .pop()?;
+        let key = (tenant.to_owned(), class.to_owned());
+        let slot = self.free.lock().ok()?.get_mut(&key)?.pop()?;
         let uid = slot.uid.clone();
         self.promised.lock().ok()?.insert(uid.clone(), slot);
         if let Ok(mut t) = self.last_promise.lock() {
@@ -175,6 +192,65 @@ impl Pools {
         }
         self.wake.notify_one();
         Some(uid)
+    }
+
+    /// A create of (tenant, class) that could have used a slot found none: the pool is wanted.
+    pub fn missed(&self, tenant: &str, class: &str) {
+        if self.claimed(&(tenant.to_owned(), class.to_owned())) {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Records a claim (or a miss) of `key` now; true when the pool was idle.
+    fn claimed(&self, key: &(String, String)) -> bool {
+        if let Ok(mut w) = self.wanted_at.lock() {
+            w.insert(key.clone(), super::usage::now_ms());
+        }
+        let Ok(mut c) = self.claims.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        let e = c.entry(key.clone()).or_insert(Claims {
+            last: now,
+            idle: false,
+            spec: 0,
+        });
+        let was = e.idle;
+        (e.last, e.idle) = (now, false);
+        was
+    }
+
+    /// A pool first seen, or whose class changed, starts its window now.
+    fn idle_for(
+        &self,
+        key: &(String, String),
+        spec: u64,
+        after: Duration,
+        now: std::time::Instant,
+    ) -> bool {
+        let Ok(mut c) = self.claims.lock() else {
+            return false;
+        };
+        let e = c.entry(key.clone()).or_insert(Claims {
+            last: now,
+            idle: false,
+            spec,
+        });
+        if e.spec != spec {
+            *e = Claims {
+                last: now,
+                idle: false,
+                spec,
+            };
+        }
+        e.idle = e.idle || now.saturating_duration_since(e.last) >= after;
+        e.idle
+    }
+
+    fn is_idle(&self, key: &(String, String)) -> bool {
+        self.claims
+            .lock()
+            .is_ok_and(|c| c.get(key).is_some_and(|c| c.idle))
     }
 
     /// How long until no slot has been promised for `quiet`; `None` once that is so.
@@ -252,10 +328,49 @@ impl Pools {
         };
         let m: serde_json::Map<String, serde_json::Value> = f
             .iter()
-            .filter(|(_, v)| !v.is_empty())
+            // An idle pool's last slots, booted before it went idle, draw no creates here.
+            .filter(|(k, v)| !v.is_empty() && !self.is_idle(k) && self.share(k) != Some(0))
             .map(|((t, c), v)| (basera_api::warm_key(t, c), v.len().into()))
             .collect();
         serde_json::Value::Object(m)
+    }
+
+    /// When each pool was last wanted, by `warm_key`, as a chunk reports it to routers.
+    pub fn wanted_counts(&self) -> serde_json::Value {
+        let Ok(w) = self.wanted_at.lock() else {
+            return serde_json::json!({});
+        };
+        let m: serde_json::Map<String, serde_json::Value> = w
+            .iter()
+            .map(|((t, c), ms)| (basera_api::warm_key(t, c), (*ms).into()))
+            .collect();
+        serde_json::Value::Object(m)
+    }
+
+    /// Takes the router's split from a lease answer; true when it changed.
+    fn set_shares(&self, shares: Option<HashMap<String, u32>>) -> bool {
+        let Ok(mut s) = self.shares.lock() else {
+            return false;
+        };
+        let changed = *s != shares;
+        *s = shares;
+        changed
+    }
+
+    /// This chunk's share of `key`'s pool: `None` outside a split pool.
+    fn share(&self, key: &(String, String)) -> Option<u32> {
+        let s = self.shares.lock().ok()?;
+        let shares = s.as_ref()?;
+        Some(
+            shares
+                .get(&basera_api::warm_key(&key.0, &key.1))
+                .copied()
+                .unwrap_or(0),
+        )
+    }
+
+    fn split(&self) -> bool {
+        self.shares.lock().is_ok_and(|s| s.is_some())
     }
 
     /// Takes up to `n` free slots of (tenant, class) out of the pool, newest first.
@@ -295,6 +410,15 @@ impl Pools {
             .map(|f| f.keys().cloned().collect())
             .unwrap_or_default()
     }
+}
+
+fn spec_hash(class: &AgentClassSpec) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(class)
+        .unwrap_or_default()
+        .hash(&mut h);
+    h.finish()
 }
 
 /// Whether a class with `placement` can have agents on a chunk with `labels`; outside a cluster
@@ -366,22 +490,61 @@ fn plan_boots<K: Clone>(
 }
 
 impl AgentManager {
-    /// For a new agent with `spec` in `tenant`: the uid of a warm slot set aside for it, if its
-    /// class keeps a pool and the agent can use one. The caller creates the agent with that uid,
-    /// or gives the slot back with `unpromise_warm`.
-    pub async fn promise_warm(&self, tenant: &str, spec: &serde_json::Value) -> Option<String> {
+    /// For a new agent with `spec` in `tenant`, if its class keeps a pool and the agent can use
+    /// one: the uid of a free slot set aside for it, if any. The caller creates the agent with
+    /// that uid, or gives the slot back with `unpromise_warm`.
+    pub async fn promise_warm(
+        &self,
+        tenant: &str,
+        spec: &serde_json::Value,
+    ) -> Option<WarmPromise> {
         let spec: AgentSpec = serde_json::from_value(spec.clone()).ok()?;
         let class = self.get(tenant, "AgentClass", &spec.class).await.ok()??;
         let class: AgentClassSpec = serde_json::from_value(class.spec).ok()?;
         if !spec.takes_warm_slot(&class) {
             return None;
         }
-        self.warm.promise(tenant, &spec.class)
+        let uid = self.warm.promise(tenant, &spec.class);
+        Some(WarmPromise {
+            class: spec.class,
+            uid,
+        })
+    }
+
+    /// Only creates count: updating an agent is neither a claim nor a miss.
+    pub fn warm_created(&self, tenant: &str, class: &str, got_slot: bool) {
+        // By the class, not the slot: the agent's start may already have taken it.
+        if got_slot {
+            self.warm.claimed(&(tenant.to_owned(), class.to_owned()));
+        } else {
+            self.warm.missed(tenant, class);
+        }
     }
 
     /// Free warm slots by `basera_api::warm_key`, for the cluster lease.
     pub fn warm_counts(&self) -> serde_json::Value {
         self.warm.free_counts()
+    }
+
+    /// When each pool was last wanted, by `basera_api::warm_key`, for the cluster lease.
+    pub fn warm_wanted(&self) -> serde_json::Value {
+        self.warm.wanted_counts()
+    }
+
+    /// A changed split wakes the refill.
+    pub fn set_warm_shares(&self, shares: Option<serde_json::Value>) {
+        let shares = shares.map(|v| {
+            v.as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, n)| Some((k.clone(), u32::try_from(n.as_u64()?).ok()?)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        if self.warm.set_shares(shares) {
+            self.warm.wake.notify_one();
+        }
     }
 
     pub fn unpromise_warm(&self, uid: &str) {
@@ -451,7 +614,7 @@ impl AgentManager {
             )
             .await;
         if let Ok(l) = &live {
-            self.reattach_procs(l, procs);
+            self.reattach_procs(l, procs, &spec.command);
             if fresh {
                 self.start_command(l, spec).await;
             }
@@ -524,10 +687,48 @@ impl AgentManager {
             let tenant = c.metadata.tenant.clone().unwrap_or_default();
             wanted.insert((tenant, c.metadata.name.clone()), (size, spec));
         }
+        // A class that leaves and comes back starts a new window.
+        if let Ok(mut c) = self.warm.claims.lock() {
+            c.retain(|k, _| wanted.contains_key(k));
+        }
+        if let Ok(mut w) = self.warm.wanted_at.lock() {
+            w.retain(|k, _| wanted.contains_key(k));
+        }
+        self.named
+            .retain_warm(|k| wanted.get(k).is_some_and(|(_, c)| c.warm_from.is_some()));
+        let now = std::time::Instant::now();
+        let split = self.warm.split();
+        if split {
+            // In a split pool the routers size each class here and decide when it is idle.
+            for (key, (size, _)) in wanted.iter_mut() {
+                *size = self.warm.share(key).unwrap_or(0) as usize;
+            }
+            if let Ok(mut c) = self.warm.claims.lock() {
+                c.clear();
+            }
+        }
+        // A pool idle past its class's `warmIdleAfter` is left out, so its free slots stop below.
+        wanted.retain(|key, (size, class)| {
+            if split {
+                return *size > 0;
+            }
+            match class
+                .warm_idle_after
+                .as_deref()
+                .and_then(super::parse_duration)
+            {
+                Some(after) => !self.warm.idle_for(key, spec_hash(class), after, now),
+                None => {
+                    if let Ok(mut c) = self.warm.claims.lock() {
+                        c.remove(key);
+                    }
+                    true
+                }
+            }
+        });
         // A class restoring from a snapshot learns which one it is now; slots from an older one
         // go, and one whose snapshot can't be had or restored waits out its backoff.
         let mut unsourced = std::collections::HashSet::new();
-        let now = std::time::Instant::now();
         for (key, (_, class)) in &wanted {
             let Some(from) = &class.warm_from else {
                 if let Ok(mut s) = self.warm.sources.lock() {
@@ -678,7 +879,7 @@ impl AgentManager {
             let source = match &class.warm_from {
                 Some(from) => {
                     let w = self.warm_source(tenant, class_name, from).await?;
-                    let src = self.fetch_warm(tenant, &uid, &w).await?;
+                    let src = self.fetch_warm(tenant, class_name, &uid, &w).await?;
                     self.install_warm(tenant, &uid, &src).await?;
                     Some(w.sref)
                 }
@@ -823,6 +1024,68 @@ mod tests {
             ["desk"]
         );
         assert!(plan_boots(4, 4, 0, &wants).is_empty(), "no room");
+    }
+
+    #[test]
+    fn a_split_pool_keeps_its_share_and_reports_when_it_was_wanted() {
+        use super::Pools;
+        use std::collections::HashMap;
+        let p = Pools::default();
+        let key = ("t".to_owned(), "c".to_owned());
+        assert_eq!(p.share(&key), None, "no split: the class's whole warmPool");
+        assert!(p.set_shares(Some(HashMap::from([("t/c".to_owned(), 2)]))));
+        assert!(
+            !p.set_shares(Some(HashMap::from([("t/c".to_owned(), 2)]))),
+            "unchanged"
+        );
+        assert_eq!(p.share(&key), Some(2));
+        assert_eq!(
+            p.share(&("t".into(), "other".into())),
+            Some(0),
+            "left out: none"
+        );
+        assert_eq!(p.wanted_counts(), serde_json::json!({}));
+        let before = super::super::usage::now_ms();
+        p.missed("t", "c");
+        let at = p.wanted_counts()["t/c"].as_i64().unwrap();
+        assert!(at >= before, "a miss is reported");
+        assert!(p.set_shares(None));
+        assert_eq!(p.share(&key), None);
+    }
+
+    #[test]
+    fn a_pool_idles_after_its_window_and_a_claim_keeps_it_or_rearms_it() {
+        use super::Pools;
+        use std::time::{Duration, Instant};
+        let p = Pools::default();
+        let key = ("t".to_owned(), "c".to_owned());
+        let after = Duration::from_secs(60);
+        let t0 = Instant::now();
+        assert!(
+            !p.idle_for(&key, 1, after, t0),
+            "a pool first seen starts its window"
+        );
+        assert!(!p.idle_for(&key, 1, after, t0 + after / 2));
+        assert!(!p.claimed(&key), "it wasn't idle");
+        let t1 = Instant::now();
+        assert!(
+            !p.idle_for(&key, 1, after, t1 + after - Duration::from_secs(1)),
+            "a claim restarts the window"
+        );
+        assert!(p.idle_for(&key, 1, after, t1 + after));
+        assert!(p.is_idle(&key));
+        assert!(
+            p.idle_for(&key, 1, after * 10, t1 + after),
+            "it stays idle while its class is unchanged"
+        );
+        assert!(
+            !p.idle_for(&key, 2, after, t1 + after),
+            "an edit to the class starts a new window"
+        );
+        assert!(p.idle_for(&key, 2, after, t1 + after * 3));
+        p.missed("t", "c");
+        assert!(!p.is_idle(&key), "a create that missed re-arms it");
+        assert!(!p.idle_for(&key, 2, after, Instant::now()));
     }
 
     #[test]

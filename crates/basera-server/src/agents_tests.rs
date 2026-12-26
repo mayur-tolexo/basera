@@ -8112,6 +8112,147 @@ async fn a_warm_pool_hands_new_agents_a_booted_sandbox_and_refills() {
     until("the pool refilled", || warm_slots(&e).len() == 3).await;
 }
 
+/// Free warm slots this daemon reports to routers, summed over its pools.
+fn reported_free(e: &Env) -> u64 {
+    e.mgr
+        .warm_counts()
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|n| n.as_u64().unwrap())
+        .sum()
+}
+
+#[tokio::test]
+async fn an_unclaimed_pool_idles_and_a_create_that_misses_it_refills_it() {
+    let e = env().await;
+    let (code, body) = class_with(
+        &e,
+        "warm",
+        json!({"runtimeClass": "fake", "warmPool": 2, "warmIdleAfter": "300ms"}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    until("two slots", || warm_slots(&e).len() == 2).await;
+    until("the idle pool stopped its slots", || {
+        reported_free(&e) == 0 && e.fake.stopped.lock().unwrap().len() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(warm_slots(&e).len(), 2, "no refill while idle");
+
+    agent(&e, "a", json!({"class": "warm", "state": "Running"})).await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(
+        e.fake.created.lock().unwrap().contains(&"a".to_string()),
+        "the create that found none free booted its own"
+    );
+    until("refilled", || reported_free(&e) == 2).await;
+}
+
+#[tokio::test]
+async fn updating_an_agent_neither_keeps_nor_rearms_an_idle_pool() {
+    let e = env().await;
+    let (code, body) = class_with(
+        &e,
+        "warm",
+        json!({"runtimeClass": "fake", "warmPool": 1, "warmIdleAfter": "300ms"}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    until("one slot", || reported_free(&e) == 1).await;
+    agent(&e, "x", json!({"class": "warm", "state": "Running"})).await;
+    wait_phase(&e, "x", "Running").await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(reported_free(&e), 0, "idle after the claim");
+    let booted = warm_slots(&e).len();
+    for _ in 0..4 {
+        agent(&e, "x", json!({"class": "warm", "state": "Running"})).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert_eq!(reported_free(&e), 0, "still idle");
+    assert_eq!(warm_slots(&e).len(), booted, "no refill");
+}
+
+#[tokio::test]
+async fn creates_that_claim_slots_keep_the_pool_past_its_window() {
+    let e = env().await;
+    let (code, body) = class_with(
+        &e,
+        "warm",
+        json!({"runtimeClass": "fake", "warmPool": 4, "warmIdleAfter": "1s"}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    until("four slots", || reported_free(&e) == 4).await;
+    for name in ["a", "b", "c"] {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        agent(&e, name, json!({"class": "warm", "state": "Running"})).await;
+        wait_phase(&e, name, "Running").await;
+        assert!(
+            !e.fake.created.lock().unwrap().contains(&name.to_string()),
+            "{name} took a slot"
+        );
+    }
+    // Past the window from the first slot, inside it from the last claim, after a refill pass.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        e.fake.stopped.lock().unwrap().is_empty(),
+        "no slot stopped: each claim restarted the window"
+    );
+    assert!(reported_free(&e) > 0);
+}
+
+#[tokio::test]
+async fn an_edit_to_an_idle_class_brings_its_pool_back() {
+    let e = env().await;
+    let spec =
+        |size: u32| json!({"runtimeClass": "fake", "warmPool": size, "warmIdleAfter": "300ms"});
+    let (code, body) = class_with(&e, "warm", spec(1)).await;
+    assert!(code.is_success(), "{body}");
+    until("one slot", || reported_free(&e) == 1).await;
+    until("idle", || {
+        reported_free(&e) == 0 && !e.fake.stopped.lock().unwrap().is_empty()
+    })
+    .await;
+    let (code, body) = class_with(&e, "warm", spec(2)).await;
+    assert!(code.is_success(), "{body}");
+    until("a new window refills it", || reported_free(&e) == 2).await;
+}
+
+#[tokio::test]
+async fn a_pool_without_warm_idle_after_is_kept() {
+    let e = env().await;
+    warm_class(&e, "warm", 1).await;
+    until("one slot", || reported_free(&e) == 1).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(reported_free(&e), 1);
+    assert!(e.fake.stopped.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn warm_idle_after_must_be_a_positive_duration() {
+    let e = env().await;
+    for bad in ["0", "0s", "off", "-1m", "1d", "10 m"] {
+        let (code, body) = class_with(
+            &e,
+            "warm",
+            json!({"runtimeClass": "fake", "warmPool": 1, "warmIdleAfter": bad}),
+        )
+        .await;
+        assert!(code.is_client_error(), "{bad}: {body}");
+    }
+    for good in ["500ms", "30s", "10m", "2h", "90"] {
+        let (code, body) = class_with(
+            &e,
+            "warm",
+            json!({"runtimeClass": "fake", "warmPool": 1, "warmIdleAfter": good}),
+        )
+        .await;
+        assert!(code.is_success(), "{good}: {body}");
+    }
+}
+
 /// A hostname is fixed for life: a claimed slot's random id, a fork's own, a cold start's name.
 #[tokio::test]
 async fn a_hostname_is_kept_for_life_and_a_fork_names_itself() {
@@ -10137,6 +10278,136 @@ async fn a_class_keeps_warm_slots_restored_from_a_snapshot() {
     until("a fresh slot", || warm_slots(&e).len() > booted).await;
 }
 
+#[derive(Debug)]
+struct CountingStore {
+    inner: basera_snapshot::LocalStore,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl basera_snapshot::SnapshotStore for CountingStore {
+    async fn put(
+        &self,
+        key: &basera_snapshot::SnapshotKey,
+        file: &std::path::Path,
+    ) -> Result<basera_snapshot::SnapshotRef, basera_snapshot::SnapshotError> {
+        self.inner.put(key, file).await
+    }
+    async fn get(
+        &self,
+        r: &basera_snapshot::SnapshotRef,
+        into: &std::path::Path,
+    ) -> Result<(), basera_snapshot::SnapshotError> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(r, into).await
+    }
+    async fn delete(
+        &self,
+        r: &basera_snapshot::SnapshotRef,
+    ) -> Result<(), basera_snapshot::SnapshotError> {
+        self.inner.delete(r).await
+    }
+    fn ref_for(&self, key: &basera_snapshot::SnapshotKey) -> basera_snapshot::SnapshotRef {
+        self.inner.ref_for(key)
+    }
+    fn presign_put(
+        &self,
+        key: &basera_snapshot::SnapshotKey,
+        ttl: Duration,
+    ) -> Result<String, basera_snapshot::SnapshotError> {
+        self.inner.presign_put(key, ttl)
+    }
+    fn presign_get(
+        &self,
+        r: &basera_snapshot::SnapshotRef,
+        ttl: Duration,
+    ) -> Result<String, basera_snapshot::SnapshotError> {
+        self.inner.presign_get(r, ttl)
+    }
+}
+
+#[tokio::test]
+async fn warm_slots_of_one_save_share_one_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CountingStore {
+        inner: basera_snapshot::LocalStore::new(dir.path()),
+        gets: Default::default(),
+    });
+    let e = env_build(
+        Fake {
+            can_checkpoint: true,
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            snapshots: Some(store.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let gets = || store.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let cached = |e: &Env| {
+        std::fs::read_dir(e.state.path().join("imports"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|f| f.file_name().to_string_lossy().starts_with("warm-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let restored_slots = |e: &Env| {
+        e.fake
+            .restored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| n.starts_with("warm-"))
+            .count()
+    };
+    agent(&e, "src", json!({"class": "default", "state": "Running"})).await;
+    write(&e, "src", "session", "v1").await;
+    snapshot(&e, "src", "login").await;
+    let from = json!({"agent": "src", "snapshot": "login"});
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "warmPool": 3, "warmFrom": from}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+
+    until("three restored slots", || restored_slots(&e) == 3).await;
+    assert_eq!(gets(), 1, "the slots of one save share its download");
+    assert_eq!(cached(&e), 1, "the download is kept for the next slot");
+
+    // Saved again: the stale slots go and the new save is downloaded once.
+    write(&e, "src", "session", "v2").await;
+    call(&e, "DELETE", &format!("{A}/src/snapshots/login"), None).await;
+    snapshot(&e, "src", "login").await;
+    until("three slots of the new save", || restored_slots(&e) == 6).await;
+    assert_eq!(gets(), 2);
+    assert_eq!(cached(&e), 1, "the old save's download is gone");
+
+    // A claim and the refill after it download nothing new.
+    agent(
+        &e,
+        "a",
+        json!({"class": "desk", "from": from, "state": "Running"}),
+    )
+    .await;
+    wait_phase(&e, "a", "Running").await;
+    assert_eq!(read(&e, "a", "session").await, "v2");
+    assert_eq!(gets(), 2);
+
+    // The class restores no more: its download is let go.
+    let (code, body) = class_with(&e, "desk", json!({"runtimeClass": "fake", "warmPool": 1})).await;
+    assert!(code.is_success(), "{body}");
+    until("the download let go", || cached(&e) == 0).await;
+}
+
 #[tokio::test]
 async fn with_no_warm_slot_an_agent_is_forked_from_its_classs_snapshot() {
     let fake = Fake {
@@ -11254,6 +11525,7 @@ async fn a_new_agent_starts_its_command_with_its_env() {
     assert_eq!(list[0]["name"], "serve", "{list:?}");
     assert_eq!(list[0]["args"], json!(["--port", "8080"]));
     assert_eq!(list[0]["state"], "running");
+    assert_eq!(list[0]["command"], true, "{list:?}");
     until("it started", || e.fake.started_serves() == 1).await;
     assert!(e.fake.serve_env.lock().unwrap()[0].contains(&"TOKEN=t1".to_string()));
     assert!(
@@ -11314,6 +11586,7 @@ async fn a_memory_resume_keeps_the_command_and_a_fresh_start_runs_it_again() {
     let list = processes(&e, "a").await;
     assert_eq!(list.len(), 1, "the one it had, not a second: {list:?}");
     assert_eq!(list[0]["state"], "running");
+    assert_eq!(list[0]["command"], true, "still marked after a restore");
     assert_eq!(e.fake.started_serves(), 1);
 
     let (code, snap) = call(
@@ -11394,6 +11667,32 @@ async fn a_changed_command_applies_at_the_next_fresh_start() {
     e.fake.kill(&uid, false);
     wait_phase(&e, "a", "Failed").await;
     assert_eq!(processes(&e, "a").await[0]["args"], json!(["--v2"]));
+}
+
+#[tokio::test]
+async fn the_command_alone_lets_the_agent_go_idle_another_process_does_not() {
+    let e = env_with(Fake::default(), owner("me"), Duration::from_millis(200)).await;
+    agent(&e, "a", json!({"class": "default", "command": ["serve"]})).await;
+    assert_eq!(processes(&e, "a").await[0]["state"], "running");
+    agent(&e, "b", json!({"class": "default"})).await;
+    let (code, p) = tool(&e, "b", "process_start", json!({"program": "serve"})).await;
+    assert_eq!(code, StatusCode::OK, "{p}");
+    let (_, got) = tool(
+        &e,
+        "b",
+        "process_get",
+        json!({"process_id": p["process_id"]}),
+    )
+    .await;
+    assert_eq!(got["command"], false, "{got}");
+    wait_phase(&e, "a", "Suspended").await;
+    // Well past b's idle time since its last call, with the idle loop run several times.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        phase(&e, "b").await,
+        "Running",
+        "a background process keeps it awake"
+    );
 }
 
 #[tokio::test]
@@ -11499,4 +11798,64 @@ async fn admission_refuses_a_command_without_a_program_or_past_the_cap() {
         assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{why}: {out}");
         assert!(out.to_string().contains("command"), "{why}: {out}");
     }
+}
+
+#[tokio::test]
+async fn a_grant_host_with_a_bad_network_is_refused_when_written() {
+    let e = env().await;
+    let net = |host: &str| json!({"net": [{"proto": "tcp", "port": 443, "host": host}]});
+    for (uri, kind, spec) in [
+        ("policies/default", "Policy", net("1.2.3.0/33")),
+        (
+            "agentclasses/c",
+            "AgentClass",
+            json!({"runtimeClass": "fake", "policy": net("example.com/24")}),
+        ),
+        (
+            "agents/a",
+            "Agent",
+            json!({"class": "default", "policy": net("2001:db8::/129")}),
+        ),
+    ] {
+        let name = uri.rsplit('/').next().unwrap();
+        let (code, body) = put(&e, &format!("/apis/basera.dev/v1alpha1/{uri}"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": kind, "metadata": {"name": name}, "spec": spec})).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {body}");
+        assert!(
+            body.to_string()
+                .contains("not a valid IP address or network"),
+            "{kind}: {body}"
+        );
+    }
+    let (code, body) = put(&e, "/apis/basera.dev/v1alpha1/policies/default", json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Policy", "metadata": {"name": "default"}, "spec": net("1.1.1.0/24")})).await;
+    assert!(code.is_success(), "{body}");
+}
+
+#[tokio::test]
+async fn a_chunk_takes_a_stored_bad_network_from_its_router() {
+    let e = env().await;
+    let secret = "k".repeat(40);
+    let app = crate::routes_remote(
+        e.store.clone(),
+        Some(e.mgr.clone()),
+        Some(crate::cluster_auth::ClusterTrust::new(secret.clone()).unwrap()),
+    )
+    .unwrap();
+    let body = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Policy", "metadata": {"name": "default"},
+        "spec": {"net": [{"proto": "tcp", "port": 443, "host": "1.2.3.0/33"}]}});
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/apis/basera.dev/v1alpha1/policies/default")
+        .header("x-basera-cluster-secret", &secret)
+        .header("x-basera-tenant", "acme")
+        .header("x-basera-principal", "router")
+        .header("x-basera-admin", "true")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    assert!(
+        resp.status().is_success(),
+        "the router checked the write; a replay never blocks a chunk: {}",
+        resp.status()
+    );
 }

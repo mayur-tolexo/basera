@@ -210,7 +210,7 @@ pub fn catalog() -> Vec<Tool> {
         Tool {
             name: "process_get",
             title: "Get a process",
-            description: "Return a background process's state and, once it has ended, its exit code. With wait=true, block until it ends.",
+            description: "Return a background process's state, whether it is the agent's startup command, and, once it has ended, its exit code. With wait=true, block until it ends.",
             input_schema: obj(
                 json!({"process_id": {"type": "string"}, "wait": {"type": "boolean", "description": "Wait for the process to end (up to 5 minutes)."}}),
                 &["process_id"],
@@ -220,7 +220,7 @@ pub fn catalog() -> Vec<Tool> {
         Tool {
             name: "process_list",
             title: "List processes",
-            description: "List the agent's background processes with their program, arguments, state and exit code.",
+            description: "List the agent's background processes with their program, arguments, state and exit code. command is true for the agent's startup command.",
             input_schema: obj(json!({}), &[]),
             needs: Needs::Processes,
         },
