@@ -114,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # 4.3.3's push failed tagging on ghcr ("Tag ... not found") twice running; 4.3.1 pushes.
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
         with:
           version: v4.3.1
       - name: package the chart at the release version

@@ -132,7 +132,7 @@ jobs:
       - uses: ./.github/actions/free-disk
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - uses: helm/kind-action@v1
         with:
           install_only: true
@@ -155,7 +155,7 @@ jobs:
       - uses: actions/checkout@v7
       # The Rust build and the kind images outgrow a stock runner's free disk.
       - uses: ./.github/actions/free-disk
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - uses: helm/kind-action@v1
         with:
           install_only: true
@@ -172,7 +172,7 @@ jobs:
       - uses: actions/checkout@v7
       # The Rust build and the kind images outgrow a stock runner's free disk.
       - uses: ./.github/actions/free-disk
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - uses: helm/kind-action@v1
         with:
           install_only: true
