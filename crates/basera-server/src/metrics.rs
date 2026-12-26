@@ -130,6 +130,7 @@ pub struct Metrics {
     pub warm_claims: Counter,
     pub warm_slots: Gauge,
     pub warm_source_errors: Counter,
+    pub warm_source_downloads: Counter,
     pub recording_steps: Counter,
     pub recording_frame_bytes: Counter,
     pub recording_frame_errors: Counter,
@@ -174,6 +175,7 @@ impl Metrics {
             warm_claims: Counter::default(),
             warm_slots: Gauge::default(),
             warm_source_errors: Counter::default(),
+            warm_source_downloads: Counter::default(),
             recording_steps: Counter::default(),
             recording_frame_bytes: Counter::default(),
             recording_frame_errors: Counter::default(),
@@ -241,6 +243,11 @@ impl Metrics {
             "warm_source_errors",
             "Refills of a class with warmFrom that couldn't find its snapshot: it restores no slots",
             m.warm_source_errors.clone(),
+        );
+        r.register(
+            "warm_source_downloads",
+            "Downloads of a warm source snapshot; slots of one save share a download",
+            m.warm_source_downloads.clone(),
         );
         r.register(
             "recording_steps",

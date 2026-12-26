@@ -10278,6 +10278,136 @@ async fn a_class_keeps_warm_slots_restored_from_a_snapshot() {
     until("a fresh slot", || warm_slots(&e).len() > booted).await;
 }
 
+#[derive(Debug)]
+struct CountingStore {
+    inner: basera_snapshot::LocalStore,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl basera_snapshot::SnapshotStore for CountingStore {
+    async fn put(
+        &self,
+        key: &basera_snapshot::SnapshotKey,
+        file: &std::path::Path,
+    ) -> Result<basera_snapshot::SnapshotRef, basera_snapshot::SnapshotError> {
+        self.inner.put(key, file).await
+    }
+    async fn get(
+        &self,
+        r: &basera_snapshot::SnapshotRef,
+        into: &std::path::Path,
+    ) -> Result<(), basera_snapshot::SnapshotError> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(r, into).await
+    }
+    async fn delete(
+        &self,
+        r: &basera_snapshot::SnapshotRef,
+    ) -> Result<(), basera_snapshot::SnapshotError> {
+        self.inner.delete(r).await
+    }
+    fn ref_for(&self, key: &basera_snapshot::SnapshotKey) -> basera_snapshot::SnapshotRef {
+        self.inner.ref_for(key)
+    }
+    fn presign_put(
+        &self,
+        key: &basera_snapshot::SnapshotKey,
+        ttl: Duration,
+    ) -> Result<String, basera_snapshot::SnapshotError> {
+        self.inner.presign_put(key, ttl)
+    }
+    fn presign_get(
+        &self,
+        r: &basera_snapshot::SnapshotRef,
+        ttl: Duration,
+    ) -> Result<String, basera_snapshot::SnapshotError> {
+        self.inner.presign_get(r, ttl)
+    }
+}
+
+#[tokio::test]
+async fn warm_slots_of_one_save_share_one_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(CountingStore {
+        inner: basera_snapshot::LocalStore::new(dir.path()),
+        gets: Default::default(),
+    });
+    let e = env_build(
+        Fake {
+            can_checkpoint: true,
+            ..Default::default()
+        },
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        None,
+        Keeping {
+            snapshots: Some(store.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let gets = || store.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let cached = |e: &Env| {
+        std::fs::read_dir(e.state.path().join("imports"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|f| f.file_name().to_string_lossy().starts_with("warm-"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let restored_slots = |e: &Env| {
+        e.fake
+            .restored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| n.starts_with("warm-"))
+            .count()
+    };
+    agent(&e, "src", json!({"class": "default", "state": "Running"})).await;
+    write(&e, "src", "session", "v1").await;
+    snapshot(&e, "src", "login").await;
+    let from = json!({"agent": "src", "snapshot": "login"});
+    let (code, body) = class_with(
+        &e,
+        "desk",
+        json!({"runtimeClass": "fake", "warmPool": 3, "warmFrom": from}),
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+
+    until("three restored slots", || restored_slots(&e) == 3).await;
+    assert_eq!(gets(), 1, "the slots of one save share its download");
+    assert_eq!(cached(&e), 1, "the download is kept for the next slot");
+
+    // Saved again: the stale slots go and the new save is downloaded once.
+    write(&e, "src", "session", "v2").await;
+    call(&e, "DELETE", &format!("{A}/src/snapshots/login"), None).await;
+    snapshot(&e, "src", "login").await;
+    until("three slots of the new save", || restored_slots(&e) == 6).await;
+    assert_eq!(gets(), 2);
+    assert_eq!(cached(&e), 1, "the old save's download is gone");
+
+    // A claim and the refill after it download nothing new.
+    agent(
+        &e,
+        "a",
+        json!({"class": "desk", "from": from, "state": "Running"}),
+    )
+    .await;
+    wait_phase(&e, "a", "Running").await;
+    assert_eq!(read(&e, "a", "session").await, "v2");
+    assert_eq!(gets(), 2);
+
+    // The class restores no more: its download is let go.
+    let (code, body) = class_with(&e, "desk", json!({"runtimeClass": "fake", "warmPool": 1})).await;
+    assert!(code.is_success(), "{body}");
+    until("the download let go", || cached(&e) == 0).await;
+}
+
 #[tokio::test]
 async fn with_no_warm_slot_an_agent_is_forked_from_its_classs_snapshot() {
     let fake = Fake {

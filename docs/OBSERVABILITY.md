@@ -59,6 +59,7 @@ family below, which is capped; otherwise they're in traces and the journal.
 | `warm_slots` | gauge | | Booted warm sandboxes waiting for an agent (AgentClass `warmPool`) |
 | `warm_claims_total` | counter | | Agents that started on a warm slot instead of booting |
 | `warm_source_errors_total` | counter | | Refills of a class with `warmFrom` whose snapshot couldn't be had or restored |
+| `warm_source_downloads_total` | counter | | Downloads of a `warmFrom` snapshot; the slots of one save share one |
 | `recording_steps_total` | counter | | Display calls recorded as steps (`spec.recording`) |
 | `recording_frame_bytes_total` | counter | | Bytes of recorded frames written |
 | `recording_frame_errors_total` | counter | | Recorded frames that couldn't be stored: their step names none |
