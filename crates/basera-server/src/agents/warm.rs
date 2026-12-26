@@ -694,6 +694,8 @@ impl AgentManager {
         if let Ok(mut w) = self.warm.wanted_at.lock() {
             w.retain(|k, _| wanted.contains_key(k));
         }
+        self.named
+            .retain_warm(|k| wanted.get(k).is_some_and(|(_, c)| c.warm_from.is_some()));
         let now = std::time::Instant::now();
         let split = self.warm.split();
         if split {
@@ -877,7 +879,7 @@ impl AgentManager {
             let source = match &class.warm_from {
                 Some(from) => {
                     let w = self.warm_source(tenant, class_name, from).await?;
-                    let src = self.fetch_warm(tenant, &uid, &w).await?;
+                    let src = self.fetch_warm(tenant, class_name, &uid, &w).await?;
                     self.install_warm(tenant, &uid, &src).await?;
                     Some(w.sref)
                 }

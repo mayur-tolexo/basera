@@ -2025,3 +2025,18 @@ address in it, and `::ffff:1.1.1.1` never matched `1.1.1.1`.
 
 Not chosen: a separate `cidr` field (a host already names a destination), and a new dependency
 for parsing (std's address types and a mask do it).
+
+## ADR-091 Warm slots of one save share one download (2026-12-26)
+
+ADR-075 had each slot restored from `warmFrom` download the whole snapshot, so a pool of N
+downloaded it N times, and once more for every refill.
+
+- **One per pool.** A chunk keeps the class's downloaded tar, tagged with the save it came from
+  and the agent it is sealed for. A slot of the same save installs from it; slots booting
+  together wait for one download.
+- **Let go with the pool.** A new save replaces it; a class that drops `warmFrom` or its pool
+  lets it go. A slot still installing keeps the file until it is done.
+- **Seen.** `basera_warm_source_downloads_total` counts downloads.
+
+Not chosen: sharing the unpacked files between slots (each restore writes into its own), and
+skipping the per-slot source check (it is how a new save is noticed).
