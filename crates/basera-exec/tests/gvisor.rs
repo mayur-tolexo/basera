@@ -1117,7 +1117,7 @@ async fn hidden_host_paths_stay_out_of_the_sandbox() {
 }
 
 #[tokio::test]
-async fn links_a_root_agent_plants_in_its_run_directory_reach_no_host_file() {
+async fn a_root_agent_cannot_write_its_run_directory() {
     let state = tempfile::tempdir().unwrap();
     let Some(rt) = runtime(state.path()) else {
         return;
@@ -1150,11 +1150,18 @@ async fn links_a_root_agent_plants_in_its_run_directory_reach_no_host_file() {
         overlay,
     });
     let a = agent("planter");
-    // Inside, /run/basera is the host's run directory: a link made there names a host path.
-    let plant = format!(
-        "for f in basera-exec empty init.json; do ln -sf {} /run/basera/$f; done && echo planted",
+    // Inside, /run/basera is the host's run directory, on the host's disk and outside the
+    // agent's own: none of these may land there.
+    let probe = format!(
+        "touch /run/basera/new && echo wrote:touch; \
+         dd if=/dev/zero of=/run/basera/fill bs=1M count=4 2>/dev/null && echo wrote:dd; \
+         mkdir /run/basera/dir && echo wrote:mkdir; \
+         ln -sf {} /run/basera/basera-exec && echo wrote:link; \
+         rm -f /run/basera/init.json && echo wrote:rm; \
+         echo probed",
         victim.display()
     );
+    let refused = |out: &str| out.contains("probed") && !out.contains("wrote:");
     let w = rt.create(&a, ws.path(), &s).await.unwrap();
     sh(
         &rt,
@@ -1162,32 +1169,29 @@ async fn links_a_root_agent_plants_in_its_run_directory_reach_no_host_file() {
         "sleep 1000 >/dev/null 2>&1 & echo $! > /var/tmp/pid",
     )
     .await;
-    assert!(sh(&rt, &w, &plant).await.stdout.contains("planted"));
+    let out = sh(&rt, &w, &probe).await;
+    assert!(refused(&out.stdout), "{out:?}");
     let ck = state.path().join("ck");
     rt.checkpoint(&w, &ck).await.unwrap();
     let kept = std::fs::read(ck.join("basera-exec")).unwrap();
     assert!(
         kept.starts_with(b"\x7fELF"),
-        "the checkpoint keeps pid 1, not the linked file"
+        "the checkpoint keeps pid 1, not a linked file"
     );
 
     let w = rt.restore(&a, ws.path(), &s, &ck).await.unwrap();
-    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "host secret");
     let out = sh(&rt, &w, "kill -0 \"$(cat /var/tmp/pid)\" && echo alive").await;
     assert_eq!(
         out.stdout, "alive\n",
         "restored with its processes: {out:?}"
     );
-
-    assert!(sh(&rt, &w, &plant).await.stdout.contains("planted"));
-    rt.stop(&w).await.unwrap();
-    let w = rt.create(&a, ws.path(), &s).await.unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&victim).unwrap(),
-        "host secret",
-        "a fresh start writes over no link either"
+    let out = sh(&rt, &w, &probe).await;
+    assert!(
+        refused(&out.stdout),
+        "read-only after a restore too: {out:?}"
     );
     rt.stop(&w).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "host secret");
 }
 
 #[tokio::test]
