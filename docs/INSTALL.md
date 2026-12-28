@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/mayur-tolexo/basera/main/scripts/in
 
 | Option | Effect |
 |---|---|
-| `--version v0.8.0` | A specific release instead of the latest |
+| `--version v0.11.2` | A specific release instead of the latest |
 | `--prefix DIR` | Install somewhere other than `~/.local/bin` |
 | `--from PATH` | Install from a downloaded tarball or a directory of binaries (offline installs, CI) |
 | `--no-service` | Don't install the systemd user service; run `basera up` yourself |
@@ -803,10 +803,19 @@ old pid 1, so `files/watch` and pipe attach answer `501`. To move such agents to
 `gvisor.minExecVersion: "0.5.1"` (`[gvisor] min_exec_version`). They then restore from their
 files once, losing their memory.
 
-CI runs `scripts/k8s-upgrade.sh`. It upgrades a kind install from the previous release (or
-`FROM=<version>`) and checks that suspended gVisor agents keep their files and memory, or come
-back from their files where the table says so. It covers agents on the host's directories, on an
-image, and root.
+From 0.11.2 a gVisor agent's run directory (`/run/basera`) is read-only. An agent restored from a
+checkpoint taken before 0.11.2 keeps it writable, as the checkpoint had it, until it next starts
+fresh: a restore must mount what the checkpoint had. To move such agents over now, set
+`gvisor.minExecVersion: "0.11.2"`; they restore from their files once, losing their memory.
+
+A checkpoint taken by 0.11.2 or later doesn't restore on an earlier release. Rolling back, or
+resuming such an agent on a chunk still on an earlier release while a cluster upgrades, brings it
+back from its files.
+
+CI runs `scripts/k8s-upgrade.sh`. It upgrades a kind install from the previous release and from
+the last release of the previous minor (or `FROM=<version>`), and checks that suspended gVisor
+agents keep their files and memory, or come back from their files where the table says so. It
+covers agents on the host's directories, on an image, and root.
 
 Uninstalling removes Basera; the last command of each block also deletes the agents.
 
@@ -857,7 +866,7 @@ Upgrade: pull the image and recreate the container on the same volume. `docker s
 daemon time to suspend its agents.
 
 ```sh
-docker pull ghcr.io/mayur-tolexo/basera            # or a pinned release, ghcr.io/mayur-tolexo/basera:0.8.0
+docker pull ghcr.io/mayur-tolexo/basera            # or a pinned release, ghcr.io/mayur-tolexo/basera:0.11.2
 docker stop -t 30 basera && docker rm basera
 docker run -d --name basera --restart unless-stopped \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined \
@@ -879,7 +888,7 @@ docker volume rm basera                # agents, workspaces, journals and snapsh
 Upgrade, keeping your values (agents are suspended and woken as their pods are replaced):
 
 ```sh
-helm upgrade basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --reuse-values   # add --version 0.8.0 to pin
+helm upgrade basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --reuse-values   # add --version 0.11.2 to pin
 ```
 
 #### Restarting a cluster without failing calls
