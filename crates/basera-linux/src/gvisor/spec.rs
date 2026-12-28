@@ -65,6 +65,8 @@ pub struct Host<'a> {
     pub display: Option<&'a Path>,
     /// The network namespace to join, for an agent with a transparent link; else a new empty one.
     pub netns: Option<&'a str>,
+    /// Mount the run directory read-write, only to restore a checkpoint that had it so.
+    pub writable_run: bool,
 }
 
 pub fn config(
@@ -85,6 +87,7 @@ pub fn config(
         cpu_features,
         display,
         netns,
+        writable_run,
     } = host;
     let mut mounts = vec![
         json!({"destination": "/proc", "type": "proc", "source": "proc"}),
@@ -157,7 +160,12 @@ pub fn config(
         }
     }
     // Read-only: it is on the host's disk, outside the agent's disk limit.
-    mounts.push(json!({"destination": wire::SANDBOX_RUN_DIR, "type": "bind", "source": run_dir, "options": ["rbind", "ro", "nosuid", "nodev"]}));
+    let run_opts: &[&str] = if writable_run {
+        &["rbind", "nosuid", "nodev"]
+    } else {
+        &["rbind", "ro", "nosuid", "nodev"]
+    };
+    mounts.push(json!({"destination": wire::SANDBOX_RUN_DIR, "type": "bind", "source": run_dir, "options": run_opts}));
     // Read-only with exec allowed: the controller and X run from it as the agent's user.
     if let Some(dir) = display {
         mounts.push(json!({"destination": basera_api::display::MOUNT, "type": "bind", "source": dir, "options": ["rbind", "ro", "nosuid", "nodev"]}));
@@ -372,22 +380,34 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn the_run_directory_is_read_only() {
-        let c = config(
-            "a",
-            Path::new("/r"),
-            Path::new("/ws"),
-            Path::new("/run-a"),
-            None,
-            &Layer::default(),
-            Host::default(),
-        );
-        let m = find(&c, wire::SANDBOX_RUN_DIR).unwrap();
-        assert_eq!(m["source"], "/run-a");
-        let opts: Vec<_> = m["options"].as_array().unwrap().iter().collect();
+    fn the_run_directory_is_read_only_unless_a_restore_needs_it_writable() {
+        let opts = |writable_run| {
+            let c = config(
+                "a",
+                Path::new("/r"),
+                Path::new("/ws"),
+                Path::new("/run-a"),
+                None,
+                &Layer::default(),
+                Host {
+                    writable_run,
+                    ..Default::default()
+                },
+            );
+            let m = find(&c, wire::SANDBOX_RUN_DIR).unwrap().clone();
+            assert_eq!(m["source"], "/run-a");
+            m["options"].as_array().unwrap().clone()
+        };
+        let ro = opts(false);
         for want in ["ro", "nosuid", "nodev"] {
-            assert!(opts.contains(&&json!(want)), "{want}: {opts:?}");
+            assert!(ro.contains(&json!(want)), "{want}: {ro:?}");
         }
+        let rw = opts(true);
+        assert!(!rw.contains(&json!("ro")), "{rw:?}");
+        assert!(
+            rw.contains(&json!("nosuid")) && rw.contains(&json!("nodev")),
+            "{rw:?}"
+        );
     }
 
     #[test]

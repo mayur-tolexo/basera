@@ -110,6 +110,8 @@ struct Worker {
     root: Option<String>,
     /// Its display, if it has one; its bundle is stamped on each checkpoint.
     display: Option<display::Display>,
+    /// Its run directory is read-only; stamped on each checkpoint.
+    run_read_only: bool,
 }
 
 /// Interpreters of a checkpointed agent: their processes live on in the checkpoint, so their
@@ -749,6 +751,7 @@ impl GvisorRuntime {
         workspace: &Path,
         spec: &SandboxSpec,
         display: Option<&Path>,
+        writable_run: bool,
     ) -> Result<(PathBuf, PathBuf, tokio::net::UnixListener, Vec<String>), PlatformError> {
         let dir = self.cfg.state_dir.join("agents").join(&agent.uid);
         let run = dir.join("run");
@@ -866,6 +869,7 @@ impl GvisorRuntime {
                 cpu_features: self.cfg.cpu_features.as_deref(),
                 display,
                 netns: netns_path.as_deref(),
+                writable_run,
             },
         );
         // Global runsc flags the devices need, such as `--nvproxy`.
@@ -900,6 +904,7 @@ impl GvisorRuntime {
         bin: &Path,
         stamp: Option<stamp::Stamp>,
         display: Option<(display::Bundle, display::Boot)>,
+        writable_run: bool,
     ) -> Result<(Arc<Worker>, u64), PlatformError> {
         if let Some(why) = &self.unavailable {
             return Err(driver(format!(
@@ -913,6 +918,7 @@ impl GvisorRuntime {
             workspace,
             spec,
             display.as_ref().map(|(b, _)| b.dir.as_path()),
+            writable_run,
         )?;
         // In the run directory, which the sandbox sees at /run/basera.
         let ingress = crate::ingress::Ingress::bind(&run.join("ports.sock")).map_err(driver)?;
@@ -1027,6 +1033,7 @@ impl GvisorRuntime {
             exec,
             root: root_of(spec),
             display,
+            run_read_only: !writable_run,
         });
         Ok((w, next_id))
     }
@@ -1121,7 +1128,7 @@ impl Isolator for GvisorRuntime {
             (Some(_), None) => return Err(driver("this host has no display bundle")),
         };
         let (w, _) = self
-            .launch(agent, workspace, spec, None, &bin, stamp, display)
+            .launch(agent, workspace, spec, None, &bin, stamp, display, false)
             .await?;
         // X starts while the agent's first call is on its way; a call waits for it.
         if let Some(d) = &w.display
@@ -1838,6 +1845,7 @@ impl Isolator for GvisorRuntime {
                 exec: Some(w.exec.clone()),
                 root: w.root.clone(),
                 display: w.display.as_ref().map(|d| d.bundle.clone()),
+                run_read_only: w.run_read_only,
                 ..s.clone()
             })
             .write(dir)
@@ -1932,8 +1940,19 @@ impl Isolator for GvisorRuntime {
             )),
             (None, None) => None,
         };
+        // gVisor restores only over the mounts the checkpoint had; older releases had this rw.
+        let writable_run = !written.as_ref().is_some_and(|w| w.run_read_only);
         let (w, _) = self
-            .launch(agent, workspace, spec, Some(dir), &bin, with, display)
+            .launch(
+                agent,
+                workspace,
+                spec,
+                Some(dir),
+                &bin,
+                with,
+                display,
+                writable_run,
+            )
             .await?;
         // Interpreters live on inside the restored sandbox; route their replies again.
         let parked = self
@@ -2248,6 +2267,7 @@ mod tests {
                 sha256: sha256_of(&ck.join(EXEC_FILE)).unwrap(),
             }),
             display: None,
+            run_read_only: false,
         };
         s.write(&ck).unwrap();
         assert_eq!(
@@ -2324,6 +2344,7 @@ mod tests {
             root: Some("debian@old 20261101".into()),
             exec: None,
             display: None,
+            run_read_only: false,
         }
         .write(&ck)
         .unwrap();
@@ -2346,6 +2367,7 @@ mod tests {
             root: Some("image sha256-cd".into()),
             exec: None,
             display: None,
+            run_read_only: false,
         }
         .write(&ck)
         .unwrap();
@@ -2359,6 +2381,7 @@ mod tests {
             root: Some("image sha256-cd".into()),
             exec: None,
             display: Some("gone".into()),
+            run_read_only: false,
         }
         .write(&ck)
         .unwrap();

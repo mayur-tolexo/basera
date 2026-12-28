@@ -1178,6 +1178,11 @@ async fn a_root_agent_cannot_write_its_run_directory() {
         kept.starts_with(b"\x7fELF"),
         "the checkpoint keeps pid 1, not a linked file"
     );
+    let stamped = std::fs::read_to_string(ck.join("runtime.json")).unwrap_or_default();
+    assert!(
+        stamped.contains(r#""run_read_only":true"#),
+        "a restore mounts it read-only again: {stamped}"
+    );
 
     let w = rt.restore(&a, ws.path(), &s, &ck).await.unwrap();
     let out = sh(&rt, &w, "kill -0 \"$(cat /var/tmp/pid)\" && echo alive").await;

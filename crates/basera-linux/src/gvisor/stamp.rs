@@ -32,6 +32,10 @@ pub struct Stamp {
     /// bind again; `None` for a sandbox without a display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
+    /// The sandbox's run directory was read-only, as a restore must mount it again; `false`
+    /// for checkpoints from releases that mounted it read-write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_read_only: bool,
 }
 
 /// A pid 1 binary (`basera-exec`).
@@ -168,6 +172,7 @@ impl Stamp {
             root: None,
             exec: None,
             display: None,
+            run_read_only: false,
         })
     }
 
@@ -238,7 +243,19 @@ mod tests {
             root: None,
             exec: None,
             display: None,
+            run_read_only: false,
         }
+    }
+
+    #[test]
+    fn checkpoints_from_before_the_field_had_a_writable_run_directory() {
+        let old: Stamp = serde_json::from_str(r#"{"runsc":"r","oci":"1"}"#).unwrap();
+        assert!(!old.run_read_only);
+        let mut s = stamp("r", "1");
+        assert!(!serde_json::to_string(&s).unwrap().contains("run_read_only"));
+        s.run_read_only = true;
+        let back: Stamp = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(back.run_read_only);
     }
 
     #[test]
