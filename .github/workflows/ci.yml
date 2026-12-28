@@ -166,7 +166,11 @@ jobs:
         run: RUNTIME=${{ matrix.runtime }} scripts/k8s-ha.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
   upgrade:
-    name: upgrade (previous release to this one, gVisor on kind)
+    name: upgrade (${{ matrix.from }} to this one, gVisor on kind)
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [previous release, previous minor]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -178,6 +182,8 @@ jobs:
           install_only: true
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: agents keep their files and memory across the upgrade and a pod restart
+        env:
+          FROM_SERIES: ${{ matrix.from == 'previous minor' && 'minor' || 'patch' }}
         run: scripts/k8s-upgrade.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
   cluster:

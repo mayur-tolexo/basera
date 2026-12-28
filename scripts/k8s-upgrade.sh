@@ -58,10 +58,11 @@ check_memory() {
 }
 
 if [ -z "${FROM:-}" ]; then
-  # The highest release tag below this version.
+  # The highest release tag below this version, or with FROM_SERIES=minor below this minor:
+  # installs skip releases, so the last of the minor before is upgraded from too.
   FROM=$(git -C "$ROOT" ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' \
-    | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | awk -v v="$VERSION" '
-      { split($0, a, "."); split(v, b, ".")
+    | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | awk -v v="$VERSION" -v minor="${FROM_SERIES:-patch}" '
+      { split($0, a, "."); split(v, b, "."); if (minor == "minor") { if (a[1] == b[1] && a[2] == b[2]) next; a[3] = 0; b[3] = 1 }
         if (a[1] < b[1] || (a[1] == b[1] && (a[2] < b[2] || (a[2] == b[2] && a[3] < b[3])))) last = $0 }
       END { print last }')
 fi
@@ -173,15 +174,37 @@ else
   memory="files and memory kept"
 fi
 
+step "a new root agent on $VERSION can't write its run directory"
+kubectl exec -i basera-0 -- basera apply -f - >/dev/null <<EOF || fail "a new root agent on $VERSION"
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: fresh}
+spec: {class: default, image: "$IMG", root: true}
+EOF
+# The run directory is on the host's disk, outside the agent's own: nothing may land there.
+run_probe='for f in new fill; do touch /run/basera/$f 2>/dev/null && echo "wrote $f"; done; echo probed'
+check_run_dir() {
+  out=$(in_pod basera exec fresh -- sh -c "$run_probe") || fail "fresh agent $1"
+  [ "$out" = probed ] || fail "fresh agent wrote its run directory $1: $out"
+}
+check_run_dir "after the upgrade"
+in_pod basera python fresh -c 'kept = 7' >/dev/null || fail "fresh agent's interpreter"
+
 step "a pod restart on $VERSION keeps memory"
 in_pod basera python sleeper -c 'again = 99' >/dev/null
 start_process sleeper
 in_pod basera suspend sleeper >/dev/null || fail "suspend on $VERSION"
+in_pod basera suspend fresh >/dev/null || fail "suspend fresh on $VERSION"
 kubectl delete pod basera-0 --wait >/dev/null
 kubectl rollout status sts/basera --timeout=300s >/dev/null || fail "not ready after the restart"
 in_pod basera resume sleeper >/dev/null || fail "resume after the restart"
 out=$(in_pod basera python sleeper -c 'print(again + 1)') || fail "interpreter after the restart"
 echo "$out" | grep -qx 100 || fail "memory across a pod restart: interpreter printed $out (want 100)"
 check_process sleeper "a pod restart"
+# Its checkpoint says the run directory was read-only, so it restores that way, memory and all.
+in_pod basera resume fresh >/dev/null || fail "resume fresh after the restart"
+out=$(in_pod basera python fresh -c 'print(kept + 1)') || fail "fresh agent's interpreter after the restart"
+echo "$out" | grep -qx 8 || fail "fresh agent's memory across a pod restart: printed $out (want 8)"
+check_run_dir "after a pod restart"
 
 echo "k8s upgrade $FROM -> $VERSION: passed ($memory); a pod restart keeps memory"
