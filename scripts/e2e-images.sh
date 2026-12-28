@@ -316,15 +316,17 @@ check   "root: a dropped user has no caps" "nocaps" "$basera" exec rooty -- setp
   sh -c 'grep -q "^CapEff:[[:space:]]*0*$" /proc/self/status && echo nocaps'
 check   "root: and can't take root back" "refused" "$basera" exec rooty -- setpriv --reuid=65534 --regid=65534 --clear-groups \
   sh -c 'setpriv --reuid=0 --regid=0 --clear-groups --inh-caps=+all id -u 2>/dev/null && echo REGAINED || echo refused'
-# Files bound in from the host can't be replaced (busy); every link that can be planted is.
-plant="for f in basera-exec empty init.json ports.sock egress.sock; do ln -sf $HOME/root-victim /run/basera/\$f 2>/dev/null || true; done
-  ln -sf /etc/basera/e2e-token /run/basera/token && ln -sf / /run/basera/host \\
-    && ln -sf $HOME/root-victim /run/basera/victim && { ln /etc/hostname /run/basera/hl 2>/dev/null; echo planted; }"
-check   "root: links planted in its run directory" "planted" "$basera" exec rooty -- sh -c "$plant"
+# The run directory is read-only: no link, hard link or file can be planted there.
+plant="n=0; for f in basera-exec empty init.json ports.sock egress.sock token host victim; do
+    ln -sf $HOME/root-victim /run/basera/\$f 2>/dev/null && n=\$((n + 1)); done
+  ln /etc/hostname /run/basera/hl 2>/dev/null && n=\$((n + 1))
+  dd if=/dev/zero of=/run/basera/fill bs=1M count=4 2>/dev/null && n=\$((n + 1))
+  [ \$n = 0 ] && echo refused || echo \"planted \$n\""
+check   "root: nothing planted in its run directory" "refused" "$basera" exec rooty -- sh -c "$plant"
 step "suspended" "$basera" suspend rooty || true
 step "resumed" "$basera" resume rooty || true
 check   "root: resumed"                 "back"      "$basera" exec rooty -- echo back
-check   "root: planted again"           "planted"   "$basera" exec rooty -- sh -c "$plant"
+check   "root: nor after a resume"      "refused"   "$basera" exec rooty -- sh -c "$plant"
 step "a snapshot" "$basera" snapshot rooty r1 || true
 step "a fork" "$basera" fork rooty rooty-fork --snapshot r1 || true
 step "the fork runs" "$basera" exec rooty-fork -- true || true

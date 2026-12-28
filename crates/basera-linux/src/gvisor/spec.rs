@@ -156,7 +156,8 @@ pub fn config(
             mounts.push(json!({"destination": dest, "type": "bind", "source": empty, "options": ["bind", "ro", "nosuid", "nodev", "noexec"]}));
         }
     }
-    mounts.push(json!({"destination": wire::SANDBOX_RUN_DIR, "type": "bind", "source": run_dir, "options": ["rbind", "nosuid", "nodev"]}));
+    // Read-only: it is on the host's disk, outside the agent's disk limit.
+    mounts.push(json!({"destination": wire::SANDBOX_RUN_DIR, "type": "bind", "source": run_dir, "options": ["rbind", "ro", "nosuid", "nodev"]}));
     // Read-only with exec allowed: the controller and X run from it as the agent's user.
     if let Some(dir) = display {
         mounts.push(json!({"destination": basera_api::display::MOUNT, "type": "bind", "source": dir, "options": ["rbind", "ro", "nosuid", "nodev"]}));
@@ -366,6 +367,26 @@ mod tests {
                     "root={root}, {set}: {caps:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_run_directory_is_read_only() {
+        let c = config(
+            "a",
+            Path::new("/r"),
+            Path::new("/ws"),
+            Path::new("/run-a"),
+            None,
+            &Layer::default(),
+            Host::default(),
+        );
+        let m = find(&c, wire::SANDBOX_RUN_DIR).unwrap();
+        assert_eq!(m["source"], "/run-a");
+        let opts: Vec<_> = m["options"].as_array().unwrap().iter().collect();
+        for want in ["ro", "nosuid", "nodev"] {
+            assert!(opts.contains(&&json!(want)), "{want}: {opts:?}");
         }
     }
 
