@@ -641,12 +641,18 @@ impl AgentManager {
                 }
             }
         }
-        // The image cache, sparing images any agent or class names, and the root image.
+        // The image cache, sparing images any agent or class names, the root image and prefetched ones.
+        let prefetched = self
+            .prefetched
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default();
         let keep: HashSet<String> = known
             .values()
             .filter_map(|k| k.image.as_deref())
             .chain(class_images.iter().map(String::as_str))
             .chain(self.cfg.root_image.as_deref())
+            .chain(prefetched.iter().map(String::as_str))
             .filter_map(|r| self.images.digest_of(r))
             .collect();
         if let Some(me) = self.me.upgrade() {
