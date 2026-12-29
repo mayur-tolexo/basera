@@ -323,6 +323,10 @@ pub struct MetricsSection {
     /// How often running agents' usage is sampled.
     #[serde(default = "default_sample_interval")]
     pub sample_interval: String,
+    /// CPU a running agent must use, averaged between samples, for that to count as activity,
+    /// like `50m` or `0.05`.
+    #[serde(default = "default_active_cpu")]
+    pub active_cpu: String,
 }
 
 fn yes() -> bool {
@@ -337,6 +341,10 @@ fn default_sample_interval() -> String {
     "10s".into()
 }
 
+fn default_active_cpu() -> String {
+    "50m".into()
+}
+
 impl Default for MetricsSection {
     fn default() -> Self {
         Self {
@@ -344,6 +352,7 @@ impl Default for MetricsSection {
             agent_series: true,
             agent_series_max: default_agent_series_max(),
             sample_interval: default_sample_interval(),
+            active_cpu: default_active_cpu(),
         }
     }
 }

@@ -397,6 +397,12 @@ pub struct Live {
     last_used: Mutex<Instant>,
     /// Wall-clock milliseconds of the last activity, for activity and usage.
     last_activity_ms: std::sync::atomic::AtomicI64,
+    /// The counters at the last sample that judged its work; `None` until its first sample.
+    last_counters: Mutex<Option<usage::Counters>>,
+    /// Set while a thaw for a stream's input is on its way, so a burst of input asks once.
+    waking: std::sync::atomic::AtomicBool,
+    /// Terminal and pipe-attach programs running now, which a suspend ends like any process.
+    programs: AtomicUsize,
     /// Unique per sandbox started on this node, so usage samples know which one they read.
     sandbox_id: u64,
     inflight: AtomicUsize,
@@ -438,11 +444,10 @@ impl Default for Streams {
     }
 }
 
-/// One open pipe attach or port tunnel: counted against [`AgentsConfig::max_streams`], keeps
-/// the agent from being parked, and learns when it must end.
+/// One open pipe attach or port tunnel: counted against [`AgentsConfig::max_streams`], and
+/// learns when it must end. Only its bytes keep the agent active.
 #[derive(Debug)]
 pub struct StreamSlot {
-    _busy: Option<OwnedBusy>,
     live: Arc<Live>,
     seq: u64,
     /// A live view: counted against the agent's views, not its activity.
@@ -528,7 +533,7 @@ impl Drop for Busy<'_> {
 }
 
 /// Like [`Busy`], owning its agent: for work that outlives the call that started it, such as
-/// a proxied connection's body or upgrade.
+/// a proxied connection's body.
 #[derive(Debug)]
 pub struct OwnedBusy(Arc<Live>);
 
@@ -536,6 +541,16 @@ impl Drop for OwnedBusy {
     fn drop(&mut self) {
         self.0.touch();
         self.0.inflight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A terminal or pipe-attach program, counted among the agent's processes while it runs.
+#[derive(Debug)]
+pub struct Program(Arc<Live>);
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        self.0.programs.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -590,7 +605,6 @@ impl Live {
             ));
         }
         let mut slot = StreamSlot {
-            _busy: view.is_none().then(|| self.busy_owned()),
             live: self.clone(),
             seq: self.streams.end.borrow().0,
             view: false,
@@ -653,19 +667,60 @@ impl Live {
         self.inflight.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn program(self: &Arc<Self>) -> Program {
+        self.programs.fetch_add(1, Ordering::SeqCst);
+        Program(self.clone())
+    }
+
     pub fn busy_owned(self: &Arc<Self>) -> OwnedBusy {
         self.inflight.fetch_add(1, Ordering::SeqCst);
         self.touch();
         OwnedBusy(self.clone())
     }
 
-    /// Marks the agent active now: a call, a process, or a session a client holds open.
+    /// Marks the agent active now: a call, bytes on a stream, or work a sample saw.
     pub fn touch(&self) {
         if let Ok(mut t) = self.last_used.lock() {
             *t = Instant::now();
         }
         self.last_activity_ms
             .store(usage::now_ms(), Ordering::Relaxed);
+    }
+
+    /// [`Self::touch`] for bytes on an open stream: at most once a second, so it stays an
+    /// atomic load per chunk.
+    pub(crate) fn active(&self) {
+        // Within half the idle timeout too, so a stream that keeps moving is never idle.
+        let every = (self.idle.as_millis() / 2).min(1000) as u64;
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        if usage::now_ms().abs_diff(last) >= every {
+            self.touch();
+        }
+    }
+
+    /// Whether the sandbox worked since the last sample that could tell, by `now`'s counters;
+    /// `None` when this sample can't tell yet.
+    fn worked(&self, now: usage::Counters, cpu_millis: u64) -> Option<bool> {
+        let mut last = self.last_counters.lock().ok()?;
+        let Some(prev) = last.as_ref() else {
+            // The first sample of this sandbox: its start already counted as activity.
+            *last = Some(now);
+            return None;
+        };
+        // An agent that idles within a second is judged on shorter windows.
+        let window = (self.idle / 2).min(Duration::from_secs(1));
+        let w = usage::worked(prev, &now, cpu_millis, window)?;
+        *last = Some(now);
+        Some(w)
+    }
+
+    fn runs_programs(&self) -> bool {
+        self.procs.busy() > 0 || self.programs.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether a suspend would end a process it runs: it has one and can't keep its memory.
+    fn would_lose_processes(&self) -> bool {
+        !self.keeps_memory() && self.runs_programs()
     }
 
     /// Bytes `(rx, tx)` through the agent's egress gateway since this sandbox started.
@@ -1478,11 +1533,8 @@ impl AgentManager {
     /// Reads a sandbox's usage into the totals. With `if_live`, a sandbox that stopped while
     /// it was read is left out: its last sample was taken when it stopped.
     async fn sample(&self, l: &Live, if_live: bool) {
-        if l.procs.busy() > 0 || l.inflight.load(Ordering::SeqCst) > 0 {
-            l.touch();
-        }
-        let stats = l.runtime.stats(&l.worker).await.unwrap_or_default();
-        let (rx, tx) = l.traffic();
+        let (stats, (rx, tx), _) = self.check_work(l).await;
+        let stats = stats.unwrap_or_default();
         let disk_bytes = self.disk_in_use(l).await;
         if if_live
             && !self
@@ -1506,10 +1558,52 @@ impl AgentManager {
         );
     }
 
+    /// Reads a sandbox's counters and marks it active on work, a call in flight, or a process a
+    /// suspend would end. The verdict is `Some(false)` only for a window long enough to tell.
+    async fn check_work(
+        &self,
+        l: &Live,
+    ) -> (
+        Result<basera_platform::SandboxStats, basera_platform::PlatformError>,
+        (u64, u64),
+        Option<bool>,
+    ) {
+        let stats = l.runtime.stats(&l.worker).await;
+        let (rx, tx) = l.traffic();
+        let now = usage::Counters {
+            at: Instant::now(),
+            cpu_usec: stats.as_ref().ok().map(|s| s.cpu_usage_usec),
+            rx,
+            tx,
+        };
+        // A quiet process or a silent stream isn't activity; the CPU and bytes they move are.
+        let worked = l.worked(now, self.usage.config().active_cpu_millis);
+        // Without a CPU reading a running process is the only evidence of work, so it counts.
+        let blind = now.cpu_usec.is_none() && l.runs_programs();
+        if worked == Some(true)
+            || blind
+            || l.inflight.load(Ordering::SeqCst) > 0
+            || l.would_lose_processes()
+        {
+            l.touch();
+        }
+        (stats, (rx, tx), worked)
+    }
+
     /// Thaws a frozen agent before a call uses it, and marks it used, so the reaper cannot
     /// freeze it between this check and the call (freezing needs a full idle period).
     async fn awake(&self, l: Arc<Live>) -> Result<Arc<Live>, ApiErr> {
-        let mut park = l.park.lock().await;
+        let park = l.park.lock().await;
+        self.thaw_locked(&l, park).await?;
+        Ok(l)
+    }
+
+    /// [`Self::awake`] once the park lock is held.
+    async fn thaw_locked(
+        &self,
+        l: &Arc<Live>,
+        mut park: tokio::sync::MutexGuard<'_, Option<Instant>>,
+    ) -> Result<(), ApiErr> {
         if park.is_some() {
             let thawing = Instant::now();
             let thawed = l.runtime.thaw(&l.worker).await;
@@ -1545,7 +1639,33 @@ impl AgentManager {
         }
         l.touch();
         drop(park);
-        Ok(l)
+        Ok(())
+    }
+
+    /// Marks input on an open stream as activity and thaws the agent if it was frozen. The
+    /// input itself goes on meanwhile: a frozen sandbox holds it until the thaw.
+    pub(crate) fn stream_input(self: &Arc<Self>, l: &Arc<Live>) {
+        // Touched before the check: a freeze that missed the touch is seen as frozen below.
+        l.active();
+        // Only the agent's current sandbox: one being stopped ends its streams instead.
+        if l.park.try_lock().map_or(true, |p| p.is_some())
+            && self
+                .get_live(&l.uid)
+                .is_some_and(|now| Arc::ptr_eq(&now, l))
+            && !l.waking.swap(true, Ordering::SeqCst)
+        {
+            // Not awaited: a snapshot can hold the park lock for minutes, and the stream must
+            // still read its output and its end meanwhile.
+            let (me, l) = (self.clone(), l.clone());
+            tokio::spawn(async move {
+                let park = l.park.lock().await;
+                // Again under the lock: a suspend may have replaced the sandbox while it waited.
+                if me.get_live(&l.uid).is_some_and(|now| Arc::ptr_eq(&now, &l)) {
+                    let _ = me.thaw_locked(&l, park).await;
+                }
+                l.waking.store(false, Ordering::SeqCst);
+            });
+        }
     }
 
     /// Freezes an idle agent in place. Skipped if a call claimed it meanwhile.
@@ -2944,6 +3064,9 @@ impl AgentManager {
             park: tokio::sync::Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             last_activity_ms: std::sync::atomic::AtomicI64::new(usage::now_ms()),
+            last_counters: Mutex::new(None),
+            waking: Default::default(),
+            programs: AtomicUsize::new(0),
             sandbox_id: next_sandbox_id(),
             inflight: AtomicUsize::new(0),
             suspending: Default::default(),
@@ -3890,10 +4013,16 @@ impl AgentManager {
                             me.suspend(&a.uid, "frozen too long").await
                         }
                         Some(_) => {}
+                        // A quiet process doesn't hold off parking unless the suspend would end it.
                         None if a.inflight.load(Ordering::SeqCst) == 0
-                            && a.procs.busy() == 0
+                            && !a.would_lose_processes()
                             && a.idle_for() >= a.idle =>
                         {
+                            // Work since the last sample is unseen, and a new sandbox has no
+                            // baseline: park only on a reading that shows none.
+                            if me.check_work(&a).await.2 != Some(false) || a.idle_for() < a.idle {
+                                continue;
+                            }
                             if a.can_freeze {
                                 me.freeze(&a).await;
                             } else {

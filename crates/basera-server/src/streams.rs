@@ -1137,9 +1137,13 @@ async fn serve_attach(t: Target, live: Arc<Live>, q: AttachQuery, mut ws: WebSoc
             }
             m = ws.recv() => match m {
                 Some(Ok(Message::Binary(b))) => {
+                    t.mgr.stream_input(&live);
                     let _ = session.input.send(PtyInput::Data(b.to_vec())).await;
                 }
-                Some(Ok(Message::Text(txt))) => control(&session, &txt).await,
+                Some(Ok(Message::Text(txt))) => {
+                    t.mgr.stream_input(&live);
+                    control(&session, &txt).await
+                }
                 Some(Ok(_)) => {}
                 Some(Err(_)) | None => break,
             },
@@ -1298,9 +1302,9 @@ async fn attach_or_start(
     let mut output = handle.output;
     let exit_rx = handle.exit;
     tokio::spawn(async move {
-        // An open terminal is activity: the agent isn't parked under it.
-        let _busy = live2.busy();
+        let _program = live2.program();
         while let Some(b) = output.recv().await {
+            live2.active();
             if let Ok(mut r) = s.ring.lock() {
                 r.extend(&b);
                 let over = r.len().saturating_sub(RING);
@@ -1413,6 +1417,8 @@ async fn pipe_attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<
         None,
         &live.env(),
     )?;
+    // Held until the program runs, so a freeze can't land in the middle of starting it.
+    let setup = live.busy();
     let slot = live.open_stream(t.mgr.max_streams())?;
     let handle = match live.runtime.pipe(&live.worker, &spec).await {
         Ok(h) => h,
@@ -1429,6 +1435,8 @@ async fn pipe_attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<
             return Err(tools::sandbox_err(&live, e));
         }
     };
+    drop(setup);
+    let running = live.program();
     t.journal(
         &live,
         "pipe_open",
@@ -1438,7 +1446,10 @@ async fn pipe_attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<
     Ok(ws
         .max_message_size(MAX_STREAM_MESSAGE)
         .max_frame_size(MAX_STREAM_MESSAGE)
-        .on_upgrade(move |socket| serve_pipe(t, live, handle, slot, socket)))
+        .on_upgrade(move |socket| async move {
+            let _running = running;
+            serve_pipe(t, live, handle, slot, socket).await
+        }))
 }
 
 /// Copies one output stream into frames prefixed with `id`. Once the program has exited it
@@ -1561,14 +1572,17 @@ async fn serve_pipe(
         let mut end_now = None;
         tokio::select! {
             f = out_rx.recv(), if !out_done => match f {
-                Some(b) => match send_until(&mut ws, Message::Binary(b), &mut must_end, give_up).await {
-                    Sent::Done => {}
-                    Sent::Gone => {
-                        gone = true;
-                        break;
+                Some(b) => {
+                    live.active();
+                    match send_until(&mut ws, Message::Binary(b), &mut must_end, give_up).await {
+                        Sent::Done => {}
+                        Sent::Gone => {
+                            gone = true;
+                            break;
+                        }
+                        Sent::Ending(why) => end_now = Some(why),
                     }
-                    Sent::Ending(why) => end_now = Some(why),
-                },
+                }
                 None => out_done = true,
             },
             s = &mut exit, if status.is_none() => {
@@ -1584,9 +1598,16 @@ async fn serve_pipe(
                 }
             }
             m = ws.recv(), if pending.is_none() => match incoming(m) {
-                Incoming::Data(b) => pending = Some(Some(b)),
-                Incoming::Eof => pending = Some(None),
+                Incoming::Data(b) => {
+                    t.mgr.stream_input(&live);
+                    pending = Some(Some(b));
+                }
+                Incoming::Eof => {
+                    t.mgr.stream_input(&live);
+                    pending = Some(None);
+                }
                 Incoming::Signal(sig) => {
+                    t.mgr.stream_input(&live);
                     let _ = signals.send(sig).await;
                 }
                 Incoming::Other => {}
@@ -1683,6 +1704,8 @@ pub async fn tunnel(t: Target, port: u16, ws: WebSocketUpgrade) -> Result<Respon
         return Err(ApiErr::bad_request("port must be 1 to 65535"));
     }
     let live = t.live().await?;
+    // Held until the connection is made, so a freeze can't land in the middle of it.
+    let _setup = live.busy();
     let slot = live.open_stream(t.mgr.max_streams())?;
     open_tunnel(t, port, ws, slot, None).await
 }
@@ -1781,7 +1804,13 @@ async fn serve_tunnel(
                     agent_eof = true;
                     send_until(&mut ws, Message::Text(json!({"type": "eof"}).to_string().into()), &mut must_end, None).await
                 }
-                Ok(n) => send_until(&mut ws, Message::Binary(Bytes::copy_from_slice(&buf[..n])), &mut must_end, None).await,
+                Ok(n) => {
+                    // A live view's screen updates aren't the agent's work.
+                    if view.is_none() {
+                        live.active();
+                    }
+                    send_until(&mut ws, Message::Binary(Bytes::copy_from_slice(&buf[..n])), &mut must_end, None).await
+                }
                 Err(_) => break Some(Some(close(1011, "the connection to the agent broke"))),
             },
             permit = in_tx.reserve(), if pending.is_some() => {
@@ -1794,6 +1823,7 @@ async fn serve_tunnel(
             m = ws.recv(), if pending.is_none() => match incoming(m) {
                 Incoming::Data(b) if !client_eof => match view.as_mut() {
                     None => {
+                        t.mgr.stream_input(&live);
                         pending = Some(Some(b));
                         Sent::Done
                     }
@@ -1820,6 +1850,9 @@ async fn serve_tunnel(
                     }
                 },
                 Incoming::Eof if !client_eof => {
+                    if view.is_none() {
+                        t.mgr.stream_input(&live);
+                    }
                     client_eof = true;
                     pending = Some(None);
                     Sent::Done

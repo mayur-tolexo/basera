@@ -758,7 +758,9 @@ connection's bytes both ways; `{"type": "eof"}` from either side is a half-close
 listening is `502 port_closed` before the upgrade.
 [Reference](#get-portsportconnect).
 
-An open pipe attach or port tunnel keeps the agent from going idle, like a terminal. An agent has
+Bytes on an open pipe attach or port tunnel keep the agent from going idle, as on a terminal; one
+open but silent doesn't. A frozen agent thaws when the client sends anything (bytes, a signal,
+`eof`), and a suspend ends the stream with close code 1001 and the reason `agent suspended`. An agent has
 at most 64 of them open at once (`agents.max_streams`); one more is `429 too_many_streams`.
 
 ### See and drive its display
@@ -1190,8 +1192,9 @@ host 64 across its agents, since each is an inotify instance of the daemon's use
 
 ### Suspend, resume and idle agents
 
-- An exec in progress and an open terminal count as activity, so an idle timer doesn't freeze
-  or suspend the agent under them. A followed log does not count.
+- An exec in progress counts as activity, so an idle timer doesn't freeze or suspend the agent
+  under it. A terminal counts only while bytes move through it; typing into one whose agent froze
+  thaws it. A followed log does not count.
 - An agent frozen or suspended because it was idle wakes up on any of these calls, as it does on
   a tool call.
 - An agent its owner suspended (`spec.state: Suspended`) refuses them with `409 agent_suspended`
@@ -1787,7 +1790,8 @@ Any WebSocket client works against `wss://live.preview.example.com/`.
 ### Suspend and wake
 
 - A request to an agent that is asleep (frozen or suspended because it was idle) wakes it, like
-  any other call. An open connection counts as activity, so the agent doesn't go idle under it.
+  any other call. A request counts as activity until its response ends; an upgraded connection
+  (a WebSocket) counts only while bytes move, and a message into a frozen agent thaws it.
 - On **gVisor** a suspended agent keeps its memory, so the server is still running when it
   wakes. On **Light** suspending stops the agent's programs: the port answers 502 until you start
   the server again.
@@ -1881,9 +1885,15 @@ routers' domain.
 ## See what an agent is using
 
 Basera samples every running agent's CPU, memory and network, and notes when it last did work.
-"Activity" is any API or tool call, a supervised process that is still running, or a session a
-client holds open (a streamed command, a terminal); code serving an agent some other way marks
-it with `AgentManager::touch`. Use the numbers to pause idle agents, bill by use, or find the
+"Activity" is any API or tool call while it runs, bytes on a session a client holds open (a pipe
+attach, a tunnel, a terminal, a proxied WebSocket), or the agent averaging more than `[metrics]
+active_cpu` (50m) or moving network bytes between two samples. Keepalives (WebSocket pings, SSH
+`ServerAliveInterval`) are bytes, so they count. A process that waits quietly or a session nobody
+types into is not activity, unless suspending would end the process (Light, or an agent holding
+devices): then a running process, terminal or pipe-attach program counts. On gVisor a quiet process
+parks with its agent and comes back; if the suspend's checkpoint fails, the agent is stopped and
+its processes with it. Code serving an agent some other way marks it with
+`AgentManager::touch`. Use the numbers to pause idle agents, bill by use, or find the
 agent eating a node.
 
 ### From the CLI
@@ -1919,7 +1929,7 @@ curl -s --unix-socket ~/.basera/run/basera.sock \
 
 | Field | Meaning |
 |---|---|
-| `last_activity` | The last call, running process (not the agent's command) or open session; `null` if never |
+| `last_activity` | The last call, bytes on an open session, or CPU or network use; `null` if never |
 | `cpu_seconds` | CPU used, summed over the agent's sandboxes on this node (suspend and restart keep it) |
 | `memory_bytes` | Memory now; `0` while the agent isn't running |
 | `net_rx`, `net_tx` | Bytes the agent received and sent through its egress gateway, summed like CPU |

@@ -208,6 +208,7 @@ max_watches = 64              # files/watch streams open at once across all Ligh
 agent_series = true           # basera_agent_* series labelled tenant and agent
 agent_series_max = 1000       # agents that get series; the rest still answer /stats
 sample_interval = "10s"       # how often running agents' usage is read; at most 15s
+active_cpu = "50m"            # CPU an agent must average between samples for that to count as activity; above zero
 
 [tracing]
 # otlp_endpoint = "http://otel-collector:4318"   # OpenTelemetry traces over OTLP/HTTP
