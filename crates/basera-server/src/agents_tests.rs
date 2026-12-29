@@ -75,6 +75,10 @@ struct Fake {
     can_egress: bool,
     /// The memory a sandbox reports using; 4 KiB when unset.
     memory_used: std::sync::atomic::AtomicU64,
+    /// The CPU a sandbox reports having used; 1.5 s when unset.
+    cpu_used: std::sync::atomic::AtomicU64,
+    /// Fails every stats read, as a runtime that can't report usage does.
+    stats_fail: std::sync::atomic::AtomicBool,
     /// The spec of every sandbox restored.
     restored_specs: Mutex<Vec<SandboxSpec>>,
     /// Attaches accelerator devices.
@@ -577,10 +581,22 @@ impl Isolator for Fake {
         let (out_tx, output) = tokio::sync::mpsc::channel(16);
         let (input, mut in_rx) = tokio::sync::mpsc::channel::<PtyInput>(16);
         let (exit_tx, exit) = tokio::sync::oneshot::channel();
+        // `tick` writes a byte every 50 ms until it is hung up.
+        let ticks = spec.program == "tick";
         tokio::spawn(async move {
             let _ = out_tx
                 .send(format!("{}x{}$ ", size.cols, size.rows).into_bytes())
                 .await;
+            if ticks {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            let _ = out_tx.send(b"t".to_vec()).await;
+                        }
+                        i = in_rx.recv() => if i.is_none() { break },
+                    }
+                }
+            }
             let code = loop {
                 match in_rx.recv().await {
                     Some(PtyInput::Data(d)) if d.starts_with(b"exit") => break 0,
@@ -605,11 +621,11 @@ impl Isolator for Fake {
         })
     }
     /// `cat` copies its input to its output; `split` writes `out` and `err` and exits 3;
-    /// `sleep` runs until signalled; `flood` writes to its output for ever. Each ends, killed,
-    /// with its sandbox.
+    /// `sleep` runs until signalled; `flood` writes to its output for ever; `tick` writes a byte
+    /// every 50 ms. Each ends, killed, with its sandbox.
     async fn pipe(&self, w: &WorkerId, spec: &ExecSpec) -> Result<PipeHandle, PlatformError> {
         use tokio::io::AsyncWriteExt;
-        if !["cat", "split", "sleep", "flood"].contains(&spec.program.as_str()) {
+        if !["cat", "split", "sleep", "flood", "tick"].contains(&spec.program.as_str()) {
             return Err(PlatformError::NotFound(format!(
                 "{}: not found",
                 spec.program
@@ -639,6 +655,18 @@ impl Isolator for Fake {
                         let _ = prog_err.write_all(b"err").await;
                         ExitStatus {
                             code: 3,
+                            signal: None,
+                        }
+                    }
+                    "tick" => {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if prog_out.write_all(b"t").await.is_err() {
+                                break;
+                            }
+                        }
+                        ExitStatus {
+                            code: 1,
                             signal: None,
                         }
                     }
@@ -905,9 +933,13 @@ impl Isolator for Fake {
         Ok(())
     }
     async fn stats(&self, _: &WorkerId) -> Result<SandboxStats, PlatformError> {
+        if self.stats_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PlatformError::Driver("stats unavailable".into()));
+        }
         let used = self.memory_used.load(std::sync::atomic::Ordering::SeqCst);
+        let cpu = self.cpu_used.load(std::sync::atomic::Ordering::SeqCst);
         Ok(SandboxStats {
-            cpu_usage_usec: 1_500_000,
+            cpu_usage_usec: if cpu == 0 { 1_500_000 } else { cpu },
             memory_bytes: if used == 0 { 4096 } else { used },
             pids: 1,
         })
@@ -6114,6 +6146,16 @@ async fn upstream() -> std::net::SocketAddr {
     }
     let app = axum::Router::new()
         .route(
+            "/tick",
+            axum::routing::get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut s| async move {
+                    while s.send(Message::Text("t".into())).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+            }),
+        )
+        .route(
             "/ws",
             axum::routing::get(|ws: WebSocketUpgrade| async move {
                 ws.on_upgrade(|mut s| async move {
@@ -6436,7 +6478,7 @@ async fn activity_is_a_call_an_open_session_or_a_touch_and_never_starts_an_agent
     let (_, st) = call(&e, "GET", &format!("{A}/act/stats"), None).await;
     let after_call = active_ms(&st);
 
-    // A session held open (a stream, a terminal) counts while it lasts, not just when it began.
+    // A call in flight counts while it lasts, not just when it began.
     let live = e.mgr.live("me", "act").await.unwrap();
     let session = live.busy();
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -6449,6 +6491,433 @@ async fn activity_is_a_call_an_open_session_or_a_touch_and_never_starts_an_agent
     e.mgr.touch("me", "act");
     let (_, st) = call(&e, "GET", &format!("{A}/act/stats"), None).await;
     assert!(active_ms(&st) >= during + 30, "{st}");
+}
+
+/// When `GET .../stats` says the agent was last active, in Unix milliseconds.
+async fn last_active(e: &Env, name: &str) -> i64 {
+    let (_, st) = call(e, "GET", &format!("{A}/{name}/stats"), None).await;
+    chrono::DateTime::parse_from_rfc3339(st["last_activity"].as_str().unwrap())
+        .unwrap()
+        .timestamp_millis()
+}
+
+/// Longer than the shortest window a sample judges CPU over.
+const SAMPLE_GAP: Duration = Duration::from_millis(1100);
+
+#[tokio::test]
+async fn cpu_above_the_floor_is_activity_and_a_quiet_process_is_not() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, p) = tool(&e, "a", "process_start", json!({"program": "serve"})).await;
+    assert_eq!(code, StatusCode::OK, "{p}");
+    // The first sample only sets the baseline: 1.5 s of CPU since start is no spike.
+    let started = last_active(&e, "a").await;
+    tokio::time::sleep(SAMPLE_GAP).await;
+    assert_eq!(last_active(&e, "a").await, started, "a quiet process");
+
+    e.fake
+        .cpu_used
+        .store(1_500_000 + 500_000, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        last_active(&e, "a").await,
+        started,
+        "too soon after the last sample to judge"
+    );
+    tokio::time::sleep(SAMPLE_GAP).await;
+    let busy = last_active(&e, "a").await;
+    assert!(busy >= started + 1000, "{busy} vs {started}");
+
+    tokio::time::sleep(SAMPLE_GAP).await;
+    assert_eq!(last_active(&e, "a").await, busy, "quiet again");
+}
+
+#[tokio::test]
+async fn without_a_cpu_reading_a_running_process_counts() {
+    let fake = Fake {
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    agent(&e, "b", json!({"class": "default"})).await;
+    let (code, p) = tool(&e, "a", "process_start", json!({"program": "serve"})).await;
+    assert_eq!(code, StatusCode::OK, "{p}");
+    let (code, p) = tool(&e, "b", "process_list", json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{p}");
+    let (a0, b0) = (last_active(&e, "a").await, last_active(&e, "b").await);
+    e.fake
+        .stats_fail
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(SAMPLE_GAP).await;
+    tokio::time::sleep(SAMPLE_GAP).await;
+    assert!(
+        last_active(&e, "a").await > a0,
+        "a process with no CPU reading"
+    );
+    assert_eq!(last_active(&e, "b").await, b0, "nothing running");
+}
+
+#[tokio::test]
+async fn a_quiet_process_lets_an_agent_that_keeps_its_memory_freeze() {
+    let fake = Fake {
+        can_freeze: true,
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(150)).await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+    let (code, p) = tool(&e, "a", "process_start", json!({"program": "serve"})).await;
+    assert_eq!(code, StatusCode::OK, "{p}");
+    wait_phase(&e, "a", "Frozen").await;
+    let (_, list) = tool(&e, "a", "process_list", json!({})).await;
+    assert_eq!(list["processes"][0]["state"], "running", "{list}");
+}
+
+#[tokio::test]
+async fn a_quiet_process_stays_active_where_a_suspend_would_end_it() {
+    let fake = Fake {
+        can_freeze: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(150)).await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+    tool(&e, "a", "process_start", json!({"program": "serve"})).await;
+    let started = last_active(&e, "a").await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(last_active(&e, "a").await > started, "reported active");
+    assert_eq!(phase(&e, "a").await, "Running");
+    assert!(e.fake.frozen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_quiet_process_on_an_agent_holding_devices_is_reported_active() {
+    let (e, _inv) = env_devices(accelerated(), 1).await;
+    agent(&e, "a", with_devices(1)).await;
+    let (code, p) = tool(&e, "a", "process_start", json!({"program": "serve"})).await;
+    assert_eq!(code, StatusCode::OK, "{p}");
+    let started = last_active(&e, "a").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Its suspend can't keep the devices' memory, so it would end the process.
+    assert!(last_active(&e, "a").await > started);
+}
+
+#[tokio::test]
+async fn a_quiet_terminal_or_pipe_holds_off_parking_where_a_suspend_would_end_it() {
+    for path in ["attach", "attach?pty=false&command=sleep"] {
+        let fake = Fake {
+            can_freeze: true,
+            ..Default::default()
+        };
+        let e = env_with(fake, owner("me"), Duration::from_millis(150)).await;
+        agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+        let base = listen(&e).await;
+        let (_ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/{path}"))
+            .await
+            .unwrap();
+        let opened = last_active(&e, "a").await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(phase(&e, "a").await, "Running", "{path}");
+        assert!(e.fake.frozen.lock().unwrap().is_empty(), "{path}");
+        assert!(
+            last_active(&e, "a").await > opened,
+            "reported active: {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_busy_process_is_not_frozen_before_a_sample_sees_its_cpu() {
+    let fake = Fake {
+        can_freeze: true,
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(150)).await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+    let spinning = e.fake.clone();
+    // Two cores' worth, all the time, far shorter than the sample interval apart.
+    let spin = tokio::spawn(async move {
+        loop {
+            spinning
+                .cpu_used
+                .fetch_add(100_000, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    tool(&e, "a", "process_start", json!({"program": "serve"})).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(phase(&e, "a").await, "Running");
+    assert!(e.fake.frozen.lock().unwrap().is_empty());
+    spin.abort();
+    wait_phase(&e, "a", "Frozen").await;
+}
+
+#[tokio::test]
+async fn a_silent_tunnel_lets_the_agent_freeze_and_its_bytes_thaw_it() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let fake = Fake {
+        can_freeze: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(300)).await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+    echo_port(&e, 5432).await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/5432/connect"))
+        .await
+        .unwrap();
+    let opened = last_active(&e, "a").await;
+    wait_phase(&e, "a", "Frozen").await;
+    assert_eq!(last_active(&e, "a").await, opened, "no bytes, no activity");
+
+    ws.send(Message::Binary(b"ping".to_vec().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_ws(&mut ws).await,
+        Message::Binary(b"ping".to_vec().into())
+    );
+    wait_phase(&e, "a", "Running").await;
+    assert!(e.fake.frozen.lock().unwrap().is_empty(), "thawed");
+    assert!(last_active(&e, "a").await > opened);
+}
+
+#[tokio::test]
+async fn a_silent_terminal_lets_the_agent_freeze_and_typing_thaws_it() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let fake = Fake {
+        can_freeze: true,
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(300)).await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach"))
+        .await
+        .unwrap();
+    read_until(&mut ws, "$ ").await;
+    wait_phase(&e, "a", "Frozen").await;
+    ws.send(Message::Binary(b"ping".to_vec().into()))
+        .await
+        .unwrap();
+    read_until(&mut ws, "ping").await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(e.fake.frozen.lock().unwrap().is_empty(), "thawed");
+}
+
+#[tokio::test]
+async fn a_signal_to_a_quiet_piped_program_thaws_its_frozen_agent() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let fake = Fake {
+        can_freeze: true,
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(300)).await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=sleep"))
+            .await
+            .unwrap();
+    wait_piped(&e, 1).await;
+    wait_phase(&e, "a", "Frozen").await;
+    ws.send(Message::Text(
+        json!({"type": "signal", "name": "TERM"}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    wait_phase(&e, "a", "Running").await;
+    assert!(e.fake.frozen.lock().unwrap().is_empty(), "thawed");
+}
+
+/// A server inside on `port` that writes a byte to each connection every 50 ms.
+async fn tick_port(e: &Env, port: u16) {
+    use tokio::io::AsyncWriteExt;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    e.fake
+        .ports
+        .lock()
+        .unwrap()
+        .insert(port, l.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = l.accept().await {
+            tokio::spawn(async move {
+                while c.write_all(b"t").await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+        }
+    });
+}
+
+/// Whether the agent's journal ever recorded it frozen.
+async fn ever_frozen(e: &Env, name: &str) -> bool {
+    let (_, evs) = call(e, "GET", &format!("{A}/{name}/events?limit=1000"), None).await;
+    evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["type"] == "status" && x["payload"]["status"]["phase"] == "Frozen")
+}
+
+/// An agent that would freeze after 300 ms idle, on a runtime that keeps memory.
+async fn steady_env() -> Env {
+    let fake = Fake {
+        can_freeze: true,
+        can_checkpoint: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(300)).await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+    e
+}
+
+/// Reads `ws` for four idle periods, sending `input` every 50 ms if given.
+async fn keep_reading(ws: &mut Ws, input: Option<tokio_tungstenite::tungstenite::Message>) {
+    use futures_util::{SinkExt, StreamExt};
+    let until = tokio::time::Instant::now() + Duration::from_millis(1200);
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(until) => return,
+            _ = tick.tick() => if let Some(m) = &input {
+                ws.send(m.clone()).await.unwrap();
+            },
+            m = ws.next() => assert!(matches!(m, Some(Ok(_))), "{m:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn steady_output_keeps_the_agent_awake_on_every_kind_of_stream() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    for kind in ["terminal", "pipe", "tunnel", "proxy"] {
+        let e = steady_env().await;
+        let base = listen(&e).await;
+        let req = match kind {
+            "terminal" => format!("{base}{A}/a/attach?command=tick").into_client_request(),
+            "pipe" => format!("{base}{A}/a/attach?pty=false&command=tick").into_client_request(),
+            "tunnel" => {
+                tick_port(&e, 7000).await;
+                format!("{base}{A}/a/ports/7000/connect").into_client_request()
+            }
+            _ => {
+                let up = upstream().await;
+                e.fake.ports.lock().unwrap().insert(8000, up);
+                agent(
+                    &e,
+                    "a",
+                    json!({"class": "default", "suspendAfter": "1h", "ports": [{"port": 8000, "slug": "steady"}]}),
+                )
+                .await;
+                let mut r = format!("{base}/tick").into_client_request().unwrap();
+                r.headers_mut()
+                    .insert("host", "steady.preview.test".parse().unwrap());
+                Ok(r)
+            }
+        }
+        .unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        keep_reading(&mut ws, None).await;
+        assert!(!ever_frozen(&e, "a").await, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn steady_input_keeps_the_agent_awake() {
+    use tokio_tungstenite::tungstenite::Message;
+    for kind in ["terminal", "tunnel"] {
+        let e = steady_env().await;
+        let base = listen(&e).await;
+        let url = match kind {
+            "terminal" => format!("{base}{A}/a/attach"),
+            _ => {
+                echo_port(&e, 5432).await;
+                format!("{base}{A}/a/ports/5432/connect")
+            }
+        };
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        keep_reading(&mut ws, Some(Message::Binary(b"k".to_vec().into()))).await;
+        assert!(!ever_frozen(&e, "a").await, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_stale_sandbox_is_never_thawed_for_its_stream() {
+    let e = steady_env().await;
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    let old = e.mgr.live("me", "a").await.unwrap();
+    wait_phase(&e, "a", "Frozen").await;
+    agent(&e, "a", json!({"class": "default", "state": "Suspended"})).await;
+    wait_phase(&e, "a", "Suspended").await;
+    agent(&e, "a", json!({"class": "default", "suspendAfter": "1h"})).await;
+    e.mgr.live("me", "a").await.unwrap();
+    let frozen = e.fake.frozen.lock().unwrap().clone();
+    assert!(frozen.contains(&old.worker.0), "{frozen:?}");
+    e.mgr.stream_input(&old);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        e.fake.frozen.lock().unwrap().contains(&old.worker.0),
+        "the stopped sandbox isn't thawed"
+    );
+    assert_eq!(phase(&e, "a").await, "Running");
+}
+
+#[tokio::test]
+async fn a_silent_proxied_websocket_lets_the_agent_freeze_and_its_messages_thaw_it() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let fake = Fake {
+        can_freeze: true,
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_millis(300)).await;
+    let up = upstream().await;
+    e.fake.ports.lock().unwrap().insert(8000, up);
+    let (code, body) = put(&e, &format!("{A}/web"), json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Agent", "metadata": {"name": "web"}, "spec": {"class": "default", "suspendAfter": "1h", "ports": [{"port": 8000, "slug": "quiet"}]}})).await;
+    assert!(code.is_success(), "{body}");
+    let base = listen(&e).await;
+    let mut req = format!("{base}/ws").into_client_request().unwrap();
+    req.headers_mut()
+        .insert("host", "quiet.preview.test".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    wait_phase(&e, "web", "Frozen").await;
+    ws.send(Message::Text("hi".into())).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        Message::Text("echo hi".into())
+    );
+    wait_phase(&e, "web", "Running").await;
+    assert!(e.fake.frozen.lock().unwrap().is_empty(), "thawed");
+}
+
+#[tokio::test]
+async fn an_idle_suspend_ends_a_silent_tunnel_on_a_runtime_that_cannot_freeze() {
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env_with(Fake::default(), owner("me"), Duration::from_millis(300)).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    echo_port(&e, 5432).await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/ports/5432/connect"))
+        .await
+        .unwrap();
+    match next_ws(&mut ws).await {
+        Message::Close(Some(c)) => assert_eq!(
+            (u16::from(c.code), c.reason.as_str()),
+            (1001, "agent suspended")
+        ),
+        other => panic!("{other:?}"),
+    }
+    wait_phase(&e, "a", "Suspended").await;
 }
 
 #[tokio::test]

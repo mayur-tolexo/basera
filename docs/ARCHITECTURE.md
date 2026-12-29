@@ -217,8 +217,10 @@ diagram for clarity.
   starts at once, so its first call finds it booted (section 5b). One suspended for idleness
   waits for a call.
 - **Parking has two stages (ADR-026).**
-  - After `idleTimeout` (default 1m), with no call in flight and no background process running
-    (the agent's `command` aside), the agent is frozen.
+  - After `idleTimeout` (default 1m) without activity (a call, bytes on a stream, or CPU or
+    network use above `[metrics] active_cpu`), with no call in flight, the agent is frozen. A
+    quiet background process, terminal or pipe-attach program holds this off only where a suspend
+    would end it (no memory kept).
   - After `suspendAfter` frozen (default 1h), it's suspended.
   - Runtimes that can't freeze go straight to suspended.
 - **Owner suspend** (`spec.state: Suspended`) parks a running or frozen agent and refuses calls
@@ -350,7 +352,7 @@ flowchart LR
 | Tools | Where they run | Notes |
 |---|---|---|
 | `exec` | In the sandbox | Waits for the program. A non-zero exit is a result, not an error. Default timeout 300 s, after which the whole process group is killed. Output capped at 1 MiB. `stdin` up to 512 KiB, and program, arguments and environment up to 192 KiB together, since the sandbox's pid 1 reads them in one message; more is refused up front (`422`). |
-| `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process other than the agent's command (`command: true` in the list) keeps its agent from being parked, and survives a suspend on gVisor (section 5c). |
+| `process_start`, `process_get`, `process_list`, `process_logs`, `process_kill` | In the sandbox | Background programs with a 4 MiB log per process, read by cursor. A running process counts as activity only while it uses CPU or the network, where a suspend keeps memory (gVisor without devices); there one waiting quietly lets its agent park and survives the suspend (section 5c). Elsewhere a running process keeps its agent active, since a suspend would end it. |
 | `interpreter_run` | In the sandbox | A persistent `python3` per `context_id` running Basera's kernel (RFC-0006): results as MIME bundles, output from any process on fd 1 and 2, frames on the kernel's own stdout. Contexts run side by side, at most 16, each with its own directory; they can be listed, restarted and deleted. A timeout interrupts the cell and keeps the context; one that doesn't stop 5 s later is killed, which changes its `generation`. |
 | `snapshot_save`, `snapshot_rollback`, `snapshot_list` | In the daemon, or in a cluster the router, as the snapshot routes | Listed where a snapshot store is set up. They never start a suspended agent first; a rollback ends the calls running on the agent. |
 | `display_screenshot`, `display_act` | In the sandbox, through its display controller | Only for an agent with `spec.display`, on a runtime with displays (RFC-0010, section 7b). One call at a time per display, 30 s each. Replies are checked and re-encoded by the daemon: an image must be the PNG or JPEG asked for, at most 8 MiB. The daemon also scales and cuts screenshots and maps scaled coordinates (RFC-0011), so every display has that; protocol-2 actions go only to controllers that report protocol 2. `tool_call` journals the action kinds and counts, never typed text or key names. |
@@ -716,8 +718,8 @@ flowchart LR
 - **One path for every caller.** Slug hosts and the API's `.../ports/{port}/proxy/...` end in
   one proxy: HTTP/1.1, bodies and WebSocket upgrades streamed (through a router too, keeping
   `Content-Length` both ways, since some servers read by it), Basera credentials and
-  `X-Basera-*` headers removed, and the connection counted as activity so the agent isn't parked
-  under it.
+  `X-Basera-*` headers removed, and a request counted as activity until its response ends, so the
+  agent isn't parked under it. An upgraded connection counts only while bytes move.
 
 ## 10. Journal and store
 

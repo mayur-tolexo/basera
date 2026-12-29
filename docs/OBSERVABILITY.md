@@ -99,7 +99,7 @@ has no tokens, so bind it where only the scraper reaches it.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `agent_last_activity_timestamp_seconds` | gauge | `tenant`, `agent` | Last tool or API call, running supervised process other than the agent's command, or open session (stream, terminal) |
+| `agent_last_activity_timestamp_seconds` | gauge | `tenant`, `agent` | Last tool or API call, bytes on an open session (stream, terminal, proxied WebSocket), or CPU or network use (see below) |
 | `agent_cpu_seconds_total` | counter | `tenant`, `agent` | CPU used, across the sandbox's restarts on this node |
 | `agent_memory_bytes` | gauge | `tenant`, `agent` | Memory of a running sandbox |
 | `agent_disk_bytes` | gauge | `tenant`, `agent` | Disk a running sandbox uses on its workspace and root disks; only for agents with a disk |
@@ -108,9 +108,13 @@ has no tokens, so bind it where only the scraper reaches it.
 
 Running agents are sampled every `[metrics] sample_interval` (10 s; at most 15 s): Light and
 gVisor with a cgroup read it, gVisor without one asks `runsc events --stats`, and network bytes
-come from the egress gateway's counters. While an agent is suspended its memory, CPU and network
-series stop; `last_activity` stays. Code serving an agent outside a tool call marks it active
-with `AgentManager::touch`.
+come from the egress gateway's counters. A sample that finds the agent averaged more than `[metrics]
+active_cpu` (50m) since the last one, or moved any bytes through its gateway, marks it active;
+keepalives count, since they are bytes too. A running process or an open session alone doesn't,
+except where a suspend would end the process (no memory checkpoint, or devices held): there a
+running process, terminal or pipe-attach program counts at every sample. While an agent is suspended its memory, CPU and
+network series stop; `last_activity` stays. Code serving an agent outside a tool call marks it
+active with `AgentManager::touch`.
 
 The same numbers for one agent, read on the spot: `basera status AGENT`, `GET
 .../agents/AGENT/stats`, or the gateway's `GET /v1/stats`. [See what an agent is

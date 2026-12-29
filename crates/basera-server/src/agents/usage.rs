@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct UsageConfig {
@@ -18,6 +18,8 @@ pub struct UsageConfig {
     pub max_series: usize,
     /// How often running agents are sampled.
     pub sample_every: Duration,
+    /// CPU, in millicores averaged between samples, above which a running agent is active.
+    pub active_cpu_millis: u64,
 }
 
 impl Default for UsageConfig {
@@ -26,14 +28,50 @@ impl Default for UsageConfig {
             agent_series: true,
             max_series: 1000,
             sample_every: Duration::from_secs(10),
+            active_cpu_millis: 50,
         }
     }
+}
+
+/// A sandbox's counters at one sample, to tell whether it worked by the next.
+#[derive(Debug, Clone, Copy)]
+pub struct Counters {
+    pub at: Instant,
+    /// `None` when the runtime couldn't report its CPU.
+    pub cpu_usec: Option<u64>,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+/// Whether the sandbox moved network bytes or averaged more than `cpu_millis` of CPU between
+/// `prev` and `now`; `None` when that can't be told: a window under `min_window`, where CPU is
+/// scheduler noise, or a CPU counter that is unknown or went down.
+pub fn worked(
+    prev: &Counters,
+    now: &Counters,
+    cpu_millis: u64,
+    min_window: Duration,
+) -> Option<bool> {
+    let window = now.at.checked_duration_since(prev.at)?;
+    if window < min_window {
+        return None;
+    }
+    if now.rx != prev.rx || now.tx != prev.tx {
+        return Some(true);
+    }
+    // An unknown or reset counter (a sandbox restored in place) can't show the work was absent.
+    let used = match (prev.cpu_usec, now.cpu_usec) {
+        (Some(a), Some(b)) if b >= a => b - a,
+        _ => return None,
+    };
+    Some(u128::from(used) * 1000 > u128::from(cpu_millis) * window.as_micros())
 }
 
 /// What `GET .../agents/{name}/stats` answers.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentStats {
-    /// The last API or tool call, running process or open session; `null` if never.
+    /// The last API or tool call, bytes on an open session, or CPU or network use above the
+    /// configured floor; `null` if never.
     pub last_activity: Option<DateTime<Utc>>,
     /// CPU used over the agent's life, across restarts.
     pub cpu_seconds: f64,
@@ -331,6 +369,95 @@ mod tests {
         }
     }
 
+    fn w(prev: &Counters, now: &Counters, cpu_millis: u64) -> Option<bool> {
+        worked(prev, now, cpu_millis, Duration::from_secs(1))
+    }
+
+    fn at(base: Instant, secs: u64, cpu: Option<u64>, rx: u64, tx: u64) -> Counters {
+        Counters {
+            at: base + Duration::from_secs(secs),
+            cpu_usec: cpu,
+            rx,
+            tx,
+        }
+    }
+
+    #[test]
+    fn work_is_cpu_above_the_floor_or_any_network_bytes() {
+        let t = Instant::now();
+        let prev = at(t, 0, Some(1_000_000), 10, 20);
+        // 10 s at 50m is 500 ms of CPU: only more than that counts.
+        assert_eq!(
+            w(&prev, &at(t, 10, Some(1_500_000), 10, 20), 50),
+            Some(false)
+        );
+        assert_eq!(
+            w(&prev, &at(t, 10, Some(1_500_001), 10, 20), 50),
+            Some(true)
+        );
+        assert_eq!(
+            w(&prev, &at(t, 10, Some(1_000_100), 10, 20), 50),
+            Some(false),
+            "a quiet process"
+        );
+        assert_eq!(
+            w(&prev, &at(t, 10, Some(1_000_000), 11, 20), 50),
+            Some(true)
+        );
+        assert_eq!(
+            w(&prev, &at(t, 10, Some(1_000_000), 10, 21), 50),
+            Some(true)
+        );
+        assert_eq!(
+            w(&prev, &at(t, 10, Some(1_200_000), 10, 20), 10),
+            Some(true),
+            "a lower floor"
+        );
+    }
+
+    #[test]
+    fn too_short_a_window_or_an_unknown_cpu_proves_nothing() {
+        let t = Instant::now();
+        let prev = at(t, 0, Some(0), 0, 0);
+        let soon = Counters {
+            at: t + Duration::from_millis(500),
+            cpu_usec: Some(400_000),
+            rx: 1,
+            tx: 0,
+        };
+        assert_eq!(w(&prev, &soon, 50), None);
+        assert_eq!(
+            worked(&prev, &soon, 50, Duration::from_millis(100)),
+            Some(true),
+            "a short idle timeout judges shorter windows"
+        );
+        assert_eq!(w(&soon, &prev, 50), None, "out of order");
+        assert_eq!(w(&prev, &at(t, 10, None, 0, 0), 50), None);
+        assert_eq!(
+            w(&at(t, 0, None, 0, 0), &at(t, 10, Some(9_000_000), 0, 0), 50),
+            None
+        );
+        assert_eq!(
+            w(&prev, &at(t, 10, None, 1, 0), 50),
+            Some(true),
+            "bytes still count without a CPU reading"
+        );
+        assert_eq!(
+            w(
+                &at(t, 0, Some(9_000_000), 0, 0),
+                &at(t, 10, Some(1), 0, 0),
+                50
+            ),
+            None,
+            "restored in place: its counter starts again"
+        );
+    }
+
+    #[test]
+    fn the_cpu_floor_defaults_to_50_millicores() {
+        assert_eq!(UsageConfig::default().active_cpu_millis, 50);
+    }
+
     #[test]
     fn disk_in_use_is_reported_while_it_runs() {
         let s = Usage::default();
@@ -338,6 +465,7 @@ mod tests {
             agent_series: true,
             max_series: 100,
             sample_every: Duration::from_secs(1),
+            active_cpu_millis: 50,
         });
         s.record("d1", "disk", "worker", sample(1, 64, 0, 0, 1));
         assert_eq!(s.stats("d1").disk_bytes, None, "no disk, no reading");
@@ -446,6 +574,7 @@ mod tests {
             agent_series: true,
             max_series: 1,
             sample_every: Duration::from_secs(1),
+            active_cpu_millis: 50,
         });
         s.record("c1", "capt", "first", sample(1_000_000, 64, 3, 4, 1_500));
         s.record("c2", "capt", "second", sample(1_000_000, 64, 3, 4, 1_500));

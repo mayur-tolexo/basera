@@ -279,10 +279,20 @@ fn usage_config(
                 m.sample_interval
             )
         })?;
+    // Zero would count a sandbox's own idle overhead, keeping every agent active.
+    let active_cpu_millis = basera_server::agents::parse_cpu(&m.active_cpu)
+        .filter(|m| *m > 0)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "metrics.active_cpu {:?} must be a CPU amount above zero, like 50m",
+                m.active_cpu
+            )
+        })?;
     Ok(basera_server::agents::usage::UsageConfig {
         agent_series: m.agent_series,
         max_series: m.agent_series_max,
         sample_every: every,
+        active_cpu_millis,
     })
 }
 
@@ -1379,6 +1389,20 @@ mod tests {
             usage_config(&m).unwrap().sample_every,
             std::time::Duration::from_secs(2)
         );
+    }
+
+    #[test]
+    fn the_activity_cpu_floor_defaults_to_50m_and_can_be_set() {
+        let mut m = crate::config::MetricsSection::default();
+        assert_eq!(usage_config(&m).unwrap().active_cpu_millis, 50);
+        for (cpu, millis) in [("200m", 200), ("0.1", 100), ("1", 1000)] {
+            m.active_cpu = cpu.into();
+            assert_eq!(usage_config(&m).unwrap().active_cpu_millis, millis, "{cpu}");
+        }
+        for bad in ["lots", "0", "0m", "-1"] {
+            m.active_cpu = bad.into();
+            assert!(usage_config(&m).is_err(), "{bad}");
+        }
     }
 
     #[test]

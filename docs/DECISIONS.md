@@ -2040,3 +2040,31 @@ downloaded it N times, and once more for every refill.
 
 Not chosen: sharing the unpacked files between slots (each restore writes into its own), and
 skipping the per-slot source check (it is how a new save is noticed).
+
+## ADR-092 Activity is work, not an open handle (2026-12-29)
+
+ADR-047 counted a running supervised process and an open session as activity at every sample.
+An agent whose only activity was `sleep infinity`, or a tunnel nobody used, was active for ever:
+it never froze or suspended, and a platform pausing by `last_activity` never paused it.
+
+- **Calls.** A call counts while it runs and when it ends, as before. A proxied request counts
+  until its response ends, so a long streamed response (server-sent events) still counts open.
+- **Streams.** A pipe attach, port tunnel, terminal or upgraded proxied connection counts only
+  while bytes move through it, touched at most once a second (or half the idle timeout). Anything
+  the client sends thaws a frozen agent, without holding up the stream. A suspend still ends pipe
+  attaches and tunnels (close 1001, `agent suspended`); terminals and proxied connections end
+  with the sandbox.
+- **Processes.** Each sample compares the sandbox's CPU and gateway bytes with its previous one:
+  more than `[metrics] active_cpu` (50m, never zero) averaged, or any bytes, is activity, process
+  or not. A sample less than a second (or half the idle timeout) after the last waits for the
+  next; the first after a start sets the baseline, since the start counted already. Keepalives
+  (WebSocket pings, SSH `ServerAliveInterval`, an app's own pings) are bytes too, so they count.
+- **Parking.** The idle timer follows the same activity, and the reaper reads the counters again
+  before parking, so work since the last sample is never missed. Where a suspend can't keep
+  memory (a runtime without memory checkpoints, or an agent holding devices), a running process,
+  terminal or pipe-attach program counts as activity at every sample and holds off parking, as
+  before. Where it can, a quiet one parks and comes back with the agent; only a failed
+  checkpoint ("checkpoint failed; stopping instead") stops it.
+
+Not chosen: a per-process CPU reading (the runtime reports the sandbox's), and closing silent
+streams at freeze (the client would lose a session that a thaw keeps).

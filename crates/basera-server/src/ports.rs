@@ -237,7 +237,7 @@ pub(crate) async fn relay(
         principal: t.principal.clone(),
         port,
         opened: Instant::now(),
-        _busy: live.busy_owned(),
+        busy: Some(live.busy_owned()),
         live,
     };
 
@@ -292,10 +292,16 @@ pub(crate) async fn relay(
     {
         let agent_side = hyper::upgrade::on(&mut resp);
         tokio::spawn(async move {
+            let mut conn = conn;
             if let (Ok(c), Ok(a)) = (client_side.await, agent_side.await) {
-                let mut c = hyper_util::rt::TokioIo::new(c);
-                let mut a = hyper_util::rt::TokioIo::new(a);
-                let _ = tokio::io::copy_bidirectional(&mut c, &mut a).await;
+                // Upgraded, it is a stream like a tunnel: only its bytes keep the agent active.
+                drop(conn.busy.take());
+                let (cr, cw) = tokio::io::split(hyper_util::rt::TokioIo::new(c));
+                let (ar, aw) = tokio::io::split(hyper_util::rt::TokioIo::new(a));
+                let _ = tokio::try_join!(
+                    pump(cr, aw, &conn.live, Some(&conn.mgr)),
+                    pump(ar, cw, &conn.live, None),
+                );
             }
             drop(conn);
         });
@@ -317,6 +323,30 @@ pub(crate) async fn relay(
     ))
 }
 
+/// Copies `from` into `to` until `from` ends, then half-closes `to`. Bytes into the agent (with
+/// `mgr`) thaw it if it was frozen; bytes out of it mark it active.
+async fn pump(
+    mut from: impl tokio::io::AsyncRead + Unpin,
+    mut to: impl tokio::io::AsyncWrite + Unpin,
+    live: &Arc<Live>,
+    mgr: Option<&Arc<AgentManager>>,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut buf = vec![0u8; 16 << 10];
+    loop {
+        let n = from.read(&mut buf).await?;
+        match mgr {
+            Some(m) => m.stream_input(live),
+            None => live.active(),
+        }
+        if n == 0 {
+            return to.shutdown().await;
+        }
+        to.write_all(&buf[..n]).await?;
+        to.flush().await?;
+    }
+}
+
 fn bad_gateway(port: u16, e: hyper::Error) -> ApiErr {
     ApiErr::new(
         StatusCode::BAD_GATEWAY,
@@ -325,14 +355,15 @@ fn bad_gateway(port: u16, e: hyper::Error) -> ApiErr {
     )
 }
 
-/// One proxied connection: keeps the agent from being parked and journals its end.
+/// One proxied connection: keeps the agent from being parked until its response body ends or it
+/// is upgraded, and journals its end.
 struct Conn {
     mgr: Arc<AgentManager>,
     live: Arc<Live>,
     principal: String,
     port: u16,
     opened: Instant,
-    _busy: OwnedBusy,
+    busy: Option<OwnedBusy>,
 }
 
 impl Drop for Conn {
