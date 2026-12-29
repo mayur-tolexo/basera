@@ -1036,6 +1036,8 @@ pub struct AgentManager {
     warm: warm::Pools,
     /// Backups of running agents (RFC-0009).
     backups: recovery::Backups,
+    /// Images pulled at start, which the janitor keeps so the first agent on one never pulls it.
+    prefetched: Mutex<Vec<String>>,
 }
 
 /// Runs a task the daemon can't work without. If it ever panics the process exits, so the
@@ -1461,6 +1463,7 @@ impl AgentManager {
             named: named::Named::default(),
             warm: warm::Pools::default(),
             backups: recovery::Backups::default(),
+            prefetched: Mutex::default(),
         })
     }
 
@@ -2275,6 +2278,9 @@ impl AgentManager {
         let Some(me) = self.me.upgrade() else { return };
         if refs.is_empty() {
             return;
+        }
+        if let Ok(mut p) = self.prefetched.lock() {
+            p.clone_from(&refs);
         }
         tokio::spawn(async move {
             for r in refs {

@@ -678,7 +678,7 @@ variable.
   interrupted) and egress sockets of agents that no longer exist; checkpoints a running agent no
   longer needs (restore removes its own, so these are leftovers); and least
   recently used images beyond `image_cache_max` (default 10 GiB), never one an agent or class
-  names. With `prune_snapshots` it deletes store snapshots whose agent is gone (local and S3
+  names or prefetch lists. With `prune_snapshots` it deletes store snapshots whose agent is gone (local and S3
   stores list theirs; S3 with ListObjectsV2, page by page). Every removal re-reads the agents and checks the live table first, and
   `grace` (10 min) spares images just used and checkpoints a suspend may be writing. `dry_run`
   logs and removes nothing.

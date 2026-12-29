@@ -3941,6 +3941,25 @@ async fn janitor_caps_the_image_cache_but_keeps_images_agents_name() {
     assert!(!images.join("sha256-bb").exists());
 }
 
+#[tokio::test]
+async fn janitor_keeps_prefetched_images() {
+    let e = env().await;
+    let images = e.state.path().join("images");
+    cache_image(&images, "docker.io/library/template:1", "sha256:aa");
+    cache_image(&images, "docker.io/library/other:1", "sha256:bb");
+    e.mgr.prefetch(vec!["docker.io/library/template:1".into()]);
+    let r = e
+        .mgr
+        .janitor_pass(&crate::agents::JanitorConfig {
+            image_cache_max_bytes: 0,
+            ..janitor()
+        })
+        .await;
+    assert_eq!(r.removed("image"), 1);
+    assert!(images.join("sha256-aa").exists());
+    assert!(!images.join("sha256-bb").exists());
+}
+
 /// A daemon with a fresh database and state directory over an existing snapshot store: what a
 /// host that lost `basera.db` (and its disk) starts with.
 async fn env_over(fake: Fake, store: &basera_snapshot::LocalStore) -> Env {

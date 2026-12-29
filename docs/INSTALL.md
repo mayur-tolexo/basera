@@ -245,7 +245,7 @@ basera fork demo demo-try --snapshot before-upgrade   # a new agent starting fro
 
 The janitor runs every 10 minutes by default. It removes files of agents that no longer exist,
 checkpoints running agents no longer need, and least recently used images beyond
-`image_cache_max` (10 GiB), never an image an agent or class names. With
+`image_cache_max` (10 GiB), never an image an agent or class names or `images.prefetch` lists. With
 `prune_snapshots = true` it also deletes snapshots whose agent is gone (local and S3). Set
 `dry_run = true` first to see what it would remove; it logs every pass that removed something.
 Running and frozen agents' files are never touched. See [REFERENCE.md](REFERENCE.md#configuration)
@@ -404,7 +404,7 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `resources` | | The single daemon's pod; chunks use `chunk.resources` |
 | `nodeSelector`, `tolerations`, `affinity` | | Where daemons and chunks run |
 | `images.registries` | Basera's list | The registries agents may pull from; naming any replaces the default list, and `"*"` adds any public registry |
-| `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait |
+| `images.prefetch` | | Images each daemon or chunk pulls at start, so the first agent on one doesn't wait; the janitor never evicts them |
 | `chunk.daemonSet` | `false` | One chunk on every node `nodeSelector` admits, instead of `chunk.replicas` |
 | `chunk.terminationGracePeriodSeconds` | `45` | Seconds a stopping chunk has, at least 30; 15 go to calls under way, the rest to suspending agents and uploading their snapshots |
 | `chunk.rollingUpdate` | `{maxSurge: 0, maxUnavailable: 1}` | How a rollout replaces Deployment chunks: one stops, handing its agents on, before its replacement starts, so no spare node room is needed |

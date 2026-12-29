@@ -313,7 +313,7 @@ nvidia.driver_version_file = "/sys/module/nvidia/version"   # the driver runsc's
 
 [janitor]                     # reclaims disk in the background (ADR-044)
 interval = "10m"              # "off" disables it
-image_cache_max = "10Gi"      # images beyond this go, least recently used first; never one an agent names
+image_cache_max = "10Gi"      # images beyond this go, least recently used first; never one an agent names or prefetch lists
 grace = "10m"                 # images used, and checkpoints written, more recently are left alone
 prune_snapshots = false       # also delete store snapshots (suspend and named) whose agent is gone
 dry_run = false               # log what would go, remove nothing
