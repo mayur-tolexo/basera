@@ -1014,6 +1014,8 @@ pub struct AgentManager {
     /// (tenant, name) → uid of running agents, so a call to one skips the database.
     by_name: Mutex<HashMap<(String, String), String>>,
     starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Set for an agent deleted while its start runs, so the start stops pulling and cleans up.
+    deleted_starts: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     images: basera_image::ImageStore,
     /// Itself, so a sandbox's death watcher can outlive the call that started it.
     me: std::sync::Weak<AgentManager>,
@@ -1453,6 +1455,7 @@ impl AgentManager {
             live: Mutex::default(),
             by_name: Mutex::default(),
             starting: Mutex::default(),
+            deleted_starts: Mutex::default(),
             snaps: housekeeping::Snapshots::default(),
             usage: usage::Usage::default(),
             named: named::Named::default(),
@@ -1987,6 +1990,27 @@ impl AgentManager {
         stopped
     }
 
+    fn watch_deletion(&self, uid: &str) -> tokio::sync::watch::Receiver<bool> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        if let Ok(mut m) = self.deleted_starts.lock() {
+            m.insert(uid.to_owned(), tx);
+        }
+        rx
+    }
+
+    fn end_watch_deletion(&self, uid: &str) {
+        if let Ok(mut m) = self.deleted_starts.lock() {
+            m.remove(uid);
+        }
+    }
+
+    /// Whether `uid` was deleted while a start for it runs.
+    fn start_deleted(&self, uid: &str) -> bool {
+        self.deleted_starts
+            .lock()
+            .is_ok_and(|m| m.get(uid).is_some_and(|tx| *tx.borrow()))
+    }
+
     /// Removes a running agent from both tables.
     fn forget(&self, uid: &str) -> Option<Arc<Live>> {
         if let Ok(mut r) = self.reserved.lock() {
@@ -2172,10 +2196,28 @@ impl AgentManager {
             if let Some(l) = self.get_live(&uid) {
                 return self.awake(l).await;
             }
+            // Before the read below, so a delete landing after it still reaches this start.
+            let deleted = self.watch_deletion(&uid);
             // Read again: a snapshot, rollback, fork or delete may have changed it meanwhile.
-            let (agent, now, spec) = self.startable(tenant, name).await?;
-            if now == uid {
-                let l = self.start(tenant, agent, spec).await?;
+            let (agent, now, spec) = match self.startable(tenant, name).await {
+                Ok(s) => s,
+                Err(e) => {
+                    self.end_watch_deletion(&uid);
+                    return Err(e);
+                }
+            };
+            if now != uid {
+                self.end_watch_deletion(&uid);
+            } else {
+                let started = self.start(tenant, agent, spec).await;
+                self.end_watch_deletion(&uid);
+                if *deleted.borrow() {
+                    // The delete's cleanup ran before this start made its sandbox and files.
+                    self.scrub(tenant, &uid).await;
+                    self.usage.deleted(&uid);
+                    return Err(ApiErr::not_found(format!("agent {name} not found")));
+                }
+                let l = started?;
                 // Its owner suspended it while it booted, when there was nothing to suspend yet.
                 if let Err(e) = self.startable(tenant, name).await
                     && e.1.code == "agent_suspended"
@@ -2700,27 +2742,34 @@ impl AgentManager {
                     pull = ImagePullPolicy::IfNotPresent;
                     pull_skipped = true;
                 }
-                Some(
-                    self.images
-                        .ensure(r, credential.as_ref(), pull)
-                        .await
-                        .map_err(|e| match e {
-                            basera_image::ImageError::Registry(..)
-                            | basera_image::ImageError::NotPublic(..) => {
-                                ApiErr::forbidden("registry_not_allowed", e.to_string())
-                            }
-                            basera_image::ImageError::NotPresent(..) => ApiErr::new(
-                                StatusCode::CONFLICT,
-                                "image_not_present",
-                                e.to_string(),
-                            ),
-                            _ => ApiErr::new(
-                                StatusCode::BAD_GATEWAY,
-                                "image_pull_failed",
-                                e.to_string(),
-                            ),
-                        })?,
-                )
+                let mut deleted = self
+                    .deleted_starts
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(uid).map(|tx| tx.subscribe()));
+                let pulled = tokio::select! {
+                    r = self.images.ensure(r, credential.as_ref(), pull) => r,
+                    // Dropping the pull is safe: it unpacks into scratch that goes with it.
+                    _ = async {
+                        let gone = match deleted.as_mut() {
+                            Some(d) => d.wait_for(|gone| *gone).await.is_ok(),
+                            None => false,
+                        };
+                        if !gone {
+                            std::future::pending::<()>().await;
+                        }
+                    } => return Err(ApiErr::not_found(format!("agent {name} not found"))),
+                };
+                Some(pulled.map_err(|e| match e {
+                    basera_image::ImageError::Registry(..)
+                    | basera_image::ImageError::NotPublic(..) => {
+                        ApiErr::forbidden("registry_not_allowed", e.to_string())
+                    }
+                    basera_image::ImageError::NotPresent(..) => {
+                        ApiErr::new(StatusCode::CONFLICT, "image_not_present", e.to_string())
+                    }
+                    _ => ApiErr::new(StatusCode::BAD_GATEWAY, "image_pull_failed", e.to_string()),
+                })?)
             }
             None => None,
         };
@@ -3039,6 +3088,11 @@ impl AgentManager {
         limits: ResourceLimits,
         image: Option<String>,
     ) -> Result<Arc<Live>, ApiErr> {
+        // Deleted while it booted: no status to write and nothing to keep; the caller cleans up.
+        if self.start_deleted(uid) {
+            let _ = runtime.stop(&worker).await;
+            return Err(ApiErr::not_found(format!("agent {name} not found")));
+        }
         let live = Arc::new(Live {
             image,
             uid: uid.to_owned(),
@@ -3831,6 +3885,11 @@ impl AgentManager {
     /// After deletion: stop the sandbox and remove the workspace, so nothing of the agent is left
     /// for the next one.
     async fn scrub(&self, tenant: &str, uid: &str) {
+        if let Ok(m) = self.deleted_starts.lock()
+            && let Some(tx) = m.get(uid)
+        {
+            tx.send_replace(true);
+        }
         // A slot promised to an agent deleted before it started.
         if let Some(slot) = self.warm.take(uid) {
             self.discard_slot(slot).await;

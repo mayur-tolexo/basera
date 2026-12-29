@@ -1535,6 +1535,29 @@ async fn images_need_a_runtime_and_a_policy_that_allow_them() {
     assert!(out["message"].as_str().unwrap().contains("/tmp"), "{out}");
 }
 
+#[tokio::test]
+async fn an_agent_deleted_while_it_starts_leaves_no_sandbox() {
+    let fake = Fake {
+        start_delay: Mutex::new(Duration::from_secs(1)),
+        ..Default::default()
+    };
+    let e = env_with(fake, owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    // Created asking to run, so it starts at once; delete it while its sandbox is made.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (code, body) = call(&e, "DELETE", &format!("{A}/a"), None).await;
+    assert!(code.is_success(), "{body}");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        e.fake.created.lock().unwrap().as_slice(),
+        ["a"],
+        "the start made its sandbox"
+    );
+    assert_eq!(e.mgr.running(), 0, "a sandbox outlived its deleted agent");
+    let (code, _) = call(&e, "GET", &format!("{A}/a/stats"), None).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
 async fn uid_of(e: &Env, name: &str) -> String {
     call(e, "GET", &format!("{A}/{name}"), None).await.1["metadata"]["uid"]
         .as_str()
