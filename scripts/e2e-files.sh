@@ -212,7 +212,12 @@ acurl -X PUT "$ag/injector/files/raw?path=$(urlq "$forged")" --data-binary x >/d
 python3 -c 'import json; print(json.dumps({"program": "true", "args": ["\nFORGED " * 13000] * 8}))' >"$HOME/big.json"
 acurl -X POST "$ag/injector/tools/exec" --data-binary "@$HOME/big.json" >/dev/null 2>&1 || true
 acurl -X PUT "$ag/injector/files/raw?path=big.txt" --data-binary @<(python3 -c 'print("FORGED line\n" * 90000, end="")') >/dev/null 2>&1 || true
-"$basera" events injector >"$HOME/inj-events.out" 2>&1 || true
+# Journal writes land a sync window late, so a single read can miss them.
+for _ in $(seq 50); do
+  "$basera" events injector >"$HOME/inj-events.out" 2>&1 || true
+  grep -q FORGED "$HOME/inj-events.out" && break
+  sleep 0.2
+done
 check "the attempts are journalled" "FORGED" cat "$HOME/inj-events.out"
 lines_ok='import re, sys
 bad = [l for l in sys.stdin.read().split("\n")[1:] if l and not re.match(r"^ *\d+  \d{4}-\d\d-\d\dT", l)]
