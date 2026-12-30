@@ -500,6 +500,42 @@ spec: {runtimeClass: gvisor, egress: transparent}
   sends the echo from the chunk and hands the reply back; other ICMP never leaves.
 - The proxy variables stay set, so proxy-aware clients still go through the gateway the old way.
 
+### Send traffic through an upstream proxy
+
+Some traffic must leave through a proxy: a corporate forward proxy, or a gateway that audits
+calls or adds credentials. The operator names the upstreams; an AgentClass or Agent routes hosts
+to one. An agent's own routes replace its class's.
+
+```toml
+[egress.upstreams.proxy]
+address = "proxy.example:3000"   # an HTTP proxy that accepts CONNECT
+agent_header = "x-agent"         # optional: the calling agent's name
+tenant_header = "x-tenant"       # optional: its tenant
+```
+
+```yaml
+spec:
+  policy:
+    net: [{proto: tcp, port: 443, host: api.example.com}]
+  egressRoutes: [{hosts: [api.example.com], via: proxy}]
+```
+
+- **Policy first.** A route only redirects a connection the policy allows. Internal hosts stay
+  refused.
+- **TCP, both egress modes.** The upstream gets `CONNECT host:port`, or plain HTTP in absolute
+  form. UDP isn't routed.
+- **Identity the agent can't fake.** The gateway adds the headers and drops any the agent sent
+  under the same names. The name is the agent's own, also after it claims a warm slot.
+- **The upstream resolves.** A routed host the daemon can't resolve is still sent; one that
+  resolves to an internal address is refused.
+- **Fails closed.** An unknown, refusing or unreachable upstream fails the connection. It never
+  goes out directly.
+- A spec change applies to the next connection.
+- Upstream names are lowercase letters, digits and `_`. From the environment:
+  `BASERA_EGRESS__UPSTREAMS__PROXY__ADDRESS`; in Helm: `egress.upstreams`.
+
+See [ADR-093](DECISIONS.md#adr-093-egress-routes-through-an-upstream-proxy-2026-12-30).
+
 ## Run agents on GPUs
 
 An agent can ask for whole devices by class, such as NVIDIA GPUs, and run CUDA inside its

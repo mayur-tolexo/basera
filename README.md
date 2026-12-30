@@ -209,7 +209,9 @@ See [working with a running agent](docs/GUIDE.md#working-with-a-running-agent).
 - **Network:** none until a policy allows a host (`{preset: pypi}`, `internet`, or your own); then
   only through an egress gateway that refuses internal addresses such as cloud metadata. Proxy
   clients get out by default; with `egress: transparent` on a gVisor class, any TCP or UDP client
-  and `ping` do too ([guide](docs/GUIDE.md#let-agents-install-packages)).
+  and `ping` do too ([guide](docs/GUIDE.md#let-agents-install-packages)). Routed hosts can leave
+  through an upstream proxy that is told which agent is calling
+  ([guide](docs/GUIDE.md#send-traffic-through-an-upstream-proxy)).
 - **Limits:** CPU, memory and disk per agent. An agent over its memory loses its largest process
   to Basera, before the kernel's OOM killer could take down the daemon and its neighbours
   ([guide](docs/GUIDE.md#memory-and-running-out-of-it)).

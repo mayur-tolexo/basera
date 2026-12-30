@@ -197,6 +197,7 @@ pub fn start(
     socket: PathBuf,
     policy: Policy,
     decisions: mpsc::Sender<Decision>,
+    routes: super::route::Routes,
 ) -> std::io::Result<Gateway> {
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir)?;
@@ -210,9 +211,14 @@ pub fn start(
             let Ok((conn, _)) = listener.accept().await else {
                 return;
             };
-            let (policy, decisions, counts) = (policy.clone(), decisions.clone(), counts.clone());
+            let (policy, decisions, counts, routes) = (
+                policy.clone(),
+                decisions.clone(),
+                counts.clone(),
+                routes.clone(),
+            );
             tokio::spawn(async move {
-                if let Err(e) = handle(conn, policy, decisions, counts).await {
+                if let Err(e) = handle(conn, policy, decisions, counts, routes).await {
                     tracing::debug!(error = %e, "egress connection ended");
                 }
             });
@@ -365,6 +371,7 @@ async fn handle(
     policy: Policy,
     decisions: mpsc::Sender<Decision>,
     traffic: Arc<Traffic>,
+    routes: super::route::Routes,
 ) -> std::io::Result<()> {
     let Some(head) = read_head(&mut conn).await? else {
         return reply(
@@ -423,8 +430,12 @@ async fn handle(
         )
         .await;
     }
+    let via = routes.pick(&host);
+    let routed = matches!(via, super::route::Via::Upstream(..));
     let addrs = match resolve(&host, port).await {
         Ok(a) => a,
+        // The upstream resolves a routed host; one that resolves here is still checked.
+        Err(Unresolved::Lookup(_)) if routed => Vec::new(),
         Err(e) => {
             let (status, why) = match e {
                 Unresolved::Lookup(why) => ("502 Bad Gateway", why),
@@ -434,7 +445,15 @@ async fn handle(
             return reply(&mut conn, status, &format!("basera egress: {why}")).await;
         }
     };
-    let mut upstream = match connect_any(&addrs).await {
+    let connected = match &via {
+        super::route::Via::Direct => connect_any(&addrs).await,
+        super::route::Via::Upstream(_, up) if connect => {
+            routes.dial(up, &host, port).await.map_err(|e| (false, e))
+        }
+        super::route::Via::Upstream(_, up) => routes.open(up).await.map_err(|e| (false, e)),
+        super::route::Via::Unknown(name) => Err((false, format!("no upstream named {name:?}"))),
+    };
+    let mut upstream = match connected {
         Ok(s) => s,
         Err((timed_out, why)) => {
             let _ = decisions
@@ -453,10 +472,11 @@ async fn handle(
             .await;
         }
     };
-    let addr = upstream.peer_addr()?;
-    let _ = decisions
-        .send(decide(true, format!("connected to {}", addr.ip())))
-        .await;
+    let reason = match &via {
+        super::route::Via::Upstream(name, _) => format!("connected via {name}"),
+        _ => format!("connected to {}", upstream.peer_addr()?.ip()),
+    };
+    let _ = decisions.send(decide(true, reason)).await;
 
     if connect {
         conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -466,13 +486,25 @@ async fn handle(
             traffic.add(Direction::Tx, head.rest.len());
         }
     } else {
-        let mut out = format!("{} {} {}\r\n", head.method, path, head.version);
+        // A forward proxy takes the request in absolute form, and names the agent itself.
+        let (target, identity) = match &via {
+            super::route::Via::Upstream(_, up) => (head.target.as_str(), routes.identity(up)),
+            _ => (path.as_str(), Vec::new()),
+        };
+        let mut out = format!("{} {target} {}\r\n", head.method, head.version);
         for (k, v) in &head.headers {
             let lk = k.to_ascii_lowercase();
-            if lk.starts_with("proxy-") || lk == "connection" || lk == "keep-alive" {
+            if lk.starts_with("proxy-")
+                || lk == "connection"
+                || lk == "keep-alive"
+                || identity.iter().any(|(h, _)| h.eq_ignore_ascii_case(k))
+            {
                 continue;
             }
             out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        for (h, v) in &identity {
+            out.push_str(&format!("{h}: {v}\r\n"));
         }
         out.push_str("Connection: close\r\n\r\n");
         upstream.write_all(out.as_bytes()).await?;
@@ -502,7 +534,12 @@ impl Gateway {
 }
 
 #[cfg(not(unix))]
-pub fn start(_: PathBuf, _: Policy, _: mpsc::Sender<Decision>) -> std::io::Result<Gateway> {
+pub fn start(
+    _: PathBuf,
+    _: Policy,
+    _: mpsc::Sender<Decision>,
+    _: super::route::Routes,
+) -> std::io::Result<Gateway> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "egress needs Unix sockets",
@@ -604,7 +641,7 @@ mod tests {
     async fn gateway(policy: Policy) -> (Gateway, mpsc::Receiver<Decision>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = mpsc::channel(16);
-        let g = start(dir.path().join("e.sock"), policy, tx).unwrap();
+        let g = start(dir.path().join("e.sock"), policy, tx, Default::default()).unwrap();
         (g, rx, dir)
     }
 
@@ -711,6 +748,176 @@ mod tests {
         drop(g);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(UnixStream::connect(&path).await.is_err());
+    }
+
+    #[cfg(unix)]
+    fn routed(hosts: &[&str], via: &str, address: &str) -> super::super::route::Routes {
+        use super::super::route::{Routes, Upstream};
+        let r = Routes {
+            upstreams: Arc::new(
+                [(
+                    "gw".to_string(),
+                    Upstream {
+                        address: address.into(),
+                        agent_header: Some("x-agent".into()),
+                        tenant_header: None,
+                    },
+                )]
+                .into(),
+            ),
+            agent: Arc::new(std::sync::Mutex::new("a1".into())),
+            ..Default::default()
+        };
+        r.set(vec![basera_api::EgressRoute {
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            via: via.into(),
+        }]);
+        r
+    }
+
+    /// Counts the connections an upstream gets, answering each CONNECT with 200.
+    #[cfg(unix)]
+    async fn upstream() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            }
+        });
+        (addr, hits)
+    }
+
+    #[cfg(unix)]
+    async fn routed_gateway(
+        policy: Policy,
+        routes: super::super::route::Routes,
+    ) -> (Gateway, mpsc::Receiver<Decision>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel(16);
+        let g = start(dir.path().join("e.sock"), policy, tx, routes).unwrap();
+        (g, rx, dir)
+    }
+
+    // An address host skips DNS here; written routes take names only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_routed_host_goes_through_its_upstream() {
+        let (addr, hits) = upstream().await;
+        let (g, mut rx, _d) = routed_gateway(
+            Arc::new(|_: &str, _| true),
+            routed(&["1.1.1.1"], "gw", &addr),
+        )
+        .await;
+        let line = ask(&g.socket, "CONNECT 1.1.1.1:443 HTTP/1.1\r\n\r\n").await;
+        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+        let d = rx.recv().await.unwrap();
+        assert!(d.allowed && d.reason == "connected via gw", "{d:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_route_never_widens_the_policy_or_reaches_inward() {
+        let (addr, hits) = upstream().await;
+        let routes = routed(&["*"], "gw", &addr);
+        let (g, mut rx, _d) =
+            routed_gateway(Arc::new(|h: &str, _| h != "denied.test"), routes).await;
+        let line = ask(&g.socket, "CONNECT denied.test:443 HTTP/1.1\r\n\r\n").await;
+        assert!(line.starts_with("HTTP/1.1 403"), "{line}");
+        assert!(!rx.recv().await.unwrap().allowed);
+        let line = ask(&g.socket, "CONNECT localhost:443 HTTP/1.1\r\n\r\n").await;
+        assert!(line.starts_with("HTTP/1.1 403"), "{line}");
+        assert!(rx.recv().await.unwrap().reason.contains("internal"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The request heads an upstream gets, each answered with 200.
+    #[cfg(unix)]
+    async fn recording_upstream() -> (String, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let h = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                let mut s = BufReader::new(s);
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if s.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    lines.push(line.trim_end().to_owned());
+                }
+                h.lock().unwrap().push(lines);
+                let _ = s.get_mut().write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+            }
+        });
+        (addr, heads)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_upstream_resolves_a_routed_host_the_daemon_cannot() {
+        let (addr, heads) = recording_upstream().await;
+        let routes = routed(&["*.invalid"], "gw", &addr);
+        let (g, mut rx, _d) = routed_gateway(Arc::new(|_: &str, _| true), routes).await;
+        let line = ask(
+            &g.socket,
+            "CONNECT no-such-host.invalid:443 HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+        assert!(rx.recv().await.unwrap().allowed);
+        assert_eq!(
+            heads.lock().unwrap()[0][0],
+            "CONNECT no-such-host.invalid:443 HTTP/1.1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plain_http_goes_to_the_upstream_in_absolute_form_and_the_agent_cant_name_itself() {
+        let (addr, heads) = recording_upstream().await;
+        let routes = routed(&["*.invalid"], "gw", &addr);
+        let (g, mut rx, _d) = routed_gateway(Arc::new(|_: &str, _| true), routes).await;
+        let line = ask(
+            &g.socket,
+            "GET http://no-such-host.invalid/x HTTP/1.1\r\nHost: no-such-host.invalid\r\nX-Agent: someone-else\r\n\r\n",
+        )
+        .await;
+        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+        assert!(rx.recv().await.unwrap().allowed);
+        let head = heads.lock().unwrap()[0].clone();
+        assert_eq!(head[0], "GET http://no-such-host.invalid/x HTTP/1.1");
+        let named: Vec<_> = head
+            .iter()
+            .filter(|l| l.to_ascii_lowercase().starts_with("x-agent:"))
+            .collect();
+        assert_eq!(named, ["x-agent: a1"], "{head:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_route_to_a_missing_upstream_fails_closed() {
+        let (g, mut rx, _d) = routed_gateway(
+            Arc::new(|_: &str, _| true),
+            routed(&["1.1.1.1"], "nope", "127.0.0.1:1"),
+        )
+        .await;
+        let line = ask(&g.socket, "CONNECT 1.1.1.1:443 HTTP/1.1\r\n\r\n").await;
+        assert!(line.starts_with("HTTP/1.1 502"), "{line}");
+        let d = rx.recv().await.unwrap();
+        assert!(
+            !d.allowed && d.reason.contains("no upstream named"),
+            "{d:?}"
+        );
     }
 
     #[cfg(unix)]

@@ -138,6 +138,7 @@ pub fn app(config: &Config) -> anyhow::Result<Router> {
                 .then(|| chunk_labels(&config.cluster, &accelerators)),
             accelerators: Some(accelerators.clone()),
             max_watches: config.agents.max_watches,
+            upstreams: config.egress.upstreams().map_err(anyhow::Error::msg)?,
             watch_timeout: basera_server::agents::parse_duration(&config.agents.watch_timeout)
                 .ok_or_else(|| {
                     anyhow::anyhow!(

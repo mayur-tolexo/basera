@@ -521,6 +521,38 @@ pub fn bad_hosts(policy: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// What is wrong with an agent's written `egressRoutes` (a JSON array of `{hosts, via}`).
+pub fn bad_routes(routes: &serde_json::Value) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (i, r) in routes.as_array().into_iter().flatten().enumerate() {
+        if r["via"].as_str().is_none_or(str::is_empty) {
+            errors.push(format!("egressRoutes[{i}].via must name an upstream"));
+        }
+        let hosts = r["hosts"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if hosts.is_empty() {
+            errors.push(format!(
+                "egressRoutes[{i}].hosts must name at least one host"
+            ));
+        }
+        for h in hosts {
+            match h.as_str().filter(|h| !h.is_empty()) {
+                None => errors.push(format!("egressRoutes[{i}]: hosts must be non-empty names")),
+                // Upstreams are asked for a name, so routes match names only.
+                Some(h) if is_address(h) || check_host(h).is_err() => errors.push(format!(
+                    "egressRoutes[{i}]: host {h:?} must be a name or *.name, not an address"
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+    errors
+}
+
+/// Whether the route host `pattern` covers `host`: `*` every name, else as [`host_matches`].
+pub fn route_matches(pattern: &str, host: &str) -> bool {
+    pattern == "*" || host_matches(pattern, host)
+}
+
 /// An address or `address/length` as an IPv6 prefix, IPv4 mapped into `::ffff:0:0/96` so both
 /// forms of an IPv4 address compare equal.
 fn ip_net(s: &str) -> Option<(u128, u32)> {

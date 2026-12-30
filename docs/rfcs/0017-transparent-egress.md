@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Proposed for 0.10.0 |
+| Status | Built for 0.10.0 (ADR-083); routes in 0.12.0 (ADR-093) |
 | Builds on | ADR-023 (egress through a per-agent gateway), RFC-0004 (cluster mode) |
 
 ## Summary
@@ -112,7 +112,7 @@ policy without forking:
 | Route | connect directly | an upstream HTTP proxy, or an L7 gateway (such as agentgateway) for matching names |
 | Observe | journal + metrics | a flow sink |
 
-Routes and plugins come in a second change; this RFC fixes their place.
+Routes to an upstream proxy are built (ADR-093); decide and observe plugins are not yet.
 
 ## Invariants
 

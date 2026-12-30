@@ -24,6 +24,7 @@ pub struct Ctx {
     pub traffic: Arc<super::egress::Traffic>,
     /// The resolver the gateway asks, from the chunk's own configuration.
     pub upstream_dns: SocketAddr,
+    pub routes: super::route::Routes,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -178,6 +179,7 @@ mod tests {
             decisions: tx,
             traffic: Arc::default(),
             upstream_dns: "127.0.0.1:53".parse().unwrap(),
+            routes: Default::default(),
         }
     }
 
