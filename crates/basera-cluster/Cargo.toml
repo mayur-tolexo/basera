@@ -13,7 +13,7 @@ test-util = []
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
-deadpool-postgres = "0.14"
+deadpool-postgres = "0.15"
 basera-core.workspace = true
 futures-util.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
