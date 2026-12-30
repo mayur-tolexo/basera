@@ -707,6 +707,11 @@ YAML
   check   "root: chunk files absent" "absent"    "$basera" exec rootie -- sh -c 'test -e /etc/basera/e2e-token || echo absent'
   check   "root: workspace is root's" "0:0 755"  "$basera" exec rootie -- stat -c '%u:%g %a' /workspace
   check   "root: service users enter it" "entered" "$basera" exec rootie -- setpriv --reuid=65534 --regid=65534 --clear-groups sh -c 'cd /workspace && echo entered'
+  # What df shows for these must not be the host disk the daemon's state lives on.
+  small='for p in /run/basera /run/basera/egress.sock; do t=$(( $(stat -f -c %b "$p") * $(stat -f -c %S "$p") )); [ "$t" -lt 134217728 ] && echo "$p small" || echo "$p $t"; done'
+  check   "root: the run directory is its own small filesystem" "/run/basera small" "$basera" exec rootie -- sh -c "$small"
+  check   "root: the egress socket shows no host disk" "/run/basera/egress.sock small" "$basera" exec rootie -- sh -c "$small"
+  refuses "root: service users can't list the run directory" "$basera" exec rootie -- setpriv --reuid=65534 --regid=65534 --clear-groups ls /run/basera
   "$basera" exec rootie -- sh -c 'mkdir -p r && echo a > r/f' >/dev/null
   "$basera" tool rootie fs_write '{"path":"r/f","content":"b\n"}' >/dev/null
   check   "root: fs_write keeps owners" "0:0 0:0 b" "$basera" exec rootie -- sh -c 'echo $(stat -c %u:%g r r/f) $(cat r/f)'

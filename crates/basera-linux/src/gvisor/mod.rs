@@ -262,6 +262,9 @@ const EXEC_FILE: &str = "basera-exec";
 
 /// Largest pid 1 binary a checkpoint may bring; ours is about 1 MiB.
 const EXEC_MAX: u64 = 64 << 20;
+/// The run directory's tmpfs: pid 1's binary, its request and the sockets. A limit, not memory
+/// held: it holds what is written there.
+const RUN_DIR_SIZE: u64 = EXEC_MAX + (4 << 20);
 
 /// Copies a pid 1 binary to `dst`, mode 0755. A source can be tenant data (a checkpoint from a
 /// snapshot, or a run directory a root agent wrote): no link is followed at either end, only a
@@ -438,22 +441,7 @@ mod layer {
 
     /// Unmounts whatever is mounted at `at`; nothing there, or no such directory, is fine.
     pub fn unmount(at: &Path) -> std::io::Result<()> {
-        if !at.exists() {
-            return Ok(());
-        }
-        let target = c(at)?;
-        loop {
-            // SAFETY: a valid path.
-            if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } != 0 {
-                let e = std::io::Error::last_os_error();
-                // EINVAL: not a mount point (any more).
-                return if e.raw_os_error() == Some(libc::EINVAL) {
-                    Ok(())
-                } else {
-                    Err(e)
-                };
-            }
-        }
+        basera_platform::mounts::unmount(at)
     }
 }
 
@@ -773,11 +761,16 @@ impl GvisorRuntime {
         };
         // The sandbox writes here, and a root agent can leave links behind: everything below is
         // written into a new, empty directory.
+        basera_platform::mounts::unmount(&run).map_err(driver)?;
         match std::fs::remove_dir_all(&run) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(driver(e)),
             _ => {}
         }
-        std::fs::create_dir_all(&run).map_err(driver)?;
+        // Its own small filesystem, so the sandbox sees neither the host disk's size nor its use.
+        if let Err(e) = basera_platform::mounts::tmpfs(&run, RUN_DIR_SIZE, 0o700) {
+            tracing::debug!(error = %e, "run directory stays on the host disk");
+            std::fs::create_dir_all(&run).map_err(driver)?;
+        }
         copy_exec(&dir.join(EXEC_FILE), &run.join(EXEC_FILE)).map_err(driver)?;
         own_workspace(workspace, spec.root).map_err(driver)?;
         let cgroups_path = match &self.cgroups {
@@ -1683,7 +1676,9 @@ impl Isolator for GvisorRuntime {
         // ids of its checkpointed interpreters. A root agent's overlay is unmounted first, so
         // removing the bundle never reaches into its layer.
         let dir = self.cfg.state_dir.join("agents").join(&worker.0);
-        if layer::unmount(&dir.join("rootfs")).is_ok() {
+        if layer::unmount(&dir.join("rootfs")).is_ok()
+            && basera_platform::mounts::unmount(&dir.join("run")).is_ok()
+        {
             let _ = std::fs::remove_dir_all(&dir);
         }
         if let Some(c) = self.cgroups.clone() {
@@ -1860,6 +1855,8 @@ impl Isolator for GvisorRuntime {
             .await;
         // A restore makes a fresh link: gVisor took this one's address when it started.
         unlink(&w.cid).await;
+        // A restore rebuilds it; until then it would hold memory.
+        let _ = basera_platform::mounts::unmount(&bundle.join("run"));
         if let Ok(mut t) = self.workers.lock() {
             t.remove(&worker.0);
         }

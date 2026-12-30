@@ -2114,3 +2114,19 @@ descriptors every other agent on the node needs.
 
 Not chosen: a single daemon-wide limit, which one agent could still fill for the rest.
 
+## ADR-095 A sandbox sees no host disk through its sockets (2026-12-30)
+
+An agent's run directory (pid 1's binary, its sockets, `resolv.conf`) and its egress socket
+were bind-mounted from the node's disk. `df` inside a sandbox showed the size and use of a disk
+every agent on the node writes to.
+
+- **A tmpfs per run directory.** Mounted on the host where the directory was, mode 0700 as
+  before, so the sandbox's spec is unchanged and older checkpoints restore. Rebuilt at every
+  start and restore, unmounted after a checkpoint and on delete. Its limit is pid 1's largest
+  binary plus 4 MiB; it holds what is written, about 1 MiB.
+- **One small tmpfs for egress sockets**, mounted when the daemon starts.
+- Both need root. Without it the directories stay on disk, as before.
+
+Not chosen: moving the sockets into the sandbox (the spec would change, and checkpoints taken
+before wouldn't restore).
+
