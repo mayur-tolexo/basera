@@ -306,9 +306,14 @@ mod tests {
         let ingress = Ingress::bind(&ports).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         zygote(control, ports, tx);
-        let control = FramedControl::accept(&listener, Duration::from_secs(5), 1)
-            .await
-            .unwrap();
+        let (control, _) = FramedControl::accept(
+            &listener,
+            Duration::from_secs(5),
+            1,
+            crate::gvisor::control::Accept::Legacy,
+        )
+        .await
+        .unwrap();
         let files = SandboxFiles {
             control,
             ingress,

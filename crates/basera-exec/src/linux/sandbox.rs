@@ -92,7 +92,30 @@ fn connect(path: &Path) -> UnixStream {
     }
 }
 
+/// After a restore the daemon takes only a connection that opens with the token it last
+/// gave; one that predates tokens skips the hello. Nothing is awaited in return.
+fn reconnect(path: &Path, token: Option<&str>) -> UnixStream {
+    loop {
+        let mut s = connect(path);
+        let Some(token) = token else {
+            return s;
+        };
+        let hello = wire::Reconnect::Hello {
+            token: token.to_owned(),
+        };
+        if wire::write_frame(&mut s, &hello).is_ok() {
+            return s;
+        }
+    }
+}
+
 pub fn serve(spec: SandboxInit) -> Result<()> {
+    // A root agent's processes are uid 0 too: without this they could read the token from
+    // pid 1's memory. Programs it execs are dumpable again.
+    // SAFETY: prctl with constant arguments.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(last_err("dumpable"));
+    }
     let seccomp = seccomp::programs()?;
     if spec.egress {
         start_relay(-1);
@@ -110,6 +133,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
         return Err(last_err("signalfd"));
     }
     let mut ctl = connect(&spec.control);
+    let mut token: Option<String> = None;
     let mut jobs: HashMap<u64, Job> = HashMap::new();
     // Output pipe -> (job id, 1 or 2).
     let mut outputs: HashMap<RawFd, (u64, u8, OwnedFd)> = HashMap::new();
@@ -159,7 +183,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
         let send = |ctl: &mut UnixStream, msg: &FromInit| {
             if wire::write_frame(ctl, msg).is_err() {
                 // The daemon is gone or this is a restored checkpoint: reconnect and go on.
-                *ctl = connect(&spec.control);
+                *ctl = reconnect(&spec.control, token.as_deref());
             }
         };
         for p in &fds[inputs_from..] {
@@ -250,7 +274,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
         let req: ToInit = match wire::read_frame(&mut ctl) {
             Ok(r) => r,
             Err(_) => {
-                ctl = connect(&spec.control);
+                ctl = reconnect(&spec.control, token.as_deref());
                 continue;
             }
         };
@@ -369,6 +393,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             }
             // The gVisor driver freezes with runsc pause, outside the sandbox.
             ToInit::Freeze { .. } => {}
+            ToInit::Token { token: t } => token = Some(t),
             ToInit::Connect { id, port, nonce } => {
                 if let Some(ports) = &spec.ports {
                     start_ingress(id, port, ports, nonce);
@@ -1009,4 +1034,39 @@ fn finish_child(
         .envs(env.iter().map(|(k, v)| (k, v)));
     let e = cmd.exec();
     fail_at("execve", e, &argv[0])
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn a_reconnect_opens_with_the_token_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        drop(reconnect(&path, Some("ab12")));
+        let (mut s, _) = listener.accept().unwrap();
+        let hello: wire::Reconnect = wire::read_frame(&mut s).unwrap();
+        assert_eq!(
+            hello,
+            wire::Reconnect::Hello {
+                token: "ab12".into()
+            }
+        );
+    }
+
+    #[test]
+    fn without_a_token_a_reconnect_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        drop(reconnect(&path, None));
+        let (mut s, _) = listener.accept().unwrap();
+        let mut rest = vec![];
+        s.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "{rest:?}");
+    }
 }

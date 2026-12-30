@@ -2130,3 +2130,27 @@ every agent on the node writes to.
 Not chosen: moving the sockets into the sandbox (the spec would change, and checkpoints taken
 before wouldn't restore).
 
+
+## ADR-096 Only pid 1 takes a restored sandbox's control channel (2026-12-30)
+
+The daemon drives a gVisor sandbox's pid 1 over its control socket, and took the first
+connection after every start and restore. After a restore every process of the agent resumes
+with pid 1, so a root process dialling the socket could be taken instead: it saw the daemon's
+requests and could answer them.
+
+- **A token per connection.** The daemon sends pid 1 a random token (`ToInit::Token`) each time
+  it takes its connection; pid 1 keeps it in memory only.
+- **Proven after a restore.** A reconnecting pid 1 opens with `Hello{token}`. The daemon takes
+  only the connection whose first frame carries a token it holds, gives each 1 s and at most 8
+  at once, closes the rest, and sends a new token. It keeps the one pid 1 proved itself with
+  too, since a checkpoint may catch pid 1 before it reads the new one.
+- **Carried by the checkpoint.** The token is stamped with each checkpoint, where no sandbox can
+  read it, so a restore, fork or warm slot on any node finds it.
+- **Pid 1 is not dumpable**, so other uid-0 processes can't read the token from its memory.
+- **Older checkpoints** have no token: their pid 1 may not know the frames, so the first
+  connection is taken, as before, until the agent's next fresh start.
+- **Mixed versions.** Pid 1 never waits for a token, and older daemons skip the hello.
+
+Not chosen: checking the peer (every connection out of a gVisor sandbox comes from the same host
+process), a token in `init.json` or the environment (readable by any root process), and hiding
+the socket from other processes (needs `CAP_SYS_ADMIN` and a mount namespace for children).

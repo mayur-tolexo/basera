@@ -112,6 +112,8 @@ struct Worker {
     display: Option<display::Display>,
     /// Its run directory is read-only; stamped on each checkpoint.
     run_read_only: bool,
+    /// What its pid 1 may prove itself with after a restore; stamped on each checkpoint.
+    control_tokens: Vec<String>,
 }
 
 /// Interpreters of a checkpointed agent: their processes live on in the checkpoint, so their
@@ -898,6 +900,7 @@ impl GvisorRuntime {
         stamp: Option<stamp::Stamp>,
         display: Option<(display::Bundle, display::Boot)>,
         writable_run: bool,
+        accept: control::Accept,
     ) -> Result<(Arc<Worker>, u64), PlatformError> {
         if let Some(why) = &self.unavailable {
             return Err(driver(format!(
@@ -986,20 +989,21 @@ impl GvisorRuntime {
                 .unwrap_or(1),
             None => 1,
         };
-        let control = match FramedControl::accept(&listener, CONNECT_WAIT, next_id).await {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = self
-                    .run_runsc_on(bin, &["delete", "-force", &cid], "delete")
-                    .await;
-                unlink(&cid).await;
-                let tail = std::fs::read_to_string(&log).unwrap_or_default();
-                let tail: String = tail.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
-                return Err(driver(format!(
-                    "the sandbox did not start: {e}; runsc: {tail}"
-                )));
-            }
-        };
+        let (control, control_tokens) =
+            match FramedControl::accept(&listener, CONNECT_WAIT, next_id, accept).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = self
+                        .run_runsc_on(bin, &["delete", "-force", &cid], "delete")
+                        .await;
+                    unlink(&cid).await;
+                    let tail = std::fs::read_to_string(&log).unwrap_or_default();
+                    let tail: String = tail.lines().rev().take(5).collect::<Vec<_>>().join(" | ");
+                    return Err(driver(format!(
+                        "the sandbox did not start: {e}; runsc: {tail}"
+                    )));
+                }
+            };
         // Booted: the Sentry has sized its memory, so the kernel's limit can move to the backstop.
         if let Some(c) = &self.cgroups
             && let Err(e) = c.raise_backstop(&c.dir(&format!("agent-{}", agent.uid)))
@@ -1027,6 +1031,7 @@ impl GvisorRuntime {
             root: root_of(spec),
             display,
             run_read_only: !writable_run,
+            control_tokens,
         });
         Ok((w, next_id))
     }
@@ -1121,7 +1126,17 @@ impl Isolator for GvisorRuntime {
             (Some(_), None) => return Err(driver("this host has no display bundle")),
         };
         let (w, _) = self
-            .launch(agent, workspace, spec, None, &bin, stamp, display, false)
+            .launch(
+                agent,
+                workspace,
+                spec,
+                None,
+                &bin,
+                stamp,
+                display,
+                false,
+                control::Accept::First,
+            )
             .await?;
         // X starts while the agent's first call is on its way; a call waits for it.
         if let Some(d) = &w.display
@@ -1841,6 +1856,7 @@ impl Isolator for GvisorRuntime {
                 root: w.root.clone(),
                 display: w.display.as_ref().map(|d| d.bundle.clone()),
                 run_read_only: w.run_read_only,
+                control_tokens: w.control_tokens.clone(),
                 ..s.clone()
             })
             .write(dir)
@@ -1943,6 +1959,12 @@ impl Isolator for GvisorRuntime {
         };
         // gVisor restores only over the mounts the checkpoint had; older releases had this rw.
         let writable_run = !written.as_ref().is_some_and(|w| w.run_read_only);
+        // Without a token the restored pid 1 may predate them, and would drop the connection
+        // over a frame it can't parse.
+        let accept = match written.as_ref().map(|w| w.control_tokens.clone()) {
+            Some(t) if !t.is_empty() => control::Accept::Proven(t),
+            _ => control::Accept::Legacy,
+        };
         let (w, _) = self
             .launch(
                 agent,
@@ -1953,6 +1975,7 @@ impl Isolator for GvisorRuntime {
                 with,
                 display,
                 writable_run,
+                accept,
             )
             .await?;
         // Interpreters live on inside the restored sandbox; route their replies again.
@@ -2269,6 +2292,7 @@ mod tests {
             }),
             display: None,
             run_read_only: false,
+            control_tokens: Vec::new(),
         };
         s.write(&ck).unwrap();
         assert_eq!(
@@ -2346,6 +2370,7 @@ mod tests {
             exec: None,
             display: None,
             run_read_only: false,
+            control_tokens: Vec::new(),
         }
         .write(&ck)
         .unwrap();
@@ -2369,6 +2394,7 @@ mod tests {
             exec: None,
             display: None,
             run_read_only: false,
+            control_tokens: Vec::new(),
         }
         .write(&ck)
         .unwrap();
@@ -2383,6 +2409,7 @@ mod tests {
             exec: None,
             display: Some("gone".into()),
             run_read_only: false,
+            control_tokens: Vec::new(),
         }
         .write(&ck)
         .unwrap();

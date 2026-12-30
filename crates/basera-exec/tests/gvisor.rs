@@ -1199,6 +1199,81 @@ async fn a_root_agent_cannot_write_its_run_directory() {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "host secret");
 }
 
+/// After a restore every root process dials the control socket alongside pid 1: only pid 1,
+/// with the token from before, is taken, and nothing can read the token out of it.
+#[tokio::test]
+async fn only_pid_1_takes_a_restored_root_agents_control_channel() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let store = basera_image::ImageStore::new(
+        state.path().join("images"),
+        basera_image::ImagePolicy::default(),
+        true,
+    );
+    let image = match store
+        .ensure(
+            "docker.io/library/debian:bookworm-slim",
+            None,
+            basera_core::ImagePullPolicy::IfNotPresent,
+        )
+        .await
+    {
+        Ok(i) => i,
+        Err(e) => return eprintln!("SKIP: cannot pull debian: {e}"),
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let overlay = state.path().join("overlay-c");
+    std::fs::create_dir_all(&overlay).unwrap();
+    let mut s = spec(None);
+    s.root = true;
+    s.image = Some(basera_platform::SandboxImage {
+        rootfs: image.rootfs.clone(),
+        overlay,
+    });
+    let a = agent("squatter");
+    let w = rt.create(&a, ws.path(), &s).await.unwrap();
+    let race = include_str!("../../../scripts/control-race.pl");
+    sh(
+        &rt,
+        &w,
+        &format!(
+            "cat >/var/tmp/race.pl <<'EOF'\n{race}EOF\nperl /var/tmp/race.pl >/dev/null 2>&1 &"
+        ),
+    )
+    .await;
+    let peek = "true </proc/1/mem 2>/dev/null && echo mem-opened; cat /proc/1/environ >/dev/null 2>&1 && echo environ-read; echo peeked";
+    let out = sh(&rt, &w, peek).await;
+    assert_eq!(out.stdout, "peeked\n", "pid 1 is not dumpable: {out:?}");
+    let ck = state.path().join("ck");
+    rt.checkpoint(&w, &ck).await.unwrap();
+    let stamped = std::fs::read_to_string(ck.join("runtime.json")).unwrap_or_default();
+    assert!(stamped.contains("control_token"), "{stamped}");
+    for round in 0..5 {
+        let w = rt.restore(&a, ws.path(), &s, &ck).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let out = sh(
+            &rt,
+            &w,
+            "echo served; cat /var/tmp/race.got 2>/dev/null || true",
+        )
+        .await;
+        assert_eq!(
+            (out.stdout.as_str(), out.exit_code),
+            ("served\n", 0),
+            "round {round}: {out:?}"
+        );
+        let out = sh(&rt, &w, peek).await;
+        assert_eq!(out.stdout, "peeked\n", "round {round}: {out:?}");
+        if round < 4 {
+            rt.checkpoint(&w, &ck).await.unwrap();
+        } else {
+            rt.stop(&w).await.unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn root_agents_keep_what_they_install_across_stops_restores_and_moves() {
     let state = tempfile::tempdir().unwrap();
