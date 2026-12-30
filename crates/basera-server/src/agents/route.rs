@@ -54,6 +54,16 @@ pub enum Via {
     Unknown(String),
 }
 
+impl Via {
+    /// The upstream a route names, if any.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Via::Direct => None,
+            Via::Upstream(n, _) | Via::Unknown(n) => Some(n),
+        }
+    }
+}
+
 impl Routes {
     pub fn set(&self, routes: Vec<EgressRoute>) {
         if let Ok(mut t) = self.table.write() {

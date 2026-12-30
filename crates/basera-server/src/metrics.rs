@@ -50,6 +50,8 @@ pub struct TransitionLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 pub struct EgressLabels {
     pub allowed: String,
+    /// The upstream a route sent it to, else `direct`.
+    pub via: String,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
