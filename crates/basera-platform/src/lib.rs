@@ -5,6 +5,7 @@ pub mod accelerator;
 pub mod cdi;
 pub mod driver;
 pub mod kernel;
+pub mod mounts;
 pub mod probe;
 pub mod stub;
 

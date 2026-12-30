@@ -45,6 +45,7 @@ async fn run() -> anyhow::Result<()> {
 #[cfg(unix)]
 async fn serve(config: &Config) -> anyhow::Result<()> {
     use anyhow::Context;
+    baserad::server::private_egress_dir(config);
     let app = baserad::server::app(config)?;
     baserad::server::serve_unix(
         &config.daemon.socket,

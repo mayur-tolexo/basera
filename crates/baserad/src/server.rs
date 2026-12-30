@@ -278,6 +278,18 @@ pub fn raise_open_files() {
     }
 }
 
+/// Puts the agents' egress sockets on a small tmpfs, so a sandbox looking at its socket sees
+/// nothing of the host disk. Needs root; elsewhere they stay on the state directory's disk.
+pub fn private_egress_dir(config: &Config) {
+    if whoami() != 0 {
+        return;
+    }
+    let dir = config.daemon.state_dir.join("egress");
+    if let Err(e) = basera_platform::mounts::tmpfs(&dir, 1 << 20, 0o700) {
+        tracing::debug!(error = %e, "egress sockets stay on the state directory's disk");
+    }
+}
+
 pub fn restrict_umask() {
     #[cfg(unix)]
     // SAFETY: umask has no preconditions.

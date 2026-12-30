@@ -58,6 +58,7 @@ pub async fn run(
     )?;
 
     let report = tokio::task::spawn_blocking(baserad::host::report).await?;
+    baserad::server::private_egress_dir(&config);
     let app = baserad::server::app(&config)?;
     let light_ok = cfg!(target_os = "linux")
         && ["landlock", "user-namespaces", "network-namespaces"]
