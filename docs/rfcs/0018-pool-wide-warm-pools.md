@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Accepted |
+| Status | Built for 0.11.0 (ADR-089) |
 | Builds on | RFC-0004 (cluster mode), RFC-0005 (warm pool) |
 
 ## Summary
