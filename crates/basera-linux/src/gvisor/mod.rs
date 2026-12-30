@@ -1855,8 +1855,12 @@ impl Isolator for GvisorRuntime {
             .await;
         // A restore makes a fresh link: gVisor took this one's address when it started.
         unlink(&w.cid).await;
-        // A restore rebuilds it; until then it would hold memory.
-        let _ = basera_platform::mounts::unmount(&bundle.join("run"));
+        // A restore rebuilds it; until then it would hold memory. A checkpoint without its own
+        // pid 1 binary is restored with the copy left on disk here, as before the tmpfs.
+        let run = bundle.join("run");
+        if basera_platform::mounts::unmount(&run).is_ok() && !run.join(EXEC_FILE).exists() {
+            let _ = copy_exec(&bundle.join(EXEC_FILE), &run.join(EXEC_FILE));
+        }
         if let Ok(mut t) = self.workers.lock() {
             t.remove(&worker.0);
         }
