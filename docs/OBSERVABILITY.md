@@ -67,7 +67,7 @@ family below, which is capped; otherwise they're in traces and the journal.
 | `live_agents` | gauge | `runtime` | Agents with a sandbox (running or frozen) |
 | `accelerators` | gauge | `class`, `state` | Accelerator devices by class: `free`, `used` (held by an agent's sandbox), or `unavailable` (found, but no runsc here drives them under the host's driver: `basera doctor --accelerators` says why) |
 | `agent_transitions_total` | counter | `to`, `reason` | Phase changes; `reason` is `idle`, `owner`, `frozen_too_long`, `restart`, `thaw`, `thaw_failed`, `shutdown`, `oom_killed`, `crashed`, `error` or empty |
-| `egress_decisions_total` | counter | `allowed` | Egress gateway decisions |
+| `egress_decisions_total` | counter | `allowed`, `via` | Egress gateway decisions; `via` is the upstream a route used, `unknown`, or `direct` |
 | `policy_denials_total` | counter | `layer` | Denials Basera observed: `platform`, `tenant`, `agent`, `workspace`, `sandbox`, or `policy` when no single layer is to blame |
 | `journal_batch_size` | histogram | | Writes per group commit; above 1 means calls are sharing fsyncs |
 | `journal_commit_duration_seconds` | histogram | | One group commit, fsync included |
@@ -258,7 +258,7 @@ Entries worth watching beyond tool calls:
 | `restored_from_snapshot` | `basera snapshots restore` recreated the agent from its snapshot's record |
 | `restored_from_backup` | Cluster: the agent woke from a lost chunk's backup or older snapshot (`snapshot`, `taken_at`, `age_seconds`): work after `taken_at` is in its `rescued-*` snapshot if the chunk came back. A backup is a fuzzy copy, read file by file while the agent ran |
 | `snapshot_created`, `snapshot_deleted`, `rolled_back`, `forked` | Named snapshots ([SNAPSHOTS.md](SNAPSHOTS.md)) |
-| `policy_denied`, `net_allowed`, `net_denied` | A denial Basera observed, with its layer; an egress decision |
+| `policy_denied`, `net_allowed`, `net_denied` | A denial Basera observed, with its layer; an egress decision (`host`, `port`, `reason`, and `via` when a route sent it to an upstream) |
 | `process_start`, `process_exit`, `pty_open`, `pty_close` | Background processes and terminals |
 | `pipe_open`, `pipe_close` | A pipe attach: its program, then its `exit_code` (and `signal`) and how long it ran (`ms`) |
 | `port_opened`, `port_closed` | A connection to a shared port or a port tunnel (`tunnel: true`), and how long it lasted (`ms`) |

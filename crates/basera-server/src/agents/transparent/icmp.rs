@@ -157,6 +157,7 @@ impl Responder {
                 Ok(_) => "ping".into(),
                 Err(why) => why.clone(),
             },
+            via: None,
         });
         if verdict.is_err() {
             return;

@@ -35,6 +35,8 @@ pub struct Decision {
     pub port: u16,
     pub allowed: bool,
     pub reason: String,
+    /// The upstream a route sent it to.
+    pub via: Option<String>,
 }
 
 pub type Policy = Arc<dyn Fn(&str, u16) -> bool + Send + Sync>;
@@ -413,15 +415,16 @@ async fn handle(
         }
     };
 
-    let decide = |allowed: bool, reason: String| Decision {
+    let decide = |allowed: bool, reason: String, via: Option<String>| Decision {
         host: host.clone(),
         port,
         allowed,
         reason,
+        via,
     };
     if !policy(&host, port) {
         let _ = decisions
-            .send(decide(false, "not in the allowlist".into()))
+            .send(decide(false, "not in the allowlist".into(), None))
             .await;
         return reply(
             &mut conn,
@@ -432,6 +435,7 @@ async fn handle(
     }
     let via = routes.pick(&host);
     let routed = matches!(via, super::route::Via::Upstream(..));
+    let via_name = via.name().map(str::to_owned);
     let addrs = match resolve(&host, port).await {
         Ok(a) => a,
         // The upstream resolves a routed host; one that resolves here is still checked.
@@ -441,7 +445,9 @@ async fn handle(
                 Unresolved::Lookup(why) => ("502 Bad Gateway", why),
                 Unresolved::Internal(why) => ("403 Forbidden", why),
             };
-            let _ = decisions.send(decide(false, why.clone())).await;
+            let _ = decisions
+                .send(decide(false, why.clone(), via_name.clone()))
+                .await;
             return reply(&mut conn, status, &format!("basera egress: {why}")).await;
         }
     };
@@ -457,7 +463,7 @@ async fn handle(
         Ok(s) => s,
         Err((timed_out, why)) => {
             let _ = decisions
-                .send(decide(false, format!("connect failed: {why}")))
+                .send(decide(false, format!("connect failed: {why}"), via_name))
                 .await;
             let status = if timed_out {
                 "504 Gateway Timeout"
@@ -476,7 +482,7 @@ async fn handle(
         super::route::Via::Upstream(name, _) => format!("connected via {name}"),
         _ => format!("connected to {}", upstream.peer_addr()?.ip()),
     };
-    let _ = decisions.send(decide(true, reason)).await;
+    let _ = decisions.send(decide(true, reason, via_name)).await;
 
     if connect {
         conn.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -818,6 +824,7 @@ mod tests {
         assert!(line.starts_with("HTTP/1.1 200"), "{line}");
         let d = rx.recv().await.unwrap();
         assert!(d.allowed && d.reason == "connected via gw", "{d:?}");
+        assert_eq!(d.via.as_deref(), Some("gw"));
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -830,7 +837,8 @@ mod tests {
             routed_gateway(Arc::new(|h: &str, _| h != "denied.test"), routes).await;
         let line = ask(&g.socket, "CONNECT denied.test:443 HTTP/1.1\r\n\r\n").await;
         assert!(line.starts_with("HTTP/1.1 403"), "{line}");
-        assert!(!rx.recv().await.unwrap().allowed);
+        let denied = rx.recv().await.unwrap();
+        assert!(!denied.allowed && denied.via.is_none(), "{denied:?}");
         let line = ask(&g.socket, "CONNECT localhost:443 HTTP/1.1\r\n\r\n").await;
         assert!(line.starts_with("HTTP/1.1 403"), "{line}");
         assert!(rx.recv().await.unwrap().reason.contains("internal"));
@@ -917,6 +925,11 @@ mod tests {
         assert!(
             !d.allowed && d.reason.contains("no upstream named"),
             "{d:?}"
+        );
+        assert_eq!(
+            d.via.as_deref(),
+            Some("nope"),
+            "journalled with the name it asked for"
         );
     }
 

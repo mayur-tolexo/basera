@@ -1003,6 +1003,15 @@ fn reason_label(message: Option<&str>) -> &'static str {
 }
 
 /// A runtime's name for metric labels: its tier, `light` or `gvisor`.
+// Specs name their own upstreams, so only configured ones become label values.
+fn egress_via_label(via: Option<&str>, upstreams: &route::Upstreams) -> String {
+    match via {
+        None => "direct".into(),
+        Some(v) if upstreams.contains_key(v) => v.into(),
+        Some(_) => "unknown".into(),
+    }
+}
+
 fn runtime_label(rt: &dyn Isolator) -> String {
     serde_json::to_value(rt.capabilities().tier)
         .ok()
@@ -2845,20 +2854,25 @@ impl AgentManager {
                     udp_port,
                 });
             }
-            let (journal, t, n, u) = (
+            let (journal, t, n, u, upstreams) = (
                 self.journal.clone(),
                 tenant.to_owned(),
                 journal_name.clone(),
                 uid.to_owned(),
+                self.cfg.upstreams.clone(),
             );
             tokio::spawn(async move {
                 while let Some(d) = rx.recv().await {
                     let n = n.lock().map(|n| n.clone()).unwrap_or_default();
-                    let payload = json!({"host": d.host, "port": d.port, "allowed": d.allowed, "reason": d.reason});
+                    let mut payload = json!({"host": d.host, "port": d.port, "allowed": d.allowed, "reason": d.reason});
+                    if let Some(via) = &d.via {
+                        payload["via"] = json!(via);
+                    }
                     crate::metrics::get()
                         .egress
                         .get_or_create(&crate::metrics::EgressLabels {
                             allowed: d.allowed.to_string(),
+                            via: egress_via_label(d.via.as_deref(), &upstreams),
                         })
                         .inc();
                     let kind = if d.allowed {
@@ -4295,6 +4309,24 @@ mod tests {
             "a 16G layer from before gets room for itself"
         );
         assert_eq!(root_disk_size(10 * G, None, G), 10 * G);
+    }
+
+    #[test]
+    fn only_configured_upstreams_become_label_values() {
+        let ups: route::Upstreams = Arc::new(
+            [(
+                "gw".to_string(),
+                route::Upstream {
+                    address: "p:1".into(),
+                    agent_header: None,
+                    tenant_header: None,
+                },
+            )]
+            .into(),
+        );
+        assert_eq!(egress_via_label(None, &ups), "direct");
+        assert_eq!(egress_via_label(Some("gw"), &ups), "gw");
+        assert_eq!(egress_via_label(Some("made-up-1"), &ups), "unknown");
     }
 
     #[test]

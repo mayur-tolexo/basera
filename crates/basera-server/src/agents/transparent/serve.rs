@@ -124,14 +124,17 @@ async fn tcp(conn: TcpStream, ctx: Ctx) -> std::io::Result<()> {
         ctx.record(&host, dst.port(), &verdict).await;
         return reset(conn);
     }
-    let upstream = match connect(&ctx, &host, dst).await {
+    let via = ctx.routes.pick(&host);
+    let upstream = match connect(&ctx, &host, dst, &via).await {
         Ok(s) => s,
         Err(why) => {
-            ctx.record(&host, dst.port(), &Err(why)).await;
+            ctx.record_via(&host, dst.port(), &Err(why), via.name())
+                .await;
             return reset(conn);
         }
     };
-    ctx.record(&host, dst.port(), &verdict).await;
+    ctx.record_via(&host, dst.port(), &verdict, via.name())
+        .await;
     let mut agent = Counted::new(conn, ctx.traffic.clone(), Direction::Tx);
     let mut remote = Counted::new(upstream, ctx.traffic.clone(), Direction::Rx);
     let _ = tokio::io::copy_bidirectional(&mut agent, &mut remote).await;
@@ -139,14 +142,14 @@ async fn tcp(conn: TcpStream, ctx: Ctx) -> std::io::Result<()> {
 }
 
 /// Out to `dst`, or to `host` through the upstream its route names.
-async fn connect(ctx: &Ctx, host: &str, dst: SocketAddr) -> Result<TcpStream, String> {
-    match ctx.routes.pick(host) {
+async fn connect(ctx: &Ctx, host: &str, dst: SocketAddr, via: &Via) -> Result<TcpStream, String> {
+    match via {
         Via::Direct => match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(dst)).await {
             Ok(Ok(s)) => Ok(s),
             Ok(Err(e)) => Err(format!("connect failed: {e}")),
             Err(_) => Err("connect timed out".into()),
         },
-        Via::Upstream(_, up) => ctx.routes.dial(&up, host, dst.port()).await,
+        Via::Upstream(_, up) => ctx.routes.dial(up, host, dst.port()).await,
         Via::Unknown(name) => Err(format!("no upstream named {name:?}")),
     }
 }

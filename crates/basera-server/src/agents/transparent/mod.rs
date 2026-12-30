@@ -93,19 +93,21 @@ impl Ctx {
     }
 
     pub async fn record(&self, host: &str, port: u16, verdict: &Verdict) {
-        let d = match verdict {
-            Ok(_) => Decision {
-                host: host.to_owned(),
-                port,
-                allowed: true,
-                reason: "connected".into(),
+        self.record_via(host, port, verdict, None).await
+    }
+
+    /// [`Ctx::record`] for a flow a route sent to the upstream `via`.
+    pub async fn record_via(&self, host: &str, port: u16, verdict: &Verdict, via: Option<&str>) {
+        let d = Decision {
+            host: host.to_owned(),
+            port,
+            allowed: verdict.is_ok(),
+            reason: match (verdict, via) {
+                (Ok(_), Some(v)) => format!("connected via {v}"),
+                (Ok(_), None) => "connected".into(),
+                (Err(why), _) => why.clone(),
             },
-            Err(why) => Decision {
-                host: host.to_owned(),
-                port,
-                allowed: false,
-                reason: why.clone(),
-            },
+            via: via.map(str::to_owned),
         };
         let _ = self.decisions.send(d).await;
     }
@@ -292,6 +294,25 @@ mod tests {
                 .is_err(),
             "an address outside the network stays denied"
         );
+    }
+
+    #[tokio::test]
+    async fn a_routed_flow_is_journalled_with_its_upstream() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let c = Ctx {
+            decisions: tx,
+            ..ctx(vec![])
+        };
+        c.record_via("api.test", 443, &Ok("api.test".into()), Some("gw"))
+            .await;
+        let d = rx.recv().await.unwrap();
+        assert_eq!(
+            (d.reason.as_str(), d.via.as_deref()),
+            ("connected via gw", Some("gw"))
+        );
+        c.record("api.test", 443, &Err("no".into())).await;
+        let d = rx.recv().await.unwrap();
+        assert!(!d.allowed && d.via.is_none() && d.reason == "no");
     }
 
     #[tokio::test]
