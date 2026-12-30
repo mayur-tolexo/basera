@@ -800,6 +800,8 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
             // On the host's kernel the daemon's own changes wake the agent's watchers, and the
             // daemon watches the workspace itself.
             ToInit::File { .. } | ToInit::Watch { .. } => {}
+            // Its socket is never reconnected.
+            ToInit::Token { .. } => {}
             ToInit::Connect { id, port, nonce } => {
                 if ports {
                     start_ingress(id, port, Path::new(wire::PORTS_SOCKET), nonce);

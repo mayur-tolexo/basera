@@ -141,6 +141,9 @@ pub enum ToInit {
         /// How deep under `path` a recursive watch follows directories.
         max_depth: usize,
     },
+    /// Sandbox mode: the secret pid 1 sends back in [`Reconnect::Hello`] when it reconnects, so
+    /// no other process in a restored sandbox can take its place.
+    Token { token: String },
 }
 
 /// One line of a watch: a change, with its path relative to `/workspace`, or why it ended. The
@@ -276,6 +279,14 @@ pub enum FromInit {
         fd: u8,
         data: String,
     },
+}
+
+/// Sandbox mode: the first frame of a reconnect, with the last [`ToInit::Token`]. Its own type,
+/// tagged like [`FromInit`], so it never reaches a command's events; older daemons skip it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+pub enum Reconnect {
+    Hello { token: String },
 }
 
 impl FromInit {

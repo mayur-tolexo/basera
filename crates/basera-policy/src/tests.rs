@@ -428,6 +428,30 @@ fn wire_round_trip() {
 }
 
 #[test]
+fn control_tokens_round_trip() {
+    let token = wire::ToInit::Token {
+        token: "ab12".into(),
+    };
+    let text = serde_json::to_string(&token).unwrap();
+    assert_eq!(text, r#"{"op":"token","token":"ab12"}"#);
+    assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), token);
+    let hello = wire::Reconnect::Hello {
+        token: "ab12".into(),
+    };
+    let text = serde_json::to_string(&hello).unwrap();
+    assert_eq!(text, r#"{"event":"hello","token":"ab12"}"#);
+    assert_eq!(
+        serde_json::from_str::<wire::Reconnect>(&text).unwrap(),
+        hello
+    );
+    // Every daemon reads command events as FromInit and skips a frame that isn't one.
+    assert!(serde_json::from_str::<wire::FromInit>(&text).is_err());
+    assert!(
+        serde_json::from_str::<wire::Reconnect>(r#"{"event":"started","id":1,"pid":2}"#).is_err()
+    );
+}
+
+#[test]
 fn file_changes_and_their_answers_round_trip() {
     for change in [
         wire::FileChange::Write {

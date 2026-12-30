@@ -715,6 +715,17 @@ YAML
   "$basera" exec rootie -- sh -c 'mkdir -p r && echo a > r/f' >/dev/null
   "$basera" tool rootie fs_write '{"path":"r/f","content":"b\n"}' >/dev/null
   check   "root: fs_write keeps owners" "0:0 0:0 b" "$basera" exec rootie -- sh -c 'echo $(stat -c %u:%g r r/f) $(cat r/f)'
+  # After a resume every root process may dial pid 1's control socket: only pid 1 is taken.
+  "$basera" cp "$(dirname "$0")/control-race.pl" rootie:race.pl >/dev/null
+  "$basera" exec rootie -- sh -c 'perl race.pl >/dev/null 2>&1 &'
+  check   "root: pid 1 is not dumpable" "refused" "$basera" exec rootie -- sh -c 'true </proc/1/mem 2>/dev/null && exit 1; cat /proc/1/environ >/dev/null 2>&1 && exit 1; echo refused'
+  sed 's/  root: true/  root: true\n  state: Suspended/' "$HOME/root.yaml" | "$basera" apply -f - >/dev/null
+  for _ in $(seq 100); do "$basera" get agents rootie -o json | grep -q '"phase": "Suspended"' && break; sleep 0.2; done
+  "$basera" apply -f "$HOME/root.yaml" >/dev/null
+  sleep 3
+  check   "root: pid 1 serves after a resume" "served-0" "$basera" exec rootie -- sh -c 'echo served-$(id -u)'
+  check   "root: racers got nothing"  "nothing"   "$basera" exec rootie -- sh -c 'test -s /var/tmp/race.got || echo nothing'
+  "$basera" exec rootie -- touch /var/tmp/race.stop
   # The package checks need the Ubuntu archive; an outage there is not a Basera failure.
   if curl -s -o /dev/null -m 15 http://archive.ubuntu.com/ubuntu/; then
     check   "root: apt-get install"    "jq-1."     "$basera" exec rootie --timeout 300 -- sh -c 'apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq jq >/dev/null 2>&1; jq --version'

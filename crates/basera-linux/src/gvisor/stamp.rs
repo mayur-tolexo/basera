@@ -36,6 +36,10 @@ pub struct Stamp {
     /// for checkpoints from releases that mounted it read-write.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub run_read_only: bool,
+    /// The tokens the restored pid 1 may present; empty for checkpoints whose pid 1 never got
+    /// one, which take the first connection as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_tokens: Vec<String>,
 }
 
 /// A pid 1 binary (`basera-exec`).
@@ -173,6 +177,7 @@ impl Stamp {
             exec: None,
             display: None,
             run_read_only: false,
+            control_tokens: Vec::new(),
         })
     }
 
@@ -244,7 +249,23 @@ mod tests {
             exec: None,
             display: None,
             run_read_only: false,
+            control_tokens: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_stamp_carries_the_control_token_and_older_ones_have_none() {
+        let old: Stamp = serde_json::from_str(r#"{"runsc":"r","oci":"1"}"#).unwrap();
+        assert!(old.control_tokens.is_empty());
+        let mut s = stamp("r", "1");
+        assert!(
+            !serde_json::to_string(&s)
+                .unwrap()
+                .contains("control_tokens")
+        );
+        s.control_tokens = vec!["ab12".into(), "cd34".into()];
+        let back: Stamp = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.control_tokens, ["ab12", "cd34"]);
     }
 
     #[test]

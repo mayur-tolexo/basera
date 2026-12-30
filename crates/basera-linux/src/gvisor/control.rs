@@ -1,18 +1,112 @@
 //! The daemon's end of a gVisor agent's control socket: framed requests out, framed replies
 //! routed to the command they belong to.
 
-use basera_policy::wire::{self, FromInit, ToInit, TtySize};
+use basera_policy::wire::{self, FromInit, Reconnect, ToInit, TtySize};
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
 use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 pub type Events = mpsc::UnboundedReceiver<FromInit>;
+
+/// How long a connection to a restored sandbox has to prove it is pid 1.
+const HELLO_WAIT: Duration = Duration::from_secs(1);
+/// Connections still to prove themselves beyond which more are closed unread, so a process
+/// that floods the socket can't hold the daemon's memory.
+const MAX_UNPROVEN: usize = 8;
+/// A hello is one short line; anything longer is not one, and isn't read.
+const MAX_HELLO: usize = 512;
+
+/// Which connection becomes the control channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Accept {
+    /// The first, given a token: a fresh start, where pid 1 is the only process.
+    First,
+    /// The first, given nothing: a checkpoint whose pid 1 may predate tokens.
+    Legacy,
+    /// The first whose hello carries one of these tokens, given a new one: a restore.
+    Proven(Vec<String>),
+}
+
+fn token() -> io::Result<String> {
+    let mut b = [0u8; 16];
+    // SAFETY: getrandom fills our buffer of the length passed.
+    if unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) } != b.len() as isize {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+async fn read_body(reader: &mut (impl AsyncReadExt + Unpin)) -> io::Result<Vec<u8>> {
+    let mut len = [0u8; 4];
+    reader.read_exact(&mut len).await?;
+    let n = u32::from_be_bytes(len) as usize;
+    if n > wire::MAX_MESSAGE * 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame too large",
+        ));
+    }
+    let mut body = vec![0u8; n];
+    reader.read_exact(&mut body).await?;
+    Ok(body)
+}
+
+/// After a restore every process in the sandbox may be dialling: only a first frame that is a
+/// hello with `token` wins, and every other connection is closed.
+async fn read_hello(stream: &mut UnixStream) -> Option<Reconnect> {
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).await.ok()?;
+    let n = u32::from_be_bytes(len) as usize;
+    if n > MAX_HELLO {
+        return None;
+    }
+    let mut body = vec![0u8; n];
+    stream.read_exact(&mut body).await.ok()?;
+    serde_json::from_slice(&body).ok()
+}
+
+/// Returns the connection and the token it proved itself with.
+async fn proven(listener: &UnixListener, tokens: &[String]) -> io::Result<(UnixStream, String)> {
+    let mut unproven = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                // Out of descriptors, say: try again until the caller's wait runs out.
+                let Ok((mut stream, _)) = accepted else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                if unproven.len() >= MAX_UNPROVEN {
+                    continue;
+                }
+                let tokens = tokens.to_vec();
+                unproven.spawn(async move {
+                    let Reconnect::Hello { token } =
+                        tokio::time::timeout(HELLO_WAIT, read_hello(&mut stream)).await.ok()??;
+                    // Not `any`: every comparison runs, so timing says nothing either.
+                    let ok = tokens.iter().fold(false, |ok, t| ok | same(&token, t));
+                    ok.then_some((stream, token))
+                });
+            }
+            Some(done) = unproven.join_next() => {
+                if let Ok(Some(won)) = done {
+                    return Ok(won);
+                }
+            }
+        }
+    }
+}
+
+/// Constant time, so how long a wrong guess takes says nothing about the token.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
 
 pub struct FramedControl {
     writer: tokio::sync::Mutex<OwnedWriteHalf>,
@@ -30,36 +124,50 @@ impl std::fmt::Debug for FramedControl {
 
 impl FramedControl {
     /// Waits for the zygote to connect, then routes its replies. `next_id` continues the id
-    /// sequence of a restored sandbox, whose commands kept their ids.
+    /// sequence of a restored sandbox, whose commands kept their ids. Returns the tokens a
+    /// checkpoint's pid 1 may hold from now on: the new one, and the one it proved itself with,
+    /// since a checkpoint may catch it before it reads the new one.
     pub async fn accept(
         listener: &UnixListener,
         wait: Duration,
         next_id: u64,
-    ) -> io::Result<Arc<Self>> {
-        let (stream, _) = tokio::time::timeout(wait, listener.accept())
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "the sandbox did not connect")
-            })??;
+        how: Accept,
+    ) -> io::Result<(Arc<Self>, Vec<String>)> {
+        let (stream, proved) = tokio::time::timeout(wait, async {
+            match &how {
+                Accept::Proven(tokens) => proven(listener, tokens).await.map(|(s, t)| (s, Some(t))),
+                Accept::First | Accept::Legacy => Ok((listener.accept().await?.0, None)),
+            }
+        })
+        .await
+        .map_err(|_| {
+            let why = match how {
+                Accept::Proven(_) => "no connection proved it was the restored pid 1",
+                _ => "the sandbox did not connect",
+            };
+            io::Error::new(io::ErrorKind::TimedOut, why)
+        })??;
+        let control = Self::adopt(stream, next_id);
+        if matches!(how, Accept::Legacy) {
+            return Ok((control, Vec::new()));
+        }
+        let token = token()?;
+        control
+            .send(&ToInit::Token {
+                token: token.clone(),
+            })
+            .await?;
+        Ok((control, std::iter::once(token).chain(proved).collect()))
+    }
+
+    fn adopt(stream: UnixStream, next_id: u64) -> Arc<Self> {
         let (mut reader, writer) = stream.into_split();
         let pending: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<FromInit>>>> = Arc::default();
         let routes = pending.clone();
         let (closed, _) = tokio::sync::watch::channel(false);
         let gone = closed.clone();
         tokio::spawn(async move {
-            loop {
-                let mut len = [0u8; 4];
-                if reader.read_exact(&mut len).await.is_err() {
-                    break;
-                }
-                let n = u32::from_be_bytes(len) as usize;
-                if n > wire::MAX_MESSAGE * 2 {
-                    break;
-                }
-                let mut body = vec![0u8; n];
-                if reader.read_exact(&mut body).await.is_err() {
-                    break;
-                }
+            while let Ok(body) = read_body(&mut reader).await {
                 let Ok(ev) = serde_json::from_slice::<FromInit>(&body) else {
                     continue;
                 };
@@ -80,12 +188,12 @@ impl FramedControl {
             }
             gone.send_replace(true);
         });
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             writer: tokio::sync::Mutex::new(writer),
             closed,
             pending,
             next: AtomicU64::new(next_id),
-        }))
+        })
     }
 
     pub fn closed(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -248,5 +356,172 @@ impl FramedControl {
 
     pub async fn signal(&self, id: u64, signal: i32) {
         let _ = self.send(&ToInit::Signal { id, signal }).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::time::Instant;
+
+    fn bind() -> (tempfile::TempDir, std::path::PathBuf, UnixListener) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        (dir, path, listener)
+    }
+
+    fn serve(
+        listener: UnixListener,
+        how: Accept,
+    ) -> tokio::task::JoinHandle<io::Result<(Arc<FramedControl>, Vec<String>)>> {
+        tokio::spawn(async move {
+            FramedControl::accept(&listener, Duration::from_secs(5), 1, how).await
+        })
+    }
+
+    async fn send(s: &mut UnixStream, msg: &impl serde::Serialize) {
+        let mut b = vec![];
+        wire::write_frame(&mut b, msg).unwrap();
+        s.write_all(&b).await.unwrap();
+    }
+
+    async fn recv(s: &mut UnixStream) -> ToInit {
+        serde_json::from_slice(&read_body(s).await.unwrap()).unwrap()
+    }
+
+    async fn closed(s: &mut UnixStream) -> bool {
+        let mut b = [0u8; 1];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(3), s.read(&mut b)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    fn hello(token: &str) -> Reconnect {
+        Reconnect::Hello {
+            token: token.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_start_adopts_the_first_connection_and_gives_it_a_token() {
+        let (_d, path, listener) = bind();
+        let server = serve(listener, Accept::First);
+        let mut pid1 = UnixStream::connect(&path).await.unwrap();
+        let (control, tokens) = server.await.unwrap().unwrap();
+        assert_eq!(tokens.len(), 1);
+        let token = tokens[0].clone();
+        assert_eq!(token.len(), 32);
+        assert_eq!(recv(&mut pid1).await, ToInit::Token { token });
+        let mut events = control.subscribe(1).unwrap();
+        send(&mut pid1, &hello("ignored")).await;
+        send(&mut pid1, &FromInit::Started { id: 1, pid: 7 }).await;
+        assert_eq!(
+            events.recv().await,
+            Some(FromInit::Started { id: 1, pid: 7 }),
+            "a hello is skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_legacy_restore_adopts_the_first_connection_and_sends_no_token() {
+        let (_d, path, listener) = bind();
+        let server = serve(listener, Accept::Legacy);
+        let mut pid1 = UnixStream::connect(&path).await.unwrap();
+        let (control, tokens) = server.await.unwrap().unwrap();
+        assert!(tokens.is_empty());
+        control.signal(3, 9).await;
+        assert_eq!(recv(&mut pid1).await, ToInit::Signal { id: 3, signal: 9 });
+    }
+
+    #[tokio::test]
+    async fn a_restore_adopts_only_the_connection_with_the_token_and_rotates_it() {
+        let (_d, path, listener) = bind();
+        let server = serve(listener, Accept::Proven(vec!["new".into(), "old".into()]));
+        let mut wrong = UnixStream::connect(&path).await.unwrap();
+        send(&mut wrong, &hello("guess")).await;
+        let mut other = UnixStream::connect(&path).await.unwrap();
+        send(&mut other, &FromInit::Started { id: 1, pid: 7 }).await;
+        assert!(closed(&mut wrong).await, "a wrong token");
+        assert!(closed(&mut other).await, "a first frame that is no hello");
+        let mut pid1 = UnixStream::connect(&path).await.unwrap();
+        send(&mut pid1, &hello("old")).await;
+        let (_control, tokens) = server.await.unwrap().unwrap();
+        let token = tokens[0].clone();
+        assert_ne!(token, "old");
+        assert_eq!(
+            tokens[1], "old",
+            "kept, for a checkpoint taken before pid 1 reads the new one"
+        );
+        assert_eq!(recv(&mut pid1).await, ToInit::Token { token });
+    }
+
+    #[tokio::test]
+    async fn a_silent_connection_is_closed_after_a_second() {
+        let (_d, path, listener) = bind();
+        let server = serve(listener, Accept::Proven(vec!["t".into()]));
+        let at = Instant::now();
+        let mut silent = UnixStream::connect(&path).await.unwrap();
+        assert!(closed(&mut silent).await);
+        assert!(at.elapsed() >= HELLO_WAIT, "{:?}", at.elapsed());
+        assert!(!server.is_finished());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_cap_are_closed_at_once() {
+        let (_d, path, listener) = bind();
+        let server = serve(listener, Accept::Proven(vec!["t".into()]));
+        let mut silent = vec![];
+        for _ in 0..MAX_UNPROVEN {
+            silent.push(UnixStream::connect(&path).await.unwrap());
+        }
+        let at = Instant::now();
+        let mut extra = UnixStream::connect(&path).await.unwrap();
+        send(&mut extra, &hello("t")).await;
+        assert!(closed(&mut extra).await);
+        assert!(at.elapsed() < HELLO_WAIT, "{:?}", at.elapsed());
+        // Once the silent ones time out, pid 1 gets through.
+        tokio::time::sleep(HELLO_WAIT + Duration::from_millis(200)).await;
+        let mut pid1 = UnixStream::connect(&path).await.unwrap();
+        send(&mut pid1, &hello("t")).await;
+        assert_eq!(server.await.unwrap().unwrap().1.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn no_proof_in_time_fails_the_accept() {
+        let (_d, _path, listener) = bind();
+        let err = FramedControl::accept(
+            &listener,
+            Duration::from_millis(50),
+            1,
+            Accept::Proven(vec!["t".into()]),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_hello_is_not_read() {
+        let (_d, path, listener) = bind();
+        let server = serve(listener, Accept::Proven(vec!["t".into()]));
+        let mut big = UnixStream::connect(&path).await.unwrap();
+        big.write_all(&(MAX_HELLO as u32 + 1).to_be_bytes())
+            .await
+            .unwrap();
+        assert!(closed(&mut big).await);
+        assert!(!server.is_finished());
+        server.abort();
+    }
+
+    #[test]
+    fn tokens_compare_whole() {
+        assert!(same("ab", "ab"));
+        assert!(!same("ab", "ac"));
+        assert!(!same("ab", "abc"));
+        assert_ne!(token().unwrap(), token().unwrap());
     }
 }
