@@ -18,6 +18,13 @@ use tokio::sync::oneshot;
 const DIAL_BACK: Duration = Duration::from_secs(5);
 /// A hello, or a file change's answer, is one short JSON line.
 const MAX_HELLO: usize = 512;
+/// A real dial-back sends its hello at once; a connection that doesn't is let go.
+const HELLO_WAIT: Duration = Duration::from_secs(1);
+/// Connections one agent may have waiting for their hello, so a sandbox can't take the
+/// shared daemon's file descriptors.
+const MAX_PENDING: usize = 64;
+/// How long accepting pauses after an error, such as the daemon running out of descriptors.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 /// A request waiting for its dial-back.
 struct Pending {
@@ -69,10 +76,30 @@ impl Ingress {
         let listener = UnixListener::bind(path)?;
         let waiting: Arc<Waiting> = Arc::default();
         let routes = waiting.clone();
+        let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING));
         let accept = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            let mut warned: Option<std::time::Instant> = None;
+            loop {
+                let stream = match listener.accept().await {
+                    Ok((s, _)) => s,
+                    Err(_) => {
+                        tokio::time::sleep(ACCEPT_RETRY).await;
+                        continue;
+                    }
+                };
+                // Over the cap the connection is closed at once, freeing its descriptor.
+                let Ok(permit) = pending.clone().try_acquire_owned() else {
+                    if warned.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                        warned = Some(std::time::Instant::now());
+                        tracing::warn!(
+                            cap = MAX_PENDING,
+                            "ports: an agent has too many connections waiting for a hello; new ones are closed"
+                        );
+                    }
+                    continue;
+                };
                 let routes = routes.clone();
-                tokio::spawn(async move { pair(stream, &routes).await });
+                tokio::spawn(async move { pair(stream, &routes, permit).await });
             }
         });
         Ok(Arc::new(Self {
@@ -221,8 +248,10 @@ impl Drop for Forget<'_> {
 
 /// Reads one hello and hands the stream to the request it names, if it carries its nonce; a
 /// wrong one leaves the request waiting for the right one.
-async fn pair(mut stream: UnixStream, routes: &Waiting) {
-    let Ok(Ok(hello)) = tokio::time::timeout(DIAL_BACK, read_hello(&mut stream)).await else {
+async fn pair(mut stream: UnixStream, routes: &Waiting, permit: tokio::sync::OwnedSemaphorePermit) {
+    let hello = tokio::time::timeout(HELLO_WAIT, read_hello(&mut stream)).await;
+    drop(permit);
+    let Ok(Ok(hello)) = hello else {
         return;
     };
     let tx = routes.lock().ok().and_then(|mut w| {
@@ -306,6 +335,38 @@ mod tests {
         let mut echo = [0u8; 5];
         s.read_exact(&mut echo).await.unwrap();
         assert_eq!(&echo, b"hello");
+    }
+
+    #[tokio::test]
+    async fn idle_connections_are_capped_and_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let ing = Ingress::bind(&dir.path().join("ports.sock")).unwrap();
+        let mut idle = Vec::new();
+        for _ in 0..MAX_PENDING {
+            idle.push(UnixStream::connect(ing.path()).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let closed = |mut s: UnixStream, within: Duration| async move {
+            let mut b = [0u8; 1];
+            let r = tokio::time::timeout(within, s.read(&mut b)).await;
+            matches!(r, Ok(Ok(0)) | Ok(Err(_)))
+        };
+        let over = UnixStream::connect(ing.path()).await.unwrap();
+        assert!(
+            closed(over, Duration::from_millis(500)).await,
+            "over the cap: closed at once"
+        );
+        let held = idle.pop().unwrap();
+        assert!(closed(held, HELLO_WAIT * 3).await, "no hello: let go");
+        drop(idle);
+        let path = ing.path().to_path_buf();
+        let s = ing
+            .connect(8000, true, |id, nonce| {
+                dial_back(path, id, nonce, None);
+                async { Ok(()) }
+            })
+            .await;
+        assert!(s.is_ok(), "a real dial-back still pairs");
     }
 
     #[tokio::test]

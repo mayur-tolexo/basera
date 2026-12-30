@@ -2843,6 +2843,7 @@ impl AgentManager {
                     traffic: gw.traffic.clone(),
                     upstream_dns: transparent::upstream_dns(),
                     routes: routes.clone(),
+                    connections: gw.connections.clone(),
                 };
                 let (tcp_port, udp_port, tasks) = transparent::start(ctx, uid)
                     .await

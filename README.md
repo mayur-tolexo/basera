@@ -212,9 +212,9 @@ See [working with a running agent](docs/GUIDE.md#working-with-a-running-agent).
   and `ping` do too ([guide](docs/GUIDE.md#let-agents-install-packages)). Routed hosts can leave
   through an upstream proxy that is told which agent is calling
   ([guide](docs/GUIDE.md#send-traffic-through-an-upstream-proxy)).
-- **Limits:** CPU, memory and disk per agent. An agent over its memory loses its largest process
-  to Basera, before the kernel's OOM killer could take down the daemon and its neighbours
-  ([guide](docs/GUIDE.md#memory-and-running-out-of-it)).
+- **Limits:** CPU, memory, disk and connections per agent. An agent over its memory loses its
+  largest process to Basera, before the kernel's OOM killer could take down the daemon and its
+  neighbours ([guide](docs/GUIDE.md#memory-and-running-out-of-it)).
 - **Secrets:** nothing of the daemon's own (its config, tokens, keys) is ever visible inside a
   sandbox.
 - **Policy:** platform, tenant and agent layers, each able only to narrow the one before.

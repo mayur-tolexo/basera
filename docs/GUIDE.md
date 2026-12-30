@@ -499,6 +499,8 @@ spec: {runtimeClass: gvisor, egress: transparent}
 - **`ping` works** to any host a grant reaches, and to the gateway (`10.64.0.1`). The gateway
   sends the echo from the chunk and hands the reply back; other ICMP never leaves.
 - The proxy variables stay set, so proxy-aware clients still go through the gateway the old way.
+- **Limits.** An agent holds at most 256 egress connections and 256 UDP flows at once; past
+  that, new ones are refused ([ADR-094](DECISIONS.md#adr-094-one-agent-cant-take-the-daemons-file-descriptors-2026-12-30)).
 
 ### Send traffic through an upstream proxy
 

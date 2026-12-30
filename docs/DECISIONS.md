@@ -2095,3 +2095,22 @@ agents on one node share its address.
 Not chosen: an upstream address in the agent's spec (an agent could reach any internal proxy),
 and PROXY protocol TLVs for identity (common gateways drop them).
 
+## ADR-094 One agent can't take the daemon's file descriptors (2026-12-30)
+
+Every agent on a node reaches the same daemon through its sockets. A sandbox could open
+connections in a loop, each holding a daemon file descriptor until a timeout, and use up the
+descriptors every other agent on the node needs.
+
+- **Ports socket.** At most 64 connections per agent wait for their hello, and each waits 1 s
+  (a real dial-back sends it at once). Past the cap a new connection is closed at once.
+- **Egress.** At most 256 connections per agent at once, proxied and transparent together (each
+  holds two descriptors), and 256 UDP flows (down from 1024; each holds one). A proxied request's
+  head must arrive within 10 s.
+- **Accepting survives errors.** An accept that fails, such as when descriptors run out, pauses
+  100 ms and goes on, instead of leaving that agent's socket dead.
+- **Sizing.** One agent holds at most about 850 descriptors this way (64 + 2 × 256 + 256). The
+  daemon raises its open-file limit to the hard limit at start (systemd's soft limit is 1024);
+  the hard limit should cover the agents a node runs.
+
+Not chosen: a single daemon-wide limit, which one agent could still fill for the rest.
+

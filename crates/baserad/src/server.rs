@@ -10,6 +10,7 @@ use std::{future::Future, io, path::Path};
 /// Opens the store under `state_dir` and builds every route the daemon serves.
 pub fn app(config: &Config) -> anyhow::Result<Router> {
     restrict_umask();
+    raise_open_files();
     ensure_private_dir(&config.daemon.state_dir)?;
     let db = config.daemon.state_dir.join("basera.db");
     let store =
@@ -259,6 +260,24 @@ fn whoami() -> u32 {
 
 /// Files the daemon creates (the database, its WAL, the socket) are private to its user.
 /// Process-wide on purpose: SQLite creates the WAL files lazily, long after open.
+/// Every agent's sockets are this process's descriptors; systemd's soft limit is only 1024.
+pub fn raise_open_files() {
+    #[cfg(target_os = "linux")]
+    {
+        let mut l = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a valid pointer to an rlimit for the kernel to fill, then to read.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < l.rlim_max {
+                l.rlim_cur = l.rlim_max;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+            }
+        }
+    }
+}
+
 pub fn restrict_umask() {
     #[cfg(unix)]
     // SAFETY: umask has no preconditions.
@@ -1595,6 +1614,19 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not a socket"), "{err}");
         assert_eq!(std::fs::read_to_string(&sock).unwrap(), "precious");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_open_file_limit_is_raised_to_its_ceiling() {
+        raise_open_files();
+        let mut l = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a valid pointer to an rlimit for the kernel to fill.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) }, 0);
+        assert_eq!(l.rlim_cur, l.rlim_max);
     }
 
     #[tokio::test]
