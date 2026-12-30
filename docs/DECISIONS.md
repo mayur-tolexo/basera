@@ -2068,3 +2068,30 @@ it never froze or suspended, and a platform pausing by `last_activity` never pau
 
 Not chosen: a per-process CPU reading (the runtime reports the sandbox's), and closing silent
 streams at freeze (the client would lose a session that a thaw keeps).
+
+## ADR-093 Egress routes through an upstream proxy (2026-12-30)
+
+Some traffic must leave through an upstream proxy: a corporate forward proxy, or a gateway that
+audits calls or adds credentials. Such a gateway often needs to know which agent is calling, and
+agents on one node share its address.
+
+- **Operator names upstreams, specs pick hosts.** `[egress.upstreams.<name>]` holds an address
+  and optional `agent_header` and `tenant_header`; `egressRoutes` on an AgentClass, or on an
+  Agent replacing its class's, sends hosts to one by name. A spec can't point traffic at an
+  address of its choosing.
+- **After the decision.** A route applies to a connection the grants already allow, matched on
+  the name it was allowed by. Internal hosts stay refused (RFC-0017 invariants 3 and 4); a
+  routed name the daemon can't resolve is left to the upstream, as nodes behind a proxy often
+  have no outside DNS.
+- **CONNECT, with identity.** The gateway opens `CONNECT host:port` to the upstream with the
+  agent's current name (a warm slot's is its claimer's) and tenant in the configured headers.
+  Plain HTTP goes in absolute form, as forward proxies expect. The gateway writes those headers
+  and drops any the agent sent under the same names, so it can't forge them.
+- **Fails closed.** An unknown, refusing or unreachable upstream fails the connection and is
+  journalled; a routed host never falls back to going out directly.
+- **TCP in both modes.** Proxy mode routes `CONNECT` and plain HTTP; transparent mode routes
+  every TCP connection. UDP isn't routed.
+
+Not chosen: an upstream address in the agent's spec (an agent could reach any internal proxy),
+and PROXY protocol TLVs for identity (common gateways drop them).
+

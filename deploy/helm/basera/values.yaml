@@ -258,6 +258,11 @@ api:
 
 # A listener for a trusted gateway in front of Basera (sandbox-daemon tool protocol, the agent
 # named in a header). It checks no credentials: allow only the gateway to reach this port.
+egress:
+  # Upstream HTTP proxies an agent's spec.egressRoutes may name (lowercase letters, digits, _):
+  #   proxy: {address: "proxy.example:3000", agentHeader: x-agent, tenantHeader: x-tenant}
+  upstreams: {}
+
 gateway:
   enabled: false
   port: 44772

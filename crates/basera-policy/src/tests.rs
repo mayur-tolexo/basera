@@ -956,3 +956,48 @@ fn a_name_and_a_network_meet_at_nothing() {
     .unwrap();
     assert_eq!(effective(&l).net, Some(vec![]));
 }
+
+#[test]
+fn routes_name_hosts_and_an_upstream() {
+    let ok = serde_json::json!([{"hosts": ["api.example.com", "*.example.org", "*"], "via": "gw"}]);
+    assert!(bad_routes(&ok).is_empty(), "{:?}", bad_routes(&ok));
+    assert!(bad_routes(&serde_json::Value::Null).is_empty());
+    for (bad, why) in [
+        (serde_json::json!([{"hosts": ["a.test"], "via": ""}]), "via"),
+        (
+            serde_json::json!([{"hosts": [], "via": "gw"}]),
+            "at least one",
+        ),
+        (
+            serde_json::json!([{"hosts": ["10.0.0.1"], "via": "gw"}]),
+            "not an address",
+        ),
+        (
+            serde_json::json!([{"hosts": ["10.0.0.0/8"], "via": "gw"}]),
+            "not an address",
+        ),
+        (
+            serde_json::json!([{"hosts": ["1.2.3.999"], "via": "gw"}]),
+            "not an address",
+        ),
+        (
+            serde_json::json!([{"hosts": [""], "via": "gw"}]),
+            "non-empty",
+        ),
+        (
+            serde_json::json!([{"hosts": [7], "via": "gw"}]),
+            "non-empty",
+        ),
+    ] {
+        let e = bad_routes(&bad);
+        assert!(e.iter().any(|m| m.contains(why)), "{bad}: {e:?}");
+    }
+}
+
+#[test]
+fn a_star_route_covers_every_name() {
+    assert!(route_matches("*", "anything.test"));
+    assert!(route_matches("*.example.com", "a.example.com"));
+    assert!(!route_matches("*.example.com", "example.com"));
+    assert!(route_matches("API.example.com.", "api.example.com"));
+}

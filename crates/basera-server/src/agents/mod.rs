@@ -19,6 +19,7 @@ mod named;
 pub mod procs;
 pub(crate) mod recording;
 mod recovery;
+pub mod route;
 pub mod sealed;
 mod space;
 pub mod tools;
@@ -104,6 +105,8 @@ pub struct AgentsConfig {
     pub accelerators: Option<Arc<basera_platform::Inventory>>,
     /// Watches (`files/watch`) one agent may have open at once.
     pub max_watches: usize,
+    /// The upstream proxies `spec.egressRoutes` may name.
+    pub upstreams: route::Upstreams,
     /// The longest a watch stays open, and how long one that names no timeout does.
     pub watch_timeout: Duration,
     /// The most pipe attaches and port tunnels one agent may have open at once.
@@ -387,6 +390,7 @@ pub struct Live {
     _gateway: Option<egress::Gateway>,
     /// What its gateway lets through; a spec change rewrites it.
     grants: egress::Grants,
+    routes: route::Routes,
     idle: Duration,
     suspend_after: Duration,
     can_freeze: bool,
@@ -2795,6 +2799,12 @@ impl AgentManager {
         base_env.extend(class.env.iter().cloned());
         let mut env: Vec<String> = Vec::new();
         let grants: egress::Grants = Arc::new(std::sync::RwLock::new(effective.net.clone()));
+        let routes = route::Routes {
+            table: Arc::new(std::sync::RwLock::new(spec.egress_routes(class))),
+            upstreams: self.cfg.upstreams.clone(),
+            tenant: tenant.to_owned(),
+            agent: journal_name.clone(),
+        };
         let transparent = class.egress == Some(basera_api::EgressMode::Transparent);
         if transparent && !caps.transparent_egress {
             return Err(ApiErr::invalid(
@@ -2813,6 +2823,7 @@ impl AgentManager {
                 egress::socket_path(&self.cfg.state_dir, uid),
                 policy,
                 tx.clone(),
+                routes.clone(),
             )
             .map_err(ApiErr::internal)?;
             if transparent {
@@ -2822,6 +2833,7 @@ impl AgentManager {
                     decisions: tx,
                     traffic: gw.traffic.clone(),
                     upstream_dns: transparent::upstream_dns(),
+                    routes: routes.clone(),
                 };
                 let (tcp_port, udp_port, tasks) = transparent::start(ctx, uid)
                     .await
@@ -2956,6 +2968,7 @@ impl AgentManager {
             gateway_env: env,
             gateway,
             grants,
+            routes,
             workspace,
             applied,
             sandbox,
@@ -3004,6 +3017,10 @@ impl AgentManager {
         if let Ok(mut n) = plan.journal_name.lock() {
             *n = name.to_owned();
         }
+        // A slot was planned with its class's routes; the claimer's own replace them.
+        if !spec.egress_routes.is_empty() {
+            plan.routes.set(spec.egress_routes.clone());
+        }
         self.finish_start(
             tenant,
             name,
@@ -3020,6 +3037,7 @@ impl AgentManager {
             },
             plan.gateway,
             plan.grants,
+            plan.routes,
             plan.sandbox,
             plan.idle,
             plan.suspend_after,
@@ -3085,6 +3103,7 @@ impl AgentManager {
         env: Env,
         gateway: Option<egress::Gateway>,
         grants: egress::Grants,
+        routes: route::Routes,
         sandbox: SandboxSpec,
         idle: Duration,
         suspend_after: Duration,
@@ -3117,6 +3136,7 @@ impl AgentManager {
             sandbox_gen: Default::default(),
             _gateway: gateway,
             grants,
+            routes,
             idle,
             suspend_after,
             can_freeze,
@@ -3552,6 +3572,7 @@ impl AgentManager {
         {
             *g = basera_policy::effective(&layers).net;
         }
+        live.routes.set(spec.egress_routes(&class));
         let want = effective_resources(class.resources.as_ref(), spec.resources.as_ref());
         let have = live.applied.lock().map(|a| a.clone()).unwrap_or_default();
         if (want.cpu != have.cpu || want.memory != have.memory)

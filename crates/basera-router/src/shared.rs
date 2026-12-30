@@ -114,6 +114,11 @@ pub async fn put_object(
         return resp;
     }
     if name == "AgentClass"
+        && let Some(resp) = bad_routes(&v["spec"])
+    {
+        return resp;
+    }
+    if name == "AgentClass"
         && let Some(why) = crate::recording::refused(&r, &v["spec"])
     {
         return error(
@@ -328,6 +333,18 @@ pub(crate) fn bad_hosts(policy: &Value) -> Option<Response> {
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid",
             format!("invalid policy: {}", errors.join("; ")),
+        )
+    })
+}
+
+/// 422 for a written agent whose `egressRoutes` are malformed.
+pub(crate) fn bad_routes(spec: &Value) -> Option<Response> {
+    let errors = basera_policy::bad_routes(&spec["egressRoutes"]);
+    (!errors.is_empty()).then(|| {
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid",
+            format!("invalid egressRoutes: {}", errors.join("; ")),
         )
     })
 }

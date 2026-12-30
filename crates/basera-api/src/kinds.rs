@@ -114,6 +114,20 @@ pub struct AgentSpec {
     /// to the next call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording: Option<crate::recording::RecordingSpec>,
+    /// Allowed TCP connections to these hosts go through a configured upstream proxy,
+    /// replacing the class's routes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_routes: Vec<EgressRoute>,
+}
+
+/// Hosts an agent reaches through one of the daemon's upstream proxies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EgressRoute {
+    /// Names, `*.example.com` or `*`; never addresses.
+    pub hosts: Vec<String>,
+    /// The upstream's name in the daemon's `[egress.upstreams]`.
+    pub via: String,
 }
 
 /// One environment variable of an agent.
@@ -365,6 +379,23 @@ mod tests {
         let s = schema_of::<AgentSpec>();
         assert_eq!(s["additionalProperties"], false);
         assert_eq!(s["required"], serde_json::json!(["class"]));
+    }
+
+    #[test]
+    fn an_agents_own_routes_replace_its_classs() {
+        let class: AgentClassSpec = serde_json::from_value(serde_json::json!({
+            "runtimeClass": "gvisor",
+            "egressRoutes": [{"hosts": ["*"], "via": "corp"}]
+        }))
+        .unwrap();
+        let inherits = agent(serde_json::json!({"class": "c"}));
+        assert_eq!(inherits.egress_routes(&class)[0].via, "corp");
+        let own = agent(serde_json::json!({
+            "class": "c",
+            "egressRoutes": [{"hosts": ["api.example.com"], "via": "creds"}]
+        }));
+        let routes = own.egress_routes(&class);
+        assert_eq!((routes.len(), routes[0].via.as_str()), (1, "creds"));
     }
 
     #[test]
@@ -698,6 +729,14 @@ impl AgentSpec {
         self.recording.clone().or_else(|| class.recording.clone())
     }
 
+    /// The routes this agent's connections take: its own, else its class's.
+    pub fn egress_routes(&self, class: &AgentClassSpec) -> Vec<EgressRoute> {
+        match self.egress_routes.is_empty() {
+            true => class.egress_routes.clone(),
+            false => self.egress_routes.clone(),
+        }
+    }
+
     /// The devices this agent asks for: its own, else its class's.
     pub fn accelerators(&self, class: &AgentClassSpec) -> std::collections::BTreeMap<String, u32> {
         let own = self.resources.as_ref().map(|r| &r.accelerators);
@@ -768,6 +807,9 @@ pub struct AgentClassSpec {
     /// Environment for every command, as `KEY=VALUE`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
+    /// Default `egressRoutes` for agents that set none of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_routes: Vec<EgressRoute>,
     /// In a cluster, whether a call to a suspended agent wakes it (the default) or is refused
     /// until the agent is resumed.
     #[serde(default, skip_serializing_if = "Option::is_none")]

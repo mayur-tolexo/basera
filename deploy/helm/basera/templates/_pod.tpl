@@ -149,6 +149,16 @@ containers:
       {{- with .Values.images.prefetch }}
       - {name: BASERA_IMAGES__PREFETCH, value: {{ toJson . | quote }}}
       {{- end }}
+      {{- range $name, $u := (.Values.egress | default dict).upstreams }}
+      {{- $key := upper $name }}
+      - {name: BASERA_EGRESS__UPSTREAMS__{{ $key }}__ADDRESS, value: {{ $u.address | quote }}}
+      {{- with $u.agentHeader }}
+      - {name: BASERA_EGRESS__UPSTREAMS__{{ $key }}__AGENT_HEADER, value: {{ . | quote }}}
+      {{- end }}
+      {{- with $u.tenantHeader }}
+      - {name: BASERA_EGRESS__UPSTREAMS__{{ $key }}__TENANT_HEADER, value: {{ . | quote }}}
+      {{- end }}
+      {{- end }}
       {{- if and .Values.preview.domain (not $chunk) }}
       - {name: BASERA_PREVIEW__DOMAIN, value: {{ .Values.preview.domain | quote }}}
       {{- end }}

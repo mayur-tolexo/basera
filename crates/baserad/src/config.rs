@@ -43,6 +43,76 @@ pub struct Config {
     pub policy: PolicySection,
     #[serde(default)]
     pub accelerators: AcceleratorsSection,
+    #[serde(default)]
+    pub egress: EgressSection,
+}
+
+/// Upstream proxies agents' `spec.egressRoutes` may send traffic through.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressSection {
+    #[serde(default)]
+    pub upstreams: std::collections::BTreeMap<String, UpstreamConfig>,
+}
+
+/// One upstream: an HTTP proxy that accepts `CONNECT`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    /// `host:port`.
+    pub address: String,
+    /// Header naming the calling agent on each `CONNECT`.
+    #[serde(default)]
+    pub agent_header: Option<String>,
+    /// Header naming the calling agent's tenant on each `CONNECT`.
+    #[serde(default)]
+    pub tenant_header: Option<String>,
+}
+
+impl EgressSection {
+    /// The upstreams as agents use them, or why one can't be.
+    pub fn upstreams(&self) -> Result<basera_server::agents::route::Upstreams, String> {
+        let mut out = std::collections::HashMap::new();
+        for (name, u) in &self.upstreams {
+            // Environment keys arrive lowercased, so other names couldn't be set from the env.
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err(format!(
+                    "egress.upstreams: name {name:?} must be lowercase letters, digits and _"
+                ));
+            }
+            if basera_server::agents::egress::split_authority(&u.address, 0)
+                .is_none_or(|(h, p)| h.is_empty() || p == 0)
+            {
+                return Err(format!(
+                    "egress.upstreams.{name}.address {:?} must be host:port",
+                    u.address
+                ));
+            }
+            // The chart writes unset headers as empty strings.
+            let header = |h: &Option<String>| h.clone().filter(|h| !h.is_empty());
+            let (agent_header, tenant_header) = (header(&u.agent_header), header(&u.tenant_header));
+            for h in [&agent_header, &tenant_header].into_iter().flatten() {
+                if !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return Err(format!(
+                        "egress.upstreams.{name}: header {h:?} must be letters, digits and -"
+                    ));
+                }
+            }
+            out.insert(
+                name.clone(),
+                basera_server::agents::route::Upstream {
+                    address: u.address.clone(),
+                    agent_header,
+                    tenant_header,
+                },
+            );
+        }
+        Ok(std::sync::Arc::new(out))
+    }
 }
 
 /// Devices agents may ask for by class (RFC-0007), on the gVisor tier. Experimental, and off
@@ -1207,6 +1277,67 @@ mod tests {
             assert!(Config::default().images.prefetch.is_empty());
             Ok(())
         });
+    }
+
+    #[test]
+    fn egress_upstreams_from_file_and_the_charts_env() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "e.toml",
+                r#"
+                [egress.upstreams.gw]
+                address = "proxy.example:3000"
+                agent_header = "x-agent"
+                "#,
+            )?;
+            let c = Config::load(Some(Path::new("e.toml"))).map_err(|e| e.to_string())?;
+            let u = c.egress.upstreams()?;
+            assert_eq!(u["gw"].address, "proxy.example:3000");
+            assert_eq!(u["gw"].agent_header.as_deref(), Some("x-agent"));
+            assert_eq!(u["gw"].tenant_header, None);
+            // The chart sets one variable per field.
+            jail.set_env("BASERA_EGRESS__UPSTREAMS__GW__ADDRESS", "10.0.0.9:3000");
+            jail.set_env("BASERA_EGRESS__UPSTREAMS__GW__AGENT_HEADER", "");
+            jail.set_env("BASERA_EGRESS__UPSTREAMS__GW__TENANT_HEADER", "x-tenant");
+            let u = Config::load(Some(Path::new("e.toml")))
+                .map_err(|e| e.to_string())?
+                .egress
+                .upstreams()?;
+            assert_eq!(u["gw"].address, "10.0.0.9:3000");
+            assert_eq!(u["gw"].agent_header, None, "an empty header is none");
+            assert_eq!(u["gw"].tenant_header.as_deref(), Some("x-tenant"));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_bad_upstream_is_refused() {
+        let named = |name: &str, address: &str, header: &str| EgressSection {
+            upstreams: [(
+                name.to_string(),
+                UpstreamConfig {
+                    address: address.into(),
+                    agent_header: Some(header.into()),
+                    tenant_header: None,
+                },
+            )]
+            .into(),
+        };
+        let one = |address: &str, header: &str| named("gw", address, header);
+        assert!(one("proxy:3000", "x-agent").upstreams().is_ok());
+        let e = named("My-Gw", "proxy:3000", "x-agent")
+            .upstreams()
+            .unwrap_err();
+        assert!(e.contains("lowercase"), "{e}");
+        for (a, h, why) in [
+            ("proxy", "x-agent", "host:port"),
+            (":3000", "x-agent", "host:port"),
+            ("proxy:3000", "x agent", "letters"),
+            ("proxy:3000", "x-agent\r\nevil: 1", "letters"),
+        ] {
+            let e = one(a, h).upstreams().unwrap_err();
+            assert!(e.contains(why), "{a} {h}: {e}");
+        }
     }
 
     #[test]

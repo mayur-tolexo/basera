@@ -312,7 +312,8 @@ pub async fn put_one(
     if !p.cluster {
         match info.builtin {
             Some(Builtin::Agent) | Some(Builtin::AgentClass) => {
-                check_net_hosts(&obj.spec["policy"])?
+                check_net_hosts(&obj.spec["policy"])?;
+                check_routes(&obj.spec)?;
             }
             Some(Builtin::Policy) => check_net_hosts(&obj.spec)?,
             _ => {}
@@ -667,6 +668,14 @@ fn check_env(spec: &Value) -> Result<(), ApiErr> {
         Ok(())
     } else {
         Err(ApiErr::invalid("invalid env", errors))
+    }
+}
+
+fn check_routes(spec: &Value) -> Result<(), ApiErr> {
+    let errors = basera_policy::bad_routes(&spec["egressRoutes"]);
+    match errors.is_empty() {
+        true => Ok(()),
+        false => Err(ApiErr::invalid("invalid egressRoutes", errors)),
     }
 }
 

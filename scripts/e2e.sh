@@ -44,9 +44,43 @@ if [[ "${E2E_GVISOR:-}" == 1 && ! -e /etc/basera/e2e-token ]] && mkdir -p /etc/b
   && echo e2e-s3cret >/etc/basera/e2e-token 2>/dev/null; then
   planted=1
 fi
+# A stand-in upstream for egress routes: logs each CONNECT head, then tunnels.
+cat >"$HOME/upstream.py" <<'PY'
+import socket, sys, threading
+log = open(sys.argv[2], "a", buffering=1)
+def pipe(a, b):
+    try:
+        while (d := a.recv(65536)):
+            b.sendall(d)
+    except OSError:
+        pass
+    finally:
+        b.close()
+def serve(c):
+    head = b""
+    while b"\r\n\r\n" not in head:
+        d = c.recv(1)
+        if not d:
+            return c.close()
+        head += d
+    lines = [l for l in head.decode().split("\r\n") if l]
+    log.write(" | ".join(lines) + "\n")
+    host, port = lines[0].split()[1].rsplit(":", 1)
+    up = socket.create_connection((host, int(port)), 10)
+    c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+    threading.Thread(target=pipe, args=(c, up), daemon=True).start()
+    pipe(up, c)
+s = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+while True:
+    threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+PY
+python3 "$HOME/upstream.py" 17879 "$HOME/upstream.log" &
+upstream=$!
+export BASERA_EGRESS__UPSTREAMS__REC__ADDRESS=127.0.0.1:17879
+export BASERA_EGRESS__UPSTREAMS__REC__AGENT_HEADER=x-agent
 BASERA_API__LISTEN=127.0.0.1:17878 "$basera" up --allow-without-cgroup >"$HOME/up.log" 2>&1 &
 daemon=$!
-trap 'kill $daemon 2>/dev/null || true; if [[ -n "$planted" ]]; then rm -f /etc/basera/e2e-token; fi' EXIT
+trap 'kill $daemon $upstream 2>/dev/null || true; if [[ -n "$planted" ]]; then rm -f /etc/basera/e2e-token; fi' EXIT
 for _ in $(seq 100); do [[ -S "$BASERA_SOCKET" ]] && break; sleep 0.1; done
 [[ -S "$BASERA_SOCKET" ]] || { cat "$HOME/up.log"; exit 1; }
 
@@ -345,6 +379,16 @@ spec:
   policy:
     net:
       - {proto: tcp, port: 443, host: pypi.org}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: gvroute}
+spec:
+  class: gv
+  policy:
+    net:
+      - {proto: tcp, port: 443, host: pypi.org}
+  egressRoutes: [{hosts: [pypi.org], via: rec}]
 YAML
   "$basera" apply -f "$HOME/gv.yaml" >/dev/null
   check   "runs behind gVisor"      "gvisor-ok"   "$basera" exec gva -- sh -c 'echo gvisor-ok'
@@ -414,6 +458,9 @@ print("CLOSE_WRITE app.js")'
   check   "source runs on"          "copied with memory" "$basera" python gva -c 'print(forked)'
   check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
+  check   "route: through the upstream" "200" "$basera" exec gvroute -- curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/simple/pip/
+  check   "route: the upstream is told the agent" "CONNECT pypi.org:443 HTTP/1.1 | Host: pypi.org:443 | x-agent: gvroute" cat "$HOME/upstream.log"
+  refuses "route: not for an unrouted agent" grep -q "x-agent: gvnet" "$HOME/upstream.log"
 
   echo "== gVisor tier: transparent egress"
   cat >"$HOME/tp.yaml" <<'YAML'
@@ -432,6 +479,16 @@ spec:
       - {proto: tcp, port: 443, host: pypi.org}
       - {proto: tcp, port: 22, host: github.com}
       - {proto: udp, port: 53, host: 1.1.1.1}
+---
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: gvtproute}
+spec:
+  class: gv-tp
+  policy:
+    net:
+      - {proto: tcp, port: 443, host: pypi.org}
+  egressRoutes: [{hosts: [pypi.org], via: rec}]
 YAML
   "$basera" apply -f "$HOME/tp.yaml" >/dev/null
   # No proxy variables: only the redirect can carry these.
@@ -443,6 +500,22 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(5); s.sendto(
 r = s.recv(512); print("answers", struct.unpack(">H", r[6:8])[0])'
   check   "transparent: https without a proxy" "200" "$basera" exec gvtp -- "${noproxy[@]}" curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/simple/pip/
   check   "transparent: raw TCP (SSH banner)"  "SSH-2.0" "$basera" exec gvtp -- "${noproxy[@]}" python3 -c "$tcp22"
+  check   "transparent: a route through the upstream" "200" "$basera" exec gvtproute -- "${noproxy[@]}" curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/simple/pip/
+  check   "transparent: the upstream is told the agent" "x-agent: gvtproute" cat "$HOME/upstream.log"
+  routed=$(grep -c "x-agent: gvtproute" "$HOME/upstream.log")
+  "$basera" apply -f - >/dev/null <<'YAML'
+apiVersion: basera.dev/v1alpha1
+kind: Agent
+metadata: {name: gvtproute}
+spec:
+  class: gv-tp
+  policy:
+    net:
+      - {proto: tcp, port: 443, host: pypi.org}
+YAML
+  sleep 1 # the spec change reaches the running agent as an event
+  check   "transparent: unrouted after a spec change" "200" "$basera" exec gvtproute -- "${noproxy[@]}" curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/simple/pip/
+  check   "transparent: the change applied to the next connection" "$routed" grep -c "x-agent: gvtproute" "$HOME/upstream.log"
   check   "transparent: raw UDP to a granted resolver" "answers" "$basera" exec gvtp -- python3 -c "$udp53"
   refuses "transparent: a name outside the policy" "$basera" exec gvtp -- python3 -c 'import socket; socket.getaddrinfo("example.com", 443)'
   refuses "transparent: a port outside the policy" "$basera" exec gvtp -- python3 -c 'import socket; s = socket.create_connection(("github.com", 80), 10); s.sendall(b"GET / HTTP/1.0\r\n\r\n"); assert s.recv(16)'

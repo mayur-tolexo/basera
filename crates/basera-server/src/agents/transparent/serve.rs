@@ -3,6 +3,7 @@
 
 use super::{Ctx, GATEWAY_V4, dns};
 use crate::agents::egress::{Counted, Direction};
+use crate::agents::route::Via;
 use basera_core::NetProto;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -123,16 +124,10 @@ async fn tcp(conn: TcpStream, ctx: Ctx) -> std::io::Result<()> {
         ctx.record(&host, dst.port(), &verdict).await;
         return reset(conn);
     }
-    let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(dst)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            ctx.record(&host, dst.port(), &Err(format!("connect failed: {e}")))
-                .await;
-            return reset(conn);
-        }
-        Err(_) => {
-            ctx.record(&host, dst.port(), &Err("connect timed out".into()))
-                .await;
+    let upstream = match connect(&ctx, &host, dst).await {
+        Ok(s) => s,
+        Err(why) => {
+            ctx.record(&host, dst.port(), &Err(why)).await;
             return reset(conn);
         }
     };
@@ -141,6 +136,19 @@ async fn tcp(conn: TcpStream, ctx: Ctx) -> std::io::Result<()> {
     let mut remote = Counted::new(upstream, ctx.traffic.clone(), Direction::Rx);
     let _ = tokio::io::copy_bidirectional(&mut agent, &mut remote).await;
     Ok(())
+}
+
+/// Out to `dst`, or to `host` through the upstream its route names.
+async fn connect(ctx: &Ctx, host: &str, dst: SocketAddr) -> Result<TcpStream, String> {
+    match ctx.routes.pick(host) {
+        Via::Direct => match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(dst)).await {
+            Ok(Ok(s)) => Ok(s),
+            Ok(Err(e)) => Err(format!("connect failed: {e}")),
+            Err(_) => Err("connect timed out".into()),
+        },
+        Via::Upstream(_, up) => ctx.routes.dial(&up, host, dst.port()).await,
+        Via::Unknown(name) => Err(format!("no upstream named {name:?}")),
+    }
 }
 
 /// The SNI or `Host` in a connection's first bytes, without consuming them.
