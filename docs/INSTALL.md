@@ -51,6 +51,12 @@ Basera then gives each agent a leaf cgroup with `cpu.max`, `memory.max` and `pid
   refused rather than run unlimited.
 - `basera up --allow-without-cgroup` runs agents that ask for no limits.
 
+**Open files.** One daemon serves every agent's sockets, and raises its open-file limit to the
+hard limit when it starts. An agent holds at most about 850 descriptors
+([ADR-094](DECISIONS.md#adr-094-one-agent-cant-take-the-daemons-file-descriptors-2026-12-30)), so
+keep the hard limit (systemd `LimitNOFILE`, a container's `nofile` ulimit) above that times the
+agents a node runs.
+
 **Ubuntu 23.10 and later.** AppArmor lets unprivileged programs create user namespaces but strips
 their capabilities. The installer adds a profile (`dist/apparmor/basera`) for the three binaries
 at their installed paths, granting `userns` and nothing else. If you move the binaries, run the

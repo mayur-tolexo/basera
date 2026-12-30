@@ -25,6 +25,8 @@ pub struct Ctx {
     /// The resolver the gateway asks, from the chunk's own configuration.
     pub upstream_dns: SocketAddr,
     pub routes: super::route::Routes,
+    /// The agent's egress connection cap, shared with its proxy.
+    pub connections: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for Ctx {
@@ -182,6 +184,7 @@ mod tests {
             traffic: Arc::default(),
             upstream_dns: "127.0.0.1:53".parse().unwrap(),
             routes: Default::default(),
+            connections: Arc::new(tokio::sync::Semaphore::new(8)),
         }
     }
 

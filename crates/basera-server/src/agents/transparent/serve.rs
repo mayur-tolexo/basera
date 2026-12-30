@@ -26,7 +26,7 @@ const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 /// A UDP flow with nothing either way for this long is forgotten.
 const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Open UDP flows per agent: each holds a socket, so one agent can't exhaust the chunk's.
-const MAX_UDP_FLOWS: usize = 1024;
+const MAX_UDP_FLOWS: usize = 256;
 const IP_FREEBIND: libc::c_int = 15;
 
 /// The TCP listener an agent's connections are TPROXY'd to, on the link's chunk-side address
@@ -90,12 +90,26 @@ fn set_mark(fd: RawFd, mark: u32) -> std::io::Result<()> {
 
 /// Serves the agent's redirected TCP connections until the listener is dropped.
 pub async fn serve_tcp(listener: TcpListener, ctx: Ctx, mark: u32) {
-    while let Ok((conn, _)) = listener.accept().await {
+    let mut warn = crate::agents::egress::CapWarning::default();
+    loop {
+        let conn = match listener.accept().await {
+            Ok((c, _)) => c,
+            Err(_) => {
+                tokio::time::sleep(crate::agents::egress::ACCEPT_RETRY).await;
+                continue;
+            }
+        };
         if set_mark(conn.as_raw_fd(), mark).is_err() {
             continue;
         }
+        let Ok(permit) = ctx.connections.clone().try_acquire_owned() else {
+            warn.refused("transparent egress");
+            let _ = reset(conn);
+            continue;
+        };
         let ctx = ctx.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = tcp(conn, ctx).await {
                 tracing::debug!(error = %e, "transparent connection ended");
             }

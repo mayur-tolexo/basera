@@ -25,6 +25,38 @@ use tokio::sync::mpsc;
 
 #[cfg(unix)]
 const MAX_HEAD: usize = 16 * 1024;
+/// Egress connections one agent may hold at once, proxied and transparent together, so a
+/// sandbox can't take the shared daemon's file descriptors (each holds two).
+pub const MAX_CONNECTIONS: usize = if cfg!(test) { 8 } else { 256 };
+/// A request head that hasn't arrived by then never will.
+#[cfg(unix)]
+const HEAD_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(10)
+};
+/// How long accepting pauses after an error, such as the daemon running out of descriptors.
+pub const ACCEPT_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Logs a refusal at the cap at most once a minute, so a flood can't flood the log too.
+#[derive(Debug, Default)]
+pub struct CapWarning(Option<std::time::Instant>);
+
+impl CapWarning {
+    pub fn refused(&mut self, what: &str) {
+        let now = std::time::Instant::now();
+        if self
+            .0
+            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(60))
+        {
+            self.0 = Some(now);
+            tracing::warn!(
+                cap = MAX_CONNECTIONS,
+                "{what}: an agent is at its connection cap; new ones are refused"
+            );
+        }
+    }
+}
 #[cfg(unix)]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -152,6 +184,8 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Counted<S> {
 pub struct Gateway {
     pub socket: PathBuf,
     pub traffic: Arc<Traffic>,
+    /// Shared with the agent's transparent listener, if it has one.
+    pub connections: Arc<tokio::sync::Semaphore>,
     task: tokio::task::JoinHandle<()>,
     /// The agent's transparent listeners, if it has them: they stop with the gateway.
     also: Vec<tokio::task::JoinHandle<()>>,
@@ -208,10 +242,22 @@ pub fn start(
     let listener = UnixListener::bind(&socket)?;
     let traffic = Arc::new(Traffic::default());
     let counts = traffic.clone();
+    let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let held = connections.clone();
     let task = tokio::spawn(async move {
+        let mut warn = CapWarning::default();
         loop {
-            let Ok((conn, _)) = listener.accept().await else {
-                return;
+            let conn = match listener.accept().await {
+                Ok((c, _)) => c,
+                Err(_) => {
+                    tokio::time::sleep(ACCEPT_RETRY).await;
+                    continue;
+                }
+            };
+            // Over the cap the connection is closed at once, freeing its descriptor.
+            let Ok(permit) = held.clone().try_acquire_owned() else {
+                warn.refused("egress");
+                continue;
             };
             let (policy, decisions, counts, routes) = (
                 policy.clone(),
@@ -220,6 +266,7 @@ pub fn start(
                 routes.clone(),
             );
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(e) = handle(conn, policy, decisions, counts, routes).await {
                     tracing::debug!(error = %e, "egress connection ended");
                 }
@@ -229,6 +276,7 @@ pub fn start(
     Ok(Gateway {
         socket,
         traffic,
+        connections,
         task,
         also: Vec::new(),
         names: None,
@@ -375,7 +423,10 @@ async fn handle(
     traffic: Arc<Traffic>,
     routes: super::route::Routes,
 ) -> std::io::Result<()> {
-    let Some(head) = read_head(&mut conn).await? else {
+    let Ok(head) = tokio::time::timeout(HEAD_WAIT, read_head(&mut conn)).await else {
+        return Ok(());
+    };
+    let Some(head) = head? else {
         return reply(
             &mut conn,
             "400 Bad Request",
@@ -529,6 +580,7 @@ async fn handle(
 pub struct Gateway {
     pub socket: PathBuf,
     pub traffic: Arc<Traffic>,
+    pub connections: Arc<tokio::sync::Semaphore>,
     pub names: Option<Arc<super::transparent::NameMap>>,
 }
 
@@ -592,6 +644,21 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn a_refusal_at_the_cap_is_logged_at_most_once_a_minute() {
+        let mut w = CapWarning::default();
+        w.refused("egress");
+        let first = w.0;
+        w.refused("egress");
+        assert!(
+            first.is_some() && w.0 == first,
+            "the second within a minute is quiet"
+        );
+        w.0 = first.map(|t| t - std::time::Duration::from_secs(61));
+        w.refused("egress");
+        assert!(w.0 > first, "a minute later it logs again");
     }
 
     #[test]
@@ -744,6 +811,50 @@ mod tests {
                 .await
                 .starts_with("HTTP/1.1 400")
         );
+    }
+
+    #[cfg(unix)]
+    async fn closed(mut s: UnixStream, within: Duration) -> bool {
+        let mut b = [0u8; 1];
+        matches!(
+            tokio::time::timeout(within, s.read(&mut b)).await,
+            Ok(Ok(0)) | Ok(Err(_))
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_holds_a_bounded_number_of_connections() {
+        let (g, _rx, _d) = gateway(Arc::new(|_: &str, _| true)).await;
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(UnixStream::connect(&g.socket).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let over = UnixStream::connect(&g.socket).await.unwrap();
+        assert!(
+            closed(over, Duration::from_millis(200)).await,
+            "closed at once"
+        );
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            ask(&g.socket, "GET /relative HTTP/1.1\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 400"),
+            "room again once they close"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_that_never_sends_a_request_is_let_go() {
+        let (g, _rx, _d) = gateway(Arc::new(|_: &str, _| true)).await;
+        let mut idle = UnixStream::connect(&g.socket).await.unwrap();
+        idle.write_all(b"CONNECT a.test:443 HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        assert!(closed(idle, HEAD_WAIT * 3).await);
     }
 
     #[cfg(unix)]
