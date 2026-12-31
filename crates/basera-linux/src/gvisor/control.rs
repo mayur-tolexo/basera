@@ -108,12 +108,22 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+type Routes = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<FromInit>>>>;
+
 pub struct FramedControl {
-    writer: tokio::sync::Mutex<OwnedWriteHalf>,
+    writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    /// The writer, held from `expect_reconnect` until the connection is settled: sends wait
+    /// for pid 1's new connection instead of going to one a checkpoint is closing.
+    held: std::sync::Mutex<Option<tokio::sync::OwnedMutexGuard<OwnedWriteHalf>>>,
     /// True once the sandbox's pid 1 has gone (crashed, killed or checkpointed).
     closed: tokio::sync::watch::Sender<bool>,
-    pending: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<FromInit>>>>,
+    pending: Routes,
     next: AtomicU64,
+    /// Which connection's end counts: bumped when a new one is expected, so the end of the old
+    /// one, which a checkpoint that keeps the sandbox causes, is not its death.
+    connection: Arc<AtomicU64>,
+    /// The last connection whose end its reader saw.
+    ended: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for FramedControl {
@@ -161,11 +171,26 @@ impl FramedControl {
     }
 
     fn adopt(stream: UnixStream, next_id: u64) -> Arc<Self> {
-        let (mut reader, writer) = stream.into_split();
-        let pending: Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<FromInit>>>> = Arc::default();
-        let routes = pending.clone();
+        let (reader, writer) = stream.into_split();
         let (closed, _) = tokio::sync::watch::channel(false);
-        let gone = closed.clone();
+        let control = Arc::new(Self {
+            writer: Arc::new(tokio::sync::Mutex::new(writer)),
+            held: std::sync::Mutex::default(),
+            closed,
+            pending: Arc::default(),
+            next: AtomicU64::new(next_id),
+            connection: Arc::default(),
+            ended: Arc::new(AtomicU64::new(u64::MAX)),
+        });
+        control.read(reader, 0);
+        control
+    }
+
+    fn read(&self, mut reader: tokio::net::unix::OwnedReadHalf, connection: u64) {
+        let routes = self.pending.clone();
+        let gone = self.closed.clone();
+        let current = self.connection.clone();
+        let ended = self.ended.clone();
         tokio::spawn(async move {
             while let Ok(body) = read_body(&mut reader).await {
                 let Ok(ev) = serde_json::from_slice::<FromInit>(&body) else {
@@ -182,18 +207,87 @@ impl FramedControl {
                     }
                 }
             }
-            // The sandbox is gone or was checkpointed: every waiting command sees its channel end.
-            if let Ok(mut p) = routes.lock() {
-                p.clear();
+            ended.store(connection, Ordering::SeqCst);
+            if current.load(Ordering::SeqCst) != connection {
+                return;
             }
-            gone.send_replace(true);
+            // The sandbox is gone or was checkpointed: every waiting command sees its channel end.
+            Self::end(&routes, &gone);
         });
-        Arc::new(Self {
-            writer: tokio::sync::Mutex::new(writer),
-            closed,
-            pending,
-            next: AtomicU64::new(next_id),
+    }
+
+    fn end(routes: &Routes, gone: &tokio::sync::watch::Sender<bool>) {
+        if let Ok(mut p) = routes.lock() {
+            p.clear();
+        }
+        gone.send_replace(true);
+    }
+
+    /// The connection is about to end with the sandbox kept (a checkpoint that leaves it
+    /// running): until `rejoin` or `give_up`, its end isn't the sandbox's death, and sends wait.
+    pub async fn expect_reconnect(&self) {
+        let writer = self.writer.clone().lock_owned().await;
+        self.connection.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut h) = self.held.lock() {
+            *h = Some(writer);
+        }
+    }
+
+    fn release(&self) -> Option<tokio::sync::OwnedMutexGuard<OwnedWriteHalf>> {
+        self.held.lock().ok().and_then(|mut h| h.take())
+    }
+
+    /// The checkpoint failed: if the connection is still open, its end counts again. Answers
+    /// whether it was; if not, pid 1 is reconnecting and `rejoin` takes it.
+    pub fn cancel_reconnect(&self) -> bool {
+        let now = self.connection.load(Ordering::SeqCst);
+        let open = self.ended.load(Ordering::SeqCst) != now.wrapping_sub(1);
+        if open {
+            self.connection.store(now.wrapping_sub(1), Ordering::SeqCst);
+            self.release();
+            // Its end may have come in between: then it is reported now.
+            if self.ended.load(Ordering::SeqCst) == now.wrapping_sub(1) {
+                Self::end(&self.pending, &self.closed);
+            }
+        }
+        open
+    }
+
+    /// Takes pid 1's new connection, proved with one of `tokens`, on the same routes and id
+    /// sequence, so every session carries on. Returns the tokens it may hold from now on.
+    pub async fn rejoin(
+        &self,
+        listener: &UnixListener,
+        wait: Duration,
+        tokens: &[String],
+    ) -> io::Result<Vec<String>> {
+        let (stream, proved) = tokio::time::timeout(wait, proven(listener, tokens))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "pid 1 did not come back after the checkpoint",
+                )
+            })??;
+        let (reader, writer) = stream.into_split();
+        match self.release() {
+            Some(mut held) => *held = writer,
+            None => *self.writer.lock().await = writer,
+        }
+        self.read(reader, self.connection.load(Ordering::SeqCst));
+        let token = token()?;
+        self.send(&ToInit::Token {
+            token: token.clone(),
         })
+        .await?;
+        Ok(vec![token, proved])
+    }
+
+    /// Pid 1 didn't come back: every session ends, as with its death.
+    pub fn give_up(&self) {
+        self.connection.fetch_add(1, Ordering::SeqCst);
+        Self::end(&self.pending, &self.closed);
+        self.release();
     }
 
     pub fn closed(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -515,6 +609,128 @@ mod tests {
         assert!(closed(&mut big).await);
         assert!(!server.is_finished());
         server.abort();
+    }
+
+    /// A control channel on a fresh listener, and the "pid 1" end of it.
+    async fn adopted() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<FramedControl>,
+        UnixStream,
+    ) {
+        let (d, path, listener) = bind();
+        let server = serve(listener, Accept::Legacy);
+        let pid1 = UnixStream::connect(&path).await.unwrap();
+        let (control, _) = server.await.unwrap().unwrap();
+        (d, path, control, pid1)
+    }
+
+    #[tokio::test]
+    async fn sessions_carry_on_over_the_connection_pid_1_comes_back_on() {
+        let (_d, path, control, old) = adopted().await;
+        let mut events = control.subscribe(4).unwrap();
+        let closed = control.closed();
+        control.expect_reconnect().await;
+        drop(old);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!*closed.borrow(), "the old connection's end is no death");
+        let typing = control.clone();
+        let typed = tokio::spawn(async move { typing.input(4, b"ls\n").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!typed.is_finished(), "input waits for the new connection");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let dial = path.clone();
+        let pid1 = tokio::spawn(async move {
+            let mut s = UnixStream::connect(&dial).await.unwrap();
+            send(&mut s, &hello("held")).await;
+            s
+        });
+        let tokens = control
+            .rejoin(&listener, Duration::from_secs(5), &["held".into()])
+            .await
+            .unwrap();
+        let mut new = pid1.await.unwrap();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[1], "held");
+        typed.await.unwrap().unwrap();
+        let got = [recv(&mut new).await, recv(&mut new).await];
+        assert!(got.contains(&ToInit::Token {
+            token: tokens[0].clone()
+        }));
+        assert!(got.contains(&ToInit::Input {
+            id: 4,
+            data: "bHMK".into()
+        }));
+        send(&mut new, &FromInit::Started { id: 4, pid: 9 }).await;
+        assert_eq!(
+            events.recv().await,
+            Some(FromInit::Started { id: 4, pid: 9 })
+        );
+        control.signal(4, 15).await;
+        assert_eq!(recv(&mut new).await, ToInit::Signal { id: 4, signal: 15 });
+        drop(new);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            *closed.borrow(),
+            "the new connection's end is its death again"
+        );
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn giving_up_ends_every_session() {
+        let (_d, _path, control, _old) = adopted().await;
+        let mut events = control.subscribe(1).unwrap();
+        control.expect_reconnect().await;
+        control.give_up();
+        assert!(*control.closed().borrow());
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_reconnect_counts_the_open_connection_again() {
+        let (_d, _path, control, mut old) = adopted().await;
+        let closed = control.closed();
+        control.expect_reconnect().await;
+        let typing = control.clone();
+        let typed = tokio::spawn(async move { typing.input(2, b"ls\n").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(control.cancel_reconnect(), "still open");
+        typed.await.unwrap().unwrap();
+        assert_eq!(
+            recv(&mut old).await,
+            ToInit::Input {
+                id: 2,
+                data: "bHMK".into()
+            }
+        );
+        drop(old);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(*closed.borrow());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_after_the_end_leaves_pid_1_to_reconnect() {
+        let (_d, _path, control, old) = adopted().await;
+        control.expect_reconnect().await;
+        drop(old);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!control.cancel_reconnect(), "ended: pid 1 is reconnecting");
+        assert!(!*control.closed().borrow());
+    }
+
+    #[tokio::test]
+    async fn a_rejoin_nobody_answers_times_out() {
+        let (_d, path, control, _old) = adopted().await;
+        control.expect_reconnect().await;
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let e = control
+            .rejoin(&listener, Duration::from_millis(50), &["t".into()])
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

@@ -456,6 +456,39 @@ print("CLOSE_WRITE app.js")'
   check   "running fork keeps processes" "Directory listing" "$basera" exec gva-now -- python3 -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8000/").read().decode())'
   refuses "no temporary snapshot left" sh -c "\"$basera\" snapshots ls gva | grep -q fork-gva-now"
   check   "source runs on"          "copied with memory" "$basera" python gva -c 'print(forked)'
+  # A terminal lives through a snapshot and a fork of its agent, which never idles here:
+  # only a checkpoint could end it. Sends run in a subshell, so a dropped terminal's closed
+  # pipe fails a check instead of this script.
+  printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: gvt}\nspec: {class: gv-awake}\n' >"$HOME/gvt.yaml"
+  "$basera" apply -f "$HOME/gvt.yaml" >/dev/null
+  term_open() {
+    term_out="$HOME/term$1.out"
+    rm -f "$HOME/term.in" && mkfifo "$HOME/term.in"
+    timeout 120 python3 "$(dirname "$0")/../examples/terminal/attach.py" gvt <"$HOME/term.in" >"$term_out" 2>&1 &
+    term=$!
+    exec 7>"$HOME/term.in"
+    # A word only the shell prints, from a variable only this shell holds.
+    term_send 'v=same; echo "before-$((1+1))"'
+  }
+  term_send() { (echo "$1" >&7) 2>/dev/null || true; }
+  term_says() { for _ in $(seq 100); do grep -q "$1" "$term_out" && break; sleep 0.1; done; cat "$term_out"; }
+  term_close() { term_send "exit $1"; exec 7>&-; wait "$term" && code=0 || code=$?; echo "exit=$code" >>"$term_out"; }
+  term_open 1
+  check   "a terminal before a snapshot" "before-2" term_says before-2
+  check   "snapshot of a running agent" "files+memory" "$basera" snapshot gvt kept
+  term_send 'echo "$v-after-snapshot-$((1+1))"'
+  check   "a snapshot keeps its terminal" "same-after-snapshot-2" term_says same-after-snapshot-2
+  term_close 5
+  check   "the terminal's exit code" "exit=5" cat "$term_out"
+  term_open 2
+  check   "a terminal before a fork" "before-2" term_says before-2
+  check   "fork of a running agent" "forked from gvt " "$basera" fork gvt gvt-now
+  term_send 'echo "$v-after-fork-$((1+1))"'
+  check   "a fork keeps the source's terminal" "same-after-fork-2" term_says same-after-fork-2
+  term_close 6
+  check   "the terminal's exit code" "exit=6" cat "$term_out"
+  "$basera" rm gvt-now >/dev/null
+  "$basera" rm gvt >/dev/null
   check   "egress from gVisor"      "200"         "$basera" exec gvnet -- curl -sS -o /dev/null -w '%{http_connect}' https://pypi.org/simple/pip/
   refuses "egress denied"           "$basera" exec gvnet -- curl -sSf -o /dev/null https://example.com
   check   "route: through the upstream" "200" "$basera" exec gvroute -- curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/simple/pip/

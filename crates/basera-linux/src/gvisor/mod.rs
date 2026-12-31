@@ -113,7 +113,17 @@ struct Worker {
     /// Its run directory is read-only; stamped on each checkpoint.
     run_read_only: bool,
     /// What its pid 1 may prove itself with after a restore; stamped on each checkpoint.
-    control_tokens: Vec<String>,
+    control_tokens: std::sync::Mutex<Vec<String>>,
+    /// Held from a checkpoint that keeps the sandbox until it runs again.
+    kept: std::sync::Mutex<Option<Kept>>,
+}
+
+/// A sandbox checkpointed and kept, paused: what holds it still until it resumes.
+struct Kept {
+    /// Where its pid 1 reconnects once it runs: the checkpoint ends every host connection.
+    listener: tokio::net::UnixListener,
+    _changes: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    _quiet: crate::contexts::Quiet<Kernel>,
 }
 
 /// Interpreters of a checkpointed agent: their processes live on in the checkpoint, so their
@@ -733,6 +743,74 @@ impl GvisorRuntime {
         }
     }
 
+    /// What a restore of the checkpoint in `dir` needs beside runsc's image: its interpreters,
+    /// commands and pid 1's abilities, pid 1's binary, and the stamp.
+    fn write_image(
+        &self,
+        w: &Worker,
+        worker: &WorkerId,
+        dir: &Path,
+        snapshot: Vec<(String, Option<u64>, crate::contexts::Saved)>,
+        display: Option<display::Parked>,
+    ) -> Result<Parked, PlatformError> {
+        let kernels = snapshot
+            .iter()
+            .filter_map(|(ctx, id, _)| Some((ctx.clone(), (*id)?)))
+            .collect();
+        let contexts = snapshot
+            .into_iter()
+            .map(|(ctx, _, saved)| (ctx, saved))
+            .collect();
+        // After the checkpoint nothing more exits: what never did lives on inside it.
+        let commands = w
+            .commands
+            .lock()
+            .map(|c| c.iter().copied().collect())
+            .unwrap_or_default();
+        let parked = Parked {
+            kernels,
+            contexts,
+            next_id: w.control.next_id(),
+            ports: w.ports.load(std::sync::atomic::Ordering::Relaxed),
+            files: w.files.load(std::sync::atomic::Ordering::Relaxed),
+            watch: w.watch.load(std::sync::atomic::Ordering::Relaxed),
+            streams: w.streams.load(std::sync::atomic::Ordering::Relaxed),
+            kernel_protocol: kernel::PROTOCOL,
+            commands,
+            display,
+        };
+        if let Ok(json) = serde_json::to_vec(&parked) {
+            std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
+        }
+        let bundle = self.cfg.state_dir.join("agents").join(&worker.0);
+        copy_exec(&bundle.join(EXEC_FILE), &dir.join(EXEC_FILE)).map_err(driver)?;
+        // Like pid 1, the display's files travel with the checkpoint, so it restores on any
+        // host and after any upgrade; the store's copy covers a failure here.
+        if w.display.is_some()
+            && let Err(e) = self.bundles.keep(&bundle, dir)
+        {
+            tracing::warn!(error = %e, "display bundle not kept with the checkpoint");
+        }
+        if let Some(s) = &w.stamp
+            && let Err(e) = (stamp::Stamp {
+                exec: Some(w.exec.clone()),
+                root: w.root.clone(),
+                display: w.display.as_ref().map(|d| d.bundle.clone()),
+                run_read_only: w.run_read_only,
+                control_tokens: w
+                    .control_tokens
+                    .lock()
+                    .map(|t| t.clone())
+                    .unwrap_or_default(),
+                ..s.clone()
+            })
+            .write(dir)
+        {
+            tracing::warn!(error = %e, "could not stamp the checkpoint; a restore will try it as is");
+        }
+        Ok(parked)
+    }
+
     /// Writes the bundle and run directory, and listens for the zygote. Identical for a fresh
     /// start and a restore, as runsc requires.
     fn prepare(
@@ -1031,7 +1109,8 @@ impl GvisorRuntime {
             root: root_of(spec),
             display,
             run_read_only: !writable_run,
-            control_tokens,
+            control_tokens: std::sync::Mutex::new(control_tokens),
+            kept: Default::default(),
         });
         Ok((w, next_id))
     }
@@ -1778,6 +1857,124 @@ impl Isolator for GvisorRuntime {
             .await
     }
 
+    async fn checkpoint_paused(&self, worker: &WorkerId, dir: &Path) -> Result<(), PlatformError> {
+        let w = self.worker(worker)?;
+        let tokens = w.control_tokens.lock().map(|t| t.len()).unwrap_or_default();
+        // A display's controller holds connections of its own, and a pid 1 without a token
+        // can't prove itself when it reconnects: both are restored instead.
+        if w.display.is_some() || tokens == 0 {
+            return Err(PlatformError::Unsupported {
+                what: "checkpoint_paused",
+                platform: "this sandbox",
+                hint: "it is checkpointed and restored instead",
+            });
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(driver)?;
+        w.checkpointing.send_replace(true);
+        let changes = tokio::time::timeout(files::CHECKPOINT_WAIT, w.changes.clone().write_owned())
+            .await
+            .ok();
+        let quiet = w.kernels.quiesce().await;
+        end_piped(&w).await;
+        let sock = self
+            .cfg
+            .state_dir
+            .join("agents")
+            .join(&worker.0)
+            .join("run")
+            .join("control.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = match tokio::net::UnixListener::bind(&sock) {
+            Ok(l) => l,
+            Err(e) => {
+                w.checkpointing.send_replace(false);
+                return Err(driver(e));
+            }
+        };
+        // Before the pause: input sent to a paused sandbox would be lost with the old connection.
+        w.control.expect_reconnect().await;
+        // Paused before the checkpoint and until the caller has its files, so nothing changes
+        // between the memory saved and the files copied. A frozen sandbox is paused already.
+        let _ = self
+            .run_runsc_on(&w.runsc, &["pause", &w.cid], "pause")
+            .await;
+        let img = format!("--image-path={}", dir.display());
+        let saved = self
+            .run_runsc_on(
+                &w.runsc,
+                &["checkpoint", "--leave-running", &img, &w.cid],
+                "checkpoint",
+            )
+            .await;
+        let written =
+            saved.and_then(|()| self.write_image(&w, worker, dir, quiet.snapshot(), None));
+        if let Ok(mut k) = w.kept.lock() {
+            *k = Some(Kept {
+                listener,
+                _changes: changes,
+                _quiet: quiet,
+            });
+        }
+        if let Err(e) = written {
+            // A checkpoint that failed early leaves the connection open; otherwise pid 1 is
+            // reconnecting. Either way the sandbox runs on.
+            if w.control.cancel_reconnect() {
+                let _ = self
+                    .run_runsc_on(&w.runsc, &["resume", &w.cid], "resume")
+                    .await;
+                if let Ok(mut k) = w.kept.lock() {
+                    k.take();
+                }
+                w.checkpointing.send_replace(false);
+            } else {
+                let _ = self.resume_checkpointed(worker).await;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn resume_checkpointed(&self, worker: &WorkerId) -> Result<(), PlatformError> {
+        let w = self.worker(worker)?;
+        let kept = w
+            .kept
+            .lock()
+            .ok()
+            .and_then(|mut k| k.take())
+            .ok_or_else(|| driver("this sandbox was not checkpointed and kept"))?;
+        let resumed = self
+            .run_runsc_on(&w.runsc, &["resume", &w.cid], "resume")
+            .await;
+        let tokens = w
+            .control_tokens
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        let rejoined = match resumed {
+            Ok(()) => w
+                .control
+                .rejoin(&kept.listener, CONNECT_WAIT, &tokens)
+                .await
+                .map_err(driver),
+            Err(e) => Err(e),
+        };
+        drop(kept);
+        w.checkpointing.send_replace(false);
+        match rejoined {
+            Ok(t) => {
+                if let Ok(mut c) = w.control_tokens.lock() {
+                    *c = t;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                w.control.give_up();
+                Err(e)
+            }
+        }
+    }
+
     async fn checkpoint(&self, worker: &WorkerId, dir: &Path) -> Result<(), PlatformError> {
         let w = self.worker(worker)?;
         let _ = std::fs::remove_dir_all(dir);
@@ -1812,57 +2009,8 @@ impl Isolator for GvisorRuntime {
         saved?;
         let snapshot = quiet.snapshot();
         drop(quiet);
-        let kernels = snapshot
-            .iter()
-            .filter_map(|(ctx, id, _)| Some((ctx.clone(), (*id)?)))
-            .collect();
-        let contexts = snapshot
-            .into_iter()
-            .map(|(ctx, _, saved)| (ctx, saved))
-            .collect();
-        // After the checkpoint nothing more exits: what never did lives on inside it.
-        let commands = w
-            .commands
-            .lock()
-            .map(|c| c.iter().copied().collect())
-            .unwrap_or_default();
-        let parked = Parked {
-            kernels,
-            contexts,
-            next_id: w.control.next_id(),
-            ports: w.ports.load(std::sync::atomic::Ordering::Relaxed),
-            files: w.files.load(std::sync::atomic::Ordering::Relaxed),
-            watch: w.watch.load(std::sync::atomic::Ordering::Relaxed),
-            streams: w.streams.load(std::sync::atomic::Ordering::Relaxed),
-            kernel_protocol: kernel::PROTOCOL,
-            commands,
-            display: parked_display.map(|(p, _)| p),
-        };
-        if let Ok(json) = serde_json::to_vec(&parked) {
-            std::fs::write(dir.join(PARKED_FILE), json).map_err(driver)?;
-        }
+        let parked = self.write_image(&w, worker, dir, snapshot, parked_display.map(|(p, _)| p))?;
         let bundle = self.cfg.state_dir.join("agents").join(&worker.0);
-        copy_exec(&bundle.join(EXEC_FILE), &dir.join(EXEC_FILE)).map_err(driver)?;
-        // Like pid 1, the display's files travel with the checkpoint, so it restores on any
-        // host and after any upgrade; the store's copy covers a failure here.
-        if w.display.is_some()
-            && let Err(e) = self.bundles.keep(&bundle, dir)
-        {
-            tracing::warn!(error = %e, "display bundle not kept with the checkpoint");
-        }
-        if let Some(s) = &w.stamp
-            && let Err(e) = (stamp::Stamp {
-                exec: Some(w.exec.clone()),
-                root: w.root.clone(),
-                display: w.display.as_ref().map(|d| d.bundle.clone()),
-                run_read_only: w.run_read_only,
-                control_tokens: w.control_tokens.clone(),
-                ..s.clone()
-            })
-            .write(dir)
-        {
-            tracing::warn!(error = %e, "could not stamp the checkpoint; a restore will try it as is");
-        }
         if let Ok(mut p) = self.parked.lock() {
             p.insert(worker.0.clone(), parked);
         }

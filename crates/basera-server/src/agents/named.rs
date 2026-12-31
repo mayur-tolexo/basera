@@ -546,6 +546,40 @@ impl AgentManager {
         let mut park = l.park.lock().await;
         let was_frozen = park.is_some();
         let dir = self.scratch("exports", &format!("{}-checkpoint", l.uid))?;
+        let kept = match self.me.upgrade() {
+            // Spawned, so it runs to the end if its caller goes away: a sandbox left paused
+            // would hold the agent's files and cells for good.
+            Some(me) => {
+                let (l, out, dir, seal) =
+                    (l.clone(), out.to_path_buf(), dir.0.clone(), seal.clone());
+                tokio::spawn(async move { me.capture_kept(&l, record, &out, seal, &dir).await })
+                    .await
+                    .unwrap_or_else(|e| Kept::Done(Err(ApiErr::internal(e))))
+            }
+            None => Kept::Unsupported(record),
+        };
+        let record = match kept {
+            Kept::Done(r) => {
+                *park = None;
+                drop(park);
+                // A snapshot is activity: the agent isn't frozen the moment it runs on.
+                l.touch();
+                if was_frozen {
+                    self.journal
+                        .phase(
+                            &l.tenant,
+                            &l.name,
+                            Phase::Running,
+                            Some(l.worker.0.clone()),
+                            None,
+                            false,
+                        )
+                        .await;
+                }
+                return r;
+            }
+            Kept::Unsupported(record) => record,
+        };
         // From here the sandbox may stop: its watcher must not take that for a death.
         l.sandbox_gen.fetch_add(1, Ordering::SeqCst);
         // Pipe attaches and tunnels reach out of the sandbox, which no checkpoint can keep.
@@ -619,6 +653,64 @@ impl AgentManager {
             }
         }
         Ok((packed?.map_err(io_err)?, true))
+    }
+
+    /// A running agent on a runtime that checkpoints and keeps the sandbox: paused while its
+    /// memory is saved and its files are packed, then it runs on with every session but pipe
+    /// attaches and tunnels, which reach out of the sandbox. `Unsupported` hands `record` back.
+    async fn capture_kept(
+        &self,
+        l: &Arc<Live>,
+        record: Vec<u8>,
+        out: &Path,
+        seal: Option<(basera_snapshot::Keyring, String)>,
+        dir: &Path,
+    ) -> Kept {
+        l.end_streams("agent checkpointed for a snapshot").await;
+        // Recorded for the image but not parked: their sessions carry on, so one that ends
+        // meanwhile is still seen to end.
+        let parked = super::saved_procs(l);
+        match l.runtime.checkpoint_paused(&l.worker, dir).await {
+            Ok(()) => {}
+            Err(basera_platform::PlatformError::Unsupported { .. }) => {
+                return Kept::Unsupported(record);
+            }
+            // The sandbox runs on (or its watcher sees it gone): the old way may still work,
+            // with a runsc too old to keep it, say.
+            Err(e) => {
+                tracing::info!(agent = %l.name, error = %e, "checkpoint keeping the sandbox failed; restoring it in place instead");
+                return Kept::Unsupported(record);
+            }
+        }
+        let saved = super::write_parked(dir, &parked)
+            .and_then(|()| super::write_names(dir, l._gateway.as_ref()))
+            .and_then(|()| super::write_hostname(dir, &l.uid, &l.sandbox))
+            .map_err(super::driver_err);
+        let packed: Result<u64, ApiErr> = match &saved {
+            Ok(()) => match pack_with_record(
+                record,
+                l.workspace.clone(),
+                Some(dir.to_path_buf()),
+                self.layer_dir(&l.tenant, &l.uid),
+                out.to_path_buf(),
+                seal,
+            )
+            .await
+            {
+                Ok(r) => r.map_err(io_err),
+                Err(e) => Err(ApiErr::internal(e)),
+            },
+            Err(e) => Err(ApiErr::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "snapshot_failed",
+                format!("checkpoint failed: {e}"),
+            )),
+        };
+        if let Err(e) = l.runtime.resume_checkpointed(&l.worker).await {
+            // Its control channel ended, which its watcher takes for a death.
+            tracing::warn!(agent = %l.name, error = %e, "the agent did not run on after a snapshot");
+        }
+        Kept::Done(packed.map(|n| (n, true)))
     }
 
     /// The sandbox is gone after a checkpoint: the agent is suspended with that checkpoint, so
@@ -1242,6 +1334,12 @@ impl std::fmt::Debug for ForkSource {
             .field("snapshot", &self.snapshot)
             .finish()
     }
+}
+
+/// A snapshot taken with the sandbox kept, or the record back for one taken the old way.
+enum Kept {
+    Done(Result<(u64, bool), ApiErr>),
+    Unsupported(Vec<u8>),
 }
 
 #[cfg(test)]

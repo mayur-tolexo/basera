@@ -2154,3 +2154,30 @@ requests and could answer them.
 Not chosen: checking the peer (every connection out of a gVisor sandbox comes from the same host
 process), a token in `init.json` or the environment (readable by any root process), and hiding
 the socket from other processes (needs `CAP_SYS_ADMIN` and a mount namespace for children).
+
+## ADR-098 A snapshot or fork keeps a running agent's sandbox (2026-12-31)
+
+A named snapshot or fork of a running gVisor agent checkpointed it, which stopped the sandbox,
+packed it, and restored it in place. Every open terminal, command stream and interpreter session
+of the agent ended, and the agent stood still for the checkpoint, the packing and the restore.
+
+- **Kept, paused.** The sandbox is paused, checkpointed with `--leave-running` and stays paused
+  while its files are packed, so its memory and files match; then it runs on. Nothing is
+  restored in place.
+- **Sessions carry on.** Any checkpoint ends every host connection the sandbox holds, the
+  control channel too. The daemon expects that end instead of taking it for a death, listens
+  again, takes pid 1's connection when it proves itself with its token (ADR-096), and moves
+  every session onto it with the same routes and command ids. Input sent meanwhile waits for
+  that connection, and a program that ends meanwhile is still seen to end.
+- **Finished either way.** The capture runs to the end even if its caller goes away, so a
+  sandbox is never left paused.
+- **Still ended:** pipe attaches, tunnels and open connections through the gateway, which reach
+  out of the sandbox, as before.
+- **Fallback.** An agent with a display, or whose pid 1 has no token (restored from an older
+  checkpoint), is checkpointed and restored as before, and so is one whose kept checkpoint fails
+  (a runsc too old for `--leave-running`). If pid 1 doesn't come back within 15 s, its sessions
+  end as with its death.
+- Suspending, parking, draining and upgrading still stop the sandbox.
+
+Not chosen: reconnecting sessions after a restore in place (the agent would still stop for the
+packing and the restore, about 1.8 s against 0.2 s measured for 430 MB).

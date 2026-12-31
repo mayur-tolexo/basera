@@ -799,6 +799,27 @@ pub trait Isolator: Send + Sync {
             hint: "agents are suspended without memory",
         })
     }
+    /// Saves a running sandbox under `dir` as `checkpoint` does, but keeps it, paused, so the
+    /// caller can copy its files to match; `resume_checkpointed` lets it run on.
+    async fn checkpoint_paused(
+        &self,
+        _worker: &WorkerId,
+        _dir: &Path,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "checkpoint_paused",
+            platform: "this runtime",
+            hint: "the sandbox is checkpointed and restored instead",
+        })
+    }
+    /// Lets a sandbox kept by `checkpoint_paused` run on, with its sessions.
+    async fn resume_checkpointed(&self, _worker: &WorkerId) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported {
+            what: "resume_checkpointed",
+            platform: "this runtime",
+            hint: "the sandbox is checkpointed and restored instead",
+        })
+    }
     /// Starts a sandbox from a checkpoint written by `checkpoint`.
     async fn restore(
         &self,
