@@ -107,6 +107,9 @@ struct Fake {
     display_reply: Mutex<Option<basera_api::display::Reply>>,
     /// Answers as a protocol-1 controller restored from 0.6.0 does.
     display_v1: std::sync::atomic::AtomicBool,
+    /// Checkpoints keep the sandbox running, as gVisor's do; every sandbox resumed after one.
+    keeps: bool,
+    kept_resumed: Mutex<Vec<String>>,
 }
 
 /// [`Fake`]'s workspace changes: plain host writes, recorded. A path under `out` leads out of
@@ -950,6 +953,28 @@ impl Isolator for Fake {
     }
     async fn thaw(&self, w: &WorkerId) -> Result<(), PlatformError> {
         self.frozen.lock().unwrap().retain(|x| x != &w.0);
+        Ok(())
+    }
+    async fn checkpoint_paused(
+        &self,
+        w: &WorkerId,
+        dir: &std::path::Path,
+    ) -> Result<(), PlatformError> {
+        if !self.keeps {
+            return Err(PlatformError::Unsupported {
+                what: "checkpoint_paused",
+                platform: "fake",
+                hint: "",
+            });
+        }
+        let delay = *self.checkpoint_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("memory"), &w.0)?;
+        Ok(())
+    }
+    async fn resume_checkpointed(&self, w: &WorkerId) -> Result<(), PlatformError> {
+        self.kept_resumed.lock().unwrap().push(w.0.clone());
         Ok(())
     }
     async fn checkpoint(&self, w: &WorkerId, dir: &std::path::Path) -> Result<(), PlatformError> {
@@ -7489,6 +7514,86 @@ async fn on_a_checkpointing_runtime_snapshots_keep_memory_and_the_agent_runs_on(
     assert_eq!(code, StatusCode::OK, "{out}");
     assert_eq!(out["memory"], true);
     assert_eq!(*e.fake.restored.lock().unwrap(), vec!["b".to_string()]);
+}
+
+#[tokio::test]
+async fn a_checkpoint_that_keeps_the_sandbox_neither_restores_it_nor_loses_its_processes() {
+    let fake = Fake {
+        can_checkpoint: true,
+        keeps: true,
+        ..Default::default()
+    };
+    *fake.checkpoint_delay.lock().unwrap() = Duration::from_millis(600);
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let uid = uid_of(&e, "a").await;
+    // Ends while the snapshot is being taken.
+    let (code, started) = tool(
+        &e,
+        "a",
+        "process_start",
+        json!({"program": "serve", "max_lifetime_ms": 300}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{started}");
+    let id = started["process_id"].as_str().unwrap().to_owned();
+    let (code, snap) = snapshot(&e, "a", "warm").await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    assert_eq!(snap["memory"], true);
+    assert!(
+        e.fake.restored.lock().unwrap().is_empty(),
+        "kept, not restored"
+    );
+    assert_eq!(*e.fake.kept_resumed.lock().unwrap(), vec![uid]);
+    let (_, done) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tool(
+            &e,
+            "a",
+            "process_get",
+            json!({"process_id": id, "wait": true}),
+        ),
+    )
+    .await
+    .expect("the process that ended meanwhile is seen to end");
+    assert_ne!(done["state"], "running", "{done}");
+    assert_eq!(phase(&e, "a").await, "Running");
+    agent(
+        &e,
+        "b",
+        json!({"class": "default", "from": {"agent": "a", "snapshot": "warm"}}),
+    )
+    .await;
+    assert_eq!(
+        tool(&e, "b", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::OK
+    );
+    assert!(e.fake.restored.lock().unwrap().contains(&"b".to_string()));
+}
+
+#[tokio::test]
+async fn a_snapshot_whose_caller_goes_away_still_resumes_the_sandbox() {
+    let fake = Fake {
+        can_checkpoint: true,
+        keeps: true,
+        ..Default::default()
+    };
+    *fake.checkpoint_delay.lock().unwrap() = Duration::from_millis(300);
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let uid = uid_of(&e, "a").await;
+    // Started: only a running sandbox is checkpointed.
+    tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    let gone = tokio::time::timeout(Duration::from_millis(100), snapshot(&e, "a", "warm")).await;
+    assert!(gone.is_err(), "the caller left mid-checkpoint: {gone:?}");
+    until("the sandbox resumed", || {
+        e.fake.kept_resumed.lock().unwrap().contains(&uid)
+    })
+    .await;
+    assert_eq!(
+        tool(&e, "a", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

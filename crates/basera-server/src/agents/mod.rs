@@ -1212,6 +1212,10 @@ fn park_procs(live: &Live) -> Vec<procs::Saved> {
         .collect()
 }
 
+fn saved_procs(live: &Live) -> Vec<procs::Saved> {
+    live.procs.all().iter().filter_map(|p| p.save()).collect()
+}
+
 /// The checkpoint failed: the processes are as they were, killed with the sandbox when
 /// `stopped`, or still running and followed as before.
 fn unpark_procs(live: &Live, parked: &[procs::Saved], stopped: bool) {

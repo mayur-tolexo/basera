@@ -184,6 +184,8 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             if wire::write_frame(ctl, msg).is_err() {
                 // The daemon is gone or this is a restored checkpoint: reconnect and go on.
                 *ctl = reconnect(&spec.control, token.as_deref());
+                // Again on the new connection: a sandbox kept running has sessions waiting for it.
+                let _ = wire::write_frame(ctl, msg);
             }
         };
         for p in &fds[inputs_from..] {

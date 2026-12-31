@@ -540,6 +540,107 @@ async fn a_command_running_across_a_checkpoint_is_reattached() {
     rt.stop(&w).await.unwrap();
 }
 
+async fn said(pty: &mut basera_platform::PtyHandle, input: &str, want: &str) -> String {
+    pty.input
+        .send(basera_platform::PtyInput::Data(input.as_bytes().to_vec()))
+        .await
+        .unwrap();
+    let mut got = String::new();
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(chunk) = pty.output.recv().await {
+            got.push_str(&String::from_utf8_lossy(&chunk));
+            if got.contains(want) {
+                break;
+            }
+        }
+    })
+    .await;
+    got
+}
+
+/// A snapshot or fork of a running agent keeps its sandbox: a terminal opened before goes on,
+/// so do commands and interpreters, and the image restores into a sandbox of its own.
+#[tokio::test]
+async fn a_checkpoint_that_keeps_the_sandbox_keeps_its_terminals() {
+    let state = tempfile::tempdir().unwrap();
+    let Some(rt) = runtime(state.path()) else {
+        return;
+    };
+    let ws = tempfile::tempdir().unwrap();
+    let a = agent("kept");
+    let sp = spec(None);
+    let w = rt.create(&a, ws.path(), &sp).await.unwrap();
+    let d = Duration::from_secs(20);
+    cell(&rt, &w, "default", "secret = 'kept'", d)
+        .await
+        .unwrap();
+    let mut pty = rt
+        .pty(
+            &w,
+            &ExecSpec {
+                program: "sh".into(),
+                ..Default::default()
+            },
+            basera_platform::PtySize { cols: 80, rows: 24 },
+        )
+        .await
+        .unwrap();
+    let got = said(&mut pty, "echo before-$((1+1))\n", "before-2").await;
+    assert!(got.contains("before-2"), "{got:?}");
+
+    let img = state.path().join("img");
+    let t = Instant::now();
+    rt.checkpoint_paused(&w, &img).await.unwrap();
+    let mut kept = t.elapsed();
+    // Typed while paused: nothing runs until the resume, and then nothing typed is lost.
+    pty.input
+        .send(basera_platform::PtyInput::Data(
+            b"echo typed-$((5+5))\n".to_vec(),
+        ))
+        .await
+        .unwrap();
+    let mut early = String::new();
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        while let Some(chunk) = pty.output.recv().await {
+            early.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    })
+    .await;
+    assert!(
+        !early.contains("typed-10"),
+        "it ran while paused: {early:?}"
+    );
+    let t = Instant::now();
+    rt.resume_checkpointed(&w).await.unwrap();
+    kept += t.elapsed();
+    let kept_ms = kept.as_secs_f64() * 1000.0;
+    let got = said(&mut pty, "echo after-$((2+2))\n", "after-4").await;
+    assert!(
+        got.contains("typed-10") && got.contains("after-4"),
+        "the same terminal goes on: {got:?}"
+    );
+    assert_eq!(sh(&rt, &w, "echo exec-ok").await.stdout, "exec-ok\n");
+    let out = cell(&rt, &w, "default", "print(secret)", d).await.unwrap();
+    assert_eq!(out.stdout, "kept\n", "the interpreter keeps its memory");
+
+    let fork = agent("kept-fork");
+    let ws2 = tempfile::tempdir().unwrap();
+    let w2 = rt.restore(&fork, ws2.path(), &sp, &img).await.unwrap();
+    let out = cell(&rt, &w2, "default", "print(secret)", d).await.unwrap();
+    assert_eq!(
+        out.stdout, "kept\n",
+        "the image restores elsewhere with memory"
+    );
+    let got = said(&mut pty, "echo still-$((3+3))\n", "still-6").await;
+    assert!(
+        got.contains("still-6"),
+        "a fork leaves the source's terminal alone: {got:?}"
+    );
+    eprintln!("MEASURE gvisor kept_checkpoint_ms={kept_ms:.1}");
+    rt.stop(&w2).await.unwrap();
+    rt.stop(&w).await.unwrap();
+}
+
 /// Suspend keeps memory: a checkpoint restores processes and interpreter state.
 #[tokio::test]
 async fn checkpoint_and_restore_keep_memory() {
