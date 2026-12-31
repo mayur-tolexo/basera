@@ -36,6 +36,11 @@ pub fn blob_key(router_key: &str) -> Vec<u8> {
     derive(router_key, "basera blobs v1").into_bytes()
 }
 
+/// What routers sign grants to upload a snapshot in parts with.
+pub fn upload_key(router_key: &str) -> Vec<u8> {
+    derive(router_key, "basera uploads v1").into_bytes()
+}
+
 /// The pools a tenant's new agents may go to: its dedicated pool, else the shared pools its
 /// tier allows. Empty when it has none.
 pub fn pools_for(pools: &[PoolRow], tier: Option<&str>, tenant: &str) -> Vec<String> {

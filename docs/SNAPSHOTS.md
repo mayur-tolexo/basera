@@ -49,6 +49,10 @@ BASERA_SNAPSHOTS__KIND=local BASERA_SNAPSHOTS__DIR=$HOME/basera-snapshots basera
 In cluster mode the routers hold the store (`cluster.snapshots` in the Helm chart, see
 [INSTALL.md](INSTALL.md#kubernetes)); chunks need nothing.
 
+**Large snapshots.** Anything over 1 GiB goes up to S3 in parts, so there is no 5 GiB limit.
+Give the bucket a lifecycle rule that aborts incomplete multipart uploads after a day: an upload
+cut off by a killed node leaves parts that nothing else deletes.
+
 The curl examples below talk to the local socket:
 
 ```sh

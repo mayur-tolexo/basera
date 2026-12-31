@@ -503,6 +503,9 @@ kubectl create secret generic basera-s3 -n basera \
 helm upgrade basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --reuse-values \
   --set cluster.snapshots.kind=s3 --set cluster.snapshots.s3.endpoint=https://s3.us-east-1.amazonaws.com \
   --set cluster.snapshots.s3.bucket=my-basera-snapshots --set cluster.snapshots.s3.credentialsSecretName=basera-s3
+# Parts of uploads cut off by a killed node are deleted after a day:
+aws s3api put-bucket-lifecycle-configuration --bucket my-basera-snapshots --lifecycle-configuration \
+  '{"Rules":[{"ID":"abort-parts","Status":"Enabled","Filter":{},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}'
 ```
 
 A pool dedicated to one tenant, in that tenant's namespace:

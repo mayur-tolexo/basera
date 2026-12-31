@@ -136,6 +136,182 @@ pub async fn put_file_within(
     }
 }
 
+/// Uploads larger than this go in parts when the router offers them; one PUT stops at 5 GiB.
+pub const PARTS_ABOVE: u64 = 1 << 30;
+/// Parts in flight at once; each streams from its own range of the file.
+const PARTS_AT_ONCE: usize = 4;
+const PART_TRIES: usize = 3;
+/// The largest object one PUT can make.
+const ONE_PUT_MAX: u64 = 5 << 30;
+const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// The store may take minutes to join many parts, sending only whitespace until it has.
+const COMPLETE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// A router's grant to upload one snapshot in parts, used through `base`'s upload endpoints.
+#[derive(Debug, Clone)]
+pub struct Parts {
+    pub base: String,
+    pub grant: String,
+}
+
+/// `put_file`, or in parts through `parts` when the file is too large for one PUT.
+pub async fn put_file_or_parts(
+    http: &reqwest::Client,
+    url: &str,
+    file: &Path,
+    parts: Option<&Parts>,
+) -> Result<(), SnapshotError> {
+    let size = tokio::fs::metadata(file).await?.len();
+    match parts {
+        Some(p) if size > PARTS_ABOVE => match put_file_in_parts(http, p, file).await {
+            // A router replica from before uploads in parts, mid rollout.
+            Err(SnapshotError::NotFound(e)) if size <= ONE_PUT_MAX => {
+                tracing::warn!(error = %e, "no upload in parts; uploading in one PUT");
+                put_file(http, url, file).await
+            }
+            r => r,
+        },
+        _ => put_file(http, url, file).await,
+    }
+}
+
+/// Uploads `file` in parts: each part is retried on its own, and a part that still fails drops
+/// the upload so its parts don't linger in the store.
+pub async fn put_file_in_parts(
+    http: &reqwest::Client,
+    p: &Parts,
+    file: &Path,
+) -> Result<(), SnapshotError> {
+    use futures_util::TryStreamExt;
+    let size = tokio::fs::metadata(file).await?.len();
+    let started = call(
+        http,
+        p,
+        "start",
+        serde_json::json!({"size": size}),
+        CALL_TIMEOUT,
+    )
+    .await?;
+    let (Some(upload), Some(part_size)) = (
+        started["upload_id"].as_str().map(str::to_owned),
+        started["part_size"].as_u64().filter(|s| *s > 0),
+    ) else {
+        return Err(SnapshotError::Remote("the router started no upload".into()));
+    };
+    let count = size.div_ceil(part_size).max(1);
+    let etags: Result<Vec<String>, _> = futures_util::stream::iter(1..=count)
+        .map(|n| part(http, p, &upload, file, n, part_size, size))
+        .buffered(PARTS_AT_ONCE)
+        .try_collect()
+        .await;
+    let etags = match etags {
+        Ok(etags) => etags,
+        Err(e) => {
+            let body = serde_json::json!({"upload_id": upload});
+            let _ = call(http, p, "abort", body, CALL_TIMEOUT).await;
+            return Err(e);
+        }
+    };
+    // Not aborted on failure: a complete that timed out may still finish in the store, and
+    // the bucket's lifecycle rule drops one that didn't.
+    let body = serde_json::json!({"upload_id": upload, "etags": etags});
+    call(http, p, "complete", body, COMPLETE_TIMEOUT)
+        .await
+        .map(drop)
+}
+
+async fn part(
+    http: &reqwest::Client,
+    p: &Parts,
+    upload: &str,
+    file: &Path,
+    n: u64,
+    part_size: u64,
+    size: u64,
+) -> Result<String, SnapshotError> {
+    let mut last = SnapshotError::Remote(format!("part {n} was never tried"));
+    for _ in 0..PART_TRIES {
+        match try_part(http, p, upload, file, n, part_size, size).await {
+            Ok(etag) => return Ok(etag),
+            Err(e @ (SnapshotError::Refused(_) | SnapshotError::Io(_))) => return Err(e),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn try_part(
+    http: &reqwest::Client,
+    p: &Parts,
+    upload: &str,
+    file: &Path,
+    n: u64,
+    part_size: u64,
+    size: u64,
+) -> Result<String, SnapshotError> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    // Asked for each try: an expired URL is simply asked for again.
+    let got = call(
+        http,
+        p,
+        "part",
+        serde_json::json!({"upload_id": upload, "part": n}),
+        CALL_TIMEOUT,
+    )
+    .await?;
+    let url = got["url"]
+        .as_str()
+        .ok_or_else(|| SnapshotError::Remote("the router gave no part URL".into()))?;
+    let url = resolve(&p.base, url);
+    let offset = (n - 1) * part_size;
+    let len = part_size.min(size - offset);
+    let mut f = tokio::fs::File::open(file).await?;
+    f.seek(std::io::SeekFrom::Start(offset)).await?;
+    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(f.take(len)));
+    let resp = http
+        .put(url)
+        .header(reqwest::header::CONTENT_LENGTH, len)
+        .timeout(transfer_timeout(len))
+        .body(body)
+        .send()
+        .await
+        .map_err(remote)?;
+    let resp = ok(resp, "upload part").await?;
+    resp.headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .ok_or_else(|| SnapshotError::Remote(format!("part {n} came back with no ETag")))
+}
+
+async fn call(
+    http: &reqwest::Client,
+    p: &Parts,
+    op: &str,
+    body: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, SnapshotError> {
+    let url = format!(
+        "{}/cluster/v1/uploads/{}/{op}",
+        p.base.trim_end_matches('/'),
+        p.grant
+    );
+    let resp = http
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body.to_string())
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(remote)?;
+    let resp = ok(resp, op).await?;
+    let text = resp.text().await.map_err(remote)?;
+    if text.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_json::from_str(&text).map_err(|e| SnapshotError::Remote(format!("{op}: {e}")))
+}
+
 /// Streams a presigned GET into `into`, which appears only once complete.
 pub async fn get_file(http: &reqwest::Client, url: &str, into: &Path) -> Result<(), SnapshotError> {
     let resp = http.get(url).send().await.map_err(remote)?;

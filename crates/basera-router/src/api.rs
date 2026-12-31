@@ -263,6 +263,22 @@ pub fn api(r: Router) -> axum::Router {
             "/cluster/v1/blobs/{token}",
             put(crate::chunk_api::put_blob).get(crate::chunk_api::get_blob),
         )
+        .route(
+            "/cluster/v1/uploads/{token}/start",
+            post(crate::uploads::start),
+        )
+        .route(
+            "/cluster/v1/uploads/{token}/part",
+            post(crate::uploads::part),
+        )
+        .route(
+            "/cluster/v1/uploads/{token}/complete",
+            post(crate::uploads::complete),
+        )
+        .route(
+            "/cluster/v1/uploads/{token}/abort",
+            post(crate::uploads::abort),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(ready))
         .layer(axum::extract::DefaultBodyLimit::disable())

@@ -168,6 +168,20 @@ pub(crate) fn no_store() -> Response {
     )
 }
 
+/// A URL that uploads `k`, and a grant to upload it in parts where the store takes them.
+fn upload_reply(
+    r: &Router,
+    k: &SnapshotKey,
+    url: String,
+    snapshots: &dyn basera_snapshot::SnapshotStore,
+) -> Response {
+    let mut reply = json!({"url": url, "ref": snapshots.ref_for(k).0});
+    if let Some(g) = crate::uploads::grant(r, &k.path()) {
+        reply["multipart"] = json!(g);
+    }
+    Json(reply).into_response()
+}
+
 /// `POST /cluster/v1/snapshots/upload`: a URL that uploads exactly this snapshot.
 pub async fn upload(
     State(r): State<Router>,
@@ -187,7 +201,7 @@ pub async fn upload(
         Err(e) => return store_error(e),
     }
     match snapshots.presign_put(&k, URL_TTL) {
-        Ok(url) => Json(json!({"url": url, "ref": snapshots.ref_for(&k).0})).into_response(),
+        Ok(url) => upload_reply(&r, &k, url, snapshots.as_ref()),
         Err(e) => error(StatusCode::BAD_GATEWAY, "snapshot_store", e.to_string()),
     }
 }
@@ -297,7 +311,7 @@ pub async fn upload_backup(
         Err(e) => return store_error(e),
     }
     match snapshots.presign_put(&k, URL_TTL) {
-        Ok(url) => Json(json!({"url": url, "ref": snapshots.ref_for(&k).0})).into_response(),
+        Ok(url) => upload_reply(&r, &k, url, snapshots.as_ref()),
         Err(e) => error(StatusCode::BAD_GATEWAY, "snapshot_store", e.to_string()),
     }
 }
@@ -454,7 +468,7 @@ pub async fn rescue(
             row.epoch,
             &snapshot,
             &uploaded.0,
-            crate::named::STALE_CLAIM,
+            crate::named::stale_claim(snapshots.as_ref()),
         )
         .await;
     let claim = match claimed {
@@ -485,6 +499,7 @@ pub async fn rescue(
             url,
             snapshot,
             claim,
+            multipart: crate::uploads::grant(&r, &key.path()),
         })
         .into_response(),
         Err(e) => {

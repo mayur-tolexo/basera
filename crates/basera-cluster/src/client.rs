@@ -35,6 +35,8 @@ impl std::fmt::Debug for RouterClient {
 pub struct UploadUrl {
     pub url: String,
     pub snapshot: String,
+    /// A grant to upload in parts instead; routers before it, and some stores, give none.
+    pub multipart: Option<String>,
 }
 
 /// Where a class's warm slots are restored from: a download URL, which save of the snapshot it
@@ -108,6 +110,7 @@ impl RouterClient {
             Ok(v) => Ok(Some(UploadUrl {
                 url: v["url"].as_str().unwrap_or_default().to_owned(),
                 snapshot: v["ref"].as_str().unwrap_or_default().to_owned(),
+                multipart: v["multipart"].as_str().map(str::to_owned),
             })),
             Err(StoreError::Conflict(_)) => Ok(None),
             Err(e) => Err(e),
@@ -187,6 +190,7 @@ impl RouterClient {
             Ok(v) => Ok(Some(UploadUrl {
                 url: v["url"].as_str().unwrap_or_default().to_owned(),
                 snapshot: v["ref"].as_str().unwrap_or_default().to_owned(),
+                multipart: v["multipart"].as_str().map(str::to_owned),
             })),
             Err(StoreError::Conflict(_)) => Ok(None),
             Err(e) => Err(e),

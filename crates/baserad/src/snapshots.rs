@@ -623,7 +623,13 @@ impl Uploader {
             return Ok(Done::Dropped);
         };
         let url = basera_snapshot::presigned::resolve(self.0.router.base(), &up.url);
-        match basera_snapshot::presigned::put_file(&self.0.http, &url, tar).await {
+        let parts = up.multipart.map(|grant| basera_snapshot::presigned::Parts {
+            base: self.0.router.base().to_owned(),
+            grant,
+        });
+        match basera_snapshot::presigned::put_file_or_parts(&self.0.http, &url, tar, parts.as_ref())
+            .await
+        {
             Ok(()) => {}
             Err(basera_snapshot::SnapshotError::Refused(why)) => {
                 return Err(Failed::Permanent(why));

@@ -525,6 +525,7 @@ dependencies = [
  "ring",
  "rustls",
  "rusty-s3",
+ "serde_json",
  "sha2",
  "tar",
  "tempfile",

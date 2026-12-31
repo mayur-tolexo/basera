@@ -2155,6 +2155,33 @@ Not chosen: checking the peer (every connection out of a gVisor sandbox comes fr
 process), a token in `init.json` or the environment (readable by any root process), and hiding
 the socket from other processes (needs `CAP_SYS_ADMIN` and a mount namespace for children).
 
+## ADR-097 Chunks upload large snapshots in parts (2026-12-31)
+
+Chunks hold no store credentials (ADR-039): a router presigned one `PUT` per snapshot, and S3
+takes at most 5 GiB in one `PUT`. An agent with more than that in its files couldn't be
+suspended, backed up, snapshotted or forked.
+
+- **A grant beside the URL.** Wherever a router presigns a snapshot upload, it also signs a grant
+  for that one key, with a key derived from the router key, valid for 2 hours. Stores that take
+  any size in one `PUT` (the local store) get none.
+- **The chunk decides.** A snapshot over 1 GiB goes up in parts, since its size is known only
+  once it's packed. With the grant the chunk asks its router to start an upload, for a URL per
+  part, and to join the parts; the router does each with its credentials, for that key only.
+- **Parts.** At least 64 MiB, sized for at most 1,000 parts, 4 at a time, each streamed from its
+  range of the file and retried on its own with a fresh URL. A part that still fails aborts the
+  upload. A failed join doesn't: it may still finish in the store.
+- **Compatible both ways.** A router sends a chunk the grant in a header, which older chunks
+  ignore; older routers send none, and the chunk uploads in one `PUT` as before.
+- **Claims last as long.** A named snapshot's claim is stale only once its grant has expired, so
+  a slow upload isn't overtaken by the next snapshot of the same agent.
+- **Leftover parts.** A node killed mid-upload, or a failed join, leaves parts behind: a bucket
+  lifecycle rule aborts incomplete uploads.
+
+Not chosen: presigning every part up front (the size isn't known when two of the four uploads
+are asked for, and late URLs would expire), streaming uploads through the router (every byte
+twice, and disk on a stateless router), splitting a snapshot into objects of at most 5 GiB (a
+new storage format), and giving chunks credentials.
+
 ## ADR-098 A snapshot or fork keeps a running agent's sandbox (2026-12-31)
 
 A named snapshot or fork of a running gVisor agent checkpointed it, which stopped the sandbox,

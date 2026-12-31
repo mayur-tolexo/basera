@@ -191,7 +191,12 @@ impl AgentManager {
     /// Uploads `copy` to `url`, presigned for a named snapshot, after stopping it if it still
     /// runs here: the cluster unlinked its agent while this chunk was cut off. Returns what the
     /// router records.
-    pub async fn rescue_to(&self, copy: &Unassigned, url: &str) -> Result<Value, ApiErr> {
+    pub async fn rescue_to(
+        &self,
+        copy: &Unassigned,
+        url: &str,
+        grant: Option<&str>,
+    ) -> Result<Value, ApiErr> {
         let obj = self.still(copy).await.ok_or_else(|| {
             ApiErr::new(
                 axum::http::StatusCode::CONFLICT,
@@ -203,7 +208,8 @@ impl AgentManager {
         if self.get_live(&uid).is_some() {
             self.suspend(&uid, "running elsewhere").await;
         }
-        self.snapshot_to(&copy.tenant, &copy.name, url, true).await
+        self.snapshot_to(&copy.tenant, &copy.name, url, true, grant)
+            .await
     }
 
     /// Suspends every running agent but those in `keep` (tenant, name): this chunk has been cut

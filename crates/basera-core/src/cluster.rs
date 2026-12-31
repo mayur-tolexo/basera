@@ -7,6 +7,9 @@ pub const NAME: &str = "x-basera-principal";
 pub const ADMIN: &str = "x-basera-admin";
 /// The pool a chunk speaks for when it calls a router (with its pool secret in `SECRET`).
 pub const POOL: &str = "x-basera-pool";
+/// A grant to upload a snapshot in parts, sent beside a presigned URL. A header, so a chunk that
+/// predates it ignores it.
+pub const UPLOAD_GRANT: &str = "x-basera-upload-grant";
 /// The cluster uid and placement epoch of the agent a router means: a chunk holding another copy
 /// under that name (moved since, or recreated) answers 421.
 pub const AGENT_UID: &str = "x-basera-agent-uid";

@@ -133,6 +133,16 @@ impl S3Store {
         Ok(rest.to_owned())
     }
 
+    /// The object a key path names; a path that could leave the prefix is refused.
+    fn part_key(&self, path: &str) -> Result<String, SnapshotError> {
+        if !crate::plain_path(path) {
+            return Err(SnapshotError::Refused(format!(
+                "{path:?} is not a snapshot path"
+            )));
+        }
+        Ok(format!("{}{path}", self.prefix))
+    }
+
     async fn put_multipart(&self, key: &str, file: &Path) -> Result<(), SnapshotError> {
         let url = CreateMultipartUpload::new(&self.bucket, Some(&self.creds), key).sign(SIGNED_FOR);
         let resp = ok(self.http.post(url).send().await.map_err(remote)?, key).await?;
@@ -379,6 +389,77 @@ impl SnapshotStore for S3Store {
                 }
             }
         }
+    }
+
+    fn takes_parts(&self) -> bool {
+        true
+    }
+
+    async fn start_parts(&self, path: &str) -> Result<String, SnapshotError> {
+        let key = self.part_key(path)?;
+        let url =
+            CreateMultipartUpload::new(&self.bucket, Some(&self.creds), &key).sign(SIGNED_FOR);
+        let resp = ok(self.http.post(url).send().await.map_err(remote)?, &key).await?;
+        let created = CreateMultipartUpload::parse_response(&resp.text().await.map_err(remote)?)
+            .map_err(remote)?;
+        Ok(created.upload_id().to_owned())
+    }
+
+    fn presign_part(
+        &self,
+        path: &str,
+        upload: &str,
+        n: u16,
+        ttl: Duration,
+    ) -> Result<String, SnapshotError> {
+        let key = self.part_key(path)?;
+        Ok(
+            UploadPart::new(&self.bucket, Some(&self.creds), &key, n, upload)
+                .sign(ttl)
+                .to_string(),
+        )
+    }
+
+    async fn finish_parts(
+        &self,
+        path: &str,
+        upload: &str,
+        etags: &[String],
+    ) -> Result<(), SnapshotError> {
+        let key = self.part_key(path)?;
+        let done = CompleteMultipartUpload::new(
+            &self.bucket,
+            Some(&self.creds),
+            &key,
+            upload,
+            etags.iter().map(String::as_str),
+        );
+        let url = done.sign(SIGNED_FOR);
+        let resp = self
+            .http
+            .post(url)
+            .body(done.body())
+            .send()
+            .await
+            .map_err(remote)?;
+        let resp = ok(resp, &key).await?;
+        // A failed join can still answer 200, with the error in the body.
+        let body = resp.text().await.map_err(remote)?;
+        if body.contains("<Error>") {
+            return Err(SnapshotError::Remote(format!(
+                "{key}: {}",
+                body.chars().take(300).collect::<String>()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn abort_parts(&self, path: &str, upload: &str) -> Result<(), SnapshotError> {
+        let key = self.part_key(path)?;
+        let url = AbortMultipartUpload::new(&self.bucket, Some(&self.creds), &key, upload)
+            .sign(SIGNED_FOR);
+        ok(self.http.delete(url).send().await.map_err(remote)?, &key).await?;
+        Ok(())
     }
 
     async fn delete(&self, r: &SnapshotRef) -> Result<(), SnapshotError> {

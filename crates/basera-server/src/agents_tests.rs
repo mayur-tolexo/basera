@@ -3303,10 +3303,10 @@ async fn a_rescue_stops_a_copy_still_running_and_uploads_it() {
         epoch,
     };
     assert!(
-        e.mgr.rescue_to(&copy(2), &url).await.is_err(),
+        e.mgr.rescue_to(&copy(2), &url, None).await.is_err(),
         "not that copy"
     );
-    let out = e.mgr.rescue_to(&copy(1), &url).await.unwrap();
+    let out = e.mgr.rescue_to(&copy(1), &url, None).await.unwrap();
     assert!(out["size"].as_u64().unwrap() > 0, "{out}");
     wait_phase(&e, "a", "Suspended").await;
     let tar = held.lock().unwrap().clone();
