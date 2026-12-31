@@ -527,14 +527,15 @@ spec:
 - **TCP, both egress modes.** The upstream gets `CONNECT host:port`, or plain HTTP in absolute
   form. UDP isn't routed.
 - **Identity the agent can't fake.** The gateway adds the headers and drops any the agent sent
-  under the same names. The name is the agent's own, also after it claims a warm slot.
+  under the same names. A warm slot is named after the agent that claimed it.
 - **The upstream resolves.** A routed host the daemon can't resolve is still sent; one that
   resolves to an internal address is refused.
 - **Fails closed.** An unknown, refusing or unreachable upstream fails the connection. It never
   goes out directly.
 - A spec change applies to the next connection.
-- Upstream names are lowercase letters, digits and `_`. From the environment:
-  `BASERA_EGRESS__UPSTREAMS__PROXY__ADDRESS`; in Helm: `egress.upstreams`.
+- Upstream names are lowercase letters, digits and `_`. In Helm: `egress.upstreams`. From the
+  environment: `BASERA_EGRESS__UPSTREAMS__<NAME>__ADDRESS`, `__AGENT_HEADER` and
+  `__TENANT_HEADER`.
 
 See [ADR-093](DECISIONS.md#adr-093-egress-routes-through-an-upstream-proxy-2026-12-30).
 
