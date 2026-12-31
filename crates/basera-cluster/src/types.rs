@@ -281,6 +281,9 @@ pub struct RescueClaim {
     pub url: String,
     pub snapshot: String,
     pub claim: String,
+    /// A grant to upload in parts instead; routers before it, and some stores, give none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multipart: Option<String>,
 }
 
 /// Named snapshots a chunk uploads of a copy it would otherwise delete are named this and the

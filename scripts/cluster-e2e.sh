@@ -440,4 +440,54 @@ done
 "${compose[@]}" start "$stopping" >/dev/null
 echo "$stopping stopped in ${took} s; ${#moving[@]} agents woke on $taker with their files, $woke_during_stop before it finished"
 
+echo "== a snapshot over 1 GiB goes up in parts and comes back whole"
+# Room for it: the agents of the sections above go.
+api GET "$agents" >/dev/null
+for n in $(body | jq -r '.items[].metadata.name'); do api DELETE "$agents/$n" >/dev/null; done
+for _ in $(seq 1 60); do
+  api GET "$agents" >/dev/null
+  [ "$(body | jq '.items | length')" = 0 ] && break
+  sleep 1
+done
+[ "$(api PUT "$agents/huge" -d "$(agent huge Running)")" = 201 ] || fail "create huge: $(body)"
+# Random bytes don't compress: the packed snapshot is over the threshold for uploads in parts.
+[ "$(api POST "$agents/huge/tools/exec" -d '{"program":"sh","args":["-c","head -c 1181116006 /dev/urandom > big && sha256sum big | cut -d\" \" -f1"]}')" = 200 ] \
+  || fail "write in huge: $(body)"
+huge_sum=$(body | jq -r .stdout | tr -d '\n')
+[ "$(api POST "$agents/huge/snapshots" -d '{"name":"big"}')" = 201 ] || fail "named snapshot of huge: $(body)"
+fork='{"apiVersion":"basera.dev/v1alpha1","kind":"Agent","metadata":{"name":"huge-fork"},"spec":{"class":"default","from":{"agent":"huge","snapshot":"big"}}}'
+[ "$(api PUT "$agents/huge-fork" -d "$fork")" = 201 ] || fail "fork huge: $(body)"
+for _ in $(seq 1 120); do
+  [ "$(api POST "$agents/huge-fork/tools/exec" -d '{"program":"sh","args":["-c","sha256sum big | cut -d\" \" -f1"]}')" = 200 ] && break
+  sleep 1
+done
+[ "$(body | jq -r .stdout | tr -d '\n')" = "$huge_sum" ] || fail "the fork's 1.1 GiB file differs: $(body)"
+# in_parts PREFIX: how many objects under PREFIX are over 1 GiB and uploaded in parts, whose
+# ETag ends in -<parts>.
+in_parts() {
+  curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user basera:basera-secret-key \
+    "http://127.0.0.1:9100/basera?list-type=2&prefix=$1" \
+    | python3 -c 'import sys, re
+items = re.findall(r"<Contents>(.*?)</Contents>", sys.stdin.read(), re.S)
+tag = lambda i, t: re.search("<%s>(.*?)</%s>" % (t, t), i, re.S).group(1)
+print(sum(1 for i in items if int(tag(i, "Size")) > (1 << 30)
+          and re.search(r"-\d+(&quot;|\")?$", tag(i, "ETag"))))' || echo 0
+}
+api GET "$agents/huge" >/dev/null
+# Named snapshots are kept under the agent's cluster uid, not its chunk's.
+huge_uid=$(body | jq -r '.metadata.labels["basera.dev/uid"]')
+[ "$(in_parts "named/default/$huge_uid/big.tar")" = 1 ] || fail "the named snapshot wasn't uploaded in parts"
+# A suspend uploads through the chunk's own uploader, in the background: the other path to the store.
+[ "$(api PUT "$agents/huge" -d "$(agent huge Suspended)")" = 200 ] || fail "suspend huge: $(body)"
+for _ in $(seq 1 300); do
+  [ "$(in_parts "tenants/default/huge/")" -ge 1 ] && break
+  sleep 1
+done
+[ "$(in_parts "tenants/default/huge/")" -ge 1 ] || fail "huge's suspend wasn't uploaded in parts"
+[ "$(api PUT "$agents/huge" -d "$(agent huge Running)")" = 200 ] || fail "resume huge: $(body)"
+[ "$(api POST "$agents/huge/tools/exec" -d '{"program":"sh","args":["-c","sha256sum big | cut -d\" \" -f1"]}')" = 200 ] \
+  && [ "$(body | jq -r .stdout | tr -d '\n')" = "$huge_sum" ] || fail "huge's file after its suspend: $(body)"
+api DELETE "$agents/huge-fork" >/dev/null; api DELETE "$agents/huge" >/dev/null
+echo "a 1.1 GiB snapshot went up in parts, named and on suspend, and came back whole in a fork and a resume"
+
 echo "PASS"

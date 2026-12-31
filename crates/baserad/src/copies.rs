@@ -76,7 +76,12 @@ pub trait Holder: Send + Sync + std::fmt::Debug {
     /// Deletes `copy` if it is still that copy (uid and epoch).
     async fn drop_copy(&self, copy: &LocalCopy) -> bool;
     /// Uploads `copy` to `url`; what the router records.
-    async fn upload_copy(&self, copy: &LocalCopy, url: &str) -> Result<Value, String>;
+    async fn upload_copy(
+        &self,
+        copy: &LocalCopy,
+        url: &str,
+        grant: Option<&str>,
+    ) -> Result<Value, String>;
 }
 
 fn unassigned(c: &LocalCopy) -> Unassigned {
@@ -107,8 +112,13 @@ impl Holder for AgentManager {
     async fn drop_copy(&self, copy: &LocalCopy) -> bool {
         self.drop_local(&unassigned(copy)).await
     }
-    async fn upload_copy(&self, copy: &LocalCopy, url: &str) -> Result<Value, String> {
-        self.rescue_to(&unassigned(copy), url)
+    async fn upload_copy(
+        &self,
+        copy: &LocalCopy,
+        url: &str,
+        grant: Option<&str>,
+    ) -> Result<Value, String> {
+        self.rescue_to(&unassigned(copy), url, grant)
             .await
             .map_err(|e| e.1.message)
     }
@@ -221,7 +231,12 @@ impl Copies {
                 return false;
             }
         };
-        let out = match self.0.holder.upload_copy(c, &claim.url).await {
+        let out = match self
+            .0
+            .holder
+            .upload_copy(c, &claim.url, claim.multipart.as_deref())
+            .await
+        {
             Ok(out) => out,
             Err(e) => {
                 tracing::warn!(agent = %c.name, error = %e, "could not upload a newer copy: keeping it");
@@ -290,6 +305,7 @@ mod tests {
                 url: format!("http://store/{}", c.name),
                 snapshot: "rescued-1".into(),
                 claim: "k".into(),
+                multipart: None,
             }))
         }
         async fn rescued(
@@ -325,7 +341,12 @@ mod tests {
             self.copies.lock().unwrap().retain(|x| x.name != c.name);
             true
         }
-        async fn upload_copy(&self, c: &LocalCopy, _: &str) -> Result<Value, String> {
+        async fn upload_copy(
+            &self,
+            c: &LocalCopy,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Value, String> {
             self.log.lock().unwrap().push(format!("upload {}", c.name));
             Ok(serde_json::json!({"size": 1}))
         }

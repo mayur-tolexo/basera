@@ -43,6 +43,9 @@ pub struct Dest<'a> {
     pub resend_fenced: bool,
     /// The agent's cluster uid and epoch, so a chunk holding another copy answers 421.
     pub agent: Option<(&'a str, i64)>,
+    /// The router's grant to upload a snapshot in parts; set here, since every `x-basera-`
+    /// header a client sends is dropped.
+    pub grant: Option<&'a str>,
 }
 
 impl<'a> From<&'a ChunkView> for Dest<'a> {
@@ -54,6 +57,7 @@ impl<'a> From<&'a ChunkView> for Dest<'a> {
             retry: false,
             resend_fenced: false,
             agent: None,
+            grant: None,
         }
     }
 }
@@ -67,6 +71,7 @@ impl<'a> From<&'a AgentRoute> for Dest<'a> {
             retry: true,
             resend_fenced: true,
             agent: Some((&c.uid, c.epoch)),
+            grant: None,
         }
     }
 }
@@ -349,6 +354,9 @@ fn request(
     }
     for (k, v) in agent_headers(to) {
         req = req.header(k, v);
+    }
+    if let Some(g) = to.grant {
+        req = req.header(cluster::UPLOAD_GRANT, g);
     }
     req.body(body.body())
 }

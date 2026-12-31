@@ -20,9 +20,16 @@ use std::time::Duration;
 
 /// How long a snapshot URL works: enough for a large workspace on a slow link.
 const URL_TTL: Duration = Duration::from_secs(15 * 60);
-/// A claim older than this belongs to a router that died mid-snapshot: its upload URL has
-/// expired, so nothing more can arrive for it.
-pub(crate) const STALE_CLAIM: Duration = Duration::from_secs(URL_TTL.as_secs() + 60);
+/// A claim older than this belongs to a router that died mid-snapshot: its upload URL, or its
+/// grant to upload in parts, has expired, so nothing more can arrive for it.
+pub(crate) fn stale_claim(store: &dyn SnapshotStore) -> Duration {
+    let lasts = if store.takes_parts() {
+        crate::uploads::GRANT_TTL
+    } else {
+        URL_TTL
+    };
+    lasts + Duration::from_secs(60)
+}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,10 +140,13 @@ async fn post_chunk(
     route: &AgentRoute,
     path: &str,
     body: &Value,
+    grant: Option<String>,
 ) -> Result<Value, Response> {
+    let mut to: forward::Dest = route.into();
+    to.grant = grant.as_deref();
     let resp = forward::send(
         r,
-        route.into(),
+        to,
         p,
         Method::POST,
         path,
@@ -189,7 +199,7 @@ pub(crate) async fn take(
             route.epoch,
             snapshot,
             &uploaded.0,
-            STALE_CLAIM,
+            stale_claim(store.as_ref()),
         )
         .await
         .map_err(store_error)?;
@@ -280,11 +290,12 @@ impl Claimed {
         };
         let path = format!("/cluster/v1/agents/{}/snapshots", self.name);
         let mut body = json!({"snapshot": self.snapshot, "url": url});
+        let grant = crate::uploads::grant(&self.r, &self.key.path());
         // Only when false: a chunk too old to know it refuses it instead of keeping memory.
         if !self.memory {
             body["memory"] = json!(false);
         }
-        let out = match post_chunk(&self.r, &self.p, &self.route, &path, &body).await {
+        let out = match post_chunk(&self.r, &self.p, &self.route, &path, &body, grant).await {
             Ok(v) => v,
             Err(resp) => return Err(self.give_up(resp).await),
         };
@@ -481,6 +492,7 @@ async fn roll_back(
         &route,
         &path,
         &json!({"snapshot": snapshot, "url": url}),
+        None,
     )
     .await
 }

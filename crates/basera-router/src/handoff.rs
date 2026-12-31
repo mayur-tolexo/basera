@@ -45,6 +45,7 @@ pub async fn by_path(
             retry: false,
             resend_fenced: false,
             agent: None,
+            grant: None,
         };
         let p = Principal {
             name: PERSON.into(),

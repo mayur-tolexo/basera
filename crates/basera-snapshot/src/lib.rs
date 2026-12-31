@@ -116,6 +116,45 @@ pub trait SnapshotStore: Send + Sync + std::fmt::Debug {
         let _ = prefix;
         Err(unsupported())
     }
+    /// Whether a client without credentials may upload in parts, through the methods below.
+    fn takes_parts(&self) -> bool {
+        false
+    }
+    /// Starts an upload in parts of the snapshot at key path `path`; answers its id.
+    async fn start_parts(&self, path: &str) -> Result<String, SnapshotError> {
+        let _ = path;
+        Err(no_parts())
+    }
+    /// A URL that uploads part `n` (from 1) of `upload`, for `ttl`.
+    fn presign_part(
+        &self,
+        path: &str,
+        upload: &str,
+        n: u16,
+        ttl: Duration,
+    ) -> Result<String, SnapshotError> {
+        let _ = (path, upload, n, ttl);
+        Err(no_parts())
+    }
+    /// Joins the uploaded parts, in order, into the snapshot.
+    async fn finish_parts(
+        &self,
+        path: &str,
+        upload: &str,
+        etags: &[String],
+    ) -> Result<(), SnapshotError> {
+        let _ = (path, upload, etags);
+        Err(no_parts())
+    }
+    /// Drops an upload in parts and whatever parts it has.
+    async fn abort_parts(&self, path: &str, upload: &str) -> Result<(), SnapshotError> {
+        let _ = (path, upload);
+        Err(no_parts())
+    }
+}
+
+fn no_parts() -> SnapshotError {
+    SnapshotError::Refused("this snapshot store takes no uploads in parts".into())
 }
 
 fn unsupported() -> SnapshotError {

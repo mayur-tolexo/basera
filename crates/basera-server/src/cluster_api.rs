@@ -121,12 +121,16 @@ pub async fn snapshot(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<SnapshotRequest>,
 ) -> Result<Json<Value>, ApiErr> {
     let (tenant, mgr) = routed(&s, &p)?;
     crate::agents::check_snapshot_name(&req.snapshot)?;
+    let grant = headers
+        .get(basera_core::cluster::UPLOAD_GRANT)
+        .and_then(|v| v.to_str().ok());
     Ok(Json(
-        mgr.snapshot_to(&tenant, &name, &req.url, req.memory)
+        mgr.snapshot_to(&tenant, &name, &req.url, req.memory, grant)
             .await?,
     ))
 }

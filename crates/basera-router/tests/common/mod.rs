@@ -293,6 +293,8 @@ pub struct Fake {
     pub snapshots: Mutex<Vec<(String, String, String)>>,
     /// The `memory` field of every snapshot request, `None` when it was left out.
     pub snapshot_memory: Mutex<Vec<Option<bool>>>,
+    /// The upload grant every snapshot request carried.
+    pub snapshot_grants: Mutex<Vec<Option<String>>>,
     /// (tenant, name, snapshot, bytes downloaded) for every rollback.
     pub rollbacks: Mutex<Vec<Rollback>>,
     /// Answer snapshot requests with 507, like a chunk out of disk.
@@ -990,6 +992,11 @@ async fn take_snapshot(
             .into_response();
     }
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    f.snapshot_grants.lock().unwrap().push(
+        h.get(basera_core::cluster::UPLOAD_GRANT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+    );
     f.snapshot_memory
         .lock()
         .unwrap()

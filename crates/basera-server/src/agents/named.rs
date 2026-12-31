@@ -1053,8 +1053,15 @@ impl AgentManager {
         name: &str,
         url: &str,
         memory: bool,
+        grant: Option<&str>,
     ) -> Result<Value, ApiErr> {
         let url = self.router_url(url)?;
+        let parts = grant.zip(self.cfg.router.as_deref()).map(|(g, base)| {
+            basera_snapshot::presigned::Parts {
+                base: base.to_owned(),
+                grant: g.to_owned(),
+            }
+        });
         let (agent, uid) = self.agent_named(tenant, name).await?;
         let _claim = self.named.claim(&uid)?;
         let tar = self.scratch("exports", &format!("{uid}-named"))?;
@@ -1063,10 +1070,11 @@ impl AgentManager {
         let (size, memory) = self
             .capture(tenant, name, &uid, &tar.0, bound_to, memory)
             .await?;
-        basera_snapshot::presigned::put_file(
+        basera_snapshot::presigned::put_file_or_parts(
             &basera_snapshot::presigned::transfer_client(),
             &url,
             &tar.0,
+            parts.as_ref(),
         )
         .await
         .map_err(|e| match e {
