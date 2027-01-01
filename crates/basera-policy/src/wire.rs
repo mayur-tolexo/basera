@@ -49,6 +49,10 @@ pub struct SandboxInit {
     pub uid: u32,
     #[serde(default)]
     pub gid: u32,
+    /// Its root is its own (an image, with the sandbox's writes kept apart), so pid 1 may name
+    /// the hostname in its `/etc/hosts`; never a root bound from the host.
+    #[serde(default)]
+    pub own_root: bool,
 }
 
 /// The gVisor tier's agent user and group, which also own its workspace on the host.

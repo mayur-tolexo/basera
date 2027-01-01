@@ -132,6 +132,9 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
     if sfd < 0 {
         return Err(last_err("signalfd"));
     }
+    if spec.own_root {
+        hostname_in_hosts();
+    }
     let mut ctl = connect(&spec.control);
     let mut token: Option<String> = None;
     let mut jobs: HashMap<u64, Job> = HashMap::new();
@@ -184,6 +187,10 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             if wire::write_frame(ctl, msg).is_err() {
                 // The daemon is gone or this is a restored checkpoint: reconnect and go on.
                 *ctl = reconnect(&spec.control, token.as_deref());
+                // A restore reconnects, and a fork restores under a name of its own.
+                if spec.own_root {
+                    hostname_in_hosts();
+                }
                 // Again on the new connection: a sandbox kept running has sessions waiting for it.
                 let _ = wire::write_frame(ctl, msg);
             }
@@ -277,6 +284,9 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             Ok(r) => r,
             Err(_) => {
                 ctl = reconnect(&spec.control, token.as_deref());
+                if spec.own_root {
+                    hostname_in_hosts();
+                }
                 continue;
             }
         };
@@ -434,6 +444,61 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             }
         }
     }
+}
+
+/// Ends the line pid 1 adds to `/etc/hosts`, so it can tell its own from the image's.
+const HOSTS_MARK: &str = "# basera hostname";
+
+/// Names the sandbox's hostname in `/etc/hosts`, as Docker does: Java's getLocalHost, Erlang
+/// and others look it up. Where the root is read-only this does nothing.
+fn hostname_in_hosts() {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most buf.len() bytes into a buffer we own.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return;
+    }
+    let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    let Ok(host) = std::str::from_utf8(&buf[..len]) else {
+        return;
+    };
+    let hosts = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+    let Some(new) = with_hostname(&hosts, host) else {
+        return;
+    };
+    // Replaced, never half-written: everything in the sandbox reads this file.
+    let tmp = "/etc/.hosts.basera.tmp";
+    if std::fs::write(tmp, new)
+        .and_then(|()| std::fs::rename(tmp, "/etc/hosts"))
+        .is_err()
+    {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+/// `hosts` naming `host` on a line of pid 1's own, replacing one it added for another name;
+/// `None` when a line names it already.
+fn with_hostname(hosts: &str, host: &str) -> Option<String> {
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    let names = |l: &str| {
+        l.split('#')
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .skip(1)
+            .any(|n| n == host)
+    };
+    if hosts.lines().any(names) {
+        return None;
+    }
+    let mut out: String = hosts
+        .lines()
+        .filter(|l| !l.trim_end().ends_with(HOSTS_MARK))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    out.push_str(&format!("127.0.1.1\t{host}\t{HOSTS_MARK}\n"));
+    Some(out)
 }
 
 /// A started command: its output descriptors (1 or 2, and the descriptor) and its input.
@@ -1043,6 +1108,29 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn the_hostname_is_named_once_and_follows_a_fork() {
+        let base = "127.0.0.1\tlocalhost\n";
+        let named = with_hostname(base, "a1").unwrap();
+        assert_eq!(named, format!("{base}127.0.1.1\ta1\t{HOSTS_MARK}\n"));
+        assert_eq!(with_hostname(&named, "a1"), None, "named already");
+        // A fork restores with its source's file and a name of its own.
+        let forked = with_hostname(&named, "f2").unwrap();
+        assert_eq!(forked, format!("{base}127.0.1.1\tf2\t{HOSTS_MARK}\n"));
+        // The image's own line for the name is enough, and never removed.
+        assert_eq!(
+            with_hostname("10.0.0.5 box # mine\n10.0.0.6 a1\n", "a1"),
+            None
+        );
+        assert_eq!(with_hostname("", "a b"), None, "never a name with spaces");
+        assert_eq!(with_hostname("", "").as_deref(), None);
+        assert_eq!(
+            with_hostname("", "solo").unwrap(),
+            format!("127.0.1.1\tsolo\t{HOSTS_MARK}\n"),
+            "a missing or empty file"
+        );
+    }
 
     #[test]
     fn a_reconnect_opens_with_the_token_held() {

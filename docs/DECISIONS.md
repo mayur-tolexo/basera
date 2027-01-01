@@ -2208,3 +2208,17 @@ of the agent ended, and the agent stood still for the checkpoint, the packing an
 
 Not chosen: reconnecting sessions after a restore in place (the agent would still stop for the
 packing and the restore, about 1.8 s against 0.2 s measured for 430 MB).
+
+## ADR-100 A sandbox's hostname resolves (2027-01-01)
+
+A sandbox is named by its spec, but no `/etc/hosts` line named it, so looking it up failed:
+Java's `InetAddress.getLocalHost()`, Erlang's distribution and other tools that resolve their own
+host name. Docker names it in the `/etc/hosts` it writes.
+
+- **Pid 1 names it.** At start, and after each reconnect (a restore), pid 1 adds
+  `127.0.1.1 <hostname>` to `/etc/hosts` unless a line names it already. Its line carries a mark,
+  so a fork, restored under a name of its own, replaces its source's line and never an image's.
+- **Only in a root of its own.** The write goes to the sandbox's own layer. An agent without an
+  image has the host's `/etc` bound in, so its pid 1 never writes there.
+- A sandbox restored from a checkpoint older than this keeps its old pid 1, and its hostname
+  resolves from its next fresh start.

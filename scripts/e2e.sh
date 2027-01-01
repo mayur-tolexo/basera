@@ -737,6 +737,7 @@ spec:
 YAML
   "$basera" apply -f "$HOME/root.yaml" >/dev/null
   check   "root: uid 0"              "0"         "$basera" exec rootie -- id -u
+  check   "root: its hostname resolves" "rootie" "$basera" exec rootie -- sh -c 'getent hosts $(hostname)'
   check   "root: chunk files absent" "absent"    "$basera" exec rootie -- sh -c 'test -e /etc/basera/e2e-token || echo absent'
   check   "root: workspace is root's" "0:0 755"  "$basera" exec rootie -- stat -c '%u:%g %a' /workspace
   check   "root: service users enter it" "entered" "$basera" exec rootie -- setpriv --reuid=65534 --regid=65534 --clear-groups sh -c 'cd /workspace && echo entered'
@@ -757,6 +758,7 @@ YAML
   "$basera" apply -f "$HOME/root.yaml" >/dev/null
   sleep 3
   check   "root: pid 1 serves after a resume" "served-0" "$basera" exec rootie -- sh -c 'echo served-$(id -u)'
+  check   "root: its hostname resolves after a resume" "rootie" "$basera" exec rootie -- sh -c 'getent hosts $(hostname)'
   check   "root: racers got nothing"  "nothing"   "$basera" exec rootie -- sh -c 'test -s /var/tmp/race.got || echo nothing'
   "$basera" exec rootie -- touch /var/tmp/race.stop
   # The package checks need the Ubuntu archive; an outage there is not a Basera failure.

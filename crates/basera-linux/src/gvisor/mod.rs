@@ -883,6 +883,7 @@ impl GvisorRuntime {
                 ports: Some(Path::new(wire::SANDBOX_RUN_DIR).join("ports.sock")),
                 uid: if spec.root { 0 } else { wire::SANDBOX_UID },
                 gid: if spec.root { 0 } else { wire::SANDBOX_UID },
+                own_root: spec.image.is_some(),
             }),
         };
         std::fs::write(
