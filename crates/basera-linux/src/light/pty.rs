@@ -67,7 +67,7 @@ pub async fn start(
             Some(FromInit::Failed { failure, .. }) => {
                 return Err(crate::setup_error(program, failure));
             }
-            Some(FromInit::Output { .. }) => {}
+            Some(FromInit::Output { .. } | FromInit::Reclaimed { .. }) => {}
             Some(FromInit::Exited { code, .. }) => {
                 return Err(PlatformError::Driver(format!(
                     "{program} exited with {code} before it started"

@@ -406,6 +406,24 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             // The gVisor driver freezes with runsc pause, outside the sandbox.
             ToInit::Freeze { .. } => {}
             ToInit::Token { token: t } => token = Some(t),
+            ToInit::Reclaim { id } => {
+                let procs = processes();
+                let keep = super::helpers(&procs.iter().map(|p| p.0).collect());
+                let (pid, comm, rss_kb) = largest(&procs, &keep).unwrap_or((0, String::new(), 0));
+                if pid > 0 {
+                    // SAFETY: a pid read from this sandbox's own /proc, never pid 1.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+                send(
+                    &mut ctl,
+                    &FromInit::Reclaimed {
+                        id,
+                        pid,
+                        comm,
+                        rss_kb,
+                    },
+                );
+            }
             ToInit::Connect { id, port, nonce } => {
                 if let Some(ports) = &spec.ports {
                     start_ingress(id, port, ports, nonce);
@@ -499,6 +517,47 @@ fn with_hostname(hosts: &str, host: &str) -> Option<String> {
         .collect();
     out.push_str(&format!("127.0.1.1\t{host}\t{HOSTS_MARK}\n"));
     Some(out)
+}
+
+/// One process of the sandbox: pid, name, resident KiB and `oom_score_adj`.
+type Proc = (i32, String, u64, i32);
+
+/// Every process this pid 1 can see, itself aside.
+fn processes() -> Vec<Proc> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|pid| *pid != std::process::id() as i32)
+        .filter_map(|pid| {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+            let field = |name: &str| {
+                status
+                    .lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .map(|v| v.trim().to_owned())
+            };
+            let rss = field("VmRSS:")
+                .and_then(|v| v.split_whitespace().next()?.parse().ok())
+                .unwrap_or(0);
+            let adj = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"))
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            Some((pid, field("Name:").unwrap_or_default(), rss, adj))
+        })
+        .collect()
+}
+
+/// The process a kernel's OOM killer would pick, roughly: the largest, never one that opted out
+/// nor one of pid 1's own helpers in `keep`.
+fn largest(procs: &[Proc], keep: &std::collections::BTreeSet<i32>) -> Option<(i32, String, u64)> {
+    procs
+        .iter()
+        .filter(|(pid, _, rss, adj)| *pid > 1 && *rss > 0 && *adj > -1000 && !keep.contains(pid))
+        .max_by_key(|(_, _, rss, _)| *rss)
+        .map(|(pid, comm, rss, _)| (*pid, comm.clone(), *rss))
 }
 
 /// A started command: its output descriptors (1 or 2, and the descriptor) and its input.
@@ -1129,6 +1188,37 @@ mod tests {
             with_hostname("", "solo").unwrap(),
             format!("127.0.1.1\tsolo\t{HOSTS_MARK}\n"),
             "a missing or empty file"
+        );
+    }
+
+    #[test]
+    fn the_largest_process_is_picked_never_pid_1_nor_one_that_opted_out() {
+        let p = |pid, rss, adj| (pid, format!("p{pid}"), rss, adj);
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(
+            largest(
+                &[p(1, 9000, 0), p(7, 300, 0), p(9, 500, 0), p(11, 800, -1000)],
+                &none
+            ),
+            Some((9, "p9".to_string(), 500))
+        );
+        assert_eq!(largest(&[p(1, 9000, 0)], &none), None, "nothing but pid 1");
+        assert_eq!(
+            largest(&[p(4, 0, 0)], &none),
+            None,
+            "a zombie holds nothing"
+        );
+        let relay = std::collections::BTreeSet::from([9]);
+        assert_eq!(
+            largest(&[p(7, 300, 0), p(9, 500, 0)], &relay),
+            Some((7, "p7".to_string(), 300)),
+            "never pid 1's own helper"
+        );
+        assert!(
+            processes()
+                .iter()
+                .all(|(pid, ..)| *pid != std::process::id() as i32),
+            "never itself"
         );
     }
 

@@ -823,9 +823,11 @@ async fn dispatch(
                     format!("{program} did not start: {}", f.message),
                 ));
             }
-            Ok(
-                json!({"stdout": out.stdout, "stderr": out.stderr, "exit_code": out.exit_code, "truncated": out.truncated}),
-            )
+            let mut res = json!({"stdout": out.stdout, "stderr": out.stderr, "exit_code": out.exit_code, "truncated": out.truncated});
+            if out.oom_killed {
+                res["oom_killed"] = json!(true);
+            }
+            Ok(res)
         }
         "interpreter_run" => interpreter_cell(live, input, None, true).await,
         "display_screenshot" if input.get("marks").is_some() => {

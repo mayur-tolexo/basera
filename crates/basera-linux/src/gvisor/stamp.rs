@@ -44,6 +44,10 @@ pub struct Stamp {
     /// `/tmp` had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmp_size: Option<u64>,
+    /// Its pid 1 kills its own largest process when asked, for memory; `false` for checkpoints
+    /// whose pid 1 predates that and would drop the connection over the request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reclaims: bool,
 }
 
 /// A pid 1 binary (`basera-exec`).
@@ -183,6 +187,7 @@ impl Stamp {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            reclaims: false,
         })
     }
 
@@ -246,6 +251,30 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn only_a_stamp_that_says_so_lets_a_restored_pid_1_be_asked_to_reclaim() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(STAMP_FILE), r#"{"runsc":"r","oci":"1"}"#).unwrap();
+        assert!(
+            !Stamp::read(d.path()).unwrap().reclaims,
+            "an older checkpoint's pid 1"
+        );
+        let mut s = Stamp::read(d.path()).unwrap();
+        s.reclaims = true;
+        s.write(d.path()).unwrap();
+        assert!(
+            Stamp::read(d.path()).unwrap().reclaims,
+            "kept across a checkpoint"
+        );
+        s.reclaims = false;
+        s.write(d.path()).unwrap();
+        let raw = std::fs::read_to_string(d.path().join(STAMP_FILE)).unwrap();
+        assert!(
+            !raw.contains("reclaims"),
+            "absent unless true, as older releases wrote"
+        );
+    }
+
     fn stamp(runsc: &str, oci: &str) -> Stamp {
         Stamp {
             runsc: runsc.into(),
@@ -256,6 +285,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            reclaims: false,
         }
     }
 

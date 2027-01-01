@@ -27,7 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::net::unix::pipe;
 use tokio::process::Child;
 
-pub use cgroup::{Cgroups, stats as cgroup_stats};
+pub use cgroup::{Cgroups, Reclaimer, stats as cgroup_stats};
 
 /// Inside the sandbox the agent sees these host directories read-only and nothing else.
 pub const DEFAULT_RO_BINDS: &[&str] =
@@ -511,7 +511,9 @@ impl Isolator for LightRuntime {
             tokio::select! {
                 ev = events.recv() => match ev {
                     // Output arrives on the pipes in this mode, never as frames.
-                    Some(FromInit::Started { .. }) | Some(FromInit::Output { .. }) => {}
+                    Some(FromInit::Started { .. })
+                    | Some(FromInit::Output { .. })
+                    | Some(FromInit::Reclaimed { .. }) => {}
                     Some(FromInit::Failed { failure: f, .. }) => failure = Some(f),
                     Some(FromInit::Exited { code, .. }) => break code,
                     None => {
@@ -548,6 +550,8 @@ impl Isolator for LightRuntime {
                 errno: f.errno,
                 message: f.message,
             }),
+            // Light's memory kills stop the sandbox; none is reported per command.
+            oom_killed: false,
         })
     }
 
@@ -737,7 +741,9 @@ impl Isolator for LightRuntime {
                             match ev {
                                 FromInit::Failed { failure: f, .. } => failure = Some(f.message),
                                 FromInit::Exited { .. } => break,
-                                FromInit::Started { .. } | FromInit::Output { .. } => {}
+                                FromInit::Started { .. }
+                                | FromInit::Output { .. }
+                                | FromInit::Reclaimed { .. } => {}
                             }
                         }
                     })

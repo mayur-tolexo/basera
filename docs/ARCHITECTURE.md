@@ -591,7 +591,9 @@ flowchart LR
     LF --> W["basera-memory thread<br/>every 100 ms"]:::cp
     W --> Q{"over memory.high<br/>5 checks in a row<br/>or halfway to memory.max"}:::cp
     Q -->|"no"| W
-    Q -->|"yes"| KL["SIGKILL the largest process<br/>Sentry or the program"]:::star
+    Q -->|"yes, gVisor"| RC["pid 1 kills the largest<br/>process in the sandbox"]:::dp
+    RC -->|"nothing to kill · no answer<br/>still over after 3 · near memory.max"| KL
+    Q -->|"yes, Light"| KL["SIGKILL the largest host process<br/>Sentry or the program"]:::star
     KL --> EX["sandbox exits<br/>OOMKilled"]:::dp
     EX --> J[("journal<br/>sandbox_exited")]:::store
     LF -.->|"never reached"| KO["kernel OOM kill<br/>stops the whole unit"]:::star
@@ -611,6 +613,13 @@ the daemon or chunk and every agent on it. So the kernel's limit is only a backs
 - **Basera kills first.** One thread watches every leaf. A leaf that stays over `memory.high`
   for half a second, or gets halfway to `memory.max`, loses its largest process, as the kernel
   would choose. The sandbox's exit reads `OOMKilled`, and a call it cut short says so.
+- **Inside gVisor first** (ADR-099). From the host a gVisor sandbox is its Sentry, gofer and
+  stub processes, and the largest of them may be the Sentry or a stub the Sentry can't lose: a
+  kill there ends the whole sandbox. So pid 1 is asked to kill the largest process inside, never
+  its own helpers, and only that process dies; a command killed so says `oom_killed`. One request
+  at a time, up to three while each frees something. A sandbox with nothing to kill, no answer,
+  or too close to `memory.max`, is killed from outside as before, as is one whose pid 1 is from a
+  checkpoint older than the request.
 - **gVisor boots at the limit.** The Sentry sizes the memory it shows the workload from
   `memory.max` at boot, so a sandbox boots with `memory.max` held at the limit, raised to the
   backstop once it is up.

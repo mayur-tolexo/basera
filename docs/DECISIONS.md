@@ -2210,6 +2210,28 @@ of the agent ended, and the agent stood still for the checkpoint, the packing an
 Not chosen: reconnecting sessions after a restore in place (the agent would still stop for the
 packing and the restore, about 1.8 s against 0.2 s measured for 430 MB).
 
+## ADR-099 A gVisor sandbox over its memory loses one process, not itself (2027-01-01)
+
+Basera's memory watch (ADR-057) kills a leaf's largest host process. For a gVisor sandbox those
+are its Sentry, its gofer, and a pair of stub processes per address space, which hold the
+workload's memory. The largest was a stub or the Sentry, and killing the Sentry, or a stub it
+can't lose, ended the whole sandbox: one dev server's build out of memory killed every other
+process of the agent.
+
+- **Pid 1 picks.** The daemon sends `Reclaim`; pid 1 kills the largest process it can see
+  (never itself, nor one of its own helpers such as the egress relay, nor one with
+  `oom_score_adj` -1000) and answers with what it killed. The workload sees an ordinary OOM kill
+  of one process, and a command killed so says `oom_killed` in its result.
+- **Outside as a backstop.** One request at a time. While pid 1 killed something and the leaf
+  stays over `memory.high`, it is asked again a second later, up to three times. A sandbox with
+  nothing to kill, one whose pid 1 doesn't answer, one three quarters of the way to `memory.max`
+  for half a second, or seven eighths of the way at all, is killed from outside as before.
+- **Only to a pid 1 that has it.** An older pid 1 drops the connection over a request it can't
+  parse, so a checkpoint's stamp says whether its pid 1 has it; fresh starts do.
+
+Not chosen: killing a stub from the host (which stub, and whether the Sentry survives it, isn't
+stable), and headroom above the limit alone (the workload would still meet the watch first).
+
 ## ADR-100 A sandbox's hostname resolves (2027-01-01)
 
 A sandbox is named by its spec, but no `/etc/hosts` line named it, so looking it up failed:
