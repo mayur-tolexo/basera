@@ -542,6 +542,28 @@ spec:
 
 See [ADR-093](DECISIONS.md#adr-093-egress-routes-through-an-upstream-proxy-2026-12-30).
 
+### Run Docker inside an agent
+
+A root agent whose image runs `dockerd` can run containers, and `docker compose` works. Such images
+usually run the daemon without iptables (`"iptables": false`), where a bridge network gives
+containers no way out, and so without a default bridge (`"bridge": "none"`). Build steps default
+to the bridge and then fail with `network bridge not found`. Build on the host network:
+
+```sh
+docker build --network=host -t app .
+```
+
+In Compose, per service:
+
+```yaml
+services:
+  app:
+    build: {context: ., network: host}
+```
+
+Checked with a daemon configured with `"iptables": false`, `"bridge": "none"` and the `vfs`
+storage driver.
+
 ## Run agents on GPUs
 
 An agent can ask for whole devices by class, such as NVIDIA GPUs, and run CUDA inside its
