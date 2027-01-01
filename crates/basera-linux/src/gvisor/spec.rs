@@ -67,6 +67,9 @@ pub struct Host<'a> {
     pub netns: Option<&'a str>,
     /// Mount the run directory read-write, only to restore a checkpoint that had it so.
     pub writable_run: bool,
+    /// The bound on an unprivileged agent's `/tmp`, which is memory; `None` leaves it
+    /// unbounded, as checkpoints from before the bound had it.
+    pub tmp_size: Option<u64>,
 }
 
 pub fn config(
@@ -88,6 +91,7 @@ pub fn config(
         display,
         netns,
         writable_run,
+        tmp_size,
     } = host;
     let mut mounts = vec![
         json!({"destination": "/proc", "type": "proc", "source": "proc"}),
@@ -106,7 +110,14 @@ pub fn config(
             Access::READ | Access::WRITE | Access::EXECUTE,
         ));
     } else {
-        mounts.push(json!({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "mode=1777"]}));
+        let mut opts = vec!["nosuid".to_string(), "nodev".into(), "mode=1777".into()];
+        // Its files are the agent's memory: past the bound a write fails, not the sandbox.
+        if let Some(n) = tmp_size {
+            opts.push(format!("size={n}"));
+        }
+        mounts.push(
+            json!({"destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": opts}),
+        );
     }
     // Grants, shallowest first so a nested grant mounts over its parent.
     let mut grants: Vec<_> = effective.fs.iter().flatten().collect();
@@ -376,6 +387,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_unprivileged_agents_tmp_is_bounded_when_given_a_size() {
+        let tmp = |root, tmp_size| {
+            let c = config(
+                "a",
+                Path::new("/r"),
+                Path::new("/ws"),
+                Path::new("/run-a"),
+                None,
+                &Layer::default(),
+                Host {
+                    root,
+                    tmp_size,
+                    ..Default::default()
+                },
+            );
+            find(&c, "/tmp").unwrap().clone()
+        };
+        let bounded = tmp(false, Some(64 << 20));
+        assert_eq!(bounded["type"], "tmpfs");
+        assert!(
+            bounded["options"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("size=67108864"))
+        );
+        let open = tmp(false, None);
+        assert!(
+            !open["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o.as_str().unwrap().starts_with("size=")),
+            "an older checkpoint's /tmp restores as it was"
+        );
+        assert_eq!(
+            tmp(true, Some(64 << 20))["type"],
+            "bind",
+            "a root agent's /tmp is on its disk"
+        );
     }
 
     #[test]

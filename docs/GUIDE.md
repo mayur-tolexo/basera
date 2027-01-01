@@ -191,8 +191,10 @@ than the kernel:
 - **Under gVisor** programs see the limit as the machine's memory (`free`, `/proc/meminfo`), so
   runtimes that size themselves from it fit.
 - **`/tmp`** is in memory, and counts toward the limit, except in a root agent, where it is on the
-  agent's root disk ([below](#let-agents-install-packages)). Put large scratch files in
-  `/workspace`.
+  agent's root disk ([below](#let-agents-install-packages)). On gVisor it holds at most half the
+  memory limit the agent last started fresh with: past that a write fails with `No space left on
+  device`. A resume keeps that size until the next fresh start, as a memory change does. Put large
+  scratch files in `/workspace`.
 - **In a cluster** a chunk counts its pod's memory less `[cluster] reserved_memory` (512Mi; Helm
   `cluster.reservedMemory`), kept for the daemon and the kernel, so agents at their limits can't
   fill the pod.

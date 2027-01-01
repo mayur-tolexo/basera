@@ -114,8 +114,36 @@ struct Worker {
     run_read_only: bool,
     /// What its pid 1 may prove itself with after a restore; stamped on each checkpoint.
     control_tokens: std::sync::Mutex<Vec<String>>,
+    /// The bound on its `/tmp`; stamped on each checkpoint.
+    tmp_size: Option<u64>,
     /// Held from a checkpoint that keeps the sandbox until it runs again.
     kept: std::sync::Mutex<Option<Kept>>,
+}
+
+/// The bound on an unprivileged agent's `/tmp`, which is memory: half its memory limit, so a
+/// large temporary file fails a write instead of taking the sandbox past its limit. None for a
+/// root agent (its `/tmp` is on its disk) or one without a memory limit.
+fn tmp_bound(spec: &SandboxSpec) -> Option<u64> {
+    if spec.root {
+        return None;
+    }
+    let half = spec.resources.memory_bytes? / 2;
+    // Whole MiB, at least 16, as tmpfs rounds to pages anyway.
+    Some((half >> 20).max(16) << 20)
+}
+
+/// The `/tmp` bound a restore must mount: the checkpoint's, which no longer matches a memory
+/// limit changed since; said once here, as the bound follows at the next fresh start.
+fn restored_tmp(agent: &str, stamped: Option<u64>, spec: &SandboxSpec) -> Option<u64> {
+    if stamped.is_some() && stamped != tmp_bound(spec) {
+        tracing::info!(
+            agent,
+            stamped = ?stamped,
+            now = ?tmp_bound(spec),
+            "restored with its checkpoint's /tmp size; the current one applies at its next fresh start"
+        );
+    }
+    stamped
 }
 
 /// A sandbox checkpointed and kept, paused: what holds it still until it resumes.
@@ -797,6 +825,7 @@ impl GvisorRuntime {
                 root: w.root.clone(),
                 display: w.display.as_ref().map(|d| d.bundle.clone()),
                 run_read_only: w.run_read_only,
+                tmp_size: w.tmp_size,
                 control_tokens: w
                     .control_tokens
                     .lock()
@@ -820,6 +849,7 @@ impl GvisorRuntime {
         spec: &SandboxSpec,
         display: Option<&Path>,
         writable_run: bool,
+        tmp_size: Option<u64>,
     ) -> Result<(PathBuf, PathBuf, tokio::net::UnixListener, Vec<String>), PlatformError> {
         let dir = self.cfg.state_dir.join("agents").join(&agent.uid);
         let run = dir.join("run");
@@ -944,6 +974,7 @@ impl GvisorRuntime {
                 display,
                 netns: netns_path.as_deref(),
                 writable_run,
+                tmp_size,
             },
         );
         // Global runsc flags the devices need, such as `--nvproxy`.
@@ -980,6 +1011,7 @@ impl GvisorRuntime {
         display: Option<(display::Bundle, display::Boot)>,
         writable_run: bool,
         accept: control::Accept,
+        tmp_size: Option<u64>,
     ) -> Result<(Arc<Worker>, u64), PlatformError> {
         if let Some(why) = &self.unavailable {
             return Err(driver(format!(
@@ -994,6 +1026,7 @@ impl GvisorRuntime {
             spec,
             display.as_ref().map(|(b, _)| b.dir.as_path()),
             writable_run,
+            tmp_size,
         )?;
         // In the run directory, which the sandbox sees at /run/basera.
         let ingress = crate::ingress::Ingress::bind(&run.join("ports.sock")).map_err(driver)?;
@@ -1111,6 +1144,7 @@ impl GvisorRuntime {
             display,
             run_read_only: !writable_run,
             control_tokens: std::sync::Mutex::new(control_tokens),
+            tmp_size,
             kept: Default::default(),
         });
         Ok((w, next_id))
@@ -1216,6 +1250,7 @@ impl Isolator for GvisorRuntime {
                 display,
                 false,
                 control::Accept::First,
+                tmp_bound(spec),
             )
             .await?;
         // X starts while the agent's first call is on its way; a call waits for it.
@@ -2125,6 +2160,11 @@ impl Isolator for GvisorRuntime {
                 display,
                 writable_run,
                 accept,
+                restored_tmp(
+                    &agent.name.to_string(),
+                    written.as_ref().and_then(|w| w.tmp_size),
+                    spec,
+                ),
             )
             .await?;
         // Interpreters live on inside the restored sandbox; route their replies again.
@@ -2204,6 +2244,39 @@ async fn unlink(cid: &str) {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn only_an_unprivileged_agent_with_a_memory_limit_gets_a_bounded_tmp() {
+        let spec = |root, memory_bytes| SandboxSpec {
+            layers: Default::default(),
+            resources: basera_platform::ResourceLimits {
+                memory_bytes,
+                ..Default::default()
+            },
+            min_landlock_abi: 0,
+            egress_socket: None,
+            transparent: None,
+            ports_socket: None,
+            image: None,
+            root,
+            background: false,
+            accelerators: Default::default(),
+            display: None,
+            hostname: None,
+        };
+        assert_eq!(tmp_bound(&spec(false, Some(1 << 30))), Some(512 << 20));
+        assert_eq!(
+            tmp_bound(&spec(false, Some(20 << 20))),
+            Some(16 << 20),
+            "at least 16 MiB"
+        );
+        assert_eq!(tmp_bound(&spec(false, None)), None, "no limit, no bound");
+        assert_eq!(
+            tmp_bound(&spec(true, Some(1 << 30))),
+            None,
+            "its /tmp is on its disk"
+        );
+    }
 
     #[test]
     fn kernels_parked_before_the_frame_protocol_are_not_reattached() {
@@ -2442,6 +2515,7 @@ mod tests {
             display: None,
             run_read_only: false,
             control_tokens: Vec::new(),
+            tmp_size: None,
         };
         s.write(&ck).unwrap();
         assert_eq!(
@@ -2520,6 +2594,7 @@ mod tests {
             display: None,
             run_read_only: false,
             control_tokens: Vec::new(),
+            tmp_size: None,
         }
         .write(&ck)
         .unwrap();
@@ -2544,6 +2619,7 @@ mod tests {
             display: None,
             run_read_only: false,
             control_tokens: Vec::new(),
+            tmp_size: None,
         }
         .write(&ck)
         .unwrap();
@@ -2559,6 +2635,7 @@ mod tests {
             display: Some("gone".into()),
             run_read_only: false,
             control_tokens: Vec::new(),
+            tmp_size: None,
         }
         .write(&ck)
         .unwrap();
