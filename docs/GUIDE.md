@@ -473,7 +473,9 @@ flowchart LR
     classDef store fill:#e6e9ef,stroke:#5b6472,color:#20233a
 ```
 
-A 403 is policy and won't change on retry; a 502 or 504 is the network and may.
+A 403 is policy and won't change on retry; a 502 or 504 is the network and may. A refusal reads
+`403 Blocked by egress policy`, which pip and npm print, with the host and the reason in the body
+and `X-Basera-Egress: denied`.
 
 **Clients that don't use a proxy** (`psql`, `mysql`, `redis-cli`, `ssh`, `git@host:`, anything over
 UDP) get out on gVisor with `egress: transparent` on the AgentClass ([RFC-0017](rfcs/0017-transparent-egress.md)).
