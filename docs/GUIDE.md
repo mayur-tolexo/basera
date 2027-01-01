@@ -195,6 +195,9 @@ than the kernel:
   memory limit the agent last started fresh with: past that a write fails with `No space left on
   device`. A resume keeps that size until the next fresh start, as a memory change does. Put large
   scratch files in `/workspace`.
+- **`/dev/shm`** on gVisor is in memory too, and holds a quarter of the memory limit, at least
+  64 MiB, so shared memory for data loaders and browsers fits. Without a limit it holds 64 MiB. A
+  resume keeps the size it had.
 - **In a cluster** a chunk counts its pod's memory less `[cluster] reserved_memory` (512Mi; Helm
   `cluster.reservedMemory`), kept for the daemon and the kernel, so agents at their limits can't
   fill the pod.

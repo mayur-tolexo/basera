@@ -67,9 +67,18 @@ pub struct Host<'a> {
     pub netns: Option<&'a str>,
     /// Mount the run directory read-write, only to restore a checkpoint that had it so.
     pub writable_run: bool,
-    /// The bound on an unprivileged agent's `/tmp`, which is memory; `None` leaves it
-    /// unbounded, as checkpoints from before the bound had it.
-    pub tmp_size: Option<u64>,
+    /// What its memory-backed mounts may hold.
+    pub sizes: Sizes,
+}
+
+/// The bounds on the mounts held in an agent's memory. `None` mounts one as checkpoints from
+/// before its bound had it, since a restore must match.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sizes {
+    /// An unprivileged agent's `/tmp`; `None` leaves it unbounded.
+    pub tmp: Option<u64>,
+    /// `/dev/shm`; `None` is 64 MiB.
+    pub shm: Option<u64>,
 }
 
 pub fn config(
@@ -91,13 +100,16 @@ pub fn config(
         display,
         netns,
         writable_run,
-        tmp_size,
+        sizes,
     } = host;
+    let shm = sizes
+        .shm
+        .map_or_else(|| "size=65536k".to_string(), |n| format!("size={n}"));
     let mut mounts = vec![
         json!({"destination": "/proc", "type": "proc", "source": "proc"}),
         json!({"destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "strictatime", "mode=755", "size=65536k"]}),
         json!({"destination": "/dev/pts", "type": "devpts", "source": "devpts", "options": ["nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"]}),
-        json!({"destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]}),
+        json!({"destination": "/dev/shm", "type": "tmpfs", "source": "shm", "options": ["nosuid", "noexec", "nodev", "mode=1777", shm]}),
         json!({"destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"]}),
     ];
     // A root agent's /tmp is on its root disk, as on a machine: builds that unpack there
@@ -112,7 +124,7 @@ pub fn config(
     } else {
         let mut opts = vec!["nosuid".to_string(), "nodev".into(), "mode=1777".into()];
         // Its files are the agent's memory: past the bound a write fails, not the sandbox.
-        if let Some(n) = tmp_size {
+        if let Some(n) = sizes.tmp {
             opts.push(format!("size={n}"));
         }
         mounts.push(
@@ -391,8 +403,44 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
+    fn dev_shm_is_sized_as_given_or_64_mib() {
+        let shm = |shm| {
+            let c = config(
+                "a",
+                Path::new("/r"),
+                Path::new("/ws"),
+                Path::new("/run-a"),
+                None,
+                &Layer::default(),
+                Host {
+                    sizes: Sizes {
+                        shm,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            find(&c, "/dev/shm").unwrap()["options"].clone()
+        };
+        assert!(
+            shm(Some(256 << 20))
+                .as_array()
+                .unwrap()
+                .contains(&json!("size=268435456"))
+        );
+        assert!(
+            shm(None)
+                .as_array()
+                .unwrap()
+                .contains(&json!("size=65536k")),
+            "an older checkpoint's /dev/shm restores as it was"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
     fn an_unprivileged_agents_tmp_is_bounded_when_given_a_size() {
-        let tmp = |root, tmp_size| {
+        let tmp = |root, tmp: Option<u64>| {
             let c = config(
                 "a",
                 Path::new("/r"),
@@ -402,7 +450,10 @@ mod tests {
                 &Layer::default(),
                 Host {
                     root,
-                    tmp_size,
+                    sizes: Sizes {
+                        tmp,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             );

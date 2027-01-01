@@ -668,6 +668,8 @@ YAML
   "$basera" apply -f "$HOME/tmpa.yaml" >/dev/null
   check   "/tmp is bounded"          "No space left" "$basera" exec tmpa -- sh -c 'dd if=/dev/zero of=/tmp/big bs=1M count=300 2>&1; rm -f /tmp/big'
   check   "and the agent runs on"    "still-here" "$basera" exec tmpa -- echo still-here
+  check   "/dev/shm holds past 64 MiB" "shm-ok" "$basera" exec tmpa -- sh -c 'dd if=/dev/zero of=/dev/shm/f bs=1M count=100 2>/dev/null && echo shm-ok; rm -f /dev/shm/f'
+  check   "and is bounded by memory"  "No space left" "$basera" exec tmpa -- sh -c 'dd if=/dev/zero of=/dev/shm/f bs=1M count=300 2>&1; rm -f /dev/shm/f'
   "$basera" rm tmpa >/dev/null
   check   "image is the root"        "ID=$image_id" "$basera" exec imga -- cat /etc/os-release
   check   "image: unprivileged"      "1000"      "$basera" exec imga -- id -u
