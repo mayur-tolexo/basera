@@ -2223,3 +2223,19 @@ host name. Docker names it in the `/etc/hosts` it writes.
   image has the host's `/etc` bound in, so its pid 1 never writes there.
 - A sandbox restored from a checkpoint older than this keeps its old pid 1, and its hostname
   resolves from its next fresh start.
+
+## ADR-101 An unprivileged gVisor agent's /tmp is bounded (2027-01-01)
+
+An agent without root gets a tmpfs at `/tmp`, held in its memory and counted against its limit,
+with no size of its own. A build that wrote large temporary files reached the limit with no
+process using much memory. Killing processes frees nothing there (ADR-099), so the sandbox was
+killed whole.
+
+- **Half the limit.** `/tmp` holds at most half the agent's memory limit, in whole MiB and at
+  least 16 MiB. A write past it fails with `ENOSPC` in the sandbox, as a full disk would.
+- **Only with a limit, only without root.** An agent without a memory limit keeps an unbounded
+  `/tmp`; a root agent's `/tmp` is on its root disk.
+- **Restores match.** gVisor restores only over the mounts a checkpoint had, so the bound is
+  stamped on each checkpoint and restored as it was, even after the agent's memory changed, until
+  its next fresh start. A checkpoint from before the bound restores unbounded. A release from
+  before the bound can't restore a bounded checkpoint, as with `run_read_only`.

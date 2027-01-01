@@ -645,6 +645,13 @@ YAML
   "$basera" apply -f "$HOME/img.yaml" >/dev/null
   check   "within the memory limit"  "ok"        "$basera" exec lim -- python3 -c 'b = bytearray(32 << 20); print("ok")'
   refuses "over the memory limit"    "$basera" exec lim -- python3 -c 'b = bytearray(400 << 20); b[::4096] = b"x" * len(b[::4096]); print("allocated")'
+  # An unprivileged agent's /tmp is memory, bounded at half its limit (256 MiB here, with room
+  # left for gVisor itself): a big file fails a write, not the sandbox.
+  printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: tmpa}\nspec: {class: small, resources: {memory: 512Mi}}\n' >"$HOME/tmpa.yaml"
+  "$basera" apply -f "$HOME/tmpa.yaml" >/dev/null
+  check   "/tmp is bounded"          "No space left" "$basera" exec tmpa -- sh -c 'dd if=/dev/zero of=/tmp/big bs=1M count=300 2>&1; rm -f /tmp/big'
+  check   "and the agent runs on"    "still-here" "$basera" exec tmpa -- echo still-here
+  "$basera" rm tmpa >/dev/null
   check   "image is the root"        "ID=$image_id" "$basera" exec imga -- cat /etc/os-release
   check   "image: unprivileged"      "1000"      "$basera" exec imga -- id -u
   refuses "image: /etc/shadow"       "$basera" exec imga -- cat /etc/shadow

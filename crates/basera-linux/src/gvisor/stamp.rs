@@ -40,6 +40,10 @@ pub struct Stamp {
     /// one, which take the first connection as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_tokens: Vec<String>,
+    /// The bound on its `/tmp`, as a restore must mount it again; `None` for checkpoints whose
+    /// `/tmp` had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmp_size: Option<u64>,
 }
 
 /// A pid 1 binary (`basera-exec`).
@@ -178,6 +182,7 @@ impl Stamp {
             display: None,
             run_read_only: false,
             control_tokens: Vec::new(),
+            tmp_size: None,
         })
     }
 
@@ -250,6 +255,7 @@ mod tests {
             display: None,
             run_read_only: false,
             control_tokens: Vec::new(),
+            tmp_size: None,
         }
     }
 
