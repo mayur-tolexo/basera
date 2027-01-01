@@ -506,7 +506,14 @@ helm upgrade basera oci://ghcr.io/mayur-tolexo/charts/basera -n basera --reuse-v
 # Parts of uploads cut off by a killed node are deleted after a day:
 aws s3api put-bucket-lifecycle-configuration --bucket my-basera-snapshots --lifecycle-configuration \
   '{"Rules":[{"ID":"abort-parts","Status":"Enabled","Filter":{},"AbortIncompleteMultipartUpload":{"DaysAfterInitiation":1}}]}'
+# Another S3-compatible store (Ceph RGW, for one) takes the same rule at its own endpoint:
+#   add --endpoint-url https://s3.example.internal to the command above.
 ```
+
+The rule touches only uploads never finished, never a stored snapshot, so it is safe on a bucket
+other data shares, unless something else keeps a multipart upload open longer than a day. A store without `AbortIncompleteMultipartUpload` needs its incomplete uploads
+cleaned up another way. Check the rule took with
+`aws s3api get-bucket-lifecycle-configuration --bucket my-basera-snapshots`.
 
 A pool dedicated to one tenant, in that tenant's namespace:
 
