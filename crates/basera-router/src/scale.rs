@@ -10,6 +10,84 @@ use std::time::Duration;
 
 /// A drain the scaler didn't carry out this long ago is undone.
 const UNDRAIN_AFTER: Duration = Duration::from_secs(300);
+/// How long a chunk may wait for a node with room before its pool gives it up: longer than a node
+/// drain or reboot, or an autoscaler bringing up a node, usually takes.
+const UNPLACED_AFTER: Duration = Duration::from_secs(30 * 60);
+/// How long a pool that gave chunks up asks for no more than it could place.
+const CAPPED_FOR: Duration = Duration::from_secs(3600);
+
+/// A pool's cap after it gave chunks up, and whether a failed pod list was reported. Only the
+/// cap is lost with the controller: each pod's wait is read from the pod itself.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Unplaced {
+    cap: Option<(i32, std::time::Instant)>,
+    warned: bool,
+}
+
+/// For a pool now at `active` registered chunks, `min` at least, with `unplaceable` pods that
+/// waited past [`UNPLACED_AFTER`]: how many to give up now, and the cap on its size. A Pending
+/// chunk that never finds a node would otherwise stay, and stall every rollout of the pool.
+fn give_up(
+    u: &mut Unplaced,
+    now: std::time::Instant,
+    unplaceable: i32,
+    active: i32,
+    min: i32,
+) -> (i32, Option<i32>) {
+    if u.cap.is_some_and(|(_, until)| now >= until) {
+        u.cap = None;
+    }
+    // Below min the pool would only ask for them again.
+    if unplaceable <= 0 || active < min {
+        return (0, u.cap.map(|c| c.0));
+    }
+    u.cap = Some((active, now + CAPPED_FOR));
+    (unplaceable, Some(active))
+}
+
+/// Pods no node took for `after`: Pending, refused by the scheduler since longer ago. None while
+/// any pod is leaving, or pods of two ReplicaSets are there: in a rollout a new chunk waits,
+/// unschedulable, for the node an old one drains.
+fn unplaceable(
+    pods: &serde_json::Value,
+    now: chrono::DateTime<chrono::Utc>,
+    after: Duration,
+) -> i32 {
+    let Some(items) = pods["items"].as_array() else {
+        return 0;
+    };
+    if items
+        .iter()
+        .any(|p| !p["metadata"]["deletionTimestamp"].is_null())
+    {
+        return 0;
+    }
+    let sets: std::collections::HashSet<&str> = items
+        .iter()
+        .filter_map(|p| p["metadata"]["labels"]["pod-template-hash"].as_str())
+        .collect();
+    if sets.len() > 1 {
+        return 0;
+    }
+    let after = chrono::Duration::from_std(after).unwrap_or(chrono::Duration::MAX);
+    items
+        .iter()
+        .filter(|p| p["status"]["phase"] == "Pending")
+        .filter(|p| {
+            p["status"]["conditions"].as_array().is_some_and(|cs| {
+                cs.iter().any(|c| {
+                    c["type"] == "PodScheduled"
+                        && c["status"] == "False"
+                        && c["reason"] == "Unschedulable"
+                        && c["lastTransitionTime"]
+                            .as_str()
+                            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                            .is_some_and(|t| now.signed_duration_since(t) >= after)
+                })
+            })
+        })
+        .count() as i32
+}
 
 /// What a pool should become: this many active chunks, losing these empty ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +163,18 @@ fn next_replicas(current: i32, target: i32, removed: usize) -> i32 {
         return (current - removed as i32).max(0);
     }
     current.max(target)
+}
+
+/// `s` for a query string: a label selector holds `=`, `,` and `!`.
+fn query_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn dns_name(s: &str) -> bool {
@@ -174,7 +264,7 @@ impl KubeApi {
         })
     }
 
-    async fn replicas(&self, path: &str) -> Result<i32, String> {
+    async fn get(&self, path: &str) -> Result<serde_json::Value, String> {
         let resp = self
             .http
             .get(format!("{}{path}", self.base))
@@ -185,11 +275,51 @@ impl KubeApi {
         if !resp.status().is_success() {
             return Err(format!("GET {path}: {}", resp.status()));
         }
-        let v: serde_json::Value = resp.json().await.map_err(|e| e.without_url().to_string())?;
-        v["spec"]["replicas"]
+        resp.json().await.map_err(|e| e.without_url().to_string())
+    }
+
+    async fn replicas(&self, path: &str) -> Result<i32, String> {
+        self.get(path).await?["spec"]["replicas"]
             .as_i64()
             .map(|n| n as i32)
             .ok_or_else(|| format!("GET {path}: no spec.replicas"))
+    }
+
+    /// The Deployment's pods no node has had room for since [`UNPLACED_AFTER`].
+    pub async fn unplaceable(&self, namespace: &str, deployment: &str) -> Result<i32, String> {
+        if !dns_name(namespace) || !dns_name(deployment) {
+            return Err("namespace and deployment must be DNS names".into());
+        }
+        let scale = self
+            .get(&format!(
+                "/apis/apps/v1/namespaces/{namespace}/deployments/{deployment}/scale"
+            ))
+            .await?;
+        let Some(selector) = scale["status"]["selector"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(0);
+        };
+        let pods = self
+            .get(&format!(
+                "/api/v1/namespaces/{namespace}/pods?labelSelector={}",
+                query_escape(selector)
+            ))
+            .await?;
+        Ok(unplaceable(&pods, chrono::Utc::now(), UNPLACED_AFTER))
+    }
+
+    /// Takes `by` pods off the Deployment. Called only outside a rollout, with one ReplicaSet,
+    /// which removes unscheduled pods first.
+    pub async fn shrink(&self, namespace: &str, deployment: &str, by: i32) -> Result<(), String> {
+        if !dns_name(namespace) || !dns_name(deployment) {
+            return Err("namespace and deployment must be DNS names".into());
+        }
+        let path = format!("/apis/apps/v1/namespaces/{namespace}/deployments/{deployment}/scale");
+        let current = self.replicas(&path).await?;
+        self.patch(&path, json!({"spec": {"replicas": (current - by).max(0)}}))
+            .await
     }
 
     async fn patch(&self, path: &str, body: serde_json::Value) -> Result<(), String> {
@@ -283,6 +413,53 @@ impl Router {
         }
     }
 
+    /// Gives up a Kubernetes pool's chunks that found no node for [`UNPLACED_AFTER`]; answers
+    /// the cap on its size while one holds.
+    async fn unplaced(&self, s: &PoolScaling, active: i32) -> Option<i32> {
+        static UNPLACED: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<String, Unplaced>>,
+        > = std::sync::OnceLock::new();
+        let Scaler::Kubernetes {
+            namespace,
+            deployment,
+        } = &s.scaler
+        else {
+            return None;
+        };
+        let kube = self.config().kube.as_ref()?;
+        let listed = kube.unplaceable(namespace, deployment).await;
+        let (drop, cap) = {
+            let mut all = UNPLACED.get_or_init(Default::default).lock().ok()?;
+            let u = all.entry(s.pool.clone()).or_default();
+            let n = match listed {
+                Ok(n) => {
+                    u.warned = false;
+                    n
+                }
+                Err(e) => {
+                    // Once: a pool's Role from an older chart can't list pods.
+                    if !u.warned {
+                        tracing::warn!(pool = %s.pool, error = %e, "can't list the pool's pods: chunks no node can place are kept");
+                        u.warned = true;
+                    }
+                    0
+                }
+            };
+            give_up(u, std::time::Instant::now(), n, active, s.min_chunks)
+        };
+        if drop > 0 {
+            match kube.shrink(namespace, deployment, drop).await {
+                Ok(()) => {
+                    tracing::warn!(pool = %s.pool, given_up = drop, cap = active, "chunks found no node with room: given up, and the pool stays at what it could place for an hour")
+                }
+                Err(e) => {
+                    tracing::warn!(pool = %s.pool, error = %e, "could not give up chunks that found no node")
+                }
+            }
+        }
+        cap
+    }
+
     /// One pass over the scaled pools, by the controller.
     pub(crate) async fn scale_pools(&self) -> Result<(), String> {
         let store = self.store();
@@ -312,6 +489,10 @@ impl Router {
                 .collect();
             let (empty, spare) =
                 spare_chunks(&chunks, &held, &releasable, &self.config().default_need);
+            let mut s = s;
+            if let Some(cap) = self.unplaced(&s, chunks.len() as i32).await {
+                s.max_chunks = s.max_chunks.min(cap.max(s.min_chunks));
+            }
             let Some(mut plan) = desired(&s, chunks.len(), &spare) else {
                 continue;
             };
@@ -534,6 +715,86 @@ mod tests {
         );
         assert_eq!(next_replicas(3, 0, 1), 2, "shrinks by the pods removed");
         assert_eq!(next_replicas(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn chunks_past_the_wait_are_given_up_and_the_pool_capped_for_a_while() {
+        let t0 = std::time::Instant::now();
+        let mut u = Unplaced::default();
+        assert_eq!(
+            give_up(&mut u, t0, 0, 2, 0),
+            (0, None),
+            "nothing waited long"
+        );
+        assert_eq!(
+            give_up(&mut u, t0, 1, 2, 0),
+            (1, Some(2)),
+            "given up, capped at 2"
+        );
+        assert_eq!(give_up(&mut u, t0, 0, 2, 0), (0, Some(2)), "the cap holds");
+        assert_eq!(
+            give_up(&mut u, t0 + CAPPED_FOR, 0, 2, 0),
+            (0, None),
+            "and lapses"
+        );
+        let mut v = Unplaced::default();
+        assert_eq!(
+            give_up(&mut v, t0, 1, 2, 3),
+            (0, None),
+            "below min the pool would only ask for it again"
+        );
+    }
+
+    #[test]
+    fn only_pods_the_scheduler_refused_for_the_whole_wait_count() {
+        let now = chrono::DateTime::parse_from_rfc3339("2027-01-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let after = Duration::from_secs(600);
+        let pod = |phase: &str, reason: &str, since: &str, set: &str, deleting: bool| {
+            json!({"metadata": {"labels": {"pod-template-hash": set},
+                                "deletionTimestamp": if deleting { json!("2027-01-01T11:59:00Z") } else { json!(null) }},
+                   "status": {"phase": phase, "conditions": [{"type": "PodScheduled",
+                       "status": if reason.is_empty() { "True" } else { "False" },
+                       "reason": reason, "lastTransitionTime": since}]}})
+        };
+        let old = "2027-01-01T11:00:00Z";
+        let fresh = "2027-01-01T11:58:00Z";
+        let list = json!({"items": [
+            pod("Pending", "Unschedulable", old, "a", false),
+            pod("Pending", "Unschedulable", fresh, "a", false),
+            pod("Pending", "", old, "a", false),
+            pod("Running", "", old, "a", false),
+            pod("Pending", "SchedulerError", old, "a", false),
+        ]});
+        assert_eq!(
+            unplaceable(&list, now, after),
+            1,
+            "only the one refused since long ago"
+        );
+        let leaving = json!({"items": [
+            pod("Pending", "Unschedulable", old, "a", false),
+            pod("Running", "", old, "a", true),
+        ]});
+        assert_eq!(
+            unplaceable(&leaving, now, after),
+            0,
+            "a new chunk waiting for the node an old one drains isn't unplaceable"
+        );
+        let rolling = json!({"items": [
+            pod("Pending", "Unschedulable", old, "b", false),
+            pod("Running", "", old, "a", false),
+        ]});
+        assert_eq!(
+            unplaceable(&rolling, now, after),
+            0,
+            "two ReplicaSets: a rollout"
+        );
+        assert_eq!(unplaceable(&json!({}), now, after), 0);
+        assert_eq!(
+            query_escape("app.kubernetes.io/component=chunk,tier!=x"),
+            "app.kubernetes.io%2Fcomponent%3Dchunk%2Ctier%21%3Dx"
+        );
     }
 
     #[test]
