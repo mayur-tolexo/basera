@@ -44,6 +44,10 @@ pub struct Stamp {
     /// `/tmp` had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmp_size: Option<u64>,
+    /// The bound on its `/dev/shm`; `None` for checkpoints from before it had one, which
+    /// restore at 64 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shm_size: Option<u64>,
     /// Its pid 1 kills its own largest process when asked, for memory; `false` for checkpoints
     /// whose pid 1 predates that and would drop the connection over the request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -191,6 +195,7 @@ impl Stamp {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            shm_size: None,
             reclaims: false,
             flow: false,
         })
@@ -290,6 +295,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            shm_size: None,
             reclaims: false,
             flow: false,
         }

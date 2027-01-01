@@ -114,8 +114,8 @@ struct Worker {
     run_read_only: bool,
     /// What its pid 1 may prove itself with after a restore; stamped on each checkpoint.
     control_tokens: std::sync::Mutex<Vec<String>>,
-    /// The bound on its `/tmp`; stamped on each checkpoint.
-    tmp_size: Option<u64>,
+    /// The bounds on its `/tmp` and `/dev/shm`; stamped on each checkpoint.
+    sizes: spec::Sizes,
     /// Its pid 1 kills its own largest process when asked, for memory; stamped on each
     /// checkpoint.
     reclaims: bool,
@@ -151,6 +151,30 @@ fn restored_tmp(agent: &str, stamped: Option<u64>, spec: &SandboxSpec) -> Option
         );
     }
     stamped
+}
+
+/// The bound on `/dev/shm`, which is memory: a quarter of the memory limit, at least the 64 MiB
+/// it had. A quarter, since killing processes frees none of it: with `/tmp`'s half, a full pair
+/// still leaves processes room under the limit. None without a memory limit, which keeps 64 MiB.
+fn shm_bound(spec: &SandboxSpec) -> Option<u64> {
+    let quarter = spec.resources.memory_bytes? / 4;
+    Some((quarter >> 20).max(64) << 20)
+}
+
+fn fresh_sizes(spec: &SandboxSpec) -> spec::Sizes {
+    spec::Sizes {
+        tmp: tmp_bound(spec),
+        shm: shm_bound(spec),
+    }
+}
+
+/// The sizes a restore must mount: the checkpoint's, as gVisor restores only over the mounts it
+/// had.
+fn restored_sizes(agent: &str, written: Option<&stamp::Stamp>, spec: &SandboxSpec) -> spec::Sizes {
+    spec::Sizes {
+        tmp: restored_tmp(agent, written.and_then(|w| w.tmp_size), spec),
+        shm: written.and_then(|w| w.shm_size),
+    }
 }
 
 /// How long pid 1 has to answer a reclaim before the memory watch acts without it.
@@ -1008,7 +1032,8 @@ impl GvisorRuntime {
                 root: w.root.clone(),
                 display: w.display.as_ref().map(|d| d.bundle.clone()),
                 run_read_only: w.run_read_only,
-                tmp_size: w.tmp_size,
+                tmp_size: w.sizes.tmp,
+                shm_size: w.sizes.shm,
                 reclaims: w.reclaims,
                 flow: w.flow,
                 control_tokens: w
@@ -1034,7 +1059,7 @@ impl GvisorRuntime {
         spec: &SandboxSpec,
         display: Option<&Path>,
         writable_run: bool,
-        tmp_size: Option<u64>,
+        sizes: spec::Sizes,
     ) -> Result<(PathBuf, PathBuf, tokio::net::UnixListener, Vec<String>), PlatformError> {
         let dir = self.cfg.state_dir.join("agents").join(&agent.uid);
         let run = dir.join("run");
@@ -1159,7 +1184,7 @@ impl GvisorRuntime {
                 display,
                 netns: netns_path.as_deref(),
                 writable_run,
-                tmp_size,
+                sizes,
             },
         );
         // Global runsc flags the devices need, such as `--nvproxy`.
@@ -1196,7 +1221,7 @@ impl GvisorRuntime {
         display: Option<(display::Bundle, display::Boot)>,
         writable_run: bool,
         accept: control::Accept,
-        tmp_size: Option<u64>,
+        sizes: spec::Sizes,
         reclaims: bool,
         flow: bool,
     ) -> Result<(Arc<Worker>, u64), PlatformError> {
@@ -1213,7 +1238,7 @@ impl GvisorRuntime {
             spec,
             display.as_ref().map(|(b, _)| b.dir.as_path()),
             writable_run,
-            tmp_size,
+            sizes,
         )?;
         // In the run directory, which the sandbox sees at /run/basera.
         let ingress = crate::ingress::Ingress::bind(&run.join("ports.sock")).map_err(driver)?;
@@ -1331,7 +1356,7 @@ impl GvisorRuntime {
             display,
             run_read_only: !writable_run,
             control_tokens: std::sync::Mutex::new(control_tokens),
-            tmp_size,
+            sizes,
             reclaims,
             flow,
             oom_kills: Default::default(),
@@ -1440,7 +1465,7 @@ impl Isolator for GvisorRuntime {
                 display,
                 false,
                 control::Accept::First,
-                tmp_bound(spec),
+                fresh_sizes(spec),
                 true,
                 true,
             )
@@ -2368,11 +2393,7 @@ impl Isolator for GvisorRuntime {
                 display,
                 writable_run,
                 accept,
-                restored_tmp(
-                    &agent.name.to_string(),
-                    written.as_ref().and_then(|w| w.tmp_size),
-                    spec,
-                ),
+                restored_sizes(&agent.name.to_string(), written.as_ref(), spec),
                 written.as_ref().is_some_and(|w| w.reclaims),
                 written.as_ref().is_some_and(|w| w.flow),
             )
@@ -2643,6 +2664,47 @@ mod tests {
                 "windowed={windowed}"
             );
         }
+    }
+
+    #[test]
+    fn dev_shm_is_a_quarter_of_the_memory_limit_and_never_below_64_mib() {
+        let spec = |root, memory_bytes| SandboxSpec {
+            layers: Default::default(),
+            resources: basera_platform::ResourceLimits {
+                memory_bytes,
+                ..Default::default()
+            },
+            min_landlock_abi: 0,
+            egress_socket: None,
+            transparent: None,
+            ports_socket: None,
+            image: None,
+            root,
+            background: false,
+            accelerators: Default::default(),
+            display: None,
+            hostname: None,
+        };
+        assert_eq!(shm_bound(&spec(false, Some(4 << 30))), Some(1 << 30));
+        assert_eq!(
+            shm_bound(&spec(true, Some(4 << 30))),
+            Some(1 << 30),
+            "root too: it's memory"
+        );
+        assert_eq!(shm_bound(&spec(false, Some(200 << 20))), Some(64 << 20));
+        assert_eq!(shm_bound(&spec(false, None)), None);
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join(stamp::STAMP_FILE),
+            r#"{"runsc":"r","oci":"1"}"#,
+        )
+        .unwrap();
+        let old = stamp::Stamp::read(d.path()).unwrap();
+        assert_eq!(
+            restored_sizes("a", Some(&old), &spec(false, Some(4 << 30))).shm,
+            None,
+            "an older checkpoint restores at 64 MiB"
+        );
     }
 
     #[test]
@@ -2930,6 +2992,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            shm_size: None,
             reclaims: false,
             flow: false,
         };
@@ -3011,6 +3074,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            shm_size: None,
             reclaims: false,
             flow: false,
         }
@@ -3038,6 +3102,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            shm_size: None,
             reclaims: false,
             flow: false,
         }
@@ -3056,6 +3121,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            shm_size: None,
             reclaims: false,
             flow: false,
         }

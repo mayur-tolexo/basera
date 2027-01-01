@@ -2279,3 +2279,18 @@ waited behind everything queued, for minutes or for good.
 - **Only for a pid 1 that has it.** The checkpoint stamp says so (`flow`). A sandbox restored from
   an older checkpoint reads as before until its next fresh start. A command kept across a
   checkpoint starts with fresh credit, since what the old daemon held went with it.
+
+## ADR-103 A gVisor agent's /dev/shm follows its memory limit (2027-01-01)
+
+`/dev/shm` was 64 MiB, the size Docker defaults to. Shared memory past it crashed the writer
+with `SIGBUS`: a PyTorch DataLoader with workers, a browser's tabs, or Python's `shared_memory`
+in a 4 GiB agent.
+
+- **A quarter of the limit.** `/dev/shm` holds a quarter of the agent's memory limit, in whole
+  MiB and at least 64 MiB, root or not: it is memory either way. A write past it fails with
+  `ENOSPC`. Not half: killing processes frees none of it, so with `/tmp`'s half (ADR-101) a full
+  pair still leaves processes room under the limit.
+- **Without a limit, 64 MiB**, as before.
+- **Restores match.** As with `/tmp` (ADR-101), the size is stamped on each checkpoint
+  (`shm_size`) and restored as it was. A checkpoint from before it restores at 64 MiB. A
+  release from before it can't restore a checkpoint with a larger one.
