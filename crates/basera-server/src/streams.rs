@@ -185,6 +185,9 @@ struct ExecReq {
     detach: bool,
 }
 
+/// Chunks of a streamed exec's output queued on their way to the reader, each up to 64 KiB.
+const EXEC_QUEUE: usize = 16;
+
 /// `exec` as NDJSON: `{"stdout"|"stderr": base64}` as output arrives, then `{"exit": code}` or
 /// `{"error": {...}}`. A client that hangs up kills the program unless it asked to `detach`.
 pub async fn exec(t: Target, body: Bytes) -> Result<Response, ApiErr> {
@@ -195,10 +198,11 @@ pub async fn exec(t: Target, body: Bytes) -> Result<Response, ApiErr> {
         "program": req.program, "args": req.args, "env": req.env, "cwd": req.cwd,
         "timeout_ms": req.timeout_ms, "stdin": req.stdin,
     });
-    let (tx, rx) = mpsc::channel(256);
+    // Small: what these hold, a slow reader must take before it sees the exit.
+    let (tx, rx) = mpsc::channel(EXEC_QUEUE);
     let detach = req.detach;
     tokio::spawn(async move {
-        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Chunk>(256);
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<Chunk>(EXEC_QUEUE);
         let (sig_tx, sig_rx) = mpsc::channel::<Signal>(1);
         let out = tx.clone();
         let forward = tokio::spawn(async move {

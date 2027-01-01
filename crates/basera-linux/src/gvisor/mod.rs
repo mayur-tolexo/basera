@@ -119,6 +119,8 @@ struct Worker {
     /// Its pid 1 kills its own largest process when asked, for memory; stamped on each
     /// checkpoint.
     reclaims: bool,
+    /// Its pid 1 holds a command's output until it is passed on; stamped on each checkpoint.
+    flow: bool,
     /// Processes its pid 1 killed for memory, so a command killed then says why.
     oom_kills: std::sync::atomic::AtomicU64,
     /// Held from a checkpoint that keeps the sandbox until it runs again.
@@ -242,25 +244,53 @@ struct Parked {
     display: Option<display::Parked>,
 }
 
-/// Streams a running command's output to `sink`, forwards `signals` to it, and returns when it
-/// exits. A command still running when the sandbox stops (a checkpoint) stays in
-/// `w.commands`, so the checkpoint can keep it.
-async fn follow(
-    w: &Worker,
-    id: u64,
+/// How much of a command's output pid 1 sends before the daemon has passed any of it on.
+const OUTPUT_WINDOW: u32 = 1 << 20;
+
+/// What a relayed command asks of pid 1.
+trait Pid1Command {
+    fn signal(&self, signal: i32) -> impl std::future::Future<Output = ()> + Send;
+    fn consumed(&self, bytes: u32) -> impl std::future::Future<Output = ()> + Send;
+}
+
+struct OnControl<'a>(&'a FramedControl, u64);
+
+impl Pid1Command for OnControl<'_> {
+    async fn signal(&self, signal: i32) {
+        self.0.signal(self.1, signal).await
+    }
+    async fn consumed(&self, bytes: u32) {
+        self.0.consumed(self.1, bytes).await
+    }
+}
+
+struct Relayed {
+    code: i32,
+    out: Vec<u8>,
+    err: Vec<u8>,
+    truncated: bool,
+    timed_out: bool,
+    failure: Option<wire::SetupFailure>,
+}
+
+/// Passes a command's output to `sink` and `signals` to it until it exits. With `windowed`,
+/// output is credited back to pid 1 as `sink` takes it, so a slow reader stalls the command
+/// rather than filling memory; the deadline and signals act whatever the reader does.
+async fn relay(
+    cmd: &impl Pid1Command,
     mut events: control::Events,
     limits: ExecLimits,
     sink: Option<tokio::sync::mpsc::Sender<Chunk>>,
     mut signals: Option<tokio::sync::mpsc::Receiver<basera_platform::Signal>>,
-) -> Result<ExecOutput, PlatformError> {
-    if let Ok(mut c) = w.commands.lock() {
-        c.insert(id);
-    }
-    let kills = w.oom_kills.load(std::sync::atomic::Ordering::SeqCst);
+    windowed: bool,
+) -> Result<Relayed, PlatformError> {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut truncated = false;
     let mut failure = None;
     let mut timed_out = false;
+    // Output waiting for `sink`, with its size; a window keeps it within OUTPUT_WINDOW.
+    let mut queued: std::collections::VecDeque<(Chunk, u32)> = Default::default();
+    let mut reader_gone = false;
     let deadline = tokio::time::sleep(limits.timeout);
     tokio::pin!(deadline);
     let code = loop {
@@ -268,43 +298,133 @@ async fn follow(
             ev = events.recv() => match ev {
                 Some(FromInit::Output { fd, data, .. }) => {
                     let bytes = B64.decode(data).unwrap_or_default();
-                    if let Some(s) = &sink {
-                        let _ = s.send(if fd == 1 { Chunk::Stdout(bytes.clone()) } else { Chunk::Stderr(bytes.clone()) }).await;
-                    }
+                    let n = bytes.len() as u32;
                     let buf = if fd == 1 { &mut out } else { &mut err };
                     let room = limits.max_output.saturating_sub(buf.len());
                     truncated |= bytes.len() > room;
                     buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+                    let chunk = if fd == 1 { Chunk::Stdout(bytes) } else { Chunk::Stderr(bytes) };
+                    match &sink {
+                        Some(_) if !reader_gone && !timed_out => queued.push_back((chunk, n)),
+                        // Past the deadline the command is being killed: its last output goes
+                        // only if the reader has room, so its exit never waits on the reader.
+                        Some(s) if !reader_gone => {
+                            let _ = s.try_send(chunk);
+                            if windowed {
+                                cmd.consumed(n).await;
+                            }
+                        }
+                        _ => {
+                            if windowed {
+                                cmd.consumed(n).await;
+                            }
+                        }
+                    }
                 }
                 Some(FromInit::Failed { failure: f, .. }) => failure = Some(f),
                 Some(FromInit::Started { .. } | FromInit::Reclaimed { .. }) => {}
                 Some(FromInit::Exited { code, .. }) => break code,
                 None => return Err(driver("the agent's sandbox stopped")),
             },
+            permit = async {
+                match &sink {
+                    Some(s) => s.reserve().await.ok(),
+                    None => None,
+                }
+            }, if !queued.is_empty() => {
+                match permit {
+                    Some(p) => {
+                        if let Some((chunk, n)) = queued.pop_front() {
+                            p.send(chunk);
+                            if windowed {
+                                cmd.consumed(n).await;
+                            }
+                        }
+                    }
+                    None => {
+                        reader_gone = true;
+                        let n = queued.drain(..).fold(0u32, |n, (_, m)| n.saturating_add(m));
+                        if windowed {
+                            cmd.consumed(n).await;
+                        }
+                    }
+                }
+            }
             _ = &mut deadline, if !timed_out => {
                 timed_out = true;
-                w.control.signal(id, libc::SIGKILL).await;
+                cmd.signal(libc::SIGKILL).await;
+                let mut n = 0u32;
+                for (chunk, size) in queued.drain(..) {
+                    if let Some(s) = &sink {
+                        let _ = s.try_send(chunk);
+                    }
+                    n = n.saturating_add(size);
+                }
+                if windowed {
+                    cmd.consumed(n).await;
+                }
             }
             Some(sig) = async { match signals.as_mut() { Some(s) => s.recv().await, None => std::future::pending().await } } => {
-                let n = sig.number();
-                w.control.signal(id, n).await;
+                cmd.signal(sig.number()).await;
             }
         }
     };
+    // Output from before the exit still goes, in order.
+    if let Some(s) = &sink {
+        for (chunk, _) in queued {
+            if s.send(chunk).await.is_err() {
+                break;
+            }
+        }
+    }
+    Ok(Relayed {
+        code,
+        out,
+        err,
+        truncated,
+        timed_out,
+        failure,
+    })
+}
+
+/// Streams a running command's output to `sink`, forwards `signals` to it, and returns when it
+/// exits. A command still running when the sandbox stops (a checkpoint) stays in
+/// `w.commands`, so the checkpoint can keep it.
+async fn follow(
+    w: &Worker,
+    id: u64,
+    events: control::Events,
+    limits: ExecLimits,
+    sink: Option<tokio::sync::mpsc::Sender<Chunk>>,
+    signals: Option<tokio::sync::mpsc::Receiver<basera_platform::Signal>>,
+) -> Result<ExecOutput, PlatformError> {
+    if let Ok(mut c) = w.commands.lock() {
+        c.insert(id);
+    }
+    let kills = w.oom_kills.load(std::sync::atomic::Ordering::SeqCst);
+    let r = relay(
+        &OnControl(&w.control, id),
+        events,
+        limits,
+        sink,
+        signals,
+        w.flow,
+    )
+    .await?;
     if let Ok(mut c) = w.commands.lock() {
         c.remove(&id);
     }
     // Killed by SIGKILL while pid 1 killed for memory: as a kernel would, that says why. It
     // may have been a child of the command's the reclaim picked.
-    let oom_killed = code == 128 + libc::SIGKILL
+    let oom_killed = r.code == 128 + libc::SIGKILL
         && w.oom_kills.load(std::sync::atomic::Ordering::SeqCst) > kills;
     Ok(ExecOutput {
-        stdout: String::from_utf8_lossy(&out).into_owned(),
-        stderr: String::from_utf8_lossy(&err).into_owned(),
-        exit_code: code,
-        truncated,
-        timed_out,
-        setup_failure: failure.map(|f| SetupFailure {
+        stdout: String::from_utf8_lossy(&r.out).into_owned(),
+        stderr: String::from_utf8_lossy(&r.err).into_owned(),
+        exit_code: r.code,
+        truncated: r.truncated,
+        timed_out: r.timed_out,
+        setup_failure: r.failure.map(|f| SetupFailure {
             stage: f.stage,
             errno: f.errno,
             message: f.message,
@@ -890,6 +1010,7 @@ impl GvisorRuntime {
                 run_read_only: w.run_read_only,
                 tmp_size: w.tmp_size,
                 reclaims: w.reclaims,
+                flow: w.flow,
                 control_tokens: w
                     .control_tokens
                     .lock()
@@ -1077,6 +1198,7 @@ impl GvisorRuntime {
         accept: control::Accept,
         tmp_size: Option<u64>,
         reclaims: bool,
+        flow: bool,
     ) -> Result<(Arc<Worker>, u64), PlatformError> {
         if let Some(why) = &self.unavailable {
             return Err(driver(format!(
@@ -1211,6 +1333,7 @@ impl GvisorRuntime {
             control_tokens: std::sync::Mutex::new(control_tokens),
             tmp_size,
             reclaims,
+            flow,
             oom_kills: Default::default(),
             kept: Default::default(),
         });
@@ -1319,6 +1442,7 @@ impl Isolator for GvisorRuntime {
                 control::Accept::First,
                 tmp_bound(spec),
                 true,
+                true,
             )
             .await?;
         // X starts while the agent's first call is on its way; a call waits for it.
@@ -1341,11 +1465,22 @@ impl Isolator for GvisorRuntime {
         let cwd = resolve_cwd(spec.cwd.as_deref())?;
         let mut argv = vec![spec.program.clone()];
         argv.extend(spec.args.iter().cloned());
-        let (id, events) = w
-            .control
-            .spawn(argv, base_env(&spec.env), cwd, spec.stdin.is_some())
-            .await
-            .map_err(driver)?;
+        let (id, events) = if w.flow {
+            w.control
+                .spawn_windowed(
+                    argv,
+                    base_env(&spec.env),
+                    cwd,
+                    spec.stdin.is_some(),
+                    OUTPUT_WINDOW,
+                )
+                .await
+        } else {
+            w.control
+                .spawn(argv, base_env(&spec.env), cwd, spec.stdin.is_some())
+                .await
+        }
+        .map_err(driver)?;
         if let Some(data) = &spec.stdin {
             // pid 1 buffers what the pipe can't take yet, so this never waits on the program.
             for part in data.as_bytes().chunks(INPUT_FRAME) {
@@ -1384,6 +1519,10 @@ impl Isolator for GvisorRuntime {
             return Err(driver(format!("no command {id} survived the checkpoint")));
         }
         let events = w.control.subscribe(id).map_err(driver)?;
+        // What the last daemon was sent and never passed on is gone with it: start afresh.
+        if w.flow {
+            w.control.consumed(id, u32::MAX).await;
+        }
         if let Ok(mut c) = w.commands.lock() {
             c.insert(id);
         }
@@ -2235,6 +2374,7 @@ impl Isolator for GvisorRuntime {
                     spec,
                 ),
                 written.as_ref().is_some_and(|w| w.reclaims),
+                written.as_ref().is_some_and(|w| w.flow),
             )
             .await?;
         // Interpreters live on inside the restored sandbox; route their replies again.
@@ -2314,6 +2454,210 @@ async fn unlink(cid: &str) {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A pid 1 that records what the relay asks of it.
+    #[derive(Default)]
+    struct Fake {
+        signals: Mutex<Vec<i32>>,
+        consumed: Mutex<Vec<u32>>,
+    }
+
+    impl Pid1Command for Fake {
+        async fn signal(&self, signal: i32) {
+            self.signals.lock().unwrap().push(signal);
+        }
+        async fn consumed(&self, bytes: u32) {
+            self.consumed.lock().unwrap().push(bytes);
+        }
+    }
+
+    impl Fake {
+        fn credited(&self) -> u32 {
+            self.consumed.lock().unwrap().iter().sum()
+        }
+    }
+
+    fn output(n: usize) -> FromInit {
+        FromInit::Output {
+            id: 1,
+            fd: 1,
+            data: B64.encode(vec![b'x'; n]),
+        }
+    }
+
+    fn limits(timeout: Duration) -> ExecLimits {
+        ExecLimits {
+            timeout,
+            max_output: 1 << 20,
+        }
+    }
+
+    #[tokio::test]
+    async fn output_is_credited_back_only_as_the_reader_takes_it() {
+        let fake = Arc::new(Fake::default());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sink, mut reader) = tokio::sync::mpsc::channel(1);
+        let f = fake.clone();
+        let relay = tokio::spawn(async move {
+            relay(
+                &*f,
+                rx,
+                limits(Duration::from_secs(30)),
+                Some(sink),
+                None,
+                true,
+            )
+            .await
+        });
+        for _ in 0..3 {
+            tx.send(output(100)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.credited(), 100, "only what the sink holds");
+        reader.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.credited(), 200);
+        tx.send(FromInit::Exited {
+            id: 1,
+            code: 0,
+            signal: None,
+        })
+        .unwrap();
+        let mut seen = 1;
+        while reader.recv().await.is_some() {
+            seen += 1;
+        }
+        let r = relay.await.unwrap().unwrap();
+        assert_eq!(
+            (r.code, r.out.len(), seen),
+            (0, 300, 3),
+            "every chunk, in order"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_deadline_kills_a_command_whose_reader_stopped_reading() {
+        let fake = Arc::new(Fake::default());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sink, _reader) = tokio::sync::mpsc::channel(1);
+        let f = fake.clone();
+        let relay = tokio::spawn(async move {
+            relay(
+                &*f,
+                rx,
+                limits(Duration::from_millis(200)),
+                Some(sink),
+                None,
+                true,
+            )
+            .await
+        });
+        for _ in 0..5 {
+            tx.send(output(100)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(*fake.signals.lock().unwrap(), vec![libc::SIGKILL]);
+        assert_eq!(
+            fake.credited(),
+            500,
+            "what the reader never took is credited, so pid 1 lets go"
+        );
+        tx.send(output(100)).unwrap();
+        tx.send(FromInit::Exited {
+            id: 1,
+            code: 137,
+            signal: Some(libc::SIGKILL),
+        })
+        .unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("the exit doesn't wait on the reader")
+            .unwrap()
+            .unwrap();
+        assert!(r.timed_out);
+        assert_eq!(fake.credited(), 600);
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_left_no_longer_holds_the_command_back() {
+        let fake = Arc::new(Fake::default());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sink, reader) = tokio::sync::mpsc::channel(1);
+        let f = fake.clone();
+        let relay = tokio::spawn(async move {
+            relay(
+                &*f,
+                rx,
+                limits(Duration::from_secs(30)),
+                Some(sink),
+                None,
+                true,
+            )
+            .await
+        });
+        tx.send(output(100)).unwrap();
+        tx.send(output(100)).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(reader);
+        tx.send(output(100)).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fake.credited(), 300);
+        tx.send(FromInit::Exited {
+            id: 1,
+            code: 0,
+            signal: None,
+        })
+        .unwrap();
+        assert_eq!(relay.await.unwrap().unwrap().code, 0);
+    }
+
+    #[tokio::test]
+    async fn without_a_reader_output_is_credited_as_it_comes_and_without_a_window_never() {
+        for windowed in [true, false] {
+            let fake = Arc::new(Fake::default());
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let f = fake.clone();
+            let relay = tokio::spawn(async move {
+                relay(
+                    &*f,
+                    rx,
+                    limits(Duration::from_secs(30)),
+                    None,
+                    None,
+                    windowed,
+                )
+                .await
+            });
+            tx.send(output(100)).unwrap();
+            tx.send(FromInit::Exited {
+                id: 1,
+                code: 0,
+                signal: None,
+            })
+            .unwrap();
+            let r = relay.await.unwrap().unwrap();
+            assert_eq!(r.out.len(), 100);
+            assert_eq!(
+                fake.credited(),
+                if windowed { 100 } else { 0 },
+                "windowed={windowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_stamp_that_says_so_gets_a_window() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join(stamp::STAMP_FILE),
+            r#"{"runsc":"r","oci":"1"}"#,
+        )
+        .unwrap();
+        assert!(
+            !stamp::Stamp::read(d.path()).unwrap().flow,
+            "an older checkpoint's pid 1"
+        );
+    }
 
     #[test]
     fn only_an_unprivileged_agent_with_a_memory_limit_gets_a_bounded_tmp() {
@@ -2587,6 +2931,7 @@ mod tests {
             control_tokens: Vec::new(),
             tmp_size: None,
             reclaims: false,
+            flow: false,
         };
         s.write(&ck).unwrap();
         assert_eq!(
@@ -2667,6 +3012,7 @@ mod tests {
             control_tokens: Vec::new(),
             tmp_size: None,
             reclaims: false,
+            flow: false,
         }
         .write(&ck)
         .unwrap();
@@ -2693,6 +3039,7 @@ mod tests {
             control_tokens: Vec::new(),
             tmp_size: None,
             reclaims: false,
+            flow: false,
         }
         .write(&ck)
         .unwrap();
@@ -2710,6 +3057,7 @@ mod tests {
             control_tokens: Vec::new(),
             tmp_size: None,
             reclaims: false,
+            flow: false,
         }
         .write(&ck)
         .unwrap();

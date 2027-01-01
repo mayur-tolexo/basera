@@ -322,8 +322,27 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         stdin: bool,
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, stdin, None, None, false)
+        self.spawn_with(argv, env, cwd, stdin, None, None, false, None)
             .await
+    }
+
+    /// [`spawn`](Self::spawn), with pid 1 holding the command's output once `window` bytes of
+    /// it are sent and not [`consumed`](Self::consumed). Only for a pid 1 that has windows.
+    pub async fn spawn_windowed(
+        &self,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: std::path::PathBuf,
+        stdin: bool,
+        window: u32,
+    ) -> io::Result<(u64, Events)> {
+        self.spawn_with(argv, env, cwd, stdin, None, None, false, Some(window))
+            .await
+    }
+
+    /// Tells pid 1 that `bytes` more of a windowed command's output were passed on.
+    pub async fn consumed(&self, id: u64, bytes: u32) {
+        let _ = self.send(&ToInit::Consumed { id, bytes }).await;
     }
 
     /// Starts the display controller with piped stdin, which pid 1 runs chrooted into the
@@ -333,7 +352,7 @@ impl FramedControl {
         argv: Vec<String>,
         env: Vec<(String, String)>,
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, "/".into(), true, None, None, true)
+        self.spawn_with(argv, env, "/".into(), true, None, None, true, None)
             .await
     }
 
@@ -346,7 +365,7 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         streams: [wire::Dial; 3],
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, false, None, Some(streams), false)
+        self.spawn_with(argv, env, cwd, false, None, Some(streams), false, None)
             .await
     }
 
@@ -359,7 +378,7 @@ impl FramedControl {
         cwd: std::path::PathBuf,
         size: TtySize,
     ) -> io::Result<(u64, Events)> {
-        self.spawn_with(argv, env, cwd, false, Some(size), None, false)
+        self.spawn_with(argv, env, cwd, false, Some(size), None, false, None)
             .await
     }
 
@@ -383,6 +402,7 @@ impl FramedControl {
         tty: Option<TtySize>,
         streams: Option<[wire::Dial; 3]>,
         display: bool,
+        window: Option<u32>,
     ) -> io::Result<(u64, Events)> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let rx = self.subscribe(id)?;
@@ -397,6 +417,7 @@ impl FramedControl {
                 streams,
                 confirm: false,
                 root: display.then(|| basera_api::display::MOUNT.into()),
+                window,
             })
             .await
         {

@@ -48,6 +48,10 @@ pub struct Stamp {
     /// whose pid 1 predates that and would drop the connection over the request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reclaims: bool,
+    /// Its pid 1 holds a command's output until the daemon passes it on; `false` for
+    /// checkpoints whose pid 1 predates that and would drop the connection over the credit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flow: bool,
 }
 
 /// A pid 1 binary (`basera-exec`).
@@ -188,6 +192,7 @@ impl Stamp {
             control_tokens: Vec::new(),
             tmp_size: None,
             reclaims: false,
+            flow: false,
         })
     }
 
@@ -286,6 +291,7 @@ mod tests {
             control_tokens: Vec::new(),
             tmp_size: None,
             reclaims: false,
+            flow: false,
         }
     }
 

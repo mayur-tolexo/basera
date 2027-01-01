@@ -2261,3 +2261,21 @@ killed whole.
   stamped on each checkpoint and restored as it was, even after the agent's memory changed, until
   its next fresh start. A checkpoint from before the bound restores unbounded. A release from
   before the bound can't restore a bounded checkpoint, as with `run_read_only`.
+
+## ADR-102 A gVisor command's output keeps pace with its reader (2027-01-01)
+
+pid 1 read a command's output as fast as it came and sent it on. The daemon queued what the
+reader hadn't taken, without a bound. A command that wrote fast to a slow reader grew the daemon's
+memory, and its `timeout_ms` didn't fire while the daemon waited on the reader. The exit then
+waited behind everything queued, for minutes or for good.
+
+- **A window.** pid 1 sends at most 1 MiB of a command's output that the daemon hasn't passed on,
+  then stops reading its pipes, so the command blocks on its writes as with a slow pipe. The
+  daemon credits the bytes back (`consumed`) as the reader takes them, or as they arrive when
+  nothing streams.
+- **The deadline doesn't wait.** It fires whatever the reader does. Output queued then goes only
+  where the reader has room, and is credited, so the exit follows the kill.
+- **The stream's own queue is small.** A streamed exec holds 16 chunks on the way to its reader.
+- **Only for a pid 1 that has it.** The checkpoint stamp says so (`flow`). A sandbox restored from
+  an older checkpoint reads as before until its next fresh start. A command kept across a
+  checkpoint starts with fresh credit, since what the old daemon held went with it.

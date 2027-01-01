@@ -250,6 +250,7 @@ impl Control {
                     streams: None,
                     confirm,
                     root: None,
+                    window: None,
                 },
                 &fds,
             )
