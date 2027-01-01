@@ -347,6 +347,11 @@ pub fn split_authority(a: &str, default_port: u16) -> Option<(String, u16)> {
     }
 }
 
+/// A refusal's status line. Tools show only the reason phrase when a CONNECT fails (pip's
+/// "Tunnel connection failed: 403 …", npm's "403 …"), never the body, so it names the cause.
+#[cfg(unix)]
+const DENIED: &str = "403 Blocked by egress policy";
+
 #[cfg(unix)]
 async fn reply(conn: &mut UnixStream, status: &str, msg: &str) -> std::io::Result<()> {
     let body = format!("{msg}\n");
@@ -479,7 +484,7 @@ async fn handle(
             .await;
         return reply(
             &mut conn,
-            "403 Forbidden",
+            DENIED,
             &format!("basera egress: {host}:{port} is not in this agent's allowlist"),
         )
         .await;
@@ -494,7 +499,7 @@ async fn handle(
         Err(e) => {
             let (status, why) = match e {
                 Unresolved::Lookup(why) => ("502 Bad Gateway", why),
-                Unresolved::Internal(why) => ("403 Forbidden", why),
+                Unresolved::Internal(why) => (DENIED, why),
             };
             let _ = decisions
                 .send(decide(false, why.clone(), via_name.clone()))
@@ -736,7 +741,7 @@ mod tests {
             "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n",
         )
         .await;
-        assert!(line.starts_with("HTTP/1.1 403"), "{line}");
+        assert_eq!(line.trim_end(), "HTTP/1.1 403 Blocked by egress policy");
         let d = rx.recv().await.unwrap();
         assert_eq!(
             (d.host.as_str(), d.port, d.allowed),
