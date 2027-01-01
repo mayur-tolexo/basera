@@ -18,6 +18,7 @@ async fn recorder(path: &'static str) -> (String, Seen) {
         async move {
             let method = req.method().to_string();
             let uri = req.uri().path().to_owned();
+            let query = req.uri().query().unwrap_or("").to_owned();
             let ct = req
                 .headers()
                 .get("content-type")
@@ -35,16 +36,35 @@ async fn recorder(path: &'static str) -> (String, Seen) {
                 .unwrap();
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let missing = uri.ends_with("/pods/missing");
+            let pod_list = uri.ends_with("/pods") && query.starts_with("labelSelector=");
+            let logged = if query.is_empty() {
+                uri
+            } else {
+                format!("{uri}?{query}")
+            };
             keep.lock()
                 .unwrap()
-                .push((method, uri, format!("{ct}|{auth}"), v));
+                .push((method, logged, format!("{ct}|{auth}"), v));
             if missing {
                 return (axum::http::StatusCode::NOT_FOUND, axum::Json(json!({})));
+            }
+            // A pod list: one pod no node has room for, one running.
+            if pod_list {
+                return (
+                    axum::http::StatusCode::OK,
+                    axum::Json(json!({"items": [
+                        {"metadata": {"labels": {"pod-template-hash": "a"}}, "status": {"phase": "Pending", "conditions": [
+                            {"type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                             "lastTransitionTime": "2020-01-01T00:00:00Z"}]}},
+                        {"metadata": {"labels": {"pod-template-hash": "a"}}, "status": {"phase": "Running", "conditions": [
+                            {"type": "PodScheduled", "status": "True"}]}}
+                    ]})),
+                );
             }
             // A Deployment's scale, as the API server answers it.
             (
                 axum::http::StatusCode::OK,
-                axum::Json(json!({"spec": {"replicas": 5}})),
+                axum::Json(json!({"spec": {"replicas": 5}, "status": {"selector": "app=chunk"}})),
             )
         }
     });
@@ -597,4 +617,33 @@ async fn a_wake_waits_for_room_too() {
     );
     assert_eq!(r.status(), 200, "{:?}", r.text().await);
     assert_eq!(h.where_is("acme", "a").await, "c3");
+}
+
+#[tokio::test]
+async fn the_kubernetes_scaler_counts_pods_no_node_took_and_gives_them_up() {
+    let (base, seen) = recorder("").await;
+    let kube = basera_router::scale::KubeApi::new(&base, "sa-token", None).unwrap();
+    assert_eq!(
+        kube.unplaceable("org-a", "org-a-basera-chunk")
+            .await
+            .unwrap(),
+        1
+    );
+    let s = seen.lock().unwrap().clone();
+    // The pods come from the selector on the Deployment's scale, which the routers may read.
+    assert_eq!(
+        s[0].1,
+        "/apis/apps/v1/namespaces/org-a/deployments/org-a-basera-chunk/scale"
+    );
+    assert_eq!(
+        s[1].1, "/api/v1/namespaces/org-a/pods?labelSelector=app%3Dchunk",
+        "the pool's pods, by its selector"
+    );
+    kube.shrink("org-a", "org-a-basera-chunk", 1).await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap().3["spec"]["replicas"],
+        4,
+        "5 less the one given up"
+    );
+    assert!(kube.unplaceable("Bad_NS", "d").await.is_err());
 }

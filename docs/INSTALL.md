@@ -664,7 +664,11 @@ helm install org-a oci://ghcr.io/mayur-tolexo/charts/basera -n org-a \
   are all suspended with a current snapshot (they wake on another chunk at their next call).
   Running and frozen (idle under `suspendAfter`) agents keep their chunk. A create or wake that
   finds no room while the pool is below `max` waits up to `cluster.router.capacityWait` (20 s)
-  for the next chunk before answering 507. Without scaling, scale the chunk
+  for the next chunk before answering 507. With Kubernetes scaling, a chunk whose pod no node has
+  taken for 30 minutes (unschedulable, outside a rollout) is given up, and for an hour the pool
+  asks for no more than it could place, so a Pending chunk doesn't stall later rollouts. A pool
+  below its `min` keeps its chunks. The routers list the pool namespace's pods for this; give a
+  pool a namespace of its own if other pods there mustn't be read. Without scaling, scale the chunk
   Deployment yourself or with an HPA or KEDA on the routers' metrics
   (`basera_cluster_free_memory_bytes{pool=...}` and friends, on `metrics.port`).
 
