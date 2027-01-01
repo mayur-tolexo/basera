@@ -223,8 +223,8 @@ fn bind_from(via: &Path, dst: &Path, writable: bool) -> Result<()> {
 
 const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
 
-/// Builds the agent's root on a tmpfs: read-only host directories, a few devices, fresh /proc
-/// and /tmp, and the workspace. Nothing else of the host, in particular not the daemon's
+/// Builds the agent's root on a tmpfs: read-only host directories, a few devices, fresh /proc,
+/// /tmp and /dev/shm, and the workspace. Nothing else of the host, in particular not the daemon's
 /// socket or state directory, exists inside.
 fn build_root(spec: &InitSpec) -> Result<()> {
     mount(
@@ -360,6 +360,17 @@ fn build_root(spec: &InitSpec) -> Result<()> {
         &tmp,
         Some("tmpfs"),
         libc::MS_NOSUID | libc::MS_NODEV,
+        Some("mode=1777,size=512m"),
+    )?;
+    // POSIX shared memory and named semaphores live here: without it shm_open and sem_open
+    // fail, and with them Python's multiprocessing locks. Charged to the agent's cgroup, as /tmp.
+    let shm = dev.join("shm");
+    mk(&shm)?;
+    mount(
+        Some(Path::new("tmpfs")),
+        &shm,
+        Some("tmpfs"),
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         Some("mode=1777,size=512m"),
     )?;
     let ws = root.join("workspace");

@@ -87,6 +87,7 @@ for _ in $(seq 100); do [[ -S "$BASERA_SOCKET" ]] && break; sleep 0.1; done
 echo "== any language"
 check "shell"           "hello from demo"   "$basera" exec demo -- sh -c 'echo hello from $(hostname)'
 check "python"          "3.14"              "$basera" exec demo -- python3 -c 'print(3.14)'
+check "shared memory"   "shm-ok"            "$basera" exec demo -- python3 -c 'import multiprocessing as m; m.Lock(); from multiprocessing import shared_memory as s; x = s.SharedMemory(create=True, size=32 << 20); x.buf[:] = bytes(len(x.buf)); x.close(); x.unlink(); print("shm-ok")'
 check "perl"            "perl ok"           "$basera" exec demo -- perl -e 'print "perl ok\n"'
 printf '#include <stdio.h>\nint main(void){puts("compiled in the sandbox");return 0;}\n' >"$HOME/hello.c"
 check "copy in"         "bytes -> demo:hello.c" "$basera" cp "$HOME/hello.c" demo:hello.c
