@@ -2294,3 +2294,11 @@ in a 4 GiB agent.
 - **Restores match.** As with `/tmp` (ADR-101), the size is stamped on each checkpoint
   (`shm_size`) and restored as it was. A checkpoint from before it restores at 64 MiB. A
   release from before it can't restore a checkpoint with a larger one.
+
+## ADR-104 A Light agent has a /dev/shm (2027-01-01)
+
+A Light agent's root had no `/dev/shm`, so `shm_open` and `sem_open` failed with `ENOENT`, and
+with them Python's `multiprocessing` locks, queues and pools.
+
+- **A tmpfs, as `/tmp` is.** `nosuid,nodev,noexec`, mode 1777, at most 512 MiB. Its pages are
+  charged to the agent's memory cgroup, so the agent's limit bounds it too.
