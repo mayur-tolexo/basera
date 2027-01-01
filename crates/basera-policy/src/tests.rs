@@ -334,6 +334,7 @@ fn wire_round_trip() {
         streams: None,
         confirm: false,
         root: None,
+        window: None,
     };
     let text = serde_json::to_string(&spawn).unwrap();
     assert!(text.contains("\"op\":\"spawn\""), "{text}");
@@ -354,6 +355,7 @@ fn wire_round_trip() {
         streams: None,
         confirm: false,
         root: None,
+        window: None,
     };
     let text = serde_json::to_string(&pty).unwrap();
     assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), pty);
@@ -389,6 +391,7 @@ fn wire_round_trip() {
         })),
         confirm: true,
         root: None,
+        window: None,
     };
     let text = serde_json::to_string(&piped).unwrap();
     assert_eq!(serde_json::from_str::<wire::ToInit>(&text).unwrap(), piped);
@@ -403,11 +406,43 @@ fn wire_round_trip() {
         streams: None,
         confirm: false,
         root: Some("/opt/basera/display".into()),
+        window: None,
     };
     let text = serde_json::to_string(&chrooted).unwrap();
     assert_eq!(
         serde_json::from_str::<wire::ToInit>(&text).unwrap(),
         chrooted
+    );
+    let windowed = wire::ToInit::Spawn {
+        id: 11,
+        argv: vec!["yes".into()],
+        env: vec![],
+        cwd: "/".into(),
+        stdin: false,
+        tty: None,
+        streams: None,
+        confirm: false,
+        root: None,
+        window: Some(1 << 20),
+    };
+    let text = serde_json::to_string(&windowed).unwrap();
+    assert_eq!(
+        serde_json::from_str::<wire::ToInit>(&text).unwrap(),
+        windowed
+    );
+    assert!(
+        !serde_json::to_string(&piped).unwrap().contains("window"),
+        "left out unless set"
+    );
+    let consumed = wire::ToInit::Consumed {
+        id: 11,
+        bytes: 65536,
+    };
+    let text = serde_json::to_string(&consumed).unwrap();
+    assert!(text.contains("\"op\":\"consumed\""), "{text}");
+    assert_eq!(
+        serde_json::from_str::<wire::ToInit>(&text).unwrap(),
+        consumed
     );
     // A pid 1 reads fields a newer daemon adds as absent rather than refusing the message.
     let newer = text.replace("\"root\"", "\"from_the_future\":1,\"root\"");

@@ -42,6 +42,16 @@ struct Job {
     pending: Vec<u8>,
     /// Close the input once `pending` is written.
     close_input: bool,
+    /// Output bytes the daemon may have sent and not passed on before its pipes stop being
+    /// read; `None` reads them as fast as they come.
+    window: Option<usize>,
+    /// Output sent and not yet [`ToInit::Consumed`].
+    unacked: usize,
+}
+
+/// Its output waits in its pipes until the daemon passes on what it has.
+fn held(job: &Job) -> bool {
+    job.window.is_some_and(|w| job.unacked >= w)
 }
 
 /// Writes what the pipe takes now; on an error (the command closed its input or exited) the
@@ -154,11 +164,16 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 revents: 0,
             },
         ];
-        fds.extend(outputs.keys().map(|fd| libc::pollfd {
-            fd: *fd,
-            events: libc::POLLIN,
-            revents: 0,
-        }));
+        fds.extend(
+            outputs
+                .iter()
+                .filter(|(_, (id, _, _))| !jobs.get(id).is_some_and(held))
+                .map(|(fd, _)| libc::pollfd {
+                    fd: *fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                }),
+        );
         let inputs_from = fds.len();
         let waiting: HashMap<RawFd, u64> = jobs
             .values()
@@ -170,9 +185,10 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             events: libc::POLLOUT,
             revents: 0,
         }));
-        // Wake when the earliest exited job's output grace runs out.
+        // Wake when the earliest exited job's output grace runs out; a held job's doesn't run.
         let timeout = jobs
             .values()
+            .filter(|j| !held(j))
             .filter_map(|j| {
                 j.exit
                     .map(|(_, _, at)| OUTPUT_GRACE.saturating_sub(at.elapsed()).as_millis() as i32)
@@ -216,6 +232,11 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                         data: B64.encode(&buf[..n as usize]),
                     };
                     send(&mut ctl, &msg);
+                    if let Some(job) = jobs.get_mut(id)
+                        && job.window.is_some()
+                    {
+                        job.unacked += n as usize;
+                    }
                 }
                 continue;
             }
@@ -263,6 +284,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
         // Grace over: report the exit and stop reading pipes a background child still holds.
         let overdue: Vec<u64> = jobs
             .values()
+            .filter(|j| !held(j))
             .filter(|j| {
                 j.exit
                     .is_some_and(|(_, _, at)| at.elapsed() >= OUTPUT_GRACE)
@@ -300,6 +322,7 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                 tty,
                 streams,
                 root,
+                window,
                 ..
             } => match match &streams {
                 Some(dials) => spawn_dialed(
@@ -349,6 +372,8 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
                             buffered,
                             pending: Vec::new(),
                             close_input: false,
+                            window: window.map(|w| w as usize),
+                            unacked: 0,
                         },
                     );
                     send(&mut ctl, &FromInit::Started { id, pid });
@@ -406,6 +431,19 @@ pub fn serve(spec: SandboxInit) -> Result<()> {
             // The gVisor driver freezes with runsc pause, outside the sandbox.
             ToInit::Freeze { .. } => {}
             ToInit::Token { token: t } => token = Some(t),
+            ToInit::Consumed { id, bytes } => {
+                if let Some(job) = jobs.get_mut(&id) {
+                    let was = held(job);
+                    job.unacked = job.unacked.saturating_sub(bytes as usize);
+                    // An exited command's grace restarts once its pipes are read again.
+                    if was
+                        && !held(job)
+                        && let Some((_, _, at)) = job.exit.as_mut()
+                    {
+                        *at = std::time::Instant::now();
+                    }
+                }
+            }
             ToInit::Reclaim { id } => {
                 let procs = processes();
                 let keep = super::helpers(&procs.iter().map(|p| p.0).collect());

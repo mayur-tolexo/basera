@@ -439,6 +439,16 @@ print("CLOSE_WRITE app.js")'
   check   "port in gVisor"          "Directory listing" curl -sS --unix-socket "$BASERA_SOCKET" -H 'Host: gv-site.preview.localhost' http://basera/
   serve_site gvp
   pipes gvp
+  # A flood read slowly: the deadline still ends it, and the daemon holds only a window of it.
+  rss() { awk '/VmRSS/{print $2}' "/proc/$daemon/status"; }
+  before=$(rss) started=$(date +%s)
+  acurl -N --limit-rate 256k -X POST "$ag/gvp/exec" \
+    -d '{"program":"sh","args":["-c","cat /dev/zero"],"timeout_ms":2000}' >"$HOME/flood.out" 2>&1
+  took=$(($(date +%s) - started)) grew=$(($(rss) - before))
+  check   "a flood read slowly ends at its timeout" "ok" sh -c "[ $took -le 20 ] && echo ok || echo took=${took}s"
+  check   "and says it ran past its limit" "deadline_exceeded" tail -c 400 "$HOME/flood.out"
+  check   "the daemon doesn't hold the flood" "ok" sh -c "[ $grew -lt 65536 ] && echo ok || echo grew=${grew}kB"
+  check   "exec works after a flood" "after" "$basera" exec gvp -- echo after
   # Not left running: a clean stop below checkpoints every running gVisor agent at once.
   "$basera" rm gvp >/dev/null
   "$basera" python gva -c 'forked = "copied with memory"' >/dev/null

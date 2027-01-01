@@ -730,7 +730,8 @@ curl -sN --unix-socket $S -X POST $A/demo/exec \
 
 The last line is always `{"exit": CODE}`, or `{"error": {...}}` when the command could not run
 to the end (it was not found, or ran past its `timeout_ms`). A non-zero exit code is a result,
-not an error. A command its sandbox killed for memory, with the sandbox running on (gVisor),
+not an error. A reader that falls behind slows the command, as a pipe would; `timeout_ms` still
+ends it on time. A command its sandbox killed for memory, with the sandbox running on (gVisor),
 ends `{"exit": 137, "oom_killed": true}`; the `exec` tool, `process_get`, `process_list`, a
 process's logs and the `process_exit` event carry `oom_killed` the same way.
 

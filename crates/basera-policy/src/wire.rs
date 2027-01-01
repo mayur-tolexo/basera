@@ -106,7 +106,15 @@ pub enum ToInit {
         /// field ignores it, so the daemon sends it only to one that has it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root: Option<PathBuf>,
+        /// Framed mode: stop reading the command's output while this many bytes of it are sent
+        /// and not yet [`ToInit::Consumed`], so a reader that falls behind stalls the writer
+        /// instead of the daemon holding what it hasn't passed on. A pid 1 older than this
+        /// field ignores it, so the daemon sends it only to one that has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<u32>,
     },
+    /// Framed mode: the daemon passed on `bytes` more of a windowed command's output.
+    Consumed { id: u64, bytes: u32 },
     /// Framed mode: a terminal command's window size changed.
     Resize { id: u64, cols: u16, rows: u16 },
     /// Signal a running command's whole process group.

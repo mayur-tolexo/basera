@@ -826,6 +826,8 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
             ToInit::Token { .. } => {}
             // The host's kernel sees these processes, so the daemon kills for memory itself.
             ToInit::Reclaim { .. } => {}
+            // Commands write to descriptors the daemon holds, so a slow reader stalls them already.
+            ToInit::Consumed { .. } => {}
             ToInit::Connect { id, port, nonce } => {
                 if ports {
                     start_ingress(id, port, Path::new(wire::PORTS_SOCKET), nonce);
