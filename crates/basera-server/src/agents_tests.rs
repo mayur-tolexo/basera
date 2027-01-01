@@ -2236,6 +2236,78 @@ async fn a_command_killed_for_memory_says_so_and_others_dont() {
 }
 
 #[tokio::test]
+async fn a_background_process_or_stream_killed_for_memory_says_so() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (_, started) = tool(&e, "a", "process_start", json!({"program": "oomed"})).await;
+    let id = started["process_id"].as_str().unwrap().to_owned();
+    let (_, got) = tool(
+        &e,
+        "a",
+        "process_get",
+        json!({"process_id": id, "wait": true}),
+    )
+    .await;
+    assert_eq!(
+        (got["exit_code"].as_i64(), got["oom_killed"].as_bool()),
+        (Some(137), Some(true)),
+        "{got}"
+    );
+    let (_, list) = tool(&e, "a", "process_list", json!({})).await;
+    assert_eq!(list["processes"][0]["oom_killed"], true, "{list}");
+    let (_, evs) = call(&e, "GET", &format!("{A}/a/events?limit=1000"), None).await;
+    let exit = evs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["type"] == "process_exit")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        exit["payload"]["oom_killed"], true,
+        "the journal says why: {exit}"
+    );
+    let (_, _, logs) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/processes/logs"),
+        &[],
+        json!({"process_id": id}).to_string().into_bytes(),
+    )
+    .await;
+    let last = ndjson(&logs).last().unwrap().clone();
+    assert_eq!(
+        (last["exit"].as_i64(), last["oom_killed"].as_bool()),
+        (Some(137), Some(true)),
+        "{last}"
+    );
+    let (_, _, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/exec"),
+        &[("content-type", "application/json")],
+        json!({"program": "oomed"}).to_string().into_bytes(),
+    )
+    .await;
+    assert_eq!(
+        ndjson(&body).last().unwrap(),
+        &json!({"exit": 137, "oom_killed": true})
+    );
+    // Others' records stay as they were.
+    let (_, _, body) = raw(
+        &e,
+        "POST",
+        &format!("{A}/a/exec"),
+        &[("content-type", "application/json")],
+        json!({"program": "echo", "args": ["x"]})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(ndjson(&body).last().unwrap(), &json!({"exit": 0}));
+}
+
+#[tokio::test]
 async fn exec_failures_are_classified() {
     let e = env().await;
     agent(&e, "a", json!({"class": "default"})).await;

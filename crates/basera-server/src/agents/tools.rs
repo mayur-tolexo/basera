@@ -95,6 +95,15 @@ pub(crate) fn sandbox_err(live: &Live, e: PlatformError) -> ApiErr {
     err
 }
 
+/// `v` with `"oom_killed": true` when the process was killed for memory, inside its sandbox;
+/// absent otherwise, as before.
+fn with_oom(mut v: Value, p: &procs::Proc) -> Value {
+    if p.oom_killed.load(std::sync::atomic::Ordering::SeqCst) {
+        v["oom_killed"] = json!(true);
+    }
+    v
+}
+
 /// [`sandbox_err`] for a workspace change the runtime made inside the sandbox: a failure of its
 /// filesystem reads as the same failure on the host would.
 pub(crate) fn file_err(live: &Live, e: PlatformError) -> ApiErr {
@@ -1029,9 +1038,10 @@ async fn dispatch(
             } else {
                 p.state()
             };
-            Ok(
+            Ok(with_oom(
                 json!({"process_id": p.id, "state": state, "exit_code": code, "started_at": p.started_at, "command": p.spec_command}),
-            )
+                &p,
+            ))
         }
         "process_list" => {
             let list: Vec<Value> = live
@@ -1040,7 +1050,10 @@ async fn dispatch(
                 .iter()
                 .map(|p| {
                     let (state, code) = p.state();
-                    json!({"process_id": p.id, "name": p.name, "args": p.args, "cwd": p.cwd, "state": state, "exit_code": code, "started_at": p.started_at, "command": p.spec_command})
+                    with_oom(
+                        json!({"process_id": p.id, "name": p.name, "args": p.args, "cwd": p.cwd, "state": state, "exit_code": code, "started_at": p.started_at, "command": p.spec_command}),
+                        p,
+                    )
                 })
                 .collect();
             Ok(json!({"processes": list}))
@@ -1126,7 +1139,11 @@ pub(super) fn follow_process(
             Ok(o) if o.timed_out || p.kill_requested.load(std::sync::atomic::Ordering::SeqCst) => {
                 (State::Killed, Some(o.exit_code), None)
             }
-            Ok(o) => (State::Exited, Some(o.exit_code), None),
+            Ok(o) => {
+                p.oom_killed
+                    .store(o.oom_killed, std::sync::atomic::Ordering::SeqCst);
+                (State::Exited, Some(o.exit_code), None)
+            }
             Err(e) => (State::Failed, None, Some(e.to_string())),
         };
         p.finish(state, code);
@@ -1134,7 +1151,10 @@ pub(super) fn follow_process(
             &live,
             "process_exit",
             &principal,
-            json!({"process_id": p.id, "state": state, "exit_code": code, "detail": detail}),
+            with_oom(
+                json!({"process_id": p.id, "state": state, "exit_code": code, "detail": detail}),
+                &p,
+            ),
         )
         .await;
     });

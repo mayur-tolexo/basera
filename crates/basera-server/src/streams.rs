@@ -238,6 +238,7 @@ pub async fn exec(t: Target, body: Bytes) -> Result<Response, ApiErr> {
         .await;
         let _ = forward.await;
         let last = match result {
+            Ok(v) if v["oom_killed"] == true => json!({"exit": v["exit_code"], "oom_killed": true}),
             Ok(v) => json!({"exit": v["exit_code"]}),
             Err(e) => error_event(&e),
         };
@@ -298,6 +299,9 @@ pub async fn process_logs(t: Target, body: Bytes) -> Result<Response, ApiErr> {
                 let mut end = json!({"cursor": cursor, "state": state});
                 if let Some(c) = code {
                     end["exit"] = json!(c);
+                }
+                if proc.oom_killed.load(std::sync::atomic::Ordering::SeqCst) {
+                    end["oom_killed"] = json!(true);
                 }
                 let _ = tx.send(end).await;
                 return;
