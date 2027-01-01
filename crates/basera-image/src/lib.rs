@@ -1107,8 +1107,9 @@ fn append_line(path: &Path, existing: &str, line: &str) {
     }
 }
 
-/// Adds [`ETC_HOSTS`] to an unpacked image that lacks one. The tree is the image author's: a
-/// linked `/etc`, or anything already at `/etc/hosts` (a link included), is left alone.
+/// Gives an unpacked image an `/etc/hosts` that maps `localhost`. Images ship none or an empty
+/// one, since Docker writes its own; an author's entries are kept. A linked `/etc` or a linked
+/// `/etc/hosts` is left alone.
 fn add_etc_hosts(rootfs: &Path) {
     let etc = rootfs.join("etc");
     match std::fs::symlink_metadata(&etc) {
@@ -1120,15 +1121,40 @@ fn add_etc_hosts(rootfs: &Path) {
             }
         }
     }
-    // create_new never follows or replaces a link.
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(etc.join("hosts"))
-    {
-        let _ = std::io::Write::write_all(&mut f, ETC_HOSTS.as_bytes());
-        let _ = set_mode(&etc.join("hosts"), 0o644);
+    let hosts = etc.join("hosts");
+    let own = match std::fs::symlink_metadata(&hosts) {
+        Err(_) => String::new(),
+        Ok(m) if m.is_file() => match std::fs::read_to_string(&hosts) {
+            Ok(own) if !maps_localhost(&own) => own,
+            _ => return,
+        },
+        Ok(_) => return,
+    };
+    let sep = if own.is_empty() || own.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    // Replaced, not edited in place: the file may be a hard link shared with another tree, and
+    // a running sandbox reading it sees the old file or the new one, never half of either.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Unique per call: two agents may start on the same cached image at once.
+    let tmp = etc.join(format!(".hosts.{}.{n}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, format!("{ETC_HOSTS}{own}{sep}"))
+        .and_then(|()| set_mode(&tmp, 0o644))
+        .and_then(|()| std::fs::rename(&tmp, &hosts));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// Whether a hosts file names `localhost` on any line, comments aside.
+fn maps_localhost(hosts: &str) -> bool {
+    hosts.lines().any(|l| {
+        let l = l.split('#').next().unwrap_or_default();
+        l.split_whitespace().skip(1).any(|n| n == "localhost")
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -1167,15 +1193,75 @@ mod tests {
             "{hosts}"
         );
 
-        // An image's own file is left alone.
+        // An image's own entries are kept, with localhost added.
         let own = dir.path().join("own");
         std::fs::create_dir_all(own.join("etc")).unwrap();
-        std::fs::write(own.join("etc/hosts"), "10.0.0.1 db\n").unwrap();
+        std::fs::write(own.join("etc/hosts"), "10.0.0.1 db").unwrap();
+        add_etc_hosts(&own);
+        let hosts = std::fs::read_to_string(own.join("etc/hosts")).unwrap();
+        assert_eq!(hosts, format!("{ETC_HOSTS}10.0.0.1 db\n"));
+        // And a file that maps localhost already is left alone, also on later uses.
         add_etc_hosts(&own);
         assert_eq!(
             std::fs::read_to_string(own.join("etc/hosts")).unwrap(),
-            "10.0.0.1 db\n"
+            hosts
         );
+        let mapped = dir.path().join("mapped");
+        std::fs::create_dir_all(mapped.join("etc")).unwrap();
+        std::fs::write(
+            mapped.join("etc/hosts"),
+            "127.0.0.1 localhost.localdomain localhost\n",
+        )
+        .unwrap();
+        add_etc_hosts(&mapped);
+        assert_eq!(
+            std::fs::read_to_string(mapped.join("etc/hosts")).unwrap(),
+            "127.0.0.1 localhost.localdomain localhost\n"
+        );
+    }
+
+    /// Docker images ship an empty /etc/hosts for the runtime to fill, and a tree already
+    /// cached with it is fixed on its next use.
+    #[test]
+    fn an_empty_etc_hosts_gets_localhost_also_in_a_cached_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ImageStore::new(dir.path().to_path_buf(), ImagePolicy::default(), false);
+        cached_image(&store, "docker.io/library/dev:1", "sha256:dd", 10, 0);
+        let rootfs = dir.path().join("sha256-dd").join("rootfs");
+        std::fs::create_dir_all(rootfs.join("etc")).unwrap();
+        std::fs::write(rootfs.join("etc/hosts"), "").unwrap();
+        // A hard link in another tree must keep its content.
+        let other = dir.path().join("other-hosts");
+        std::fs::hard_link(rootfs.join("etc/hosts"), &other).unwrap();
+        let img = store.cached("docker.io/library/dev:1").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(img.rootfs.join("etc/hosts")).unwrap(),
+            ETC_HOSTS
+        );
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            "",
+            "the other link is untouched"
+        );
+        assert!(
+            std::fs::read_dir(img.rootfs.join("etc"))
+                .unwrap()
+                .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")),
+            "no temporary file left"
+        );
+    }
+
+    #[test]
+    fn localhost_is_found_only_as_a_name() {
+        assert!(maps_localhost("127.0.0.1\tlocalhost\n"));
+        assert!(maps_localhost("::1 ip6-localhost localhost # loopback\n"));
+        assert!(!maps_localhost(""));
+        assert!(!maps_localhost("# 127.0.0.1 localhost\n"));
+        assert!(
+            !maps_localhost("localhost 127.0.0.1\n"),
+            "a name is never first"
+        );
+        assert!(!maps_localhost("127.0.0.1 ip6-localhost\n"));
     }
 
     /// Agents run as uid 1000, which images rarely name: without an entry `whoami` fails and

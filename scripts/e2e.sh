@@ -649,6 +649,10 @@ YAML
   check   "image: unprivileged"      "1000"      "$basera" exec imga -- id -u
   refuses "image: /etc/shadow"       "$basera" exec imga -- cat /etc/shadow
   check   "image: workspace writable" "ws-ok"    "$basera" exec imga -- sh -c 'echo ws-ok > note && cat note'
+  # Through the C library, as Python, Node and most dev servers resolve: images leave the file to
+  # the runtime, empty or missing. `hosts`, not `ahosts`: that filters by the agent's addresses
+  # (AI_ADDRCONFIG), and an agent without a network has only loopback.
+  check   "image: localhost resolves" "localhost" "$basera" exec imga -- getent hosts localhost
   check   "image: writes persist"    "kept"      "$basera" exec imga -- sh -c 'echo kept > /var/tmp/k; cat /var/tmp/k'
   "$basera" start imga -- sh -c 'echo $$ > /var/tmp/pid; exec sleep 1000' >/dev/null
   # A running process keeps an agent awake, so suspend it as its owner would.
