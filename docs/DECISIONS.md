@@ -1195,7 +1195,8 @@ Real workloads in image and root agents (dev servers, builds, databases, `su`) f
 a container runtime normally supplies.
 
 - **`/etc/hosts`.** Images leave it to the runtime, so `localhost` didn't resolve. The image
-  store adds one naming `localhost` (IPv4 and IPv6) to an image without it.
+  store adds one naming `localhost` (IPv4 and IPv6) to an image without it. Later also to an
+  empty one, or one naming no `localhost`, keeping its entries: Docker images ship it empty.
 - **The agent user.** Agents run as uid 1000, which images rarely list: `whoami` failed and
   `getpass.getuser()` raised. The store adds `agent` (uid and gid 1000, home `/workspace`) to
   `/etc/passwd` and `/etc/group` where the image names no such id, and a locked line in

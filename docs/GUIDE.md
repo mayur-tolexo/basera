@@ -105,7 +105,8 @@ basera exec build -- python --version
   the cached copy, and `Never` uses only the cache. Pin a digest (`@sha256:`) to never ask. Set
   it on the agent or its class; a resume from memory keeps the image it ran on.
 - **What Basera adds to an image.** Images leave some files to the runtime, as Docker does.
-  Where an image has none, Basera writes an `/etc/hosts`, so `localhost` resolves. Agents without
+  Docker images ship `/etc/hosts` empty: where it is missing or names no `localhost`, Basera
+  adds the `localhost` lines and keeps the image's own entries, so `localhost` resolves. Agents without
   root run as uid 1000; where the image names no user with that id, Basera adds `agent` (home
   `/workspace`) to `/etc/passwd` and `/etc/group`, with a locked `/etc/shadow` line, so `whoami`
   works and root can `su agent`. A file that is a symbolic link is left alone.
