@@ -44,6 +44,7 @@ pub(crate) fn child(
     // SAFETY: called from pid 1, which is single-threaded.
     let pid = unsafe { libc::fork() };
     if pid != 0 {
+        super::helper(pid);
         return;
     }
     super::detach_helper();

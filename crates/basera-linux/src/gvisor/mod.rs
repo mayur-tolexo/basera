@@ -116,6 +116,11 @@ struct Worker {
     control_tokens: std::sync::Mutex<Vec<String>>,
     /// The bound on its `/tmp`; stamped on each checkpoint.
     tmp_size: Option<u64>,
+    /// Its pid 1 kills its own largest process when asked, for memory; stamped on each
+    /// checkpoint.
+    reclaims: bool,
+    /// Processes its pid 1 killed for memory, so a command killed then says why.
+    oom_kills: std::sync::atomic::AtomicU64,
     /// Held from a checkpoint that keeps the sandbox until it runs again.
     kept: std::sync::Mutex<Option<Kept>>,
 }
@@ -144,6 +149,54 @@ fn restored_tmp(agent: &str, stamped: Option<u64>, spec: &SandboxSpec) -> Option
         );
     }
     stamped
+}
+
+/// How long pid 1 has to answer a reclaim before the memory watch acts without it.
+const RECLAIM_WAIT: Duration = Duration::from_secs(1);
+
+/// Asks the sandbox of an `agent-<uid>` leaf to kill its own largest process, so only that
+/// process dies; false for a leaf it doesn't run or whose pid 1 predates the request.
+fn reclaimer(
+    workers: Arc<Mutex<HashMap<String, Arc<Worker>>>>,
+    cgroups: Arc<Cgroups>,
+    handle: tokio::runtime::Handle,
+) -> crate::light::Reclaimer {
+    Arc::new(move |leaf: &Path| {
+        let Some(uid) = leaf
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("agent-"))
+        else {
+            return false;
+        };
+        let Some(w) = workers.lock().ok().and_then(|m| m.get(uid).cloned()) else {
+            return false;
+        };
+        if !w.reclaims {
+            return false;
+        }
+        let (uid, leaf, cgroups) = (uid.to_owned(), leaf.to_path_buf(), cgroups.clone());
+        handle.spawn(async move {
+            let killed = match w.control.reclaim(RECLAIM_WAIT).await {
+                Ok(Some((pid, comm, rss_kb))) => {
+                    w.oom_kills
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tracing::warn!(agent = %uid, pid, %comm, rss_kb, "out of memory: killed its largest process in the sandbox");
+                    true
+                }
+                Ok(None) => {
+                    tracing::warn!(agent = %uid, "out of memory: the sandbox had no process to kill");
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!(agent = %uid, error = %e, "out of memory: the sandbox did not answer");
+                    false
+                }
+            };
+            cgroups.reclaimed(&leaf, killed);
+        });
+        true
+    })
 }
 
 /// A sandbox checkpointed and kept, paused: what holds it still until it resumes.
@@ -203,6 +256,7 @@ async fn follow(
     if let Ok(mut c) = w.commands.lock() {
         c.insert(id);
     }
+    let kills = w.oom_kills.load(std::sync::atomic::Ordering::SeqCst);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut truncated = false;
     let mut failure = None;
@@ -223,7 +277,7 @@ async fn follow(
                     buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
                 }
                 Some(FromInit::Failed { failure: f, .. }) => failure = Some(f),
-                Some(FromInit::Started { .. }) => {}
+                Some(FromInit::Started { .. } | FromInit::Reclaimed { .. }) => {}
                 Some(FromInit::Exited { code, .. }) => break code,
                 None => return Err(driver("the agent's sandbox stopped")),
             },
@@ -240,6 +294,10 @@ async fn follow(
     if let Ok(mut c) = w.commands.lock() {
         c.remove(&id);
     }
+    // Killed by SIGKILL while pid 1 killed for memory: as a kernel would, that says why. It
+    // may have been a child of the command's the reclaim picked.
+    let oom_killed = code == 128 + libc::SIGKILL
+        && w.oom_kills.load(std::sync::atomic::Ordering::SeqCst) > kills;
     Ok(ExecOutput {
         stdout: String::from_utf8_lossy(&out).into_owned(),
         stderr: String::from_utf8_lossy(&err).into_owned(),
@@ -251,6 +309,7 @@ async fn follow(
             errno: f.errno,
             message: f.message,
         }),
+        oom_killed,
     })
 }
 
@@ -377,7 +436,8 @@ pub struct GvisorRuntime {
     display: Option<display::Bundle>,
     /// Copies of every bundle the agents here use.
     bundles: display::Store,
-    workers: Mutex<HashMap<String, Arc<Worker>>>,
+    /// Shared with the memory watch, which asks a sandbox over its memory to free some.
+    workers: Arc<Mutex<HashMap<String, Arc<Worker>>>>,
     parked: Mutex<HashMap<String, Parked>>,
 }
 
@@ -598,9 +658,12 @@ impl GvisorRuntime {
             previous,
             cgroups,
             display,
-            workers: Mutex::default(),
+            workers: Arc::default(),
             parked: Mutex::default(),
         };
+        if let (Some(c), Ok(handle)) = (&rt.cgroups, tokio::runtime::Handle::try_current()) {
+            c.set_reclaimer(reclaimer(rt.workers.clone(), c.clone(), handle));
+        }
         if rt.unavailable.is_none() {
             rt.reap_stale();
         }
@@ -826,6 +889,7 @@ impl GvisorRuntime {
                 display: w.display.as_ref().map(|d| d.bundle.clone()),
                 run_read_only: w.run_read_only,
                 tmp_size: w.tmp_size,
+                reclaims: w.reclaims,
                 control_tokens: w
                     .control_tokens
                     .lock()
@@ -1012,6 +1076,7 @@ impl GvisorRuntime {
         writable_run: bool,
         accept: control::Accept,
         tmp_size: Option<u64>,
+        reclaims: bool,
     ) -> Result<(Arc<Worker>, u64), PlatformError> {
         if let Some(why) = &self.unavailable {
             return Err(driver(format!(
@@ -1145,6 +1210,8 @@ impl GvisorRuntime {
             run_read_only: !writable_run,
             control_tokens: std::sync::Mutex::new(control_tokens),
             tmp_size,
+            reclaims,
+            oom_kills: Default::default(),
             kept: Default::default(),
         });
         Ok((w, next_id))
@@ -1251,6 +1318,7 @@ impl Isolator for GvisorRuntime {
                 false,
                 control::Accept::First,
                 tmp_bound(spec),
+                true,
             )
             .await?;
         // X starts while the agent's first call is on its way; a call waits for it.
@@ -1345,6 +1413,7 @@ impl Isolator for GvisorRuntime {
         loop {
             match events.recv().await {
                 Some(FromInit::Started { .. }) => break,
+                Some(FromInit::Reclaimed { .. }) => {}
                 Some(FromInit::Failed { failure, .. }) => {
                     return Err(crate::setup_error(&spec.program, failure));
                 }
@@ -1454,7 +1523,7 @@ impl Isolator for GvisorRuntime {
                         Some(FromInit::Exited { .. }) | None => {
                             return Err(driver(format!("{} did not start", spec.program)));
                         }
-                        Some(FromInit::Output { .. }) => {}
+                        Some(FromInit::Output { .. } | FromInit::Reclaimed { .. }) => {}
                     },
                 }
             }
@@ -2165,6 +2234,7 @@ impl Isolator for GvisorRuntime {
                     written.as_ref().and_then(|w| w.tmp_size),
                     spec,
                 ),
+                written.as_ref().is_some_and(|w| w.reclaims),
             )
             .await?;
         // Interpreters live on inside the restored sandbox; route their replies again.
@@ -2516,6 +2586,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            reclaims: false,
         };
         s.write(&ck).unwrap();
         assert_eq!(
@@ -2595,6 +2666,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            reclaims: false,
         }
         .write(&ck)
         .unwrap();
@@ -2620,6 +2692,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            reclaims: false,
         }
         .write(&ck)
         .unwrap();
@@ -2636,6 +2709,7 @@ mod tests {
             run_read_only: false,
             control_tokens: Vec::new(),
             tmp_size: None,
+            reclaims: false,
         }
         .write(&ck)
         .unwrap();

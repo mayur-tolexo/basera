@@ -448,6 +448,12 @@ impl Isolator for Fake {
                 stdout: spec.env.join("\n"),
                 ..Default::default()
             }),
+            // Killed inside its sandbox for memory; the sandbox runs on.
+            "oomed" => Ok(ExecOutput {
+                exit_code: 137,
+                oom_killed: true,
+                ..Default::default()
+            }),
             "forbidden" => Ok(ExecOutput {
                 exit_code: 125,
                 setup_failure: Some(SetupFailure {
@@ -2212,6 +2218,21 @@ async fn a_command_past_the_cap_is_refused() {
     }
     let (_, list) = tool(&e, "a", "process_list", json!({})).await;
     assert_eq!(list["processes"], json!([]), "none left listed as running");
+}
+
+#[tokio::test]
+async fn a_command_killed_for_memory_says_so_and_others_dont() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "oomed"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(
+        (out["exit_code"].as_i64(), out["oom_killed"].as_bool()),
+        (Some(137), Some(true))
+    );
+    let (_, out) = tool(&e, "a", "exec", json!({"program": "env"})).await;
+    assert!(out.get("oom_killed").is_none(), "absent unless true: {out}");
+    assert_eq!(phase(&e, "a").await, "Running", "only the command died");
 }
 
 #[tokio::test]

@@ -408,6 +408,33 @@ impl FramedControl {
         Ok((id, rx))
     }
 
+    /// Asks pid 1 to kill the agent's largest process, for memory; answers what it killed,
+    /// `None` when it found nothing to. Only for a pid 1 that has [`ToInit::Reclaim`].
+    pub async fn reclaim(&self, wait: Duration) -> io::Result<Option<(i32, String, u64)>> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut rx = self.subscribe(id)?;
+        // The send is bounded too: while a checkpoint holds the connection it waits, and a
+        // request sent only after that would kill what no longer needs killing.
+        let got = tokio::time::timeout(wait, async {
+            self.send(&ToInit::Reclaim { id }).await?;
+            Ok::<_, io::Error>(rx.recv().await)
+        })
+        .await;
+        if let Ok(mut p) = self.pending.lock() {
+            p.remove(&id);
+        }
+        match got {
+            Ok(Ok(Some(FromInit::Reclaimed {
+                pid, comm, rss_kb, ..
+            }))) => Ok((pid > 0).then_some((pid, comm, rss_kb))),
+            Ok(Err(e)) => Err(e),
+            _ => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "pid 1 did not answer the reclaim",
+            )),
+        }
+    }
+
     pub async fn input(&self, id: u64, data: &[u8]) -> io::Result<()> {
         use base64::Engine;
         let data = base64::engine::general_purpose::STANDARD.encode(data);
@@ -731,6 +758,70 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_reclaim_reports_what_pid_1_killed() {
+        let (_d, _path, control, mut pid1) = adopted().await;
+        let asked = control.clone();
+        let reclaim = tokio::spawn(async move { asked.reclaim(Duration::from_secs(5)).await });
+        let ToInit::Reclaim { id } = recv(&mut pid1).await else {
+            panic!("not a reclaim");
+        };
+        send(
+            &mut pid1,
+            &FromInit::Reclaimed {
+                id,
+                pid: 42,
+                comm: "python3".into(),
+                rss_kb: 900,
+            },
+        )
+        .await;
+        assert_eq!(
+            reclaim.await.unwrap().unwrap(),
+            Some((42, "python3".to_string(), 900))
+        );
+        // Nothing to kill, and no answer at all.
+        let asked = control.clone();
+        let reclaim = tokio::spawn(async move { asked.reclaim(Duration::from_secs(5)).await });
+        let ToInit::Reclaim { id } = recv(&mut pid1).await else {
+            panic!("not a reclaim");
+        };
+        send(
+            &mut pid1,
+            &FromInit::Reclaimed {
+                id,
+                pid: 0,
+                comm: String::new(),
+                rss_kb: 0,
+            },
+        )
+        .await;
+        assert_eq!(reclaim.await.unwrap().unwrap(), None);
+        let e = control
+            .reclaim(Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_reclaim_held_by_a_checkpoint_times_out_and_is_never_sent() {
+        let (_d, _path, control, mut pid1) = adopted().await;
+        control.expect_reconnect().await;
+        let e = control
+            .reclaim(Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(control.cancel_reconnect(), "still open");
+        let late = tokio::time::timeout(Duration::from_millis(200), async {
+            let mut len = [0u8; 4];
+            pid1.read_exact(&mut len).await
+        })
+        .await;
+        assert!(late.is_err(), "nothing reached pid 1 after the checkpoint");
     }
 
     #[test]

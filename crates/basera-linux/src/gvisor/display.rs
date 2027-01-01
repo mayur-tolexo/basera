@@ -694,7 +694,7 @@ async fn wait_reply(
                     false => format!("its controller exited with {code}: {tail}"),
                 }));
             }
-            Some(FromInit::Started { .. }) => {}
+            Some(FromInit::Started { .. } | FromInit::Reclaimed { .. }) => {}
             None => return Err(Lost::Sandbox),
         }
     }

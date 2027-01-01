@@ -644,7 +644,14 @@ spec: {class: img}
 YAML
   "$basera" apply -f "$HOME/img.yaml" >/dev/null
   check   "within the memory limit"  "ok"        "$basera" exec lim -- python3 -c 'b = bytearray(32 << 20); print("ok")'
+  "$basera" start lim -- sh -c 'echo $$ > bystander.pid; exec sleep 1000' >/dev/null
   refuses "over the memory limit"    "$basera" exec lim -- python3 -c 'b = bytearray(400 << 20); b[::4096] = b"x" * len(b[::4096]); print("allocated")'
+  # Its sandbox kills only the process over the limit, as a kernel would: the rest runs on, and
+  # the call says why it died.
+  check   "a memory kill spares the rest" "alive" "$basera" exec lim -- sh -c 'kill -0 $(cat bystander.pid) && echo alive'
+  check   "the call says it was a memory kill" '"oom_killed":true' sh -c "\"$basera\" tool lim exec '{\"program\":\"python3\",\"args\":[\"-c\",\"b = bytearray(400 << 20); b[::4096] = b\\\"x\\\" * len(b[::4096])\"]}' | tr -d ' \n'"
+  check   "the rest still runs after another" "alive" "$basera" exec lim -- sh -c 'kill -0 $(cat bystander.pid) && echo alive'
+  "$basera" exec lim -- sh -c 'kill $(cat bystander.pid); rm -f bystander.pid' >/dev/null
   # An unprivileged agent's /tmp is memory, bounded at half its limit (256 MiB here, with room
   # left for gVisor itself): a big file fails a write, not the sandbox.
   printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: tmpa}\nspec: {class: small, resources: {memory: 512Mi}}\n' >"$HOME/tmpa.yaml"
@@ -787,9 +794,21 @@ YAML
   fi
 
   echo "== gVisor tier: crashes, restart policies, clean restarts"
-  # The over-limit allocation above killed lim's whole sandbox.
-  check   "OOM kill reported"        "OOMKilled" "$basera" get agents lim -o json
-  check   "restarted on the next call" "back"    "$basera" exec lim -- echo back
+  # The over-limit allocation above killed only its process (ADR-099): lim never stopped.
+  check   "a memory kill leaves the agent running" '"phase": "Running"' "$basera" get agents lim -o json
+  refuses "and never marks it OOMKilled" sh -c "\"$basera\" get agents lim -o json | grep -q OOMKilled"
+  check   "it answers without a restart" "back"   "$basera" exec lim -- echo back
+  # Memory no process holds (files in /dev/shm and /tmp, which are memory here): killing
+  # processes inside frees none, so the sandbox is killed from outside as before, and says so.
+  printf 'apiVersion: basera.dev/v1alpha1\nkind: Agent\nmetadata: {name: oomall}\nspec: {class: small}\n' >"$HOME/oomall.yaml"
+  "$basera" apply -f "$HOME/oomall.yaml" >/dev/null
+  # Both fill to their bounds (64 MiB each): with gVisor's own memory, over the limit, short of
+  # memory.max.
+  "$basera" exec oomall -- sh -c 'dd if=/dev/zero of=/dev/shm/a bs=1M count=64; dd if=/dev/zero of=/tmp/b bs=1M count=200; sleep 30' >/dev/null 2>&1 || true
+  for _ in $(seq 100); do "$basera" get agents oomall -o json | grep -q OOMKilled && break; sleep 0.2; done
+  check   "memory no process holds: killed from outside" "OOMKilled" "$basera" get agents oomall -o json
+  check   "and restarted on the next call" "back" "$basera" exec oomall -- echo back
+  "$basera" rm oomall >/dev/null
   cat >"$HOME/crash.yaml" <<'YAML'
 apiVersion: basera.dev/v1alpha1
 kind: AgentClass

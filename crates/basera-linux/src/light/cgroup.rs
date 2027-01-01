@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-#[derive(Debug)]
 pub struct Cgroups {
     /// The cgroup2 mount, which paths given to runsc are relative to.
     mount: PathBuf,
@@ -15,7 +14,34 @@ pub struct Cgroups {
     controllers: Vec<String>,
     /// Leaves whose largest process Basera killed for staying over their memory.
     memory_kills: Mutex<HashSet<PathBuf>>,
+    /// Asks a leaf's sandbox to free memory itself; answers whether it asked.
+    reclaimer: Mutex<Option<Reclaimer>>,
+    /// What each leaf's sandbox answered: whether it killed something.
+    answers: Mutex<HashMap<PathBuf, bool>>,
 }
+
+// By hand: the reclaimer is a closure.
+impl std::fmt::Debug for Cgroups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cgroups")
+            .field("mount", &self.mount)
+            .field("root", &self.root)
+            .field("controllers", &self.controllers)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Starts a reclaim in the sandbox of the leaf it is given, without waiting for it.
+pub type Reclaimer = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// How long a sandbox has after it freed memory before it is asked again, if still over.
+const RECLAIM_GRACE: Duration = Duration::from_secs(1);
+/// Times a sandbox is asked in one stay over the limit before Basera kills from outside.
+const RECLAIM_TRIES: u32 = 3;
+/// How long the watch waits for a sandbox's answer (its runtime gives up sooner).
+const ANSWER_WAIT: Duration = Duration::from_secs(2);
+/// How long a leaf three quarters of the way to `memory.max` may wait on its sandbox.
+const CRITICAL_WAIT: Duration = Duration::from_millis(500);
 
 /// How often leaves are checked against their memory.
 const MEMORY_CHECK: Duration = Duration::from_millis(100);
@@ -45,6 +71,44 @@ fn unreclaimable(current: u64, stat: &str) -> u64 {
     current.saturating_sub(field("file").saturating_sub(field("shmem")))
 }
 
+/// What a leaf over its limit gets: nothing yet, a request to its sandbox to kill its own largest
+/// process (only that process dies), or a kill from outside (from a gVisor agent's host
+/// processes, which may be its Sentry: then the whole sandbox dies).
+#[derive(Debug, PartialEq, Eq)]
+enum Act {
+    Wait,
+    Reclaim,
+    Kill,
+}
+
+/// A request to a sandbox in one stay over the limit: the tries so far, the time since the last,
+/// and its answer once given (whether it killed something).
+type Asked = (u32, Duration, Option<bool>);
+
+fn act(kill: bool, used: u64, high: u64, max: u64, asked: Option<Asked>) -> Act {
+    if !kill {
+        return Act::Wait;
+    }
+    // Close to memory.max the kernel's own OOM killer is next, and it must never run.
+    // Saturating: mid-update a leaf's memory.high can pass its memory.max for a moment.
+    let margin = max.saturating_sub(high);
+    let critical = used >= high + margin / 4 * 3;
+    let last_chance = used >= high + margin / 8 * 7;
+    match asked {
+        _ if last_chance => Act::Kill,
+        None => Act::Reclaim,
+        // Nothing to kill in there, or no answer: only a kill from outside frees it.
+        Some((_, _, Some(false))) => Act::Kill,
+        Some((_, since, None)) if since >= ANSWER_WAIT => Act::Kill,
+        Some((_, since, _)) if critical && since >= CRITICAL_WAIT => Act::Kill,
+        // One request at a time: an answer still coming may free enough.
+        Some((_, _, None)) => Act::Wait,
+        Some((_, since, Some(true))) if since < RECLAIM_GRACE => Act::Wait,
+        Some((tries, _, Some(true))) if tries < RECLAIM_TRIES => Act::Reclaim,
+        Some(_) => Act::Kill,
+    }
+}
+
 /// One check of a leaf using `current` bytes against `high` and `max`, after `streak` checks
 /// over `high` in a row: the new streak, and whether to kill. Reclaim brings a leaf that only
 /// held cache back under `high`; one that stays over for half a second, or gets halfway to
@@ -54,7 +118,10 @@ fn over_limit(streak: u32, current: u64, high: u64, max: u64) -> (u32, bool) {
         return (0, false);
     }
     let streak = streak + 1;
-    (streak, streak >= 5 || current >= high + (max - high) / 2)
+    (
+        streak,
+        streak >= 5 || current >= high + max.saturating_sub(high) / 2,
+    )
 }
 
 /// The cgroup2 mount and the daemon's own cgroup under it.
@@ -139,6 +206,8 @@ impl Cgroups {
             root: own,
             controllers: wanted,
             memory_kills: Default::default(),
+            reclaimer: Default::default(),
+            answers: Default::default(),
         })
     }
 
@@ -245,11 +314,28 @@ impl Cgroups {
         self.memory_kills.lock().is_ok_and(|k| k.contains(dir)) || kernel_oom_killed(dir)
     }
 
+    /// Lets a runtime free a leaf's memory from inside its sandbox before Basera kills from
+    /// outside; the reclaimer answers false for a leaf it doesn't run.
+    pub fn set_reclaimer(&self, r: Reclaimer) {
+        if let Ok(mut slot) = self.reclaimer.lock() {
+            *slot = Some(r);
+        }
+    }
+
+    /// A leaf's sandbox answered a reclaim: whether it killed a process.
+    pub fn reclaimed(&self, leaf: &Path, killed: bool) {
+        if let Ok(mut a) = self.answers.lock() {
+            a.insert(leaf.to_path_buf(), killed);
+        }
+    }
+
     /// Basera's own OOM killer: every [`MEMORY_CHECK`], a leaf that stays over its
-    /// `memory.high` loses its largest process (a gVisor agent's Sentry, or a Light agent's
+    /// `memory.high` is first asked to kill its own largest process, where its runtime can, and
+    /// otherwise loses its largest host process (a gVisor agent's Sentry, or a Light agent's
     /// program), as the kernel would, but without the OOM kill that stops the systemd unit.
     fn enforce_memory(&self) {
         let mut streaks: HashMap<PathBuf, u32> = HashMap::new();
+        let mut asked: HashMap<PathBuf, (u32, std::time::Instant, Option<bool>)> = HashMap::new();
         loop {
             std::thread::sleep(MEMORY_CHECK);
             let Ok(dirs) = std::fs::read_dir(&self.root) else {
@@ -275,18 +361,42 @@ impl Cgroups {
                 let used = unreclaimable(current, &stat);
                 let streak = streaks.get(&leaf).copied().unwrap_or(0);
                 let (streak, kill) = over_limit(streak, used, high, max);
-                if kill && kill_largest(&leaf) {
+                if let Some(killed) = self.answers.lock().ok().and_then(|mut a| a.remove(&leaf))
+                    && let Some(a) = asked.get_mut(&leaf)
+                {
+                    a.2 = Some(killed);
+                }
+                if used <= high {
+                    asked.remove(&leaf);
+                }
+                let state = asked
+                    .get(&leaf)
+                    .map(|(n, at, ans)| (*n, at.elapsed(), *ans));
+                let mut decided = act(kill, used, high, max, state);
+                if decided == Act::Reclaim {
+                    let reclaimer = self.reclaimer.lock().ok().and_then(|r| r.clone());
+                    if reclaimer.is_some_and(|r| r(&leaf)) {
+                        let tries = state.map_or(0, |(n, _, _)| n) + 1;
+                        asked.insert(leaf.clone(), (tries, std::time::Instant::now(), None));
+                        tracing::info!(cgroup = %leaf.display(), current, high, tries, "out of memory: asked the sandbox to kill its largest process");
+                    } else {
+                        decided = Act::Kill;
+                    }
+                }
+                if decided == Act::Kill && kill_largest(&leaf) {
                     tracing::warn!(cgroup = %leaf.display(), current, high, "out of memory: killed its largest process");
                     if let Ok(mut k) = self.memory_kills.lock() {
                         k.insert(leaf.clone());
                     }
                     streaks.remove(&leaf);
+                    asked.remove(&leaf);
                 } else {
                     streaks.insert(leaf.clone(), streak);
                 }
                 seen.insert(leaf);
             }
             streaks.retain(|l, _| seen.contains(l));
+            asked.retain(|l, _| seen.contains(l));
         }
     }
 
@@ -401,6 +511,8 @@ mod tests {
             root: t.path().to_path_buf(),
             controllers: vec!["cpu".into(), "memory".into(), "pids".into()],
             memory_kills: Default::default(),
+            reclaimer: Default::default(),
+            answers: Default::default(),
         }
     }
 
@@ -445,6 +557,85 @@ mod tests {
         assert!(
             !open.join("memory.max").exists(),
             "no limit: nothing written"
+        );
+    }
+
+    #[test]
+    fn a_sandbox_is_asked_to_free_memory_before_it_is_killed_from_outside() {
+        let (high, max) = (1000, 2000);
+        let now = Duration::ZERO;
+        let (grace, answer, critical) = (RECLAIM_GRACE, ANSWER_WAIT, CRITICAL_WAIT);
+        assert_eq!(
+            act(false, 1500, high, max, None),
+            Act::Wait,
+            "not over long enough"
+        );
+        assert_eq!(act(true, 1100, high, max, None), Act::Reclaim, "first, ask");
+        assert_eq!(
+            act(true, 1100, high, max, Some((1, now, None))),
+            Act::Wait,
+            "one at a time"
+        );
+        assert_eq!(
+            act(true, 1100, high, max, Some((1, answer, None))),
+            Act::Kill,
+            "no answer"
+        );
+        assert_eq!(
+            act(true, 1100, high, max, Some((1, now, Some(false)))),
+            Act::Kill,
+            "nothing to kill inside"
+        );
+        assert_eq!(
+            act(true, 1100, high, max, Some((1, now, Some(true)))),
+            Act::Wait,
+            "give the kill time"
+        );
+        assert_eq!(
+            act(true, 1100, high, max, Some((1, grace, Some(true)))),
+            Act::Reclaim,
+            "still over: ask again"
+        );
+        assert_eq!(
+            act(
+                true,
+                1100,
+                high,
+                max,
+                Some((RECLAIM_TRIES, grace, Some(true)))
+            ),
+            Act::Kill,
+            "asked enough"
+        );
+        assert_eq!(
+            act(true, 1800, high, max, None),
+            Act::Reclaim,
+            "critical, still asked once"
+        );
+        assert_eq!(
+            act(true, 1800, high, max, Some((1, now, None))),
+            Act::Wait,
+            "briefly"
+        );
+        assert_eq!(
+            act(true, 1800, high, max, Some((1, critical, None))),
+            Act::Kill,
+            "not for long"
+        );
+        assert_eq!(
+            act(true, 1900, high, max, None),
+            Act::Kill,
+            "at the last chance, never waits"
+        );
+        assert_eq!(
+            act(true, 1100, high, 900, Some((1, now, None))),
+            Act::Kill,
+            "memory.max below memory.high mid-update neither panics nor waits"
+        );
+        assert_eq!(
+            over_limit(0, 1100, 1000, 900),
+            (1, true),
+            "nor does over_limit"
         );
     }
 
@@ -526,6 +717,8 @@ mod tests {
             root: t.path().to_path_buf(),
             controllers: vec!["cpu".into()],
             memory_kills: Default::default(),
+            reclaimer: Default::default(),
+            answers: Default::default(),
         };
         let leaf = c.create("agent-x", &ResourceLimits::default()).unwrap();
         c.set_background(&leaf, true).unwrap();

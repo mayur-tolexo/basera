@@ -528,11 +528,32 @@ fn init(spec: InitSpec) -> Result<()> {
 /// The agent's way out: 127.0.0.1:3128 inside its network namespace, forwarded to the
 /// daemon's egress gateway, which decides what may be reached. Runs as a child of pid 1, so it
 /// dies with the agent.
+/// Pid 1's own helpers (the egress relay, ingress and file helpers): a memory reclaim never picks
+/// one, since nothing would start it again.
+static HELPERS: std::sync::Mutex<std::collections::BTreeSet<i32>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) fn helper(pid: i32) {
+    if let Ok(mut h) = HELPERS.lock() {
+        h.insert(pid);
+    }
+}
+
+/// The helpers among `alive`, forgetting those that exited.
+pub(crate) fn helpers(alive: &std::collections::BTreeSet<i32>) -> std::collections::BTreeSet<i32> {
+    let Ok(mut h) = HELPERS.lock() else {
+        return Default::default();
+    };
+    h.retain(|p| alive.contains(p));
+    h.clone()
+}
+
 fn start_relay(ready_fd: RawFd) {
     // ready_fd is -1 when there is no ready pipe to close (the sandbox mode).
     // SAFETY: still single-threaded here; the child becomes the relay.
     let pid = unsafe { libc::fork() };
     if pid != 0 {
+        helper(pid);
         return;
     }
     // The init waits for EOF on the ready pipe; a copy held here would make it wait forever.
@@ -614,6 +635,7 @@ pub(crate) fn start_ingress(id: u64, port: u16, socket: &Path, nonce: String) {
     // SAFETY: called from pid 1, which is single-threaded; the child becomes the relay.
     let pid = unsafe { libc::fork() };
     if pid != 0 {
+        helper(pid);
         return;
     }
     detach_helper();
@@ -802,6 +824,8 @@ fn serve(mut prepared: Prepared, ports: bool) -> ! {
             ToInit::File { .. } | ToInit::Watch { .. } => {}
             // Its socket is never reconnected.
             ToInit::Token { .. } => {}
+            // The host's kernel sees these processes, so the daemon kills for memory itself.
+            ToInit::Reclaim { .. } => {}
             ToInit::Connect { id, port, nonce } => {
                 if ports {
                     start_ingress(id, port, Path::new(wire::PORTS_SOCKET), nonce);

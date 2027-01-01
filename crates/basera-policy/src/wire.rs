@@ -148,6 +148,10 @@ pub enum ToInit {
     /// Sandbox mode: the secret pid 1 sends back in [`Reconnect::Hello`] when it reconnects, so
     /// no other process in a restored sandbox can take its place.
     Token { token: String },
+    /// Sandbox mode: the agent is over its memory. Kill its largest process, as a kernel's OOM
+    /// killer would, and answer with [`FromInit::Reclaimed`]. A pid 1 that predates it would
+    /// drop the connection, so the daemon sends it only to one known to have it.
+    Reclaim { id: u64 },
 }
 
 /// One line of a watch: a change, with its path relative to `/workspace`, or why it ended. The
@@ -283,6 +287,13 @@ pub enum FromInit {
         fd: u8,
         data: String,
     },
+    /// The answer to [`ToInit::Reclaim`]: the process killed, or pid 0 when none could be.
+    Reclaimed {
+        id: u64,
+        pid: i32,
+        comm: String,
+        rss_kb: u64,
+    },
 }
 
 /// Sandbox mode: the first frame of a reconnect, with the last [`ToInit::Token`]. Its own type,
@@ -300,7 +311,8 @@ impl FromInit {
             FromInit::Started { id, .. }
             | FromInit::Failed { id, .. }
             | FromInit::Exited { id, .. }
-            | FromInit::Output { id, .. } => *id,
+            | FromInit::Output { id, .. }
+            | FromInit::Reclaimed { id, .. } => *id,
         }
     }
 }

@@ -71,7 +71,7 @@ impl Tracer {
                 r.remove(id);
                 None
             }
-            FromInit::Output { .. } => None,
+            FromInit::Output { .. } | FromInit::Reclaimed { .. } => None,
         };
         drop(r);
         if let Some(ev) = out {

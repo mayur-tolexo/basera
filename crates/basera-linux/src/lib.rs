@@ -53,7 +53,7 @@ pub(crate) async fn started(
         match events.recv().await {
             Some(FromInit::Started { .. }) => return Ok(()),
             Some(FromInit::Failed { failure, .. }) => return Err(setup_error(program, failure)),
-            Some(FromInit::Output { .. }) => {}
+            Some(FromInit::Output { .. } | FromInit::Reclaimed { .. }) => {}
             Some(FromInit::Exited { code, .. }) => {
                 return Err(PlatformError::Driver(format!(
                     "{program} exited with {code} before it started"

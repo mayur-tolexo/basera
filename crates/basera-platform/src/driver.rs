@@ -101,6 +101,9 @@ pub struct ExecOutput {
     /// The program never started: the sandbox refused or could not set it up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_failure: Option<SetupFailure>,
+    /// Killed for the sandbox's memory, inside it: only its own process died.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oom_killed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
