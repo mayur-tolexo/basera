@@ -730,7 +730,9 @@ curl -sN --unix-socket $S -X POST $A/demo/exec \
 
 The last line is always `{"exit": CODE}`, or `{"error": {...}}` when the command could not run
 to the end (it was not found, or ran past its `timeout_ms`). A non-zero exit code is a result,
-not an error.
+not an error. A command its sandbox killed for memory, with the sandbox running on (gVisor),
+ends `{"exit": 137, "oom_killed": true}`; the `exec` tool, `process_get`, `process_list`, a
+process's logs and the `process_exit` event carry `oom_killed` the same way.
 
 If the client disconnects, the command is killed. Send `"detach": true` to let it run to the end
 anyway; its output is then thrown away. For a program you want to keep running and check on
@@ -1382,7 +1384,7 @@ Answer: `200`, `Content-Type: application/x-ndjson`, one event per line:
 | Event | Meaning |
 |---|---|
 | `{"stdout": BASE64}`, `{"stderr": BASE64}` | Output, in the order it was written |
-| `{"exit": CODE}` | The last line: the program ended with CODE |
+| `{"exit": CODE}` | The last line: the program ended with CODE, with `"oom_killed": true` when its sandbox killed it for memory |
 | `{"error": {"code", "message"}}` | The last line: it could not run to the end. `exec_failed` (not found or not executable), `deadline_exceeded` (`timeout_ms` passed), `policy_denied`, `validation_failed` (`stdin` or the command over its limit), `agent_suspended` or `not_found` (the agent was suspended or deleted while it ran), `sandbox_error` (the sandbox stopped, out of memory for one), `unsupported` (no exec on this runtime) |
 
 #### `POST files/watch`

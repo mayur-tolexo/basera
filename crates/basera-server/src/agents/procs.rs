@@ -57,6 +57,8 @@ pub struct Proc {
     pub parking: std::sync::atomic::AtomicBool,
     /// The agent's `spec.command`: like a container's main process, it doesn't keep the agent awake.
     pub spec_command: bool,
+    /// It was killed for the sandbox's memory, inside it: the sandbox runs on.
+    pub oom_killed: std::sync::atomic::AtomicBool,
 }
 
 /// A running process as a checkpoint keeps it.
@@ -202,6 +204,7 @@ impl Table {
             cmd: AtomicU64::new(0),
             parking: Default::default(),
             spec_command,
+            oom_killed: Default::default(),
         })
     }
 
@@ -253,6 +256,7 @@ impl Table {
             cmd: AtomicU64::new(saved.cmd),
             parking: Default::default(),
             spec_command,
+            oom_killed: Default::default(),
         })
     }
 
