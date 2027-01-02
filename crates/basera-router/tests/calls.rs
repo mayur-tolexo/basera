@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 mod common;
+use basera_cluster::ClusterStore as _;
 use serde_json::json;
 use std::time::Duration;
 
@@ -465,4 +466,125 @@ async fn an_agent_lost_without_a_snapshot_refuses_updates_like_calls() {
         r.json::<serde_json::Value>().await.unwrap()["code"],
         "agent_failed"
     );
+}
+
+async fn phase(h: &common::Harness, name: &str) -> basera_cluster::Phase {
+    h.store.agent("acme", name).await.unwrap().unwrap().phase
+}
+
+fn last_put(h: &common::Harness) -> (String, String) {
+    h.chunks[0]
+        .fake
+        .puts
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn a_frozen_agent_keeps_its_room_and_running_thaws_it_on_its_chunk() {
+    let Some(h) = common::harness(&[("c1", 2)]).await else {
+        return;
+    };
+    let spec = |state: &str| json!({"spec": {"state": state, "resources": {"memory": "2Gi"}}});
+    assert_eq!(h.put("acme", "a", spec("Running")).await.status(), 201);
+    assert_eq!(h.put("acme", "a", spec("Frozen")).await.status(), 200);
+    assert_eq!(phase(&h, "a").await, basera_cluster::Phase::Paused);
+    assert_eq!(h.store_reserved("c1").await, 2 << 30);
+    assert_eq!(last_put(&h), ("a".into(), "Frozen".into()));
+    // Still on its chunk: not a wake, just the PUT sent there.
+    assert_eq!(h.put("acme", "a", spec("Running")).await.status(), 200);
+    assert_eq!(phase(&h, "a").await, basera_cluster::Phase::Running);
+    assert_eq!(last_put(&h), ("a".into(), "Running".into()));
+    assert!(h.chunks[0].restores().is_empty());
+    assert_eq!(h.store_reserved("c1").await, 2 << 30);
+}
+
+#[tokio::test]
+async fn a_frozen_agent_its_chunk_suspends_gives_its_room_back_and_resumes_when_set_running() {
+    let Some(h) = common::harness(&[("c1", 2)]).await else {
+        return;
+    };
+    let spec = |state: &str| json!({"spec": {"state": state, "resources": {"memory": "2Gi"}}});
+    assert_eq!(h.put("acme", "a", spec("Running")).await.status(), 201);
+    assert_eq!(h.put("acme", "a", spec("Frozen")).await.status(), 200);
+    common::record(&h.store, "acme", "a", 1).await;
+    assert_eq!(phase(&h, "a").await, basera_cluster::Phase::Suspended);
+    assert_eq!(h.store_reserved("c1").await, 0);
+    assert_eq!(h.put("acme", "a", spec("Running")).await.status(), 200);
+    assert_eq!(phase(&h, "a").await, basera_cluster::Phase::Running);
+    assert_eq!(h.store_reserved("c1").await, 2 << 30);
+    assert_eq!(last_put(&h), ("a".into(), "Running".into()));
+}
+
+#[tokio::test]
+async fn freezing_an_asleep_agent_leaves_it_asleep() {
+    let Some(h) = common::harness(&[("c1", 2)]).await else {
+        return;
+    };
+    let spec = |state: &str| json!({"spec": {"state": state, "resources": {"memory": "1Gi"}}});
+    assert_eq!(h.put("acme", "a", spec("Frozen")).await.status(), 201);
+    assert_eq!(phase(&h, "a").await, basera_cluster::Phase::Suspended);
+    assert_eq!(h.store_reserved("c1").await, 0);
+    assert_eq!(h.put("acme", "b", spec("Running")).await.status(), 201);
+    assert_eq!(h.put("acme", "b", spec("Suspended")).await.status(), 200);
+    assert_eq!(h.put("acme", "b", spec("Frozen")).await.status(), 200);
+    assert_eq!(phase(&h, "b").await, basera_cluster::Phase::Suspended);
+    assert_eq!(h.store_reserved("c1").await, 0);
+    // Released from its chunk, a call still doesn't wake it.
+    h.store
+        .exec_for_tests(
+            "update agents set chunk_id = null where tenant = 'acme' and name = 'b'",
+            &[],
+        )
+        .await
+        .unwrap();
+    h.router.forget("acme", "b");
+    let r = h.call("acme", "b", "exec").await;
+    assert_eq!(r.status(), 409);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["code"],
+        "agent_suspended"
+    );
+}
+
+#[tokio::test]
+async fn a_thaw_racing_its_chunks_suspend_puts_it_back_to_sleep_when_its_room_is_gone() {
+    let Some(h) = common::harness(&[("c1", 2)]).await else {
+        return;
+    };
+    let spec = |state: &str| json!({"spec": {"state": state, "resources": {"memory": "2Gi"}}});
+    assert_eq!(h.put("acme", "a", spec("Running")).await.status(), 201);
+    assert_eq!(h.put("acme", "a", spec("Frozen")).await.status(), 200);
+    h.chunks[0]
+        .fake
+        .slow_put
+        .store(300, std::sync::atomic::Ordering::SeqCst);
+    let (thaw, ()) = tokio::join!(h.put("acme", "a", spec("Running")), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Its chunk suspends it meanwhile, and another start takes the room it gave back.
+        common::record(&h.store, "acme", "a", 1).await;
+        let b = basera_cluster::NewAgent {
+            tenant: "acme".into(),
+            name: "b".into(),
+            uid: "b-uid".into(),
+            pool: "default".into(),
+            spec: json!({"state": "Running"}),
+            need: basera_cluster::Need {
+                cpu_millis: 0,
+                memory_bytes: 2 << 30,
+                disk_bytes: 0,
+                devices: Default::default(),
+            },
+        };
+        assert!(matches!(
+            h.store.place(&b, "c1").await.unwrap(),
+            basera_cluster::Placed::Created(_)
+        ));
+    });
+    assert_eq!(thaw.status(), 409);
+    assert_eq!(last_put(&h), ("a".into(), "Suspended".into()));
+    assert_eq!(phase(&h, "a").await, basera_cluster::Phase::Suspended);
 }

@@ -683,7 +683,7 @@ impl AgentSpec {
             && same(&self.image, &class.image)
             && self.root.unwrap_or(class.root.unwrap_or(false)) == class.root.unwrap_or(false)
             && self.image_pull_secret.is_none()
-            && self.state != basera_core::DesiredState::Suspended
+            && self.state == basera_core::DesiredState::Running
             && same(&self.display, &class.display)
             && self.pulls_as_class(class)
             // A class's slots are either fresh boots or its saved state: an agent takes one only

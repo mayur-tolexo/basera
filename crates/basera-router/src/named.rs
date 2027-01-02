@@ -109,7 +109,9 @@ async fn running_route(r: &Router, p: &Principal, name: &str) -> Result<AgentRou
         Ok(route) => Ok(route),
         Err(resp) if resp.status() == StatusCode::NOT_FOUND => {
             let row = row(r, p, name).await?;
-            if row.chunk_id.is_none() && row.spec["state"] == "Suspended" {
+            if row.chunk_id.is_none()
+                && matches!(row.spec["state"].as_str(), Some("Suspended" | "Frozen"))
+            {
                 return Err(error(
                     StatusCode::CONFLICT,
                     "agent_suspended",

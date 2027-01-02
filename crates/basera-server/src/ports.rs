@@ -208,7 +208,7 @@ pub(crate) async fn relay(
     public: bool,
 ) -> Result<Response, ApiErr> {
     let path = path_and_query.split('?').next().unwrap_or("/");
-    let live = t.mgr.live(&t.tenant, &t.agent).await?;
+    let (live, busy) = t.mgr.live_busy(&t.tenant, &t.agent).await?;
     if !live.runtime.capabilities().ports {
         return Err(port_err(
             port,
@@ -237,7 +237,7 @@ pub(crate) async fn relay(
         principal: t.principal.clone(),
         port,
         opened: Instant::now(),
-        busy: Some(live.busy_owned()),
+        busy: Some(busy),
         live,
     };
 

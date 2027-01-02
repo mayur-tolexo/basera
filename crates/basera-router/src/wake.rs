@@ -290,7 +290,11 @@ pub(crate) async fn adopt(r: &Router, row: AgentRow, chunk_id: &str) {
         "metadata": {"name": adopted.name},
         "spec": adopted.spec,
     });
-    let to = crate::api::phase_after(&base);
+    // Its copy is asleep on the chunk: a freeze leaves it so.
+    let to = match crate::api::phase_after(&base) {
+        Phase::Paused => Phase::Suspended,
+        to => to,
+    };
     let held = to.holds_room().then(|| adopted.need.clone());
     if let Some(need) = &held {
         r.add_pending(chunk_id, need.clone());

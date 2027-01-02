@@ -69,7 +69,7 @@ async fn a_stopping_chunks_agents_wake_elsewhere_once_it_hands_them_on() {
     h.store.want_snapshot(&f, "default").await.unwrap();
     assert!(
         h.store
-            .record_snapshot(&f, "default", "local:a/1", true)
+            .record_snapshot(&f, "default", "local:a/1", true, true)
             .await
             .unwrap()
             .recorded

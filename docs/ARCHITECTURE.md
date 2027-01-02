@@ -124,7 +124,7 @@ flowchart LR
 
 | Kind | Scope | Who writes it | Purpose |
 |---|---|---|---|
-| `Agent` | Tenant | user | A durable agent: class, desired state (`Running` or `Suspended`), its own policy layer |
+| `Agent` | Tenant | user | A durable agent: class, desired state (`Running`, `Frozen` or `Suspended`), its own policy layer |
 | `AgentClass` | Tenant | user, bootstrap (`default`) | A template: runtime class, resources, default policy, environment, idle timeout |
 | `RuntimeClass` | Platform | bootstrap, admin | Names a driver; the daemon writes the driver's capabilities into `status` on every start |
 | `Policy` | Tenant | user | One policy layer. The one named `default` is the tenant layer for every agent of the tenant |
@@ -226,6 +226,13 @@ diagram for clarity.
 - **Owner suspend** (`spec.state: Suspended`) parks a running or frozen agent and refuses calls
   with `409 agent_suspended` until it's set back to `Running`. A call the suspend cuts short
   answers the same.
+- **Owner freeze** (`spec.state: Frozen`) freezes a running agent at once and refuses calls the
+  same way; setting `Running` thaws it in place. It keeps its room until it is suspended: after
+  its `suspendAfter` (as its spec has it when frozen), or sooner when a start on its node needs
+  the room (warm slots go first, then the longest-frozen agents). A runtime that can't freeze
+  suspends it at once, and an agent not running stays asleep. In a cluster a frozen agent is
+  `Paused`: it holds its room on its chunk, and routers count it as running, until its chunk
+  suspends it. Once it was suspended, setting `Running` starts it at once.
 - **Delete** stops the sandbox and removes the workspace, so a recreated agent with the same name
   starts empty. A call the delete cuts short answers `404 not_found`. The journal stays readable
   by uid.

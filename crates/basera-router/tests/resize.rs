@@ -89,3 +89,25 @@ async fn env_values_are_kept_and_hidden_by_routers() {
     let bad = json!({"spec": {"state": "Running", "env": [{"name": "NEW"}]}});
     assert_eq!(h.put("acme", "b", bad).await.status(), 422);
 }
+
+#[tokio::test]
+async fn a_frozen_agent_that_outgrows_its_chunk_stays_asleep_at_its_new_size() {
+    let Some(h) = common::harness(&[("c1", 2)]).await else {
+        return;
+    };
+    let frozen =
+        |memory: &str| json!({"spec": {"state": "Frozen", "resources": {"memory": memory}}});
+    assert_eq!(h.put("acme", "a", sized("1Gi")).await.status(), 201);
+    assert_eq!(h.put("acme", "a", frozen("1Gi")).await.status(), 200);
+    h.add_chunk("c2", 8).await;
+    let r = h.put("acme", "a", frozen("3Gi")).await;
+    assert_eq!(r.status(), 200);
+    let row = h.store.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(
+        (row.need.memory_bytes, row.phase, row.chunk_id.as_deref()),
+        (3 << 30, Phase::Suspended, Some("c1")),
+        "not woken elsewhere"
+    );
+    assert_eq!(h.store_reserved("c1").await, 0);
+    assert_eq!(h.store_reserved("c2").await, 0);
+}

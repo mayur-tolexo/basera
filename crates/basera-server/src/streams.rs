@@ -8,7 +8,7 @@
 
 use crate::agents::files::{self, FsError};
 use crate::agents::tools;
-use crate::agents::{AgentManager, Live};
+use crate::agents::{AgentManager, Live, OwnedBusy};
 use crate::error::ApiErr;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -60,6 +60,10 @@ impl std::fmt::Debug for Target {
 impl Target {
     async fn live(&self) -> Result<Arc<Live>, ApiErr> {
         self.mgr.live(&self.tenant, &self.agent).await
+    }
+
+    async fn live_busy(&self) -> Result<(Arc<Live>, OwnedBusy), ApiErr> {
+        self.mgr.live_busy(&self.tenant, &self.agent).await
     }
 
     async fn journal(&self, live: &Live, kind: &'static str, payload: Value) {
@@ -669,9 +673,8 @@ pub async fn raw_write(
             format!("more than {MAX_RAW_WRITE} bytes; send it in pieces with Content-Range"),
         ));
     }
-    let live = t.live().await?;
     // In the sandbox an upload is the agent's own write, which a freeze would stall.
-    let _busy = live.busy();
+    let (live, _busy) = t.live_busy().await?;
     let rel = files::resolve(&q.path, q.cwd.as_deref()).map_err(tools::fs_err)?;
     tools::check_fs(&t.mgr, &live, &t.principal, "fs_write", &rel, Access::WRITE).await?;
     let start = range.map_or(0, |(a, _, _)| a);
@@ -1413,7 +1416,8 @@ async fn pipe_attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<
             "cols, rows, session and persistent are terminal options; pty=false has no terminal",
         ));
     }
-    let live = t.live().await?;
+    // Held until the program runs, so a freeze can't land in the middle of starting it.
+    let (live, setup) = t.live_busy().await?;
     if !live.runtime.capabilities().pipes {
         return Err(streams_unsupported("pipe attach"));
     }
@@ -1425,8 +1429,6 @@ async fn pipe_attach(t: Target, q: AttachQuery, ws: WebSocketUpgrade) -> Result<
         None,
         &live.env(),
     )?;
-    // Held until the program runs, so a freeze can't land in the middle of starting it.
-    let setup = live.busy();
     let slot = live.open_stream(t.mgr.max_streams())?;
     let handle = match live.runtime.pipe(&live.worker, &spec).await {
         Ok(h) => h,
@@ -1711,9 +1713,8 @@ pub async fn tunnel(t: Target, port: u16, ws: WebSocketUpgrade) -> Result<Respon
     if port == 0 {
         return Err(ApiErr::bad_request("port must be 1 to 65535"));
     }
-    let live = t.live().await?;
     // Held until the connection is made, so a freeze can't land in the middle of it.
-    let _setup = live.busy();
+    let (live, _setup) = t.live_busy().await?;
     let slot = live.open_stream(t.mgr.max_streams())?;
     open_tunnel(t, port, ws, slot, None).await
 }

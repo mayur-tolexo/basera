@@ -305,7 +305,7 @@ async fn router_client_renews_uploads_and_records() {
     )
     .await
     .unwrap();
-    assert!(c.record(&f).await.unwrap());
+    assert!(c.record(&f, true).await.unwrap());
     let mut stale = f.clone();
     stale.uid = "gone".into();
     assert!(c.upload_url(&stale).await.unwrap().is_none());

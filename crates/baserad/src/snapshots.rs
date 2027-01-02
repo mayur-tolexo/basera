@@ -232,6 +232,15 @@ impl Uploader {
             .unwrap_or(false)
     }
 
+    /// Whether suspend `f` is still the agent's last here: it has not started since.
+    fn asleep(&self, f: &SnapshotFence) -> bool {
+        let key = (f.tenant.clone(), f.name.clone());
+        self.0
+            .hand_on
+            .lock()
+            .is_ok_and(|h| h.suspends.get(&key) == Some(&f.seq))
+    }
+
     /// A sequence newer than any before for this agent, even if the clock steps back.
     fn next_seq(&self, key: &(String, String)) -> i64 {
         let now = SystemTime::now()
@@ -637,7 +646,7 @@ impl Uploader {
             Err(e) => return Err(Failed::Retry(e.to_string())),
         }
         let recorded = match kind {
-            Kind::Suspend => self.0.router.record(f).await,
+            Kind::Suspend => self.0.router.record(f, self.asleep(f)).await,
             Kind::Backup => self.0.router.record_backup(f).await,
         };
         match recorded.map_err(store_failure)? {

@@ -403,8 +403,7 @@ async fn send(live: &Live, op: Op) -> Result<Reply, ApiErr> {
 
 /// `GET display`: whether the agent has a display, and whether it is up.
 pub async fn status(mgr: &Arc<AgentManager>, tenant: &str, name: &str) -> Result<Value, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     let mut s = status_of(&live).await?;
     s["control"] =
         serde_json::to_value(super::control::view(mgr, &live).await).map_err(ApiErr::internal)?;
@@ -577,8 +576,7 @@ pub async fn screenshot(
     name: &str,
     q: &ShotQuery,
 ) -> Result<Shot, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     let shot = screenshot_of(&live, q).await?;
     super::recording::saw_shot(mgr, &live, q, &shot).await;
     Ok(shot)
@@ -590,8 +588,7 @@ pub async fn windows(
     tenant: &str,
     name: &str,
 ) -> Result<Vec<Window>, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     let r = act_on(&live, vec![Action::Windows], &ActOptions::default()).await?;
     Ok(r.results
         .into_iter()
@@ -872,8 +869,7 @@ pub async fn act(
     actions: Vec<Action>,
     opts: &ActOptions,
 ) -> Result<ActResult, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     super::control::agent_may_act(mgr, &live, &actions).await?;
     if let Some(r) =
         super::recording::act(mgr, &live, principal, "api", actions.clone(), opts).await
@@ -989,8 +985,7 @@ pub async fn a11y(
     name: &str,
     q: A11yQuery,
 ) -> Result<A11yTree, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     a11y_of(&live, q).await
 }
 
@@ -1099,8 +1094,7 @@ pub async fn text(
     region: Option<Rect>,
     find: Option<String>,
 ) -> Result<OcrResult, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     text_of(mgr, &live, region, find).await
 }
 
@@ -1196,8 +1190,7 @@ pub async fn marks(
     from: MarksFrom,
     q: &ShotQuery,
 ) -> Result<Image, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     marked_of(mgr, &live, from, q).await
 }
 

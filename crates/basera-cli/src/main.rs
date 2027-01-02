@@ -51,6 +51,7 @@ Manage agents:
   ls             List agents and their phases
   status         Show one agent: phase, class, resources, recent events
   suspend        Suspend an agent (files kept; memory too on gVisor)
+  freeze         Freeze an agent in place, memory kept, until resumed
   resume         Resume an agent and wait until it answers
   rm             Delete agents
   events         Show an agent's journal: everything it did
@@ -645,6 +646,23 @@ and its files stay; on gVisor its memory is checkpointed too. Calls are refused 
         /// Return as soon as the change is accepted instead of waiting for Suspended.
         #[arg(long)]
         no_wait: bool,
+    },
+    /// Freeze an agent in place: its processes pause and its memory stays, so it resumes at once.
+    #[command(
+        long_about = "Freeze an agent in place: set its desired state to Frozen. Its processes \
+pause with their memory kept, so `basera resume` thaws it at once. Calls are refused meanwhile. \
+After `suspendAfter`, or sooner when its node needs the room, it is suspended. On a runtime \
+that can't freeze it is suspended at once.",
+        after_help = "Examples:
+  basera freeze demo
+  basera freeze demo --suspend-after 10m"
+    )]
+    Freeze {
+        /// The agent.
+        agent: String,
+        /// How long it stays frozen before it is suspended, e.g. 10m; sets its suspendAfter.
+        #[arg(long)]
+        suspend_after: Option<String>,
     },
     /// Resume an agent and wait until it answers.
     #[command(after_help = "Examples:
@@ -1259,6 +1277,12 @@ async fn dispatch(
         Command::Suspend { agent, no_wait } => {
             agent::suspend(&client, &agent, !no_wait).await.map(|_| 0)
         }
+        Command::Freeze {
+            agent,
+            suspend_after,
+        } => agent::freeze(&client, &agent, suspend_after.as_deref())
+            .await
+            .map(|_| 0),
         Command::Resume { agent } => agent::resume(&client, &agent).await.map(|_| 0),
         Command::Rm { agents } => agent::rm(&client, &agents).await.map(|_| 0),
         Command::Tool { agent, tool, input } => {

@@ -582,3 +582,38 @@ async fn a_handed_on_agent_may_not_start_here_again() {
     assert!(!up.starting("acme", "a"));
     assert!(up.starting("acme", "other"));
 }
+
+#[tokio::test]
+async fn a_suspend_recorded_after_the_agent_woke_leaves_a_frozen_agent_its_room() {
+    let _lock = DB.lock().await;
+    let Some(store) = store().await else { return };
+    let row = placed(&store).await;
+    store
+        .set_phase("acme", "a", &[Phase::Starting], Phase::Paused, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    router(store.clone(), &dir.path().join("snaps"), l).await;
+    let up = Uploader::new(client(&base), dir.path().join("exports"), None);
+    // Woken before its upload even starts: the test runtime runs the upload only at the next await.
+    up.suspended(suspended(&ws, &row, &row.uid));
+    assert!(up.starting("acme", "a"));
+    wait_for_ref(&store).await.expect("recorded");
+    assert_eq!(
+        store.agent("acme", "a").await.unwrap().unwrap().phase,
+        Phase::Paused
+    );
+    up.suspended(suspended(&ws, &row, &row.uid));
+    for _ in 0..100 {
+        if store.agent("acme", "a").await.unwrap().unwrap().phase == Phase::Suspended {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("a suspend of the frozen agent gives its room back");
+}

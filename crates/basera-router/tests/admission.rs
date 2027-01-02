@@ -47,6 +47,14 @@ async fn quotas_hold_across_chunks() {
             .status(),
         403
     );
+    // Frozen at create is asleep too: it never starts.
+    assert_eq!(h.delete("acme", "c").await.status(), 200);
+    assert_eq!(
+        h.put("acme", "c", json!({"spec": {"state": "Frozen"}}))
+            .await
+            .status(),
+        201
+    );
     // Starting c is over maxRunning until one stops.
     assert_eq!(h.put("acme", "c", running()).await.status(), 403);
     assert_eq!(

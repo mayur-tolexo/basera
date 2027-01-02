@@ -1269,8 +1269,15 @@ host 64 across its agents, since each is an inotify instance of the daemon's use
   thaws it. A followed log does not count.
 - An agent frozen or suspended because it was idle wakes up on any of these calls, as it does on
   a tool call.
-- An agent its owner suspended (`spec.state: Suspended`) refuses them with `409 agent_suspended`
-  until it is set back to `Running`.
+- An agent its owner suspended (`spec.state: Suspended`) or froze (`spec.state: Frozen`)
+  refuses them with `409 agent_suspended` until it is set back to `Running`. A frozen agent keeps
+  its memory and thaws at once; after `suspendAfter`, or sooner when a start on its node needs
+  the room, it is suspended.
+- Freezing ends the agent's open attaches and tunnels with `agent frozen by its owner`. If a call
+  is still running, the agent is suspended instead, so the call ends as it would on a suspend.
+- Frozen is best effort. A start that needs room suspends the node's longest-frozen agent, of any
+  tenant, whether its owner froze it or it froze when idle, and waits for that agent's memory
+  checkpoint, which takes longer the more memory it holds.
 - A call cut short because its agent was suspended answers `409 agent_suspended`; one cut short
   because the agent was deleted answers `404 not_found`.
 - On gVisor, which keeps memory, a background process lives on through a suspend and a named
@@ -1722,7 +1729,7 @@ A typical sandbox SDK maps onto Basera like this:
 | make a directory | `exec` with `mkdir -p`, or write a file inside it |
 | run code in a persistent interpreter | the `interpreter_run` tool with a `context_id` |
 | a terminal | `GET attach`; pass the terminal frames through |
-| create, pause, resume, delete a sandbox | `PUT` the Agent, set `spec.state`, `DELETE` it. An agent created with `state: Running` starts at once, and one you suspended, or a fork, restores at once when you set it to `Running`; otherwise its first call starts it |
+| create, pause, resume, delete a sandbox | `PUT` the Agent, set `spec.state`, `DELETE` it. An agent created with `state: Running` starts at once, and one you suspended or froze, or a fork, resumes at once when you set it to `Running`; otherwise its first call starts it. `state: Frozen` pauses it with its memory kept, for a resume in milliseconds |
 | watch a directory for changes | poll `fs_list`, or run a watcher with `process_start` and follow its logs |
 
 **Authentication is two separate steps.** Users sign in to the adapter however the platform

@@ -1141,6 +1141,18 @@ pub async fn suspend(client: &Client, agent: &str, wait: bool) -> Result<()> {
     }
 }
 
+pub async fn freeze(client: &Client, agent: &str, suspend_after: Option<&str>) -> Result<()> {
+    let path = format!("{AGENTS}/{agent}");
+    let mut a = read_to_write(client, agent).await?;
+    a["spec"]["state"] = json!("Frozen");
+    if let Some(d) = suspend_after {
+        a["spec"]["suspendAfter"] = json!(d);
+    }
+    client.json(Method::PUT, &path, Some(&a)).await?;
+    println!("agent/{agent} freezing");
+    Ok(())
+}
+
 pub async fn resume(client: &Client, agent: &str) -> Result<()> {
     let started = std::time::Instant::now();
     set_state(client, agent, "Running").await?;

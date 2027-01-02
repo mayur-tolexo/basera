@@ -333,7 +333,7 @@ async fn call_inner(
         let c = super::display::wait_control(mgr, tenant, name, timeout).await?;
         return serde_json::to_value(c).map_err(ApiErr::internal);
     }
-    let live = mgr.live(tenant, name).await?;
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     if !supported(&live.runtime.capabilities(), def.needs) {
         return Err(ApiErr::new(
             StatusCode::NOT_IMPLEMENTED,
@@ -341,7 +341,6 @@ async fn call_inner(
             format!("{tool} is not available on this agent's runtime"),
         ));
     }
-    let _busy = live.busy();
     mgr.journal(
         &live,
         "tool_call",
@@ -402,7 +401,7 @@ async fn exec_stream_inner(
     sink: mpsc::Sender<Chunk>,
     signals: Option<mpsc::Receiver<Signal>>,
 ) -> Result<Value, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     if !live.runtime.capabilities().exec {
         return Err(ApiErr::new(
             StatusCode::NOT_IMPLEMENTED,
@@ -410,7 +409,6 @@ async fn exec_stream_inner(
             "exec is not available on this agent's runtime",
         ));
     }
-    let _busy = live.busy();
     mgr.journal(
         &live,
         "tool_call",
@@ -546,7 +544,7 @@ pub async fn interpreter_stream(
     sink: mpsc::Sender<basera_platform::InterpreterEvent>,
 ) -> Result<Value, ApiErr> {
     let started = std::time::Instant::now();
-    let live = mgr.live(tenant, name).await?;
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     let result = async {
         if !live.runtime.capabilities().interpreter {
             return Err(ApiErr::new(
@@ -555,7 +553,6 @@ pub async fn interpreter_stream(
                 "interpreter_run is not available on this agent's runtime",
             ));
         }
-        let _busy = live.busy();
         mgr.journal(&live, "tool_call", principal, json!({"tool": "interpreter_run", "input": redact("interpreter_run", &input)})).await;
         let result = interpreter_cell(&live, input, Some(sink), false).await;
         let summary = match &result {
