@@ -43,7 +43,8 @@ spec:
       labels: {{- include "basera.selector" . | nindent 8 }}
         app.kubernetes.io/component: postgres
     spec:
-      {{- with include "basera.controlPlacement" . | trim }}
+      {{- $placement := .Values.cluster.placement }}
+      {{- with include "basera.placement" (dict "avoidChunks" true "nodeSelector" (.Values.postgres.nodeSelector | default $placement.nodeSelector) "tolerations" (.Values.postgres.tolerations | default $placement.tolerations) "affinity" (.Values.postgres.affinity | default $placement.affinity)) | trim }}
       {{- . | nindent 6 }}
       {{- end }}
       containers:

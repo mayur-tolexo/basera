@@ -431,7 +431,8 @@ so keep it behind a mesh that encrypts, or a NetworkPolicy.
 | `cluster.router.chunkRetry` | `30` | Seconds a call waits for its chunk to come back from a restart; keep it above the chunks' restart time |
 | `cluster.router.podDisruptionBudget` | `true` | With 2+ replicas, node drains take one router at a time |
 | `cluster.router.spreadAcrossNodes`, `cluster.router.topologySpreadConstraints` | `true`, `[]` | Prefer routers on different nodes; your own constraints (e.g. by zone) replace that |
-| `cluster.placement` | | `nodeSelector`, `tolerations`, `affinity` for the routers, the bundled Postgres and the pool-secret job |
+| `cluster.placement` | `{}` | `nodeSelector`, `tolerations`, `affinity` for the routers, the bundled Postgres and the pool-secret job |
+| `postgres.nodeSelector`, `postgres.tolerations`, `postgres.affinity` | `cluster.placement`'s; with no affinity in either, prefer nodes without chunks | The bundled Postgres alone; each one set replaces `cluster.placement`'s. With no `affinity` it prefers nodes without chunks, so agents' disk IO doesn't stall its fsyncs and every write waiting on them. The routers don't fsync and keep `cluster.router.spreadAcrossNodes` |
 | `cluster.router.resources` | 100m request, 2 CPU limit | Keep a CPU limit: without one, the router's runtime starts a worker per node CPU and idle workers spin under load. Scale with `cluster.router.replicas` |
 
 **pid 1.** Sandboxes leave orphaned processes behind, and only pid 1 reaps them. The chart keeps

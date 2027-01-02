@@ -282,6 +282,8 @@ async fn metrics_report_capacity_per_pool() {
             .status(),
         201
     );
+    // Answered by the router itself, never sent to a chunk: timed in full.
+    assert_eq!(h.call("acme", "nope", "exec").await.status(), 404);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/metrics", l.local_addr().unwrap());
     let app = basera_router::scale::metrics(h.router.clone());
@@ -304,6 +306,18 @@ async fn metrics_report_capacity_per_pool() {
         .unwrap();
     assert_eq!(free, (16i64 << 30) - (256 << 20));
     assert!(text.contains("basera_cluster_leader "));
+    assert!(
+        text.contains(
+            "basera_http_request_duration_seconds_count{method=\"PUT\",runtime=\"/apis/basera.dev/v1alpha1/agents/{name}\",status=\"2xx\"} "
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "basera_http_request_duration_seconds_count{method=\"POST\",runtime=\"/apis/basera.dev/v1alpha1/agents/{name}/tools/{tool}\",status=\"4xx\"} "
+        ),
+        "{text}"
+    );
 }
 
 #[tokio::test]
