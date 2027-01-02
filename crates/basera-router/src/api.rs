@@ -1420,13 +1420,13 @@ pub(crate) async fn agent_call(
             == Some(name.as_str());
     let route = match live_route(&r, &p, &name).await {
         Ok(route) => route,
+        // A read never wakes an agent: the store answers for it.
+        Err(resp) if resp.status() == StatusCode::NOT_FOUND && reads_agent => {
+            return last_known(&r, &p, &name).await.unwrap_or(*resp);
+        }
         Err(resp) if resp.status() == StatusCode::NOT_FOUND => {
             match wake_for_call(&r, &p, &name).await {
                 Ok(route) => route,
-                // Failed, or asleep in a class that doesn't wake on calls: still readable.
-                Err(resp) if reads_agent && resp.status() != StatusCode::NOT_FOUND => {
-                    return last_known(&r, &p, &name).await.unwrap_or(resp);
-                }
                 Err(resp) => return resp,
             }
         }
@@ -1513,6 +1513,9 @@ pub(crate) async fn agent_call(
     r.forget(&p.tenant, &name);
     let fresh = match live_route(&r, &p, &name).await {
         Ok(f) => f,
+        Err(e) if e.status() == StatusCode::NOT_FOUND && reads_agent => {
+            return last_known(&r, &p, &name).await.unwrap_or(*e);
+        }
         // Its chunk let it go (asleep with no chunk): wake it, as a first call would.
         Err(e) if e.status() == StatusCode::NOT_FOUND => match wake_for_call(&r, &p, &name).await {
             Ok(f) => f,

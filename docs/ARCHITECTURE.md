@@ -945,7 +945,9 @@ flowchart LR
 - **Calls.** A call to a running agent is a token check, a cached route and one forwarded
   request. A stale route is caught by the chunk (`421`), dropped and read again. A call to an
   agent the cluster suspended wakes it on a chunk with room from its snapshot (ADR-038); one
-  whose chunk was lost waits for it (below).
+  whose chunk was lost waits for it (below). A read of the agent itself never wakes it: with no
+  live route it answers from the store, so a Running agent on a lost chunk reads as last recorded
+  until a call or the controller moves it.
 - **Placement** (ADR-039, ADR-041, ADR-043). The tenant's pools filter first, always; then the
   label selector; then `spread` (power of two choices) or `pack` (fullest that fits). A create
   that can take a warm slot tries chunks reporting a free one first, keeping that order; the
