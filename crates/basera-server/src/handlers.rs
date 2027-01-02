@@ -1384,10 +1384,12 @@ pub async fn interpreter_create(
 }
 
 /// `POST .../interpreters/{context}/restart`: a fresh interpreter, its state gone.
+// Reads its body though unused: closing on an unread body resets the reply in flight.
 pub async fn interpreter_restart(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(o): Path<ContextPath>,
+    _body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiErr> {
     let t = stream_target(&s, &p, &o.agent()).await?;
     crate::agents::interpreters::stop(&t.mgr, &t.tenant, &t.agent, &t.principal, &o.context, true)

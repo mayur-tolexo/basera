@@ -185,7 +185,8 @@ async fn call(State(g): State<Gateway>, headers: HeaderMap, body: axum::body::By
     refuse(s, r, v["message"].as_str().unwrap_or("").to_owned())
 }
 
-async fn list(headers: HeaderMap) -> Response {
+// Read though unused: closing on an unread body resets the reply in flight.
+async fn list(headers: HeaderMap, _body: axum::body::Bytes) -> Response {
     if !version_ok(&headers) {
         return refuse(412, "failed_precondition", "protocol_version_unsupported");
     }

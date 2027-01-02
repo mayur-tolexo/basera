@@ -185,3 +185,63 @@ async fn a_gateway_call_repairs_a_stale_route() {
     let r = call(&g, Some("a"), json!({"tool": "exec", "args": {}})).await;
     assert_eq!(r.status(), 200, "{:?}", r.text().await);
 }
+
+/// One HTTP/1.1 response read off `s`: its status and its whole body.
+async fn response(s: &mut tokio::net::TcpStream) -> std::io::Result<(u16, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let mut chunk = [0u8; 4096];
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+    let status = head[9..12].parse().unwrap();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .map(|v| v.trim().parse().unwrap())
+        .unwrap();
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < len {
+        let mut chunk = [0u8; 4096];
+        let n = s.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Ok((status, body))
+}
+
+#[tokio::test]
+async fn a_tools_list_whose_body_arrives_late_keeps_its_connection() {
+    use tokio::io::AsyncWriteExt;
+    let Some(h) = common::harness(&[("c1", 8)]).await else {
+        return;
+    };
+    let g = gateway(&h).await;
+    let mut s = tokio::net::TcpStream::connect(g.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    let head = "POST /v1/tools/list HTTP/1.1\r\nhost: gw\r\nx-protocol-version: 3\r\n\
+                content-type: application/json\r\ncontent-length: 2\r\n\r\n";
+    for i in 0..3 {
+        // As an HTTP client pooling connections writes them: the headers, then the body.
+        s.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        s.write_all(b"{}").await.unwrap();
+        let (status, body) = response(&mut s)
+            .await
+            .unwrap_or_else(|e| panic!("request {i} on the same connection: {e}"));
+        assert_eq!(status, 200, "request {i}");
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        assert!(list["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    }
+}

@@ -13045,3 +13045,61 @@ async fn a_chunk_takes_a_stored_bad_network_from_its_router() {
         resp.status()
     );
 }
+
+/// Posts `path` three times on one connection, each body written after its headers as a pooling
+/// client does, and fails unless every reply arrives whole on that same connection.
+async fn keeps_its_connection(addr: std::net::SocketAddr, path: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nhost: t\r\nx-protocol-version: 3\r\n\
+         content-type: application/json\r\ncontent-length: 2\r\n\r\n"
+    );
+    for i in 0..3 {
+        s.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        s.write_all(b"{}").await.unwrap();
+        let mut buf = Vec::new();
+        let (head_end, len) = loop {
+            let mut chunk = [0u8; 4096];
+            let n = s.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "{path} request {i}: the connection closed");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap();
+                break (end + 4, len);
+            }
+        };
+        while buf.len() < head_end + len {
+            let mut chunk = [0u8; 4096];
+            let n = s.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "{path} request {i}: the reply was cut short");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_post_whose_body_arrives_late_keeps_its_connection() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let gateway = crate::gateway::router(
+        e.mgr.clone(),
+        crate::gateway::GatewayConfig {
+            tenant: "me".into(),
+            agent_header: "x-agent".into(),
+        },
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, gateway).await.unwrap() });
+    keeps_its_connection(addr, "/v1/tools/list").await;
+    let api = listen(&e).await;
+    let addr = api.trim_start_matches("ws://").parse().unwrap();
+    keeps_its_connection(addr, &format!("{A}/a/interpreters/none/restart")).await;
+}
