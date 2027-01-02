@@ -123,9 +123,9 @@ CPU and egress.
 
 ### Cluster routers
 
-In cluster mode each router serves capacity gauges on `--metrics-listen` (Helm: a separate
-`<release>-metrics` Service, since the `pool` label can name a tenant). Use them for dashboards,
-or for KEDA or an HPA if Basera doesn't size the pools itself.
+In cluster mode each router serves capacity gauges and its API latency on `--metrics-listen`
+(Helm: a separate `<release>-metrics` Service, since the `pool` label can name a tenant). Use them
+for dashboards, or for KEDA or an HPA if Basera doesn't size the pools itself.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -137,6 +137,7 @@ or for KEDA or an HPA if Basera doesn't size the pools itself.
 | `cluster_leader` | gauge | | 1 on the router acting as controller |
 | `cluster_chunk_retries_total` | counter | `outcome` | Calls whose chunk refused the connection, tried again until it answered (`reached`) or the retry window or its lease ran out (`gave_up`) |
 | `cluster_stale_agent_reads_total` | counter | | Agent reads answered from Postgres because the agent's chunk did not answer |
+| `http_request_duration_seconds` | histogram | `method`, `runtime`, `status` | API latency as the router answers it, cluster store writes included; a call it proxies to a chunk counts up to the moment it is sent, as the chunk times the rest. `runtime` holds the route template as on the chunks, `status` the class (`2xx`, `4xx`, `5xx`) |
 
 From the command line:
 

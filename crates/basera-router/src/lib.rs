@@ -10,6 +10,7 @@ pub mod events;
 pub mod forward;
 pub mod gateway;
 mod handoff;
+mod metrics;
 mod named;
 pub mod place;
 pub mod plugins;

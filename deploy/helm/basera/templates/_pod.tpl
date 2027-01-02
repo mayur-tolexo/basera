@@ -330,13 +330,31 @@ affinity: {{- toYaml . | nindent 2 }}
 
 {{/* Where the routers, the bundled Postgres and the pool-secret job run. */}}
 {{- define "basera.controlPlacement" -}}
-{{- with .Values.cluster.placement.nodeSelector }}
+{{- include "basera.placement" .Values.cluster.placement }}
+{{- end -}}
+
+{{/* With avoidChunks and no affinity given, off nodes running chunks, whose disk IO can stall the store's fsyncs. */}}
+{{- define "basera.placement" -}}
+{{- with .nodeSelector }}
 nodeSelector: {{- toYaml . | nindent 2 }}
 {{- end }}
-{{- with .Values.cluster.placement.tolerations }}
+{{- with .tolerations }}
 tolerations: {{- toYaml . | nindent 2 }}
 {{- end }}
-{{- with .Values.cluster.placement.affinity }}
-affinity: {{- toYaml . | nindent 2 }}
+{{- if .affinity }}
+affinity: {{- toYaml .affinity | nindent 2 }}
+{{- else if .avoidChunks }}
+affinity:
+  podAntiAffinity:
+    # Preferred, so a cluster of one or two nodes still schedules.
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          namespaceSelector: {}
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: basera
+              app.kubernetes.io/component: chunk
 {{- end }}
 {{- end -}}

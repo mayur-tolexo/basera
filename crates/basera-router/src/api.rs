@@ -283,6 +283,8 @@ pub fn api(r: Router) -> axum::Router {
         .route("/readyz", get(ready))
         .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(r.clone())
+        // Inside the handoff and preview proxies: their traffic is agents' apps, not this API.
+        .layer(axum::middleware::from_fn(crate::metrics::track))
         .layer(axum::middleware::from_fn_with_state(
             r.clone(),
             crate::handoff::by_path,
@@ -1439,12 +1441,13 @@ pub(crate) async fn agent_call(
             resend_fenced: !port_call,
             ..(&route).into()
         };
+        let sent = std::time::Instant::now();
         let resp = forward::upgrade(&r, to, &p, req).await;
         // An upgrade can't be resent, but the next attempt must not reuse a stale route.
         if resp.status() == StatusCode::MISDIRECTED_REQUEST {
             r.forget(&p.tenant, &name);
         }
-        return resp;
+        return crate::metrics::proxied(resp, sent);
     }
     let (parts, body) = req.into_parts();
     let pq = parts
@@ -1481,6 +1484,7 @@ pub(crate) async fn agent_call(
     // A read the store can answer doesn't wait for a restarting chunk, fenced or not.
     to.retry = !reads_agent;
     to.resend_fenced = !port_call && !reads_agent;
+    let sent = std::time::Instant::now();
     let resp =
         match forward::send(&r, to, &p, parts.method.clone(), &pq, &parts.headers, first).await {
             // Up but not serving yet (a fenced chunk, a runtime still starting).
@@ -1503,7 +1507,7 @@ pub(crate) async fn agent_call(
         && !port_call
         && resp.headers().contains_key(basera_core::cluster::NOT_RUN);
     if !misdirected && !refused {
-        return resp;
+        return crate::metrics::proxied(resp, sent);
     }
     // The route may be stale. Ask the store once.
     r.forget(&p.tenant, &name);
@@ -1518,7 +1522,7 @@ pub(crate) async fn agent_call(
     };
     if fresh.chunk_id == route.chunk_id && fresh.epoch == route.epoch && fresh.uid == route.uid {
         if !misdirected {
-            return resp;
+            return crate::metrics::proxied(resp, sent);
         }
         return error(
             StatusCode::NOT_FOUND,
@@ -1537,6 +1541,7 @@ pub(crate) async fn agent_call(
             .insert(header::RETRY_AFTER, header::HeaderValue::from_static("0"));
         return resp;
     };
+    let sent = std::time::Instant::now();
     match forward::send(
         &r,
         (&fresh).into(),
@@ -1548,7 +1553,7 @@ pub(crate) async fn agent_call(
     )
     .await
     {
-        Ok(resp) => resp,
+        Ok(resp) => crate::metrics::proxied(resp, sent),
         Err(e) => chunk_unavailable(&fresh.endpoint, e),
     }
 }

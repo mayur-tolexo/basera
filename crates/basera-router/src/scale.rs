@@ -681,6 +681,7 @@ impl Router {
             out,
             "# HELP basera_cluster_stale_agent_reads_total Agent reads answered from the cluster store because the agent's chunk did not answer.\n# TYPE basera_cluster_stale_agent_reads_total counter\nbasera_cluster_stale_agent_reads_total {stale}"
         );
+        out.push_str(&crate::metrics::encode());
         out
     }
 }

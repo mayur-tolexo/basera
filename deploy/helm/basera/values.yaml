@@ -214,6 +214,11 @@ postgres:
   image: postgres:17
   storage: 10Gi
   storageClassName: ""    # the cluster's default when empty
+  # Where the bundled Postgres runs; each left empty falls back to cluster.placement's. With no
+  # affinity at all it prefers nodes without chunks: its fsyncs must not share a disk with agents' IO.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   external:
     dsnSecretName: ""
 
