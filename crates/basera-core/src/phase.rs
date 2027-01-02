@@ -68,6 +68,9 @@ pub enum DesiredState {
     Running,
     /// Parked by its owner: requests are refused until the owner sets `Running`.
     Suspended,
+    /// Frozen in place by its owner, memory kept, so `Running` thaws it at once. Requests are
+    /// refused meanwhile, and after `suspendAfter` (or when its node needs the room) it is suspended.
+    Frozen,
 }
 
 #[cfg(test)]

@@ -1089,6 +1089,7 @@ impl ClusterStore for PgStore {
         pool: &str,
         snapshot: &str,
         current: bool,
+        asleep: bool,
     ) -> Result<Recorded, StoreError> {
         let mut c = self.client().await?;
         let tx = c.transaction().await.map_err(db)?;
@@ -1125,6 +1126,30 @@ impl ClusterStore for PgStore {
         )
         .await
         .map_err(db)?;
+        // Only a suspend records a current snapshot: an agent its owner froze gives its room back,
+        // as an owner suspend does, unless it ran since and this is an earlier suspend's upload.
+        if current && asleep && a.phase == Phase::Paused {
+            tx.execute(
+                "update agents set phase = 'Suspended', version = version + 1, phase_since = now()
+                 where tenant = $1 and name = $2",
+                &[&f.tenant, &f.name],
+            )
+            .await
+            .map_err(db)?;
+            if let Some(chunk) = &a.chunk_id {
+                tx.execute(
+                    RELEASE,
+                    &[
+                        chunk,
+                        &a.need.cpu_millis,
+                        &a.need.memory_bytes,
+                        &devices_json(&a.need.devices),
+                    ],
+                )
+                .await
+                .map_err(db)?;
+            }
+        }
         tx.commit().await.map_err(db)?;
         Ok(Recorded {
             recorded: true,
@@ -1645,7 +1670,7 @@ impl ClusterStore for PgStore {
         };
         let a = agent_row(&row)?;
         // As its spec now says: an owner may have put it to sleep while it waited.
-        let hold_room = a.spec["state"].as_str() != Some("Suspended");
+        let hold_room = !matches!(a.spec["state"].as_str(), Some("Suspended" | "Frozen"));
         if hold_room
             && tx
                 .query_opt(

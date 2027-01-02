@@ -362,6 +362,23 @@ impl std::fmt::Debug for AgentsConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Park {
+    since: Instant,
+    /// Set when its owner froze it: calls stay refused, and this replaces the agent's own
+    /// `suspend_after`.
+    owner: Option<Duration>,
+}
+
+impl Park {
+    fn idle() -> Self {
+        Self {
+            since: Instant::now(),
+            owner: None,
+        }
+    }
+}
+
 /// A running agent.
 pub struct Live {
     pub uid: String,
@@ -397,7 +414,7 @@ pub struct Live {
     restart: basera_api::RestartPolicy,
     /// Whether the sandbox is frozen, and since when. Locked to freeze or thaw, so a call
     /// never runs in a frozen sandbox.
-    park: tokio::sync::Mutex<Option<Instant>>,
+    park: tokio::sync::Mutex<Option<Park>>,
     last_used: Mutex<Instant>,
     /// Wall-clock milliseconds of the last activity, for activity and usage.
     last_activity_ms: std::sync::atomic::AtomicI64,
@@ -991,7 +1008,8 @@ fn reason_label(message: Option<&str>) -> &'static str {
     match message {
         None => "",
         Some("idle") => "idle",
-        Some("suspended by owner") => "owner",
+        Some("suspended by owner" | "frozen by owner") => "owner",
+        Some("suspended to make room") => "room",
         Some("frozen too long") => "frozen_too_long",
         Some("the daemon restarted") => "restart",
         Some("thaw failed") => "thaw_failed",
@@ -1051,6 +1069,16 @@ pub struct AgentManager {
     backups: recovery::Backups,
     /// Images pulled at start, which the janitor keeps so the first agent on one never pulls it.
     prefetched: Mutex<Vec<String>>,
+    /// Agents whose owner last asked for `Frozen`, so setting them `Running` again starts them
+    /// at once even after they were suspended.
+    owner_frozen: Mutex<std::collections::HashSet<String>>,
+    #[cfg(test)]
+    after_awake: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 /// Runs a task the daemon can't work without. If it ever panics the process exits, so the
@@ -1481,6 +1509,9 @@ impl AgentManager {
             warm: warm::Pools::default(),
             backups: recovery::Backups::default(),
             prefetched: Mutex::default(),
+            owner_frozen: Mutex::default(),
+            #[cfg(test)]
+            after_awake: Mutex::default(),
         })
     }
 
@@ -1614,18 +1645,24 @@ impl AgentManager {
     }
 
     /// Thaws a frozen agent before a call uses it, and marks it used, so the reaper cannot
-    /// freeze it between this check and the call (freezing needs a full idle period).
-    async fn awake(&self, l: Arc<Live>) -> Result<Arc<Live>, ApiErr> {
+    /// freeze it between this check and the call (freezing needs a full idle period). The call
+    /// counts as in flight before the park lock is released, so an owner's freeze suspends instead.
+    async fn awake(&self, l: Arc<Live>) -> Result<(Arc<Live>, OwnedBusy), ApiErr> {
         let park = l.park.lock().await;
+        // Its spec, not the park, decides: a call may come before the owner's thaw is applied.
+        if park.is_some_and(|p| p.owner.is_some()) {
+            self.startable(&l.tenant, &l.name).await?;
+        }
+        let busy = l.busy_owned();
         self.thaw_locked(&l, park).await?;
-        Ok(l)
+        Ok((l, busy))
     }
 
     /// [`Self::awake`] once the park lock is held.
     async fn thaw_locked(
         &self,
         l: &Arc<Live>,
-        mut park: tokio::sync::MutexGuard<'_, Option<Instant>>,
+        mut park: tokio::sync::MutexGuard<'_, Option<Park>>,
     ) -> Result<(), ApiErr> {
         if park.is_some() {
             let thawing = Instant::now();
@@ -1683,7 +1720,10 @@ impl AgentManager {
             tokio::spawn(async move {
                 let park = l.park.lock().await;
                 // Again under the lock: a suspend may have replaced the sandbox while it waited.
-                if me.get_live(&l.uid).is_some_and(|now| Arc::ptr_eq(&now, &l)) {
+                // Input never thaws one its owner froze.
+                if me.get_live(&l.uid).is_some_and(|now| Arc::ptr_eq(&now, &l))
+                    && park.is_none_or(|p| p.owner.is_none())
+                {
                     let _ = me.thaw_locked(&l, park).await;
                 }
                 l.waking.store(false, Ordering::SeqCst);
@@ -1701,7 +1741,7 @@ impl AgentManager {
         }
         match l.runtime.freeze(&l.worker).await {
             Ok(()) => {
-                *park = Some(Instant::now());
+                *park = Some(Park::idle());
                 drop(park);
                 self.set_phase(
                     &l.tenant,
@@ -1718,6 +1758,144 @@ impl AgentManager {
                 self.suspend(&l.uid, "idle").await;
             }
         }
+    }
+
+    /// Freezes agent `uid` at once if its owner still wants it frozen, for the `suspendAfter`
+    /// its spec has now. One that can't be frozen is suspended instead.
+    async fn owner_freeze(&self, uid: &str) {
+        let Some(l) = self.get_live(uid) else { return };
+        let mut park = l.park.lock().await;
+        // Read under the lock, so an owner's thaw racing this one is never lost.
+        let obj = match self.get(&l.tenant, AGENT, &l.name).await {
+            Ok(Some(obj)) => obj,
+            Ok(None) => return,
+            Err(e) => {
+                drop(park);
+                // Its owner asked for it asleep: left running, it would hold its room for good.
+                tracing::warn!(agent = %l.name, error = %e.1.message, "could not read its spec; suspending");
+                return self.suspend(uid, "suspended by owner").await;
+            }
+        };
+        let Ok(spec) = serde_json::from_value::<AgentSpec>(obj.spec.clone()) else {
+            return;
+        };
+        if spec.state != DesiredState::Frozen
+            || !self.get_live(uid).is_some_and(|now| Arc::ptr_eq(&now, &l))
+        {
+            return;
+        }
+        // A class gone since it started leaves the agent's own window or the default.
+        let class = match self.get(&l.tenant, "AgentClass", &spec.class).await {
+            Ok(Some(c)) => serde_json::from_value::<AgentClassSpec>(c.spec).ok(),
+            _ => None,
+        };
+        let window = Some(self.suspend_after(&spec, class.as_ref()));
+        let owned = Some(Park {
+            since: Instant::now(),
+            owner: window,
+        });
+        if let Some(p) = park.as_mut() {
+            // Another edit of a frozen agent keeps its place in line; an idle freeze starts one.
+            if p.owner.is_none() {
+                p.since = Instant::now();
+            }
+            p.owner = window;
+        } else {
+            if l.can_freeze {
+                l.end_streams("agent frozen by its owner").await;
+            }
+            // Frozen, a running call could never finish, nor its own deadline kill it.
+            if !l.can_freeze || l.inflight.load(Ordering::SeqCst) > 0 {
+                drop(park);
+                return self.suspend(uid, "suspended by owner").await;
+            }
+            if let Err(e) = l.runtime.freeze(&l.worker).await {
+                drop(park);
+                tracing::warn!(agent = %l.name, error = %e, "freeze failed; suspending instead");
+                return self.suspend(uid, "suspended by owner").await;
+            }
+            *park = owned;
+        }
+        drop(park);
+        self.set_phase(
+            &l.tenant,
+            &l.name,
+            Phase::Frozen,
+            Some(l.worker.0.clone()),
+            Some("frozen by owner".into()),
+        )
+        .await;
+    }
+
+    /// Thaws agent `uid` if its owner froze it and now wants it running.
+    async fn owner_thaw(&self, uid: &str) {
+        let Some(l) = self.get_live(uid) else { return };
+        let park = l.park.lock().await;
+        if park.is_some_and(|p| p.owner.is_some())
+            && self.get_live(uid).is_some_and(|now| Arc::ptr_eq(&now, &l))
+            && self.startable(&l.tenant, &l.name).await.is_ok()
+        {
+            let _ = self.thaw_locked(&l, park).await;
+        }
+    }
+
+    /// Suspends this node's longest-frozen agent (of `tenant`, when given) to make room for a
+    /// start. False when none is frozen.
+    async fn evict_frozen(&self, tenant: Option<&str>) -> bool {
+        let agents: Vec<Arc<Live>> = self
+            .live
+            .lock()
+            .map(|l| l.values().cloned().collect())
+            .unwrap_or_default();
+        let oldest = agents
+            .into_iter()
+            .filter(|a| tenant.is_none_or(|t| a.tenant == t))
+            // One a named snapshot holds is busy, not idle.
+            .filter_map(|a| {
+                let since = a.park.try_lock().ok()?.as_ref()?.since;
+                Some((since, a))
+            })
+            .min_by_key(|(since, _)| *since);
+        let Some((_, a)) = oldest else { return false };
+        self.suspend(&a.uid, "suspended to make room").await;
+        true
+    }
+
+    /// Whether suspending every agent frozen here would leave room for `r`: if not, a start
+    /// that can never fit suspends none of them.
+    fn frozen_make_room(&self, uid: &str, r: &ResourceLimits) -> bool {
+        let Some(cap) = self.cfg.capacity else {
+            return true;
+        };
+        let frozen: std::collections::HashSet<String> = self
+            .live
+            .lock()
+            .map(|l| {
+                l.values()
+                    .filter(|a| a.park.try_lock().is_ok_and(|p| p.is_some()))
+                    .map(|a| a.uid.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Ok(all) = self.reserved.lock() else {
+            return false;
+        };
+        let (cpu, mem) = all
+            .iter()
+            .filter(|(k, _)| k.as_str() != uid && !frozen.contains(k.as_str()))
+            .fold((0u64, 0u64), |(c, m), (_, (rc, rm))| (c + rc, m + rm));
+        cpu + r.cpu_millis.unwrap_or(cap.default_cpu_millis)
+            <= (cap.cpu_millis as f64 * cap.cpu_overcommit) as u64
+            && mem + r.memory_bytes.unwrap_or(cap.default_memory_bytes) <= cap.memory_bytes
+    }
+
+    /// How long an agent stays frozen before it is suspended.
+    fn suspend_after(&self, spec: &AgentSpec, class: Option<&AgentClassSpec>) -> Duration {
+        spec.suspend_after
+            .as_deref()
+            .or(class.and_then(|c| c.suspend_after.as_deref()))
+            .and_then(parse_duration)
+            .unwrap_or(self.cfg.default_suspend_after)
     }
 
     /// Counts a starting agent against this node's capacity, or refuses it. Checked and
@@ -1885,7 +2063,7 @@ impl AgentManager {
         let Ok(spec) = serde_json::from_value::<AgentSpec>(spec.clone()) else {
             return Ok(());
         };
-        if spec.state == DesiredState::Suspended {
+        if spec.state != DesiredState::Running {
             return Ok(());
         }
         let Some(class) = self.get(tenant, "AgentClass", &spec.class).await? else {
@@ -2188,6 +2366,41 @@ impl AgentManager {
 
     /// The running agent, starting its sandbox if needed (Created or Suspended → Running).
     pub async fn live(&self, tenant: &str, name: &str) -> Result<Arc<Live>, ApiErr> {
+        self.wake(tenant, name).await.map(|(l, _)| l)
+    }
+
+    /// [`Self::live`] for a call, counted as in flight from before any freeze could land.
+    pub async fn live_busy(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<(Arc<Live>, OwnedBusy), ApiErr> {
+        let held = self.wake(tenant, name).await?;
+        #[cfg(test)]
+        if let Some((arrived, go)) = self.after_awake.lock().ok().and_then(|mut p| p.take()) {
+            let _ = arrived.send(());
+            let _ = go.await;
+        }
+        Ok(held)
+    }
+
+    /// Pauses the next [`Self::live_busy`] once it woke the agent: (arrived, go on).
+    #[cfg(test)]
+    pub(crate) fn pause_after_awake(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, at) = tokio::sync::oneshot::channel();
+        let (go, wait) = tokio::sync::oneshot::channel();
+        if let Ok(mut p) = self.after_awake.lock() {
+            *p = Some((arrived, wait));
+        }
+        (at, go)
+    }
+
+    async fn wake(&self, tenant: &str, name: &str) -> Result<(Arc<Live>, OwnedBusy), ApiErr> {
         // Fast path: a running agent. An owner suspend or a delete removes it from the table
         // (see run_background), so a hit here is still current.
         let hit = self
@@ -2245,7 +2458,7 @@ impl AgentManager {
                     self.suspend_now(&uid, "suspended by owner").await;
                     return Err(e);
                 }
-                return Ok(l);
+                return self.awake(l).await;
             }
         }
     }
@@ -2263,11 +2476,16 @@ impl AgentManager {
         let uid = agent.metadata.uid.clone().unwrap_or_default();
         let spec: AgentSpec =
             serde_json::from_value(agent.spec.clone()).map_err(ApiErr::internal)?;
-        if spec.state == DesiredState::Suspended {
+        if spec.state != DesiredState::Running {
+            let how = if spec.state == DesiredState::Frozen {
+                "frozen"
+            } else {
+                "suspended"
+            };
             return Err(ApiErr::new(
                 StatusCode::CONFLICT,
                 "agent_suspended",
-                format!("agent {name} is suspended by its owner; set spec.state to Running"),
+                format!("agent {name} is {how} by its owner; set spec.state to Running"),
             )
             .before_running());
         }
@@ -2381,11 +2599,14 @@ impl AgentManager {
             }
         }
         if let Some(max) = quota.and_then(|q| q.max_running) {
-            let running = self
-                .live
-                .lock()
-                .map(|l| l.values().filter(|a| a.tenant == tenant).count())
-                .unwrap_or(0);
+            let running = || {
+                self.live
+                    .lock()
+                    .map(|l| l.values().filter(|a| a.tenant == tenant).count())
+                    .unwrap_or(0)
+            };
+            while running() >= max as usize && self.evict_frozen(Some(tenant)).await {}
+            let running = running();
             if running >= max as usize {
                 return Err(ApiErr::new(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -2674,10 +2895,13 @@ impl AgentManager {
         // A node full of warm slots, booted or booting, gives up as many as an agent that can't claim one needs.
         let reservation = loop {
             match self.reserve(uid, &resources) {
+                // Warm slots go first: a frozen agent loses its memory when suspended.
                 Err(e)
                     if may_evict
                         && e.0 == StatusCode::INSUFFICIENT_STORAGE
-                        && self.evict_warm().await => {}
+                        && (self.evict_warm().await
+                            || (self.frozen_make_room(uid, &resources)
+                                && self.evict_frozen(None).await)) => {}
                 r => break r?,
             }
         };
@@ -2688,12 +2912,7 @@ impl AgentManager {
             .or(class.idle_timeout.as_deref())
             .and_then(parse_duration)
             .unwrap_or(self.cfg.default_idle);
-        let suspend_after = spec
-            .suspend_after
-            .as_deref()
-            .or(class.suspend_after.as_deref())
-            .and_then(parse_duration)
-            .unwrap_or(self.cfg.default_suspend_after);
+        let suspend_after = self.suspend_after(spec, Some(class));
         let restart = class.restart_policy.unwrap_or_default();
         let root = spec.root.or(class.root).unwrap_or(false);
         if root && !caps.images {
@@ -4055,6 +4274,11 @@ impl AgentManager {
             return;
         };
         for a in agents {
+            if a.spec["state"] == "Frozen"
+                && let (Some(uid), Ok(mut f)) = (&a.metadata.uid, self.owner_frozen.lock())
+            {
+                f.insert(uid.clone());
+            }
             let tenant = a.metadata.tenant.clone().unwrap_or_default();
             let phase: Phase =
                 serde_json::from_value(a.status["phase"].clone()).unwrap_or(Phase::Created);
@@ -4114,7 +4338,7 @@ impl AgentManager {
                     };
                     match frozen_since {
                         // Frozen long enough: release its memory.
-                        Some(since) if since.elapsed() >= a.suspend_after => {
+                        Some(p) if p.since.elapsed() >= p.owner.unwrap_or(a.suspend_after) => {
                             me.suspend(&a.uid, "frozen too long").await
                         }
                         Some(_) => {}
@@ -4221,6 +4445,17 @@ impl AgentManager {
                 if e.group != GROUP || e.kind != AGENT {
                     continue;
                 }
+                let state = e.payload["spec"]["state"].as_str();
+                let thawing = match (me.owner_frozen.lock(), e.event_type.as_str()) {
+                    (Ok(mut f), EVENT_APPLIED) if state == Some("Frozen") => {
+                        f.insert(e.uid.clone());
+                        false
+                    }
+                    (Ok(mut f), EVENT_APPLIED | EVENT_DELETED) => {
+                        f.remove(&e.uid) && state == Some("Running")
+                    }
+                    _ => false,
+                };
                 // Scrub and suspend wait out a named snapshot of that agent, which must not hold
                 // up the events of every other agent.
                 match e.event_type.as_str() {
@@ -4231,9 +4466,9 @@ impl AgentManager {
                             me.usage.deleted(&e.uid);
                         });
                     }
-                    // Suspended before it ever started: its promised slot goes.
+                    // Suspended or frozen before it ever started: its promised slot goes.
                     EVENT_APPLIED
-                        if e.payload["spec"]["state"] == "Suspended"
+                        if matches!(state, Some("Suspended" | "Frozen"))
                             && me.get_live(&e.uid).is_none() =>
                     {
                         if let Some(slot) = me.warm.take(&e.uid) {
@@ -4248,14 +4483,27 @@ impl AgentManager {
                         let me = me.clone();
                         tokio::spawn(async move { me.suspend(&e.uid, "suspended by owner").await });
                     }
-                    EVENT_APPLIED if me.get_live(&e.uid).is_some() => me.spec_changed(&e.uid).await,
+                    EVENT_APPLIED if me.get_live(&e.uid).is_some() => {
+                        me.spec_changed(&e.uid).await;
+                        if state == Some("Frozen") || thawing {
+                            let me = me.clone();
+                            tokio::spawn(async move {
+                                if thawing {
+                                    me.owner_thaw(&e.uid).await;
+                                } else {
+                                    me.owner_freeze(&e.uid).await;
+                                }
+                            });
+                        }
+                    }
                     // Created asking to run, or resumed by its owner (a fork, created asleep,
                     // included): start now, so the first call finds it booted (or restored). One
                     // suspended for idleness still waits for a call, so editing its spec doesn't
                     // wake it.
                     EVENT_APPLIED
-                        if e.payload["spec"]["state"] == "Running"
+                        if state == Some("Running")
                             && (e.payload["metadata"]["generation"] == 1
+                                || thawing
                                 || e.payload["status"]["message"] == "suspended by owner"
                                 || e.payload["status"]["message"]
                                     .as_str()

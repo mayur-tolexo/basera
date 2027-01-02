@@ -436,10 +436,11 @@ pub(crate) async fn class_of(
     r.agent_class(tenant, name).await
 }
 
-/// The phase an agent is in once its chunk accepted `spec.state`.
+/// The phase an agent is in once its chunk accepted `spec.state`. A frozen agent holds its
+/// room as Paused, but only one running when frozen: an asleep one stays Suspended.
 pub(crate) fn phase_after(v: &Value) -> Phase {
     match v["spec"]["state"].as_str() {
-        Some("Paused") => Phase::Paused,
+        Some("Paused" | "Frozen") => Phase::Paused,
         Some("Suspended") => Phase::Suspended,
         _ => Phase::Running,
     }
@@ -805,7 +806,10 @@ async fn place_new(
                     };
                     let status = resp.status();
                     if status.is_success() {
-                        let to = phase_after(v);
+                        let to = match phase_after(v) {
+                            Phase::Paused => Phase::Suspended,
+                            to => to,
+                        };
                         let release = to == Phase::Suspended;
                         if let Err(e) = r
                             .store()
@@ -922,7 +926,10 @@ async fn update(
     if let Some(resp) = crate::ports::claimed_elsewhere(r, &p.tenant, name, &v["spec"]).await {
         return resp;
     }
-    let to = phase_after(v);
+    let to = match phase_after(v) {
+        Phase::Paused if row.phase == Phase::Suspended => Phase::Suspended,
+        to => to,
+    };
     let resuming = row.phase == Phase::Suspended && to != Phase::Suspended;
     // Asleep it holds no room, so its new size is recorded before any is taken again.
     if resuming
@@ -1040,14 +1047,53 @@ async fn update(
     };
     let release = to == Phase::Suspended && row.phase.holds_room();
     if row.phase != to || resuming {
-        if let Err(e) = r
+        match r
             .store()
             .set_phase(&p.tenant, name, from, to, release)
             .await
         {
-            tracing::warn!(error = %e, "could not record the agent's phase");
-        } else if release {
-            r.add_pending(&route.chunk_id, row.need.negated());
+            Err(e) => tracing::warn!(error = %e, "could not record the agent's phase"),
+            Ok(Some(_)) if release => r.add_pending(&route.chunk_id, row.need.negated()),
+            // Its chunk suspended it meanwhile, giving its room back, and has now started it.
+            Ok(None) if row.phase == Phase::Paused && to == Phase::Running => {
+                match r.store().reserve_again(&p.tenant, name).await {
+                    // Starting only when this reserved its room; a concurrent thaw already did.
+                    Ok(true) => match r
+                        .store()
+                        .set_phase(&p.tenant, name, &[Phase::Starting], to, false)
+                        .await
+                    {
+                        Ok(Some(_)) => r.add_pending(&route.chunk_id, need.clone()),
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!(error = %e, "could not record the agent's phase"),
+                    },
+                    held => {
+                        // No room for it there now: asleep again, a retry moves it to a chunk with room.
+                        let mut asleep = v.clone();
+                        asleep["spec"]["state"] = json!("Suspended");
+                        let body = Bytes::from(
+                            serde_json::to_vec(&crate::wake::with_placement(&asleep, &row))
+                                .unwrap_or_default(),
+                        );
+                        let sent =
+                            forward::send(r, route.into(), p, Method::PUT, &path, headers, body)
+                                .await;
+                        if !sent.is_ok_and(|s| s.status().is_success()) {
+                            tracing::warn!(agent = %name, "a thawed agent runs without its room recorded");
+                        }
+                        r.forget(&p.tenant, name);
+                        return match held {
+                            Err(e) => store_error(e),
+                            Ok(_) => error(
+                                StatusCode::CONFLICT,
+                                "conflict",
+                                format!("agent {name} was suspended as it was thawed; try again"),
+                            ),
+                        };
+                    }
+                }
+            }
+            Ok(_) => {}
         }
     }
     if let Err(e) = r
@@ -1123,6 +1169,10 @@ async fn resize_by_moving(
         return store_error(e);
     }
     r.forget(&p.tenant, name);
+    // Frozen by its owner, it stays asleep at its new size until set Running.
+    if phase_after(v) == Phase::Paused {
+        return Json(v.clone()).into_response();
+    }
     // The snapshot taken by this suspend, not an older one or a backup, is what it wakes from.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let row = loop {
@@ -1873,6 +1923,13 @@ pub(crate) async fn wake_for_call(
     let class = class_of(r, &p.tenant, &json!({"spec": row.spec}))
         .await
         .map_err(store_error)?;
+    if row.spec["state"] == "Frozen" {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "agent_suspended",
+            format!("agent {name} is frozen by its owner; set spec.state to Running"),
+        ));
+    }
     if class
         .as_ref()
         .and_then(|c| c["spec"]["wakeOnCall"].as_bool())

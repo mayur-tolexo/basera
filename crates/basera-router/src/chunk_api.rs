@@ -286,9 +286,18 @@ pub async fn warm(
 pub async fn record(
     State(r): State<Router>,
     Extension(ChunkPool(pool)): Extension<ChunkPool>,
-    Json(f): Json<SnapshotFence>,
+    Json(b): Json<RecordBody>,
 ) -> Response {
-    record_as(&r, &pool, &f, true).await
+    record_as(&r, &pool, &b.fence, true, b.asleep).await
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RecordBody {
+    #[serde(flatten)]
+    fence: SnapshotFence,
+    /// The agent has not run since this suspend; a chunk that predates it never says so.
+    #[serde(default)]
+    asleep: bool,
 }
 
 /// `POST /cluster/v1/backups/upload`: a URL for a backup of a running agent. Unlike a
@@ -323,10 +332,16 @@ pub async fn record_backup(
     Extension(ChunkPool(pool)): Extension<ChunkPool>,
     Json(f): Json<SnapshotFence>,
 ) -> Response {
-    record_as(&r, &pool, &f, false).await
+    record_as(&r, &pool, &f, false, false).await
 }
 
-async fn record_as(r: &Router, pool: &str, f: &SnapshotFence, current: bool) -> Response {
+async fn record_as(
+    r: &Router,
+    pool: &str,
+    f: &SnapshotFence,
+    current: bool,
+    asleep: bool,
+) -> Response {
     let Some(snapshots) = r.config().snapshots.clone() else {
         return no_store();
     };
@@ -337,7 +352,7 @@ async fn record_as(r: &Router, pool: &str, f: &SnapshotFence, current: bool) -> 
     let uploaded = snapshots.ref_for(&k);
     match r
         .store()
-        .record_snapshot(f, pool, &uploaded.0, current)
+        .record_snapshot(f, pool, &uploaded.0, current, asleep)
         .await
     {
         Ok(rec) => {

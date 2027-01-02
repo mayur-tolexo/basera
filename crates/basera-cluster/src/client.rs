@@ -177,9 +177,12 @@ impl RouterClient {
         Ok(v["abandoned"].as_bool().unwrap_or(false))
     }
 
-    /// Records uploaded snapshot `f`; false when it no longer counts (and the router deleted it).
-    pub async fn record(&self, f: &SnapshotFence) -> Result<bool, StoreError> {
-        let v = self.post("/cluster/v1/snapshots/record", json!(f)).await?;
+    /// Records uploaded snapshot `f`, saying whether the agent is `asleep` since; false when it
+    /// no longer counts (and the router deleted it).
+    pub async fn record(&self, f: &SnapshotFence, asleep: bool) -> Result<bool, StoreError> {
+        let mut body = json!(f);
+        body["asleep"] = json!(asleep);
+        let v = self.post("/cluster/v1/snapshots/record", body).await?;
         Ok(v["recorded"].as_bool().unwrap_or(false))
     }
 

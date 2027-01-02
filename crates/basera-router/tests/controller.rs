@@ -317,7 +317,7 @@ async fn suspended_with_snapshot(h: &common::Harness, name: &str) {
     h.store.want_snapshot(&f, "default").await.unwrap();
     let r = h
         .store
-        .record_snapshot(&f, "default", &format!("local:{name}/1"), true)
+        .record_snapshot(&f, "default", &format!("local:{name}/1"), true, true)
         .await
         .unwrap();
     assert!(r.recorded);

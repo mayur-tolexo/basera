@@ -114,13 +114,15 @@ pub trait ClusterStore: Send + Sync + std::fmt::Debug {
     async fn release_stopped(&self, f: &SnapshotFence, pool: &str) -> Result<bool, StoreError>;
     /// Records an uploaded snapshot only while uid, epoch and pool still match and no newer
     /// sequence is recorded. `current` says it holds the agent's latest state (a suspend's);
-    /// a running agent's backup is recorded with false.
+    /// a running agent's backup is recorded with false. `asleep` says the agent has not run
+    /// since that suspend, which only then gives an agent its owner froze its room back.
     async fn record_snapshot(
         &self,
         f: &SnapshotFence,
         pool: &str,
         snapshot: &str,
         current: bool,
+        asleep: bool,
     ) -> Result<Recorded, StoreError>;
     /// Claims snapshot `snapshot` of agent `name` (at `uid` and `epoch`) for an upload to
     /// `snapshot_ref`. Claims older than `stale_after` belong to a router that died: they are

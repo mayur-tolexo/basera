@@ -2852,6 +2852,400 @@ async fn restart_marks_frozen_agents_suspended() {
     assert_eq!(phase(&e, "a").await, "Suspended");
 }
 
+fn freezer() -> Fake {
+    Fake {
+        can_freeze: true,
+        ..Default::default()
+    }
+}
+
+async fn message(e: &Env, name: &str) -> String {
+    call(e, "GET", &format!("{A}/{name}"), None).await.1["status"]["message"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+#[tokio::test]
+async fn an_owner_freeze_freezes_at_once_and_refuses_calls() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    assert_eq!(message(&e, "a").await, "frozen by owner");
+    assert_eq!(e.fake.frozen.lock().unwrap().len(), 1);
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(
+        (code, out["code"].as_str()),
+        (StatusCode::CONFLICT, Some("agent_suspended")),
+        "{out}"
+    );
+    assert_eq!(
+        e.fake.frozen.lock().unwrap().len(),
+        1,
+        "a call never thaws it"
+    );
+}
+
+#[tokio::test]
+async fn an_owner_freeze_ends_streams_and_suspends_instead_while_a_call_runs() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    let base = listen(&e).await;
+    let (mut pipe, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=sleep"))
+            .await
+            .unwrap();
+    wait_piped(&e, 1).await;
+    let live = e.mgr.live("me", "a").await.unwrap();
+    let running = live.busy();
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    let (_, _, _, close) = pipe_output(&mut pipe).await;
+    let close = close.unwrap();
+    assert_eq!(
+        (u16::from(close.code), close.reason.as_str()),
+        (1001, "agent frozen by its owner")
+    );
+    wait_phase(&e, "a", "Suspended").await;
+    assert_eq!(message(&e, "a").await, "suspended by owner");
+    assert!(
+        e.fake.frozen.lock().unwrap().is_empty(),
+        "never frozen mid-call"
+    );
+    drop(running);
+}
+
+#[tokio::test]
+async fn an_owner_freeze_right_after_a_call_woke_the_agent_suspends_instead() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    let (arrived, go) = e.mgr.pause_after_awake();
+    let mgr = e.mgr.clone();
+    let call = tokio::spawn(async move { mgr.live_busy("me", "a").await.map(drop) });
+    arrived.await.unwrap();
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    wait_phase(&e, "a", "Suspended").await;
+    assert_eq!(message(&e, "a").await, "suspended by owner");
+    assert!(
+        e.fake.frozen.lock().unwrap().is_empty(),
+        "never frozen under a woken call"
+    );
+    go.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the call ends")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_freeze_with_only_streams_open_ends_them_and_freezes() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    let base = listen(&e).await;
+    let (mut pipe, _) =
+        tokio_tungstenite::connect_async(format!("{base}{A}/a/attach?pty=false&command=sleep"))
+            .await
+            .unwrap();
+    wait_piped(&e, 1).await;
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    let (_, _, _, close) = pipe_output(&mut pipe).await;
+    assert_eq!(close.unwrap().reason.as_str(), "agent frozen by its owner");
+    wait_phase(&e, "a", "Frozen").await;
+    assert_eq!(e.fake.frozen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn setting_running_thaws_an_owner_frozen_agent_in_place() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    write(&e, "a", "notes.txt", "kept").await;
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    wait_phase(&e, "a", "Running").await;
+    assert!(
+        e.fake.frozen.lock().unwrap().is_empty(),
+        "thawed with no call"
+    );
+    assert_eq!(e.fake.created.lock().unwrap().len(), 1, "the same sandbox");
+    assert!(e.fake.restored.lock().unwrap().is_empty(), "no restore");
+    assert!(e.fake.stopped.lock().unwrap().is_empty());
+    assert_eq!(read(&e, "a", "notes.txt").await, "kept");
+}
+
+#[tokio::test]
+async fn an_idle_frozen_agent_is_not_thawed_by_a_spec_change() {
+    let e = env_with(freezer(), owner("me"), Duration::from_millis(100)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "state": "Running", "env": [{"name": "X", "value": "1"}]}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(phase(&e, "a").await, "Frozen");
+    // Its owner freezing it takes over the idle freeze: calls are refused from then on.
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    for _ in 0..40 {
+        if message(&e, "a").await == "frozen by owner" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(message(&e, "a").await, "frozen by owner");
+    assert_eq!(
+        tool(&e, "a", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn an_owner_frozen_agent_is_suspended_after_its_window_and_running_starts_it() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    // The window comes with the freeze, not from when the agent started.
+    agent(
+        &e,
+        "a",
+        json!({"class": "default", "state": "Frozen", "suspendAfter": "200ms"}),
+    )
+    .await;
+    wait_phase(&e, "a", "Frozen").await;
+    wait_phase(&e, "a", "Suspended").await;
+    assert_eq!(message(&e, "a").await, "frozen too long");
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    assert_eq!(
+        e.fake.created.lock().unwrap().len(),
+        2,
+        "started again with no call"
+    );
+}
+
+#[tokio::test]
+async fn an_owner_freeze_suspends_where_the_runtime_cannot_freeze() {
+    let e = env().await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    wait_phase(&e, "a", "Suspended").await;
+    assert!(e.fake.frozen.lock().unwrap().is_empty());
+    assert_eq!(
+        tool(&e, "a", "exec", json!({"program": "echo"})).await.0,
+        StatusCode::CONFLICT
+    );
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+}
+
+#[tokio::test]
+async fn an_owner_freeze_freezes_an_agent_whose_class_is_gone() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    let class = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "AgentClass",
+        "metadata": {"name": "gone"}, "spec": {"runtimeClass": "fake"}});
+    let (code, body) = put(&e, "/apis/basera.dev/v1alpha1/agentclasses/gone", class).await;
+    assert!(code.is_success(), "{body}");
+    agent(&e, "a", json!({"class": "gone", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    let (code, body) = call(
+        &e,
+        "DELETE",
+        "/apis/basera.dev/v1alpha1/agentclasses/gone",
+        None,
+    )
+    .await;
+    assert!(code.is_success(), "{body}");
+    agent(&e, "a", json!({"class": "gone", "state": "Frozen"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    assert_eq!(e.fake.frozen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_agent_created_or_asleep_stays_asleep_when_frozen() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(phase(&e, "a").await, "Created");
+    let (code, out) = tool(&e, "a", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{out}");
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap()
+            .contains("frozen by its owner"),
+        "{out}"
+    );
+    assert!(e.fake.created.lock().unwrap().is_empty());
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+}
+
+#[tokio::test]
+async fn a_start_without_room_suspends_the_longest_frozen_agent() {
+    let cap = crate::agents::Capacity {
+        cpu_millis: 1000,
+        memory_bytes: 512 << 20,
+        cpu_overcommit: 1.0,
+        default_cpu_millis: 500,
+        default_memory_bytes: 256 << 20,
+    };
+    let e = env_full(
+        freezer(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        Some(cap),
+    )
+    .await;
+    for n in ["a", "b"] {
+        agent(&e, n, json!({"class": "default", "state": "Running"})).await;
+        reach(&e, n, "Running").await;
+        agent(&e, n, json!({"class": "default", "state": "Frozen"})).await;
+        wait_phase(&e, n, "Frozen").await;
+    }
+    agent(&e, "c", json!({"class": "default"})).await;
+    let (code, out) = tool(&e, "c", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(
+        (phase(&e, "a").await, message(&e, "a").await),
+        ("Suspended".into(), "suspended to make room".into())
+    );
+    assert_eq!(phase(&e, "b").await, "Frozen", "only as many as it needs");
+}
+
+#[tokio::test]
+async fn a_start_that_can_never_fit_leaves_frozen_agents_frozen() {
+    let cap = crate::agents::Capacity {
+        cpu_millis: 1000,
+        memory_bytes: 512 << 20,
+        cpu_overcommit: 1.0,
+        default_cpu_millis: 500,
+        default_memory_bytes: 256 << 20,
+    };
+    let e = env_full(
+        freezer(),
+        owner("me"),
+        Duration::from_secs(600),
+        JournalSync::Always,
+        Some(cap),
+    )
+    .await;
+    for n in ["a", "b"] {
+        agent(&e, n, json!({"class": "default", "state": "Running"})).await;
+        reach(&e, n, "Running").await;
+        agent(&e, n, json!({"class": "default", "state": "Frozen"})).await;
+        wait_phase(&e, n, "Frozen").await;
+    }
+    agent(
+        &e,
+        "c",
+        json!({"class": "default", "resources": {"memory": "1Gi"}}),
+    )
+    .await;
+    let (code, out) = tool(&e, "c", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::INSUFFICIENT_STORAGE, "{out}");
+    assert_eq!(
+        (phase(&e, "a").await, phase(&e, "b").await),
+        ("Frozen".into(), "Frozen".into())
+    );
+}
+
+#[tokio::test]
+async fn a_tenant_at_its_running_quota_suspends_its_longest_frozen_agent() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    let q = json!({"apiVersion": "basera.dev/v1alpha1", "kind": "Quota", "metadata": {"name": "default"}, "spec": {"maxRunning": 1}});
+    let (code, body) = put(&e, "/apis/basera.dev/v1alpha1/quotas/default", q).await;
+    assert!(code.is_success(), "{body}");
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    agent(&e, "b", json!({"class": "default"})).await;
+    let (code, _) = tool(&e, "b", "exec", json!({"program": "echo"})).await;
+    assert_eq!(
+        code,
+        StatusCode::TOO_MANY_REQUESTS,
+        "a running agent holds its place"
+    );
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    let (code, out) = tool(&e, "b", "exec", json!({"program": "echo"})).await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(phase(&e, "a").await, "Suspended");
+}
+
+#[tokio::test]
+async fn an_owner_frozen_agent_marked_suspended_by_a_restart_starts_when_set_running() {
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    let fresh_fake = Arc::new(Fake::default());
+    let mut runtimes: HashMap<String, Arc<dyn Isolator>> = HashMap::new();
+    runtimes.insert("fake".into(), fresh_fake.clone());
+    let fresh = AgentManager::new(
+        e.store.clone(),
+        AgentsConfig {
+            state_dir: e.state.path().into(),
+            owner_tenant: None,
+            runtimes,
+            reap_every: Duration::from_secs(60),
+            default_idle: Duration::from_secs(60),
+            default_suspend_after: Duration::from_secs(3600),
+            default_backup_every: None,
+            journal_sync: JournalSync::Always,
+            images: Default::default(),
+            capacity: None,
+            snapshot_sink: None,
+            router: None,
+            snapshots: None,
+            preview_domain: None,
+            snapshot_secret: None,
+            snapshot_keys: None,
+            root_image: None,
+            presets: Default::default(),
+            warm_concurrency: 2,
+            warm_quiet: TEST_WARM_QUIET,
+            max_streams: TEST_MAX_STREAMS,
+            display_views: TEST_DISPLAY_VIEWS,
+            display_view_idle: TEST_VIEW_IDLE,
+            devtools_port: crate::agents::DEVTOOLS_PORT,
+            display_ocr_cpu: crate::agents::DISPLAY_OCR_CPU,
+            root_disk: 0,
+            labels: Some(Default::default()),
+            accelerators: None,
+            max_watches: crate::agents::MAX_WATCHES,
+            upstreams: Default::default(),
+            watch_timeout: crate::agents::WATCH_TIMEOUT,
+            watch_max_depth: crate::agents::WATCH_MAX_DEPTH,
+            disk: None,
+        },
+    );
+    fresh.recover().await;
+    assert_eq!(phase(&e, "a").await, "Suspended");
+    fresh.run_background();
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    for _ in 0..80 {
+        if !fresh_fake.created.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        fresh_fake.created.lock().unwrap().as_slice(),
+        ["a"],
+        "the restarted daemon starts it with no call"
+    );
+}
+
 #[tokio::test]
 async fn quotas_cap_agents_and_running_sandboxes() {
     let e = env().await;
@@ -6873,6 +7267,86 @@ async fn a_silent_terminal_lets_the_agent_freeze_and_typing_thaws_it() {
     read_until(&mut ws, "ping").await;
     wait_phase(&e, "a", "Running").await;
     assert!(e.fake.frozen.lock().unwrap().is_empty(), "thawed");
+}
+
+#[tokio::test]
+async fn typing_into_an_agent_its_owner_froze_never_thaws_it() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env_with(freezer(), owner("me"), Duration::from_secs(600)).await;
+    agent(&e, "a", json!({"class": "default"})).await;
+    let base = listen(&e).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{base}{A}/a/attach"))
+        .await
+        .unwrap();
+    read_until(&mut ws, "$ ").await;
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    ws.send(Message::Binary(b"ping".to_vec().into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(phase(&e, "a").await, "Frozen");
+    assert_eq!(e.fake.frozen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_snapshot_of_an_agent_its_owner_froze_leaves_it_frozen() {
+    let fake = Fake {
+        can_freeze: true,
+        can_checkpoint: true,
+        keeps: true,
+        ..Default::default()
+    };
+    let (e, _store, _dir) = env_snapshots(fake).await;
+    agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+    reach(&e, "a", "Running").await;
+    agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+    wait_phase(&e, "a", "Frozen").await;
+    let (code, snap) = snapshot(&e, "a", "s1").await;
+    assert_eq!(code, StatusCode::CREATED, "{snap}");
+    // Frozen again once the snapshot lets go of the agent.
+    let mut code = StatusCode::OK;
+    for _ in 0..40 {
+        code = tool(&e, "a", "exec", json!({"program": "echo"})).await.0;
+        if code == StatusCode::CONFLICT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(phase(&e, "a").await, "Frozen");
+}
+
+#[tokio::test]
+async fn a_call_queued_behind_a_snapshot_of_an_agent_its_owner_froze_is_refused() {
+    // Both ways a snapshot keeps memory: the sandbox kept running, or restored in place.
+    for keeps in [true, false] {
+        let fake = Fake {
+            can_freeze: true,
+            can_checkpoint: true,
+            keeps,
+            ..Default::default()
+        };
+        *fake.checkpoint_delay.lock().unwrap() = Duration::from_millis(300);
+        let (e, _store, _dir) = env_snapshots(fake).await;
+        agent(&e, "a", json!({"class": "default", "state": "Running"})).await;
+        reach(&e, "a", "Running").await;
+        agent(&e, "a", json!({"class": "default", "state": "Frozen"})).await;
+        wait_phase(&e, "a", "Frozen").await;
+        let ((code, snap), (called, out)) = tokio::join!(snapshot(&e, "a", "s1"), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tool(&e, "a", "exec", json!({"program": "echo"})).await
+        });
+        assert_eq!(code, StatusCode::CREATED, "{snap}");
+        assert_eq!(
+            (called, out["code"].as_str()),
+            (StatusCode::CONFLICT, Some("agent_suspended")),
+            "keeps {keeps}: {out}"
+        );
+        assert_eq!(phase(&e, "a").await, "Frozen");
+        assert!(!e.fake.frozen.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

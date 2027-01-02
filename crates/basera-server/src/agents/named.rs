@@ -512,7 +512,7 @@ impl AgentManager {
                 let packed =
                     pack_with_record(record, workspace, None, layer, out.to_path_buf(), seal).await;
                 if froze && let Err(e) = l.runtime.thaw(&l.worker).await {
-                    *park = Some(std::time::Instant::now());
+                    *park = Some(super::Park::idle());
                     drop(park);
                     tracing::warn!(agent = %name, error = %e, "thaw after a snapshot failed; suspending");
                     self.suspend_now(uid, "thaw failed").await;
@@ -545,6 +545,8 @@ impl AgentManager {
     ) -> Result<(u64, bool), ApiErr> {
         let mut park = l.park.lock().await;
         let was_frozen = park.is_some();
+        // The sandbox runs again after the checkpoint: one its owner froze is frozen again.
+        let owner_park = park.filter(|p| p.owner.is_some());
         let dir = self.scratch("exports", &format!("{}-checkpoint", l.uid))?;
         let kept = match self.me.upgrade() {
             // Spawned, so it runs to the end if its caller goes away: a sandbox left paused
@@ -561,10 +563,11 @@ impl AgentManager {
         let record = match kept {
             Kept::Done(r) => {
                 *park = None;
+                let refrozen = self.refreeze(l, &mut park, owner_park).await;
                 drop(park);
                 // A snapshot is activity: the agent isn't frozen the moment it runs on.
                 l.touch();
-                if was_frozen {
+                if was_frozen && !refrozen {
                     self.journal
                         .phase(
                             &l.tenant,
@@ -626,10 +629,11 @@ impl AgentManager {
         match restored {
             Ok(Ok(w)) if w == l.worker => {
                 *park = None;
-                drop(park);
                 // Parked by this daemon just now, so every process carries its mark.
                 self.reattach_procs(l, parked, &[]);
-                if was_frozen {
+                let refrozen = self.refreeze(l, &mut park, owner_park).await;
+                drop(park);
+                if was_frozen && !refrozen {
                     self.journal
                         .phase(
                             &l.tenant,
@@ -653,6 +657,28 @@ impl AgentManager {
             }
         }
         Ok((packed?.map_err(io_err)?, true))
+    }
+
+    /// Freezes an agent its owner froze again before its park lock goes, so no call queued on
+    /// it runs meanwhile; true when frozen. It keeps its place in line for a suspend.
+    async fn refreeze(
+        &self,
+        l: &Live,
+        park: &mut Option<super::Park>,
+        owner: Option<super::Park>,
+    ) -> bool {
+        let Some(owner) = owner else { return false };
+        if let Err(e) = l.runtime.freeze(&l.worker).await {
+            tracing::warn!(agent = %l.name, error = %e, "freeze after a snapshot failed; suspending");
+            // After the snapshot, which holds the start gate a suspend takes.
+            if let Some(me) = self.me.upgrade() {
+                let uid = l.uid.clone();
+                tokio::spawn(async move { me.suspend(&uid, "suspended by owner").await });
+            }
+            return false;
+        }
+        *park = Some(owner);
+        true
     }
 
     /// A running agent on a runtime that checkpoints and keeps the sandbox: paused while its

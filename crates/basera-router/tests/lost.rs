@@ -56,7 +56,7 @@ async fn backup(h: &common::Harness, name: &str, seq: i64) {
     h.store.want_snapshot(&f, "default").await.unwrap();
     let r = h
         .store
-        .record_snapshot(&f, "default", &format!("local:{name}/{seq}"), false)
+        .record_snapshot(&f, "default", &format!("local:{name}/{seq}"), false, false)
         .await
         .unwrap();
     assert!(r.recorded);

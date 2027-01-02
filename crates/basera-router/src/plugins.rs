@@ -239,7 +239,8 @@ impl crate::state::Router {
                 )));
             }
             let starts = req.action == Action::Start
-                || (req.action == Action::Create && req.spec["state"] != "Suspended");
+                || (req.action == Action::Create
+                    && !matches!(req.spec["state"].as_str(), Some("Suspended" | "Frozen")));
             if starts
                 && let Some(m) = max("maxRunning")
                 && running >= m
@@ -272,7 +273,8 @@ impl crate::state::Router {
             }
         }
         let starts = req.action == Action::Start
-            || (req.action == Action::Create && req.spec["state"] != "Suspended");
+            || (req.action == Action::Create
+                && !matches!(req.spec["state"].as_str(), Some("Suspended" | "Frozen")));
         let as_start = AdmissionRequest {
             action: Action::Start,
             ..req.clone()

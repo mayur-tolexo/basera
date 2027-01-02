@@ -31,8 +31,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 pub async fn list(mgr: &Arc<AgentManager>, tenant: &str, name: &str) -> Result<Value, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     let all = live
         .runtime
         .interpreter_contexts(&live.worker)
@@ -65,8 +64,7 @@ pub async fn create(
             vec![],
         ));
     }
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     let mut abs = None;
     if let Some(cwd) = &b.cwd {
         // The directory must exist now, or the context's first cell would fail to start. Looked
@@ -114,8 +112,7 @@ pub async fn stop(
     context: &str,
     restart: bool,
 ) -> Result<Value, ApiErr> {
-    let live = mgr.live(tenant, name).await?;
-    let _busy = live.busy();
+    let (live, _busy) = mgr.live_busy(tenant, name).await?;
     let remove = !restart && context != DEFAULT_CONTEXT;
     let found = live
         .runtime

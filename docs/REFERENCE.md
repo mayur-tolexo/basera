@@ -62,6 +62,7 @@ image or host that has them (`spec.image`), or `basera run --with PROGRAM`.
 | `basera ls [-o json\|yaml]` (also `agents`) | List agents: name, phase, desired state, class, age |
 | `basera status AGENT [-o json\|yaml]` | One agent: phase, class, resources, timers, chunk, latest journal entries |
 | `basera suspend AGENT [--no-wait]` | Stop its processes, keep its files (and memory on gVisor); calls are refused until resumed |
+| `basera freeze AGENT [--suspend-after D]` | Pause it in place with its memory kept; calls are refused until resumed, and it is suspended after `D` (its `suspendAfter`) or when its node needs the room |
 | `basera resume AGENT` | Set it running and wait until it answers; prints how long that took |
 | `basera rm AGENT...` | Delete agents and their workspaces |
 | `basera events NAME [--resource KIND] [--since N] [--uid UID] [-f]` | An object's journal: every tool call, file write, process and denial; `--uid` reads a deleted object's |

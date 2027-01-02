@@ -385,7 +385,7 @@ fn fence(a: &AgentRow, seq: i64) -> SnapshotFence {
 async fn snapshot(s: &PgStore, a: &AgentRow, seq: i64, r: &str) -> Recorded {
     let f = fence(a, seq);
     s.want_snapshot(&f, &a.pool).await.unwrap();
-    s.record_snapshot(&f, &a.pool, r, true).await.unwrap()
+    s.record_snapshot(&f, &a.pool, r, true, true).await.unwrap()
 }
 
 const NOW: Duration = Duration::ZERO;
@@ -431,6 +431,43 @@ async fn running(s: &PgStore, tenant: &str, name: &str, chunk: &str, gib: i64) -
 }
 
 #[tokio::test]
+async fn an_earlier_suspends_late_upload_leaves_a_frozen_agent_its_room() {
+    let Some(s) = store().await else { return };
+    s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
+        .await
+        .unwrap();
+    let a = running(&s, "acme", "a", "c1", 2).await;
+    // Its chunk suspended it and started the upload, woke it for a call, then its owner froze it.
+    let early = fence(&a, 1);
+    s.want_snapshot(&early, &a.pool).await.unwrap();
+    s.set_phase("acme", "a", &[Phase::Running], Phase::Paused, false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        s.record_snapshot(&early, &a.pool, "local:acme/a/1.tar", true, false)
+            .await
+            .unwrap()
+            .recorded
+    );
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.phase, Phase::Paused, "it still holds its memory");
+    assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 2 << 30);
+    // Suspended while frozen: its room goes back.
+    let own = fence(&a, 2);
+    s.want_snapshot(&own, &a.pool).await.unwrap();
+    assert!(
+        s.record_snapshot(&own, &a.pool, "local:acme/a/2.tar", true, true)
+            .await
+            .unwrap()
+            .recorded
+    );
+    let row = s.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.phase, Phase::Suspended);
+    assert_eq!(s.chunks().await.unwrap()[0].reserved.memory_bytes, 0);
+}
+
+#[tokio::test]
 async fn stale_epoch_snapshot_is_refused() {
     let Some(s) = store().await else { return };
     s.renew_chunk(&reg("c1", 8), Duration::from_secs(10))
@@ -451,10 +488,16 @@ async fn stale_epoch_snapshot_is_refused() {
     let moved = s.wake_move("acme", "a", v, "c2").await.unwrap().unwrap();
     assert_eq!(moved.epoch, 2);
     assert!(
-        !s.record_snapshot(&fence(&a, 3), "default", "local:acme/a/1-late.tar", true)
-            .await
-            .unwrap()
-            .recorded
+        !s.record_snapshot(
+            &fence(&a, 3),
+            "default",
+            "local:acme/a/1-late.tar",
+            true,
+            true
+        )
+        .await
+        .unwrap()
+        .recorded
     );
     assert_eq!(
         s.agent("acme", "a")
@@ -629,7 +672,7 @@ async fn after_move_after_a_lost_agent_moves_to_its_backup_or_fails_in_place() {
     let f = fence(&backed, 1_765_000_000_000);
     s.want_snapshot(&f, "default").await.unwrap();
     assert!(
-        s.record_snapshot(&f, "default", "local:backup", false)
+        s.record_snapshot(&f, "default", "local:backup", false, false)
             .await
             .unwrap()
             .recorded
@@ -693,7 +736,7 @@ async fn a_backup_is_the_durable_copy_but_never_current() {
         .unwrap();
     let a = running(&s, "acme", "a", "c1", 1).await;
     let f = fence(&a, 5);
-    s.record_snapshot(&f, "default", "local:b5", false)
+    s.record_snapshot(&f, "default", "local:b5", false, false)
         .await
         .unwrap();
     s.set_phase("acme", "a", &[Phase::Running], Phase::Suspended, true)
@@ -705,7 +748,7 @@ async fn a_backup_is_the_durable_copy_but_never_current() {
     assert!(snapshot(&s, &a, 6, "local:s6").await.recorded);
     let late = fence(&a, 5);
     assert!(
-        s.record_snapshot(&late, "default", "local:b5-again", false)
+        s.record_snapshot(&late, "default", "local:b5-again", false, false)
             .await
             .unwrap()
             .outdated
@@ -714,7 +757,7 @@ async fn a_backup_is_the_durable_copy_but_never_current() {
     // A backup ranked above the suspend's snapshot still never replaces it.
     let above = fence(&a, 9);
     let r = s
-        .record_snapshot(&above, "default", "local:b9", false)
+        .record_snapshot(&above, "default", "local:b9", false, false)
         .await
         .unwrap();
     assert!(!r.recorded && r.outdated, "{r:?}");
@@ -781,7 +824,7 @@ async fn moved_off(s: &PgStore, names: &[&str]) -> Vec<AgentRow> {
     for name in names {
         let a = running(s, "acme", name, "c1", 1).await;
         let f = fence(&a, 1_765_000_000_000);
-        s.record_snapshot(&f, "default", &format!("local:{name}"), false)
+        s.record_snapshot(&f, "default", &format!("local:{name}"), false, false)
             .await
             .unwrap();
     }
@@ -1031,7 +1074,7 @@ async fn a_stale_start_keeps_its_chunk_when_it_ran_there() {
         .unwrap();
     let a = running(&s, "acme", "a", "c1", 1).await;
     // An older backup, then a resume under way when its router died.
-    s.record_snapshot(&fence(&a, 1), "default", "local:old", false)
+    s.record_snapshot(&fence(&a, 1), "default", "local:old", false, false)
         .await
         .unwrap();
     s.set_phase("acme", "a", &[Phase::Running], Phase::Suspended, true)
@@ -1120,7 +1163,7 @@ async fn a_renewal_racing_the_controller_always_ends_with_the_agent_back() {
             .await
             .unwrap();
         let a = running(&s, "acme", "a", "c1", 1).await;
-        s.record_snapshot(&fence(&a, 1), "default", "local:b", false)
+        s.record_snapshot(&fence(&a, 1), "default", "local:b", false, false)
             .await
             .unwrap();
         expire(&s, "c1").await;
@@ -1454,7 +1497,7 @@ async fn record_fences_on_uid_epoch_pool_and_seq() {
             .is_none()
     );
     assert!(
-        !s.record_snapshot(&fence(&a, 6), "other", "local:6", true)
+        !s.record_snapshot(&fence(&a, 6), "other", "local:6", true, true)
             .await
             .unwrap()
             .recorded
@@ -1679,21 +1722,21 @@ async fn only_a_lost_race_marks_an_upload_outdated() {
     snapshot(&s, &a, 5, "local:5").await;
     // A fence miss (another pool, another uid) is never "outdated": nothing may be deleted.
     let other = s
-        .record_snapshot(&fence(&a, 9), "other", "local:9", true)
+        .record_snapshot(&fence(&a, 9), "other", "local:9", true, true)
         .await
         .unwrap();
     assert_eq!(other, Recorded::default());
     let mut f = fence(&a, 9);
     f.uid = "someone".into();
     assert_eq!(
-        s.record_snapshot(&f, "default", "local:9", true)
+        s.record_snapshot(&f, "default", "local:9", true, true)
             .await
             .unwrap(),
         Recorded::default()
     );
     // An older sequence of the same placement lost to a newer one: its copy is unused.
     let old = s
-        .record_snapshot(&fence(&a, 4), "default", "local:4", true)
+        .record_snapshot(&fence(&a, 4), "default", "local:4", true, true)
         .await
         .unwrap();
     assert!(!old.recorded && old.outdated);
@@ -1709,7 +1752,7 @@ async fn an_older_upload_never_clears_a_newer_want() {
     // Suspend, upload T1 starts; resume in place; suspend again, upload T2 starts.
     s.want_snapshot(&fence(&a, 1), "default").await.unwrap();
     s.want_snapshot(&fence(&a, 2), "default").await.unwrap();
-    s.record_snapshot(&fence(&a, 1), "default", "local:1", true)
+    s.record_snapshot(&fence(&a, 1), "default", "local:1", true, true)
         .await
         .unwrap();
     assert!(
@@ -1719,7 +1762,7 @@ async fn an_older_upload_never_clears_a_newer_want() {
             .unwrap()
             .snapshot_pending
     );
-    s.record_snapshot(&fence(&a, 2), "default", "local:2", true)
+    s.record_snapshot(&fence(&a, 2), "default", "local:2", true, true)
         .await
         .unwrap();
     assert!(
@@ -2683,7 +2726,7 @@ async fn release_takes_only_the_exact_current_snapshot_of_the_placement() {
     // A backup at the seq a suspend would have: not the agent's state, so never a release.
     let b = fence(&a, 7);
     assert!(
-        s.record_snapshot(&b, &a.pool, "local:a/7", false)
+        s.record_snapshot(&b, &a.pool, "local:a/7", false, false)
             .await
             .unwrap()
             .recorded

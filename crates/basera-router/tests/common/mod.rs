@@ -194,7 +194,7 @@ pub async fn record(store: &PgStore, tenant: &str, name: &str, seq: i64) -> Stri
     store.want_snapshot(&f, &row.pool).await.unwrap().unwrap();
     assert!(
         store
-            .record_snapshot(&f, &row.pool, &r, true)
+            .record_snapshot(&f, &row.pool, &r, true, true)
             .await
             .unwrap()
             .recorded
@@ -321,6 +321,8 @@ pub struct Fake {
     pub failed: Mutex<HashMap<(String, String), String>>,
     /// Milliseconds the agent listing takes before answering.
     pub slow_list: std::sync::atomic::AtomicU64,
+    /// Milliseconds each agent PUT takes before it is handled.
+    pub slow_put: std::sync::atomic::AtomicU64,
 }
 
 /// A fenced chunk's refusal, while `f.fenced` lasts.
@@ -455,6 +457,10 @@ async fn put_agent(
     body: Bytes,
 ) -> Response {
     f.requests.fetch_add(1, Ordering::SeqCst);
+    let delay = f.slow_put.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     let tenant = match who_at(&f, &h) {
         Ok(t) => t,
         Err(r) => return r,
@@ -1440,8 +1446,9 @@ impl ClusterStore for ToggleStore {
         p: &str,
         r: &str,
         current: bool,
+        asleep: bool,
     ) -> Result<Recorded, StoreError> {
-        fwd!(self, self.inner.record_snapshot(f, p, r, current))
+        fwd!(self, self.inner.record_snapshot(f, p, r, current, asleep))
     }
     async fn abandon_start(&self, t: &str, n: &str, e: i64, why: &str) -> Result<bool, StoreError> {
         fwd!(self, self.inner.abandon_start(t, n, e, why))
