@@ -31,6 +31,94 @@ async fn suspended_with_snapshot(h: &common::Harness, name: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_read_of_an_agent_from_a_lost_chunk_never_wakes_it() {
+    let Some(h) = common::harness(&[("c1", 4), ("c2", 4)]).await else {
+        return;
+    };
+    suspended_with_snapshot(&h, "a").await;
+    let lost = h.where_is("acme", "a").await;
+    h.lose(&lost).await;
+    h.router.refresh_chunks().await.unwrap();
+    let resp = past_lost_route(|| async {
+        h.http
+            .get(h.url("a"))
+            .bearer_auth(&h.tokens["acme"])
+            .send()
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.json::<serde_json::Value>().await.unwrap()["spec"]["state"],
+        "Suspended",
+        "the owner's choice, read from the store"
+    );
+    let other = if lost == "c1" { "c2" } else { "c1" };
+    assert!(h.chunk(other).restores().is_empty(), "a read is not a call");
+    let row = h.store.agent("acme", "a").await.unwrap().unwrap();
+    assert_eq!(row.phase, basera_cluster::Phase::Suspended);
+    assert_eq!(row.spec["state"], "Suspended");
+}
+
+#[tokio::test]
+async fn a_read_through_a_stale_route_never_wakes_an_agent() {
+    let Some(h) = common::harness(&[("c1", 4), ("c2", 4)]).await else {
+        return;
+    };
+    suspended_with_snapshot(&h, "a").await;
+    let on = h.where_is("acme", "a").await;
+    let read = || async {
+        h.http
+            .get(h.url("a"))
+            .bearer_auth(&h.tokens["acme"])
+            .send()
+            .await
+            .unwrap()
+    };
+    // Caches its route on this router.
+    assert_eq!(read().await.status(), 200);
+    // Released, as a rollout does, while this router still routes to its old chunk.
+    h.store
+        .exec_for_tests(
+            "update agents set chunk_id = null, epoch = epoch + 1 where name = 'a'",
+            &[],
+        )
+        .await
+        .unwrap();
+    h.chunk(&on)
+        .fake
+        .epochs
+        .lock()
+        .unwrap()
+        .insert(("acme".into(), "a".into()), "released".into());
+    // The change feed repairs the cache by now; plant the stale route so the chunk's 421 leads.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.router.remember(
+        "acme",
+        "a",
+        basera_router::AgentRoute {
+            chunk_id: on.clone(),
+            pool: "default".into(),
+            endpoint: h.chunk(&on).endpoint.clone(),
+            phase: basera_cluster::Phase::Running,
+            epoch: 1,
+            uid: String::new(),
+        },
+    );
+    let resp = read().await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.json::<serde_json::Value>().await.unwrap()["spec"]["state"],
+        "Suspended"
+    );
+    assert!(
+        h.chunk("c1").restores().is_empty() && h.chunk("c2").restores().is_empty(),
+        "a read is not a call"
+    );
+}
+
+#[tokio::test]
 async fn resume_moves_to_a_chunk_with_room() {
     let Some(h) = common::harness(&[("c1", 2), ("c2", 2)]).await else {
         return;
