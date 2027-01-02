@@ -264,8 +264,11 @@ for pod in $(kubectl get pods -l app.kubernetes.io/component=chunk -o name); do
 done
 step "deployment chunks take turns with node state"
 # Rolled twice: each replacement reuses a slot, so a node keeps one, never a directory per pod.
+# One chunk per node, required: two on a node, with a replacement starting while its
+# predecessor still hands agents on, rightly hold three slots between them.
+one_per_node='{"podAntiAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"topologyKey":"kubernetes.io/hostname","labelSelector":{"matchLabels":{"app.kubernetes.io/component":"chunk"}}}]}}'
 helm upgrade basera "$ROOT/deploy/helm/basera" --reuse-values --set chunk.daemonSet=false \
-  --set chunk.replicas=2 >/dev/null
+  --set chunk.replicas=2 --set-json "affinity=$one_per_node" >/dev/null
 kubectl rollout status deploy/basera-chunk --timeout=240s >/dev/null || fail "deployment chunks not ready"
 for round in 1 2; do
   kubectl rollout restart deploy/basera-chunk >/dev/null
@@ -278,7 +281,7 @@ for node in $(kind get nodes --name "$CLUSTER"); do
   if echo "$dirs" | grep -E '^basera-chunk-[a-z0-9]+-[a-z0-9]{5}$' >/dev/null; then
     fail "$node keeps a directory named after a chunk pod: $dirs"
   fi
-  [ "$(echo "$dirs" | grep -c '^slot-')" -le 2 ] || fail "$node holds more slots than its chunks: $dirs"
+  [ "$(echo "$dirs" | grep -c '^slot-')" -le 1 ] || fail "$node holds more slots than its one chunk: $dirs"
 done
 api() { kubectl exec -i deploy/basera-router -- env BASERA_URL=http://localhost:7878 BASERA_TOKEN="$token" basera "$@"; }
 # A replaced chunk's lease can outlive it briefly, as a client retrying a 503 would see.
